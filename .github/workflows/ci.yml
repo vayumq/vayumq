@@ -1,9 +1,12 @@
 name: CI
 
+# Docs-only changes (Markdown, docs/, images) skip CI: they can't break the build.
 on:
   push:
     branches: [main]
+    paths-ignore: ["**.md", "docs/**", "assets/**", ".github/ISSUE_TEMPLATE/**"]
   pull_request:
+    paths-ignore: ["**.md", "docs/**", "assets/**", ".github/ISSUE_TEMPLATE/**"]
 
 permissions:
   contents: read
