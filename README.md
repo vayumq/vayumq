@@ -87,6 +87,7 @@ Every number here comes from a run you can repeat; the screenshots and raw outpu
 |---|---|---|
 | Client compatibility | **25/25** scenarios pass across Java, Kafka CLI tools, librdkafka (Python), franz-go, kafkajs, plus `kafka-producer-perf-test` | `compat/run.sh` |
 | Crash safety | 5 × `kill -9` during writes: **340,216 acked, 0 lost, 0 duplicated**, all in order | `tests/crash.sh` |
+| 3-node failover | 10 × `kill -9` of the partition leader under acks=all load: **612,105 acked, 0 lost, 0 duplicated**; consumer group resumed with 0 reprocessed; with 2 of 3 nodes down, 0 writes acked | `tests/failover.sh` |
 | Protocol fuzzing | 20,000 malformed and mutated frames + 5,000 SASL cases: **no crash, no hang** | `cargo test --release --test fuzz` |
 | Kafka Connect | worker restart resumes from compacted topics: **600 lines in, 600 out, none duplicated** | `docs/proof/connect.sh` |
 | Debezium (Postgres + MySQL) | **19/19 and 21/21 records exactly once** across a worker restart and 2 broker `kill -9`s | `docs/proof/debezium.sh` |
