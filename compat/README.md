@@ -1,0 +1,50 @@
+# Client compatibility suite
+
+Proves the core promise: unmodified Kafka clients in several languages work against VayuMQ
+by changing only the bootstrap address. Every client runs in a pinned Docker image with
+`--network host`; nothing is installed on the host beyond Docker and the Rust toolchain.
+
+```sh
+compat/run.sh                          # build VayuMQ, start it on :19092 (fresh temp data dir), run all clients
+compat/run.sh --kafka                  # baseline: start Apache Kafka 4.3.1 (KRaft) on :29092, run, remove it
+BOOTSTRAP=host:port compat/run.sh      # run against any already-running broker
+CLIENTS="python go" compat/run.sh      # subset
+```
+
+Prints a PASS/FAIL table per client and scenario and exits non-zero on any FAIL. Full client
+and broker logs go to the temp dir printed on the first line.
+
+## Clients
+
+| name       | what                                                        | image / version |
+|------------|-------------------------------------------------------------|-----------------|
+| `java-cli` | official tools: kafka-topics, console producer/consumer, kafka-consumer-groups, kafka-producer-perf-test (`java/cli.sh`) | `apache/kafka:4.3.1` |
+| `java`     | small program on kafka-clients 4.3.1 (`java/Compat.java`)   | `eclipse-temurin:21.0.13.1_2-jdk`, jars from the kafka image |
+| `python`   | confluent-kafka 2.16.2 / librdkafka (`python/compat.py`)    | `python:3.12.16-slim` |
+| `go`       | franz-go v1.22.3 (`go/main.go`, pinned in `go/go.mod`)     | `golang:1.26.11` |
+| `node`     | kafkajs 2.2.4 (`node/compat.js`)                            | `node:22.23.5-slim` |
+
+Library downloads are cached in `vayumq-compat-*` Docker volumes (`docker volume rm` them to reset).
+
+## Scenarios
+
+Each client uses its own topic `compat-<client>-<timestamp>`.
+
+| scenario    | checks |
+|-------------|--------|
+| `a-connect` | bootstrap, ApiVersions, Metadata returns at least one broker |
+| `b-create`  | CreateTopics with 3 partitions; Metadata then shows 3 partitions |
+| `c-produce` | 1,000 keyed messages (`k-i` / `v-i`) with client defaults plus acks=all, every send acknowledged. Java and franz-go default to idempotent producers, so this also covers InitProducerId |
+| `d-consume` | assign partitions 0-2 explicitly from earliest (no group); the 1,000 key/value pairs read back match exactly |
+| `e-group`   | subscribe with a consumer group, read all 1,000, commit, then read the committed offsets back (they must sum to 1,000) |
+| `f-perf`    | `java-cli` only: kafka-producer-perf-test sends 10,000 records with acks=all |
+
+kafkajs has no assign API, so its `d-consume` uses a group consumer too.
+
+## Expected failures
+
+`XFAIL` near the top of `run.sh` lists `client/scenario` globs that are "not yet" required
+(currently empty: every scenario is required). They show as
+`XFAIL` and don't fail the run. If one passes it shows `XPASS`, which means you can remove
+it from the list. In `--kafka` mode the list is ignored: the baseline must pass every scenario,
+and that is what shows the tests themselves are correct.

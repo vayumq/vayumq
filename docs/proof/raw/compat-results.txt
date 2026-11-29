@@ -1,0 +1,26 @@
+RESULT a-connect PASS 1 broker(s)
+RESULT b-create PASS 3 partitions
+RESULT c-produce PASS 1000 acked (idempotent)
+RESULT d-consume PASS 1000 records match
+RESULT e-group PASS committed
+RESULT a-connect PASS 1 broker(s)
+RESULT b-create PASS 3 partitions
+RESULT c-produce PASS 1000 acked
+RESULT d-consume PASS 1000 records match (via group consumer)
+RESULT e-group PASS committed
+RESULT a-connect PASS 1 broker(s)
+RESULT b-create PASS 3 partitions
+RESULT c-produce PASS 1000 acked
+RESULT d-consume PASS 1000 records match
+RESULT e-group PASS committed
+RESULT a-connect PASS topics listed
+RESULT b-create PASS 3 partitions
+RESULT c-produce PASS 1000 sent
+RESULT d-consume PASS 1000 records match
+RESULT e-group PASS committed
+RESULT f-perf PASS 10000 records
+RESULT a-connect PASS 1 broker(s)
+RESULT b-create PASS 3 partitions
+RESULT c-produce PASS 1000 records
+RESULT d-consume PASS 1000 records match
+RESULT e-group PASS committed

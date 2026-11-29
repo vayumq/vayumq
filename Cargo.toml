@@ -1,0 +1,61 @@
+[package]
+name = "vayumq"
+version = "0.0.1"
+edition = "2024"
+license = "AGPL-3.0-only"
+
+[[bin]]
+name = "vayu"
+path = "src/main.rs"
+
+[dependencies]
+# Decompressors for produce validation (Kafka LogValidator walks compressed records too); streaming readers keep memory bounded.
+flate2 = "1"
+lz4_flex = "0.14"
+snap = "1"
+zstd = "0.14"
+anyhow = "1"
+bytes = "1"
+clap = { version = "4", features = ["derive", "env"] }
+crc32c = "0.6"
+# Pinned to upstream commit 37fed76 ("bound string and byte decoder pre-allocations"):
+# Our own maintained copy of the Kafka wire-protocol codec (crates/vayumq-protocol), so we depend on
+# no unreleased third-party commit. The code keeps using it as `kafka_protocol`.
+kafka-protocol = { package = "vayumq-protocol", path = "crates/vayumq-protocol", version = "0.18.1", default-features = false, features = ["broker", "client", "messages_enums"] }
+tokio = { version = "1", features = ["full"] }
+# Official MCP Rust SDK (Apache-2.0/MIT) for `vayu mcp` / `vayu start --mcp`.
+rmcp = { version = "3.12.0", default-features = false, features = ["server", "macros", "transport-io", "transport-streamable-http-server"] }
+hyper-util = { version = "0.1", features = ["server-auto", "service", "tokio"] }
+# Web console (`vayu start --console`): already in the tree via rmcp/hyper-util.
+hyper = "1"
+http-body-util = { version = "0.1", features = ["channel"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+base64 = "0.23"
+# Console data masking (regular expressions); already in the tree via tracing-subscriber.
+regex-automata = "0.4"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+uuid = { version = "1", features = ["v4", "serde"] }
+# Security (TLS, SASL/SCRAM): rustls on the ring provider, pure Rust TLS, no OpenSSL.
+# ring also gives HMAC/SHA/PBKDF2/CSPRNG for SCRAM, so no extra crypto crates.
+ring = "0.17"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12", "logging"] }
+rustls-pki-types = { version = "1", features = ["std"] }
+# Replication: Raft for the metadata quorum (brokers, topics, leaders, ISR); MIT OR Apache-2.0.
+openraft = { version = "=0.10.1", default-features = false, features = ["tokio-rt", "serde", "type-alias"] }
+# Stream helpers for openraft's state-machine apply(); already in the tree via hyper/rmcp.
+futures-util = { version = "0.3", default-features = false }
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+
+[dev-dependencies]
+proptest = { version = "1.12.0", default-features = false, features = ["std"] }
+tokio = { version = "1", features = ["full", "test-util"] }
+
+[workspace]
+members = [".", "crates/vayumq-protocol"]
+exclude = ["crates/vayumq-protocol/protocol_codegen"]

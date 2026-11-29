@@ -1,0 +1,13 @@
+bench: localhost:9592 topic=vayu-bench-e2e partitions=8 producers=1 consumers=2 record-size=1024 acks=-1 batch-size=16384 linger-ms=5 duration=30s
+249808 records sent, 49950.2 records/sec (48.78 MB/sec), 3.9 ms avg latency, 14.8 ms max latency.
+250032 records sent, 50005.3 records/sec (48.83 MB/sec), 4.1 ms avg latency, 17.3 ms max latency.
+249952 records sent, 49991.5 records/sec (48.82 MB/sec), 14.0 ms avg latency, 239.1 ms max latency.
+250080 records sent, 50014.8 records/sec (48.84 MB/sec), 3.9 ms avg latency, 15.2 ms max latency.
+249920 records sent, 49990.3 records/sec (48.82 MB/sec), 4.0 ms avg latency, 13.5 ms max latency.
+250064 records sent, 50005.9 records/sec (48.83 MB/sec), 4.1 ms avg latency, 13.4 ms max latency.
+249856 records sent, 49975.4 records/sec (48.80 MB/sec), 4.2 ms avg latency, 13.2 ms max latency.
+1499996 records sent, 49990.6 records/sec (48.82 MB/sec), 0 errors
+Publish latency (ms): avg 5.72  p50 3.82  p95 7.02  p99 70.27  p99.9 223.23  max 239.09
+1499996 records consumed, 49990.4 records/sec (48.82 MB/sec)
+End-to-end latency (ms): avg 5.67  p50 3.73  p95 6.97  p99 69.76  p99.9 221.70  max 240.06
+exit=0

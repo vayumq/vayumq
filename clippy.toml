@@ -1,0 +1,4 @@
+# Same argument limit as openraft and the MCP rust-sdk; plain tuples of handler pieces read
+# better here than one-use type aliases.
+too-many-arguments-threshold = 10
+type-complexity-threshold = 500

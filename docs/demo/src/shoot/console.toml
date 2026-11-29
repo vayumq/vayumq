@@ -1,0 +1,15 @@
+# console settings for the demo broker: server-side masking of payment and phone fields
+[[mask]]
+pattern = ""
+field = "vpa"
+topic = "payments|payment.retries"
+
+[[mask]]
+pattern = ""
+field = "card"
+topic = "payments|payment.retries"
+
+[[mask]]
+pattern = ""
+field = "phone"
+topic = "customer.profiles"

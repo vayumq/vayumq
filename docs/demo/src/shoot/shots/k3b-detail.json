@@ -1,0 +1,1 @@
+{"url": "http://127.0.0.1:9480/", "seconds": 16, "settle": 3, "steps": [{"t": 0, "hash": "#/messages?topic=payments&q=UPI"}, {"t": 2, "eval": "document.querySelector('button.btn.primary').click()"}, {"t": 7, "eval": "document.querySelector('tr.link').click()"}], "scale": 2, "quality": 88}

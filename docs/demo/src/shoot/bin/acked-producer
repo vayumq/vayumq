@@ -1,0 +1,7 @@
+#!/bin/bash
+# acked-producer TOPIC: tests/crash.py in a container: idempotent acks=all producer, numbered records, every ack logged
+D=/var/tmp/vayu-demo/acked; rm -rf "$D"; mkdir -p "$D"; chmod 777 "$D"
+docker run -d --rm --name vayu-demo-acked --network host -v "$VAYU_TESTS:/t:ro" -v "$D:/work" \
+  -v vayumq-compat-py-2.16.2:/deps -e PYTHONPATH=/deps -e RATE=20000 python:3.12.16-slim \
+  python /t/crash.py produce localhost:9492 "$1" /work > /dev/null
+echo "producing numbered records to $1 (acks=all, idempotent), every ack recorded"

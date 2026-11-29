@@ -1,0 +1,32 @@
+1. VayuMQ vayu 0.0.1 on localhost:9392 (fresh data dir); postgres:17.12-alpine, mysql:8.4.13, quay.io/debezium/connect:3.7.1.Final
+   worker: exactly.once.source.support = disabled, Kafka 4.3.1 clients
+2. initial snapshot
+   ok   postgres dbzpg.public.orders: 5 snapshot rows
+   ok   mysql    dbzmy.inventory.orders: 5 snapshot rows
+3. insert x3, update, delete (+ tombstone); mysql also ALTER TABLE ADD COLUMN, then an insert using it
+   ok   postgres: 6 change events
+   ok   mysql:    7 change events
+   sample postgres update event (Debezium JSON envelope):
+     key {'id': 1} | op u | before None | after {'id': 1, 'item': 'apple', 'qty': 11} | source.lsn 22536432
+   mysql schema history topic: 229 records, ALTER recorded: 1
+   ok   kafka-console-consumer reads the same 11 records as vayu consume
+   topics: dbz-configs dbzmy dbzmy.inventory.orders dbzmy.schema-history dbz-offsets dbzpg.public.orders dbz-status vayu.schedule __vayu_schedule_state 
+4. stored offsets: pg {'lsn_proc': 22536568, 'lsn_events_processed': 1, 'messageType': 'DELETE', 'lsn_commit': 22536568, 'lsn': 22536568, 'txId': 758, 'ts_usec': 1795879439186396} | mysql {'ts_sec': 1795879439, 'file': 'mysql-bin.000003', 'pos': 2652, 'gtids': 'a4a809e0-eb3f-11f1-b79d-3ec8360377f7:1-14', 'row': 1, 'server_id': 1, 'event': 2}
+   stop the Connect worker, kill -9 the broker, change both databases while everything is down
+   broker and worker restarted, connectors restored: ["my","pg"]
+   ok   postgres: 16 records, none missed or duplicated, no re-snapshot
+   ok   mysql:    18 records, none missed or duplicated, no re-snapshot
+5. kill -9 the broker again with the worker running; change both databases while it is down
+6. end state
+   ok   postgres: all 19 records exactly once, in commit order
+   ok   mysql:    all 21 records exactly once, in commit order
+   ok   postgres source.lsn of the 12 streamed events: distinct, increasing
+   ok   mysql GTID of the 14 streamed events: distinct, increasing
+   ok   worker kept its group member id across the broker kill -9 (UNKNOWN_MEMBER_ID replies)
+   stored offsets now: pg {'lsn_proc': 22538728, 'lsn_events_processed': 1, 'messageType': 'INSERT', 'lsn_commit': 22538728, 'lsn': 22538728, 'txId': 765, 'ts_usec': 1795879519414887} | mysql {'ts_sec': 1795879519, 'file': 'mysql-bin.000003', 'pos': 5191, 'gtids': 'a4a809e0-eb3f-11f1-b79d-3ec8360377f7:1-22', 'row': 1, 'server_id': 1, 'event': 2}
+PASS: postgres 19/19 and mysql 21/21 records exactly once (snapshot, c/u/d, tombstones, schema change) across a worker restart and 2 broker kill -9s
+
+real	2m25.137s
+user	0m1.447s
+sys	0m1.672s
+exit=0

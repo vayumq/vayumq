@@ -1,0 +1,18 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 -4 128 104" width="128" height="104">
+  <defs>
+    <linearGradient id="breeze" x1="0" y1="0" x2="1" y2="0" gradientUnits="objectBoundingBox">
+      <stop offset="0" stop-color="#FFC46B"/><stop offset=".55" stop-color="#FF9933"/><stop offset="1" stop-color="#E8590C"/>
+    </linearGradient>
+    <mask id="gap" maskUnits="userSpaceOnUse" x="0" y="0" width="128" height="96">
+      <rect width="128" height="96" fill="#fff"/>
+      <path d="M56 56 H98" stroke="#000" stroke-width="15" stroke-linecap="round"/>
+    </mask>
+  </defs>
+  <path class="cloud" mask="url(#gap)" fill="none" stroke="#94A3B8" stroke-width="6" stroke-linejoin="round"
+        d="M24 62 H90 A13 13 0 0 0 89 36 A22 22 0 0 0 47 28 A15 15 0 0 0 23 39 A11.5 11.5 0 0 0 24 62 Z"/>
+  <g fill="none" stroke="url(#breeze)" stroke-width="7" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M56 56 H98 a8.5 8.5 0 1 0 -8.5 -8.5"/>
+    <path d="M6 70 H112 a10.5 10.5 0 1 0 -10.5 -10.5"/>
+    <path d="M30 83 H84 a6.5 6.5 0 1 1 -6.5 6.5"/>
+  </g>
+</svg>

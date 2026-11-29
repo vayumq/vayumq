@@ -1,0 +1,5 @@
+bench: localhost:9592 topic=vayu-bench partitions=8 producers=1 consumers=0 record-size=1024 acks=-1 batch-size=16384 linger-ms=5 num-records=1000000
+605440 records sent, 121056.0 records/sec (118.22 MB/sec), 263.1 ms avg latency, 299.9 ms max latency.
+1000000 records sent, 121561.3 records/sec (118.71 MB/sec), 0 errors
+Publish latency (ms): avg 265.44  p50 268.80  p95 283.65  p99 293.89  p99.9 298.50  max 299.89
+exit=0

@@ -1,0 +1,554 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (c) 2026 VayuMQ authors
+
+//! Admin APIs: DescribeConfigs, IncrementalAlterConfigs, DeleteTopics,
+//! CreatePartitions, DescribeCluster. Storage-side work lives in `data.rs`.
+
+use kafka_protocol::messages::create_partitions_response::CreatePartitionsTopicResult;
+use kafka_protocol::messages::delete_topics_response::DeletableTopicResult;
+use kafka_protocol::messages::describe_cluster_response::DescribeClusterBroker;
+use kafka_protocol::messages::describe_configs_response::{DescribeConfigsResourceResult, DescribeConfigsResult};
+use kafka_protocol::messages::incremental_alter_configs_response::AlterConfigsResourceResponse;
+use kafka_protocol::messages::*;
+use kafka_protocol::protocol::StrBytes;
+use uuid::Uuid;
+
+use crate::data::{self, TOPIC_CONFIGS, config_note, validate_config};
+use crate::server::Broker;
+
+/// APIs this module answers, with advertised version ranges. Add a row only once its handler is real.
+const POLICY_VIOLATION: i16 = 44;
+
+pub const SUPPORTED: &[(ApiKey, i16, i16)] = &[
+    (ApiKey::DescribeConfigs, 1, 4),
+    (ApiKey::IncrementalAlterConfigs, 0, 1),
+    (ApiKey::DeleteTopics, 1, 6),
+    (ApiKey::CreatePartitions, 0, 3),
+    (ApiKey::DescribeCluster, 0, 2),
+];
+
+const UNKNOWN_SERVER_ERROR: i16 = -1;
+const UNKNOWN_TOPIC_OR_PARTITION: i16 = 3;
+const INVALID_PARTITIONS: i16 = 37;
+const INVALID_REPLICA_ASSIGNMENT: i16 = 39;
+const INVALID_CONFIG: i16 = 40;
+const INVALID_REQUEST: i16 = 42;
+const UNKNOWN_TOPIC_ID: i16 = 100;
+
+// ConfigResource.Type
+const TOPIC: i8 = 2;
+const BROKER: i8 = 4;
+// DescribeConfigsResponse.ConfigSource
+const TOPIC_CONFIG: i8 = 1;
+const STATIC_BROKER_CONFIG: i8 = 4;
+const DEFAULT_CONFIG: i8 = 5;
+// ConfigEntry.ConfigType
+const INT: i8 = 3;
+const LONG: i8 = 5;
+const DOUBLE: i8 = 6;
+const LIST: i8 = 7;
+const STRING: i8 = 2;
+// AlterConfigOp.OpType
+const SET: i8 = 0;
+const DELETE: i8 = 1;
+const APPEND: i8 = 2;
+const SUBTRACT: i8 = 3;
+
+fn s(v: impl Into<String>) -> StrBytes {
+    StrBytes::from_string(v.into())
+}
+
+fn config_type(name: &str) -> i8 {
+    match name {
+        "cleanup.policy" | "log.cleanup.policy" => LIST,
+        "min.cleanable.dirty.ratio" | "log.cleaner.min.cleanable.ratio" => DOUBLE,
+        "segment.bytes" | "log.segment.bytes" | "broker.id" | "num.partitions" | "log.index.interval.bytes" => INT,
+        "max.message.bytes" | "message.max.bytes" => INT,
+        "advertised.listeners" | "message.timestamp.type" | "log.message.timestamp.type" => STRING,
+        _ => LONG,
+    }
+}
+
+/// Broker-level name of a topic config's default (its Kafka synonym).
+fn broker_name(topic_config: &str) -> String {
+    match topic_config {
+        "segment.ms" => "log.roll.ms".into(),
+        "max.message.bytes" => "message.max.bytes".into(),
+        "min.cleanable.dirty.ratio" => "log.cleaner.min.cleanable.ratio".into(),
+        "delete.retention.ms" | "min.compaction.lag.ms" | "max.compaction.lag.ms" => {
+            format!("log.cleaner.{topic_config}")
+        }
+        k => format!("log.{k}"),
+    }
+}
+
+fn entry(name: &str, value: &str, source: i8, read_only: bool, docs: bool) -> DescribeConfigsResourceResult {
+    let doc = (name == "cleanup.policy").then_some(data::CLEANUP_POLICY_DOC);
+    DescribeConfigsResourceResult::default()
+        .with_name(s(name))
+        .with_value(Some(s(value)))
+        .with_read_only(read_only)
+        .with_config_source(source)
+        .with_config_type(config_type(name))
+        .with_documentation(doc.filter(|_| docs).map(s))
+}
+
+pub async fn describe_configs(b: &Broker, r: DescribeConfigsRequest, _v: i16) -> DescribeConfigsResponse {
+    let docs = r.include_documentation;
+    let results = r
+        .resources
+        .into_iter()
+        .map(|res| {
+            let name = res.resource_name.to_string();
+            let out = DescribeConfigsResult::default()
+                .with_resource_type(res.resource_type)
+                .with_resource_name(res.resource_name);
+            let wanted = |k: &str| {
+                res.configuration_keys.as_ref().is_none_or(|keys| keys.is_empty() || keys.iter().any(|w| &**w == k))
+            };
+            let configs: Vec<_> = match res.resource_type {
+                TOPIC => match b.store.topic_configs(&name) {
+                    None => {
+                        return out
+                            .with_error_code(UNKNOWN_TOPIC_OR_PARTITION)
+                            .with_error_message(Some(s(format!("unknown topic {name}"))));
+                    }
+                    Some(cs) => cs
+                        .iter()
+                        .map(|(k, v, default)| {
+                            entry(k, v, if *default { DEFAULT_CONFIG } else { TOPIC_CONFIG }, false, docs)
+                        })
+                        .collect(),
+                },
+                BROKER if name.is_empty() || name == b.node_id.to_string() => {
+                    // Broker settings are fixed at startup: read-only, and never "dynamic".
+                    let mut cs = vec![
+                        entry("broker.id", &b.node_id.to_string(), STATIC_BROKER_CONFIG, true, docs),
+                        entry("num.partitions", &b.default_partitions.to_string(), STATIC_BROKER_CONFIG, true, docs),
+                        entry(
+                            "advertised.listeners",
+                            &format!("PLAINTEXT://{}:{}", b.host, b.port),
+                            STATIC_BROKER_CONFIG,
+                            true,
+                            docs,
+                        ),
+                        entry("log.index.interval.bytes", "4096", DEFAULT_CONFIG, true, docs),
+                    ];
+                    cs.extend(TOPIC_CONFIGS.iter().map(|(k, v)| entry(&broker_name(k), v, DEFAULT_CONFIG, true, docs)));
+                    cs
+                }
+                t => {
+                    return out
+                        .with_error_code(INVALID_REQUEST)
+                        .with_error_message(Some(s(format!("unsupported resource type {t} / name {name:?}"))));
+                }
+            };
+            out.with_configs(configs.into_iter().filter(|c| wanted(&c.name)).collect())
+        })
+        .collect();
+    DescribeConfigsResponse::default().with_results(results)
+}
+
+pub async fn incremental_alter_configs(
+    b: &Broker,
+    r: IncrementalAlterConfigsRequest,
+    _v: i16,
+) -> IncrementalAlterConfigsResponse {
+    let mut responses = vec![];
+    for res in r.resources {
+        let out = AlterConfigsResourceResponse::default()
+            .with_resource_type(res.resource_type)
+            .with_resource_name(res.resource_name.clone());
+        let (code, msg) = alter_topic(b, &res, r.validate_only).await;
+        responses.push(out.with_error_code(code).with_error_message(msg.map(s)));
+    }
+    IncrementalAlterConfigsResponse::default().with_responses(responses)
+}
+
+/// One IncrementalAlterConfigs resource, all-or-nothing. Returns (error code, message).
+async fn alter_topic(
+    b: &Broker,
+    res: &incremental_alter_configs_request::AlterConfigsResource,
+    validate_only: bool,
+) -> (i16, Option<String>) {
+    let name = res.resource_name.to_string();
+    if res.resource_type != TOPIC {
+        return (
+            INVALID_REQUEST,
+            Some("only topic configs can be altered; broker configs are fixed at startup".into()),
+        );
+    }
+    let Some(current) = b.store.topic_configs(&name) else {
+        return (UNKNOWN_TOPIC_OR_PARTITION, Some(format!("unknown topic {name}")));
+    };
+    let mut changes: Vec<(String, Option<String>)> = vec![];
+    for c in &res.configs {
+        let key = c.name.to_string();
+        let value = c.value.as_deref().map(str::to_string);
+        let change = match (c.config_operation, value) {
+            (DELETE, _) => None,
+            (SET, Some(v)) => Some(v),
+            (op @ (APPEND | SUBTRACT), Some(v)) if config_type(&key) == LIST => {
+                let now = current.iter().find(|e| e.0 == key).map_or(String::new(), |e| e.1.clone());
+                let mut items: Vec<&str> = now.split(',').map(str::trim).filter(|i| !i.is_empty()).collect();
+                for item in v.split(',').map(str::trim) {
+                    if op == APPEND && !items.contains(&item) {
+                        items.push(item);
+                    } else if op == SUBTRACT {
+                        items.retain(|i| *i != item);
+                    }
+                }
+                Some(items.join(","))
+            }
+            (op, _) => return (INVALID_CONFIG, Some(format!("operation {op} is not valid for {key}"))),
+        };
+        let valid = match &change {
+            Some(v) => validate_config(&key, v),
+            None if TOPIC_CONFIGS.iter().any(|c| c.0 == key) => Ok(()),
+            None => Err(format!("unsupported topic config {key}")),
+        };
+        if let Err(e) = valid {
+            return (INVALID_CONFIG, Some(e));
+        }
+        changes.push((key, change));
+    }
+    // Cross-config rules (LogConfig.validateValues) too, so validate_only says what a real change would.
+    if let Err(e) = b.store.check_topic_configs(&name, &changes) {
+        return (INVALID_CONFIG, Some(e));
+    }
+    if !validate_only && let Some(c) = &b.cluster {
+        // A cluster changes the replicated metadata; every node applies it to its partitions.
+        let configs = match b.store.merged_topic_configs(&name, &changes) {
+            Ok(m) => m,
+            Err(e) => return (INVALID_CONFIG, Some(e)),
+        };
+        return match c.propose(crate::cluster::Cmd::SetConfigs { name: name.clone(), configs: configs.clone() }).await {
+            Ok(()) => {
+                c.wait_for(|m| m.topics.get(&name).is_some_and(|t| t.configs == configs)).await;
+                (0, None)
+            }
+            Err((code, msg)) => (code, Some(msg)),
+        };
+    }
+    if !validate_only && let Err(e) = b.store.set_topic_configs(&name, &changes) {
+        tracing::warn!("alter configs of {name}: {e:#}");
+        return (UNKNOWN_SERVER_ERROR, Some(format!("{e:#}")));
+    }
+    // Accepted but not acted on: say so instead of pretending.
+    let note = changes.iter().find_map(|(k, v)| v.as_deref().and_then(|v| config_note(k, v)));
+    (0, note.map(String::from))
+}
+
+/// Deletes a topic's data and every group's committed offsets for it (Kafka's
+/// GroupCoordinator.onPartitionsDeleted), so a new topic with the same name starts clean
+/// instead of handing consumers offsets from the old one.
+pub async fn delete_topic(b: &Broker, name: &str) -> anyhow::Result<()> {
+    if let Some(c) = &b.cluster {
+        // Limit: committed offsets of the deleted topic stay in __consumer_offsets for now
+        c.propose(crate::cluster::Cmd::DeleteTopic { name: name.to_string() })
+            .await
+            .map_err(|(code, msg)| anyhow::anyhow!("delete {name}: error {code}: {msg}"))?;
+        c.wait_for(|m| !m.topics.contains_key(name)).await;
+        return Ok(());
+    }
+    b.store.delete_topic(name)?;
+    b.groups.delete_topic_offsets(name).await?;
+    Ok(())
+}
+
+pub async fn delete_topics(b: &Broker, r: DeleteTopicsRequest, _v: i16) -> DeleteTopicsResponse {
+    // v6+ names topics by name or id; older versions by name only.
+    let wanted: Vec<(Option<String>, Uuid)> = if r.topics.is_empty() {
+        r.topic_names.iter().map(|n| (Some(n.to_string()), Uuid::nil())).collect()
+    } else {
+        r.topics.iter().map(|t| (t.name.as_ref().map(|n| n.to_string()), t.topic_id)).collect()
+    };
+    let mut responses = vec![];
+    for (name, id) in wanted {
+        responses.push({
+            let topic = match &name {
+                Some(n) => b.topic_info(n),
+                None => b.topic_infos().into_iter().find(|t| t.id == id),
+            };
+            let out =
+                DeletableTopicResult::default().with_name(name.clone().map(|n| TopicName(s(n)))).with_topic_id(id);
+            match topic {
+                None => out.with_error_code(if name.is_some() { UNKNOWN_TOPIC_OR_PARTITION } else { UNKNOWN_TOPIC_ID }),
+                Some(t) => {
+                    let out = out.with_name(Some(TopicName(s(t.name.clone())))).with_topic_id(t.id);
+                    match delete_topic(b, &t.name).await {
+                        Ok(()) => out,
+                        Err(e) => {
+                            tracing::warn!("delete {}: {e:#}", t.name);
+                            out.with_error_code(UNKNOWN_SERVER_ERROR).with_error_message(Some(s(format!("{e:#}"))))
+                        }
+                    }
+                }
+            }
+        });
+    }
+    DeleteTopicsResponse::default().with_responses(responses)
+}
+
+pub async fn create_partitions(b: &Broker, r: CreatePartitionsRequest, _v: i16) -> CreatePartitionsResponse {
+    let results = r
+        .topics
+        .into_iter()
+        .map(|t| {
+            let name = t.name.to_string();
+            let fail = |code, msg: String| (code, Some(msg));
+            let (code, msg) = match b.topic_info(&name) {
+                None => fail(UNKNOWN_TOPIC_OR_PARTITION, format!("unknown topic {name}")),
+                Some(info) if t.count <= info.partitions => fail(
+                    INVALID_PARTITIONS,
+                    format!(
+                        "Topic currently has {} partitions, which is higher than or equal to the requested {}.",
+                        info.partitions, t.count
+                    ),
+                ),
+                // Single node: every replica lives here. A cluster places replicas itself.
+                Some(_) if b.cluster.is_some() && t.assignments.as_ref().is_some_and(|a| !a.is_empty()) => {
+                    fail(INVALID_REPLICA_ASSIGNMENT, "manual replica assignment is not supported yet".to_string())
+                }
+                Some(_) if t.assignments.iter().flatten().flat_map(|a| &a.broker_ids).any(|id| id.0 != b.node_id) => {
+                    fail(INVALID_REPLICA_ASSIGNMENT, format!("only broker {} exists", b.node_id))
+                }
+                Some(info) if t.count - info.partitions > crate::data::MAX_PARTITIONS_PER_REQUEST => {
+                    fail(POLICY_VIOLATION, "Too many partitions in request.".to_string())
+                }
+                Some(_) if r.validate_only => (0, None),
+                Some(_) if b.cluster.is_some() => (-2, None), // proposed below
+                Some(_) => match b.store.add_partitions(&name, t.count) {
+                    Ok(()) => (0, None),
+                    Err(e) => fail(UNKNOWN_SERVER_ERROR, format!("{e:#}")),
+                },
+            };
+            (
+                CreatePartitionsTopicResult::default()
+                    .with_name(t.name)
+                    .with_error_code(code)
+                    .with_error_message(msg.map(s)),
+                t.count,
+            )
+        })
+        .collect::<Vec<_>>();
+    let mut out = vec![];
+    for (mut res, total) in results {
+        if let (-2, Some(c)) = (res.error_code, &b.cluster) {
+            let name = res.name.to_string();
+            res.error_code = match c.propose(crate::cluster::Cmd::AddPartitions { name: name.clone(), total }).await {
+                Ok(()) => {
+                    c.wait_for(|m| m.topics.get(&name).is_some_and(|t| t.parts.len() as i32 >= total)).await;
+                    0
+                }
+                Err((code, msg)) => {
+                    res.error_message = Some(s(msg));
+                    code
+                }
+            };
+        }
+        out.push(res);
+    }
+    CreatePartitionsResponse::default().with_results(out)
+}
+
+pub async fn describe_cluster(b: &Broker, r: DescribeClusterRequest, _v: i16) -> DescribeClusterResponse {
+    // Single node: it is both the only broker and the controller, whichever endpoint type is asked
+    // for. A cluster: its live brokers, and the Raft leader as controller.
+    let brokers = b
+        .brokers(b.port)
+        .into_iter()
+        .map(|(id, host, port)| {
+            DescribeClusterBroker::default().with_broker_id(BrokerId(id)).with_host(s(host)).with_port(port)
+        })
+        .collect();
+    DescribeClusterResponse::default()
+        .with_endpoint_type(r.endpoint_type)
+        .with_cluster_id(StrBytes::from_static_str("vayumq"))
+        .with_controller_id(BrokerId(b.controller_id()))
+        .with_brokers(brokers)
+}
+
+#[cfg(test)]
+mod tests {
+    //! Admin API edges from Kafka's ConfigAdminManager / ConfigurationControlManagerTest
+    //! (testIncrementalAlterConfigs, testIncrementalAlterConfigsWithoutExistence, APPEND/SUBTRACT on
+    //! non-list configs), ReplicationControlManagerTest.testCreatePartitions* and
+    //! testDeleteTopics / UNKNOWN_TOPIC_ID.
+    use std::sync::Arc;
+
+    use kafka_protocol::messages::create_partitions_request::{CreatePartitionsAssignment, CreatePartitionsTopic};
+    use kafka_protocol::messages::delete_topics_request::DeleteTopicState;
+    use kafka_protocol::messages::describe_configs_request::DescribeConfigsResource;
+    use kafka_protocol::messages::incremental_alter_configs_request::{AlterConfigsResource, AlterableConfig};
+
+    use super::*;
+
+    fn broker(name: &str) -> (Arc<Broker>, std::path::PathBuf) {
+        let dir = std::env::temp_dir().join(format!("vayumq-admin-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let b = Arc::new(Broker {
+            store: data::Store::open(&dir).unwrap(),
+            groups: crate::group::Coordinator::open(&dir).unwrap(),
+            node_id: 0,
+            host: "h".into(),
+            port: 9092,
+            default_partitions: 1,
+            cluster: None,
+        });
+        b.store.create_topic("t", 2).unwrap();
+        (b, dir)
+    }
+
+    fn alter(name: &str, ops: &[(&str, i8, Option<&str>)], validate_only: bool) -> IncrementalAlterConfigsRequest {
+        let configs = ops
+            .iter()
+            .map(|(k, op, v)| {
+                AlterableConfig::default().with_name(s(*k)).with_config_operation(*op).with_value(v.map(s))
+            })
+            .collect();
+        IncrementalAlterConfigsRequest::default().with_validate_only(validate_only).with_resources(vec![
+            AlterConfigsResource::default().with_resource_type(TOPIC).with_resource_name(s(name)).with_configs(configs),
+        ])
+    }
+
+    async fn alter_code(b: &Broker, r: IncrementalAlterConfigsRequest) -> i16 {
+        incremental_alter_configs(b, r, 1).await.responses[0].error_code
+    }
+
+    fn config(b: &Broker, k: &str) -> String {
+        b.store.topic_configs("t").unwrap().into_iter().find(|c| c.0 == k).unwrap().1
+    }
+
+    #[tokio::test]
+    async fn incremental_alter_configs_edges() {
+        let (b, dir) = broker("alter");
+        assert_eq!(alter_code(&b, alter("t", &[("retention.ms", APPEND, Some("5"))], false)).await, INVALID_CONFIG);
+        assert_eq!(alter_code(&b, alter("t", &[("retention.ms", SET, None)], false)).await, INVALID_CONFIG);
+        assert_eq!(alter_code(&b, alter("t", &[("retention.ms", 9, Some("5"))], false)).await, INVALID_CONFIG);
+        assert_eq!(alter_code(&b, alter("t", &[("no.such", DELETE, None)], false)).await, INVALID_CONFIG);
+        assert_eq!(alter_code(&b, alter("t", &[("segment.bytes", SET, Some("1"))], false)).await, INVALID_CONFIG);
+        assert_eq!(
+            alter_code(&b, alter("nope", &[("retention.ms", SET, Some("5"))], false)).await,
+            UNKNOWN_TOPIC_OR_PARTITION
+        );
+        // All or nothing: one bad change leaves the good one unapplied.
+        assert_eq!(
+            alter_code(&b, alter("t", &[("retention.ms", SET, Some("5")), ("segment.ms", SET, Some("0"))], false))
+                .await,
+            INVALID_CONFIG
+        );
+        assert_eq!(config(&b, "retention.ms"), "604800000");
+        // validate_only checks but changes nothing.
+        assert_eq!(alter_code(&b, alter("t", &[("retention.ms", SET, Some("5"))], true)).await, 0);
+        assert_eq!(config(&b, "retention.ms"), "604800000");
+        // List ops: APPEND keeps order and skips duplicates, SUBTRACT of a missing item is fine.
+        assert_eq!(alter_code(&b, alter("t", &[("cleanup.policy", APPEND, Some("compact,delete"))], false)).await, 0);
+        assert_eq!(config(&b, "cleanup.policy"), "delete,compact");
+        assert_eq!(alter_code(&b, alter("t", &[("cleanup.policy", SUBTRACT, Some("delete,nothing"))], false)).await, 0);
+        assert_eq!(config(&b, "cleanup.policy"), "compact");
+        assert_eq!(alter_code(&b, alter("t", &[("cleanup.policy", DELETE, None)], false)).await, 0);
+        assert_eq!(config(&b, "cleanup.policy"), "delete");
+        // Conflicting configs together (LogConfig.validateValues) fail the resource.
+        let lags = [("min.compaction.lag.ms", SET, Some("10")), ("max.compaction.lag.ms", SET, Some("5"))];
+        assert_eq!(alter_code(&b, alter("t", &lags, false)).await, INVALID_CONFIG);
+        assert_eq!(alter_code(&b, alter("t", &lags, true)).await, INVALID_CONFIG, "validate_only too");
+        // Broker configs are read-only here.
+        let mut r = alter("0", &[("log.retention.ms", SET, Some("5"))], false);
+        r.resources[0].resource_type = BROKER;
+        assert_eq!(alter_code(&b, r).await, INVALID_REQUEST);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn describe_configs_edges() {
+        let (b, dir) = broker("describe");
+        let res = |t: i8, n: &str, keys: Option<Vec<&str>>| {
+            DescribeConfigsResource::default()
+                .with_resource_type(t)
+                .with_resource_name(s(n))
+                .with_configuration_keys(keys.map(|k| k.into_iter().map(s).collect()))
+        };
+        let r = DescribeConfigsRequest::default().with_resources(vec![
+            res(TOPIC, "t", Some(vec!["retention.ms", "no.such"])),
+            res(TOPIC, "nope", None),
+            res(BROKER, "7", None),
+            res(BROKER, "", Some(vec![])),
+            res(32, "g", None),
+        ]);
+        let out = describe_configs(&b, r, 4).await.results;
+        assert_eq!((out[0].error_code, out[0].configs.len()), (0, 1));
+        assert_eq!(out[1].error_code, UNKNOWN_TOPIC_OR_PARTITION);
+        assert_eq!(out[2].error_code, INVALID_REQUEST); // another broker id
+        assert!(out[3].configs.iter().all(|c| c.read_only) && !out[3].configs.is_empty());
+        assert_eq!(out[4].error_code, INVALID_REQUEST);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn create_partitions_and_delete_topics_edges() {
+        let (b, dir) = broker("parts");
+        let cp = |n: &str, count: i32, to: Option<i32>| {
+            let a = to.map(|id| vec![CreatePartitionsAssignment::default().with_broker_ids(vec![BrokerId(id)])]);
+            CreatePartitionsTopic::default().with_name(TopicName(s(n))).with_count(count).with_assignments(a)
+        };
+        let req = |ts: Vec<CreatePartitionsTopic>, v: bool| {
+            CreatePartitionsRequest::default().with_validate_only(v).with_topics(ts)
+        };
+        let codes = |r: CreatePartitionsResponse| r.results.iter().map(|x| x.error_code).collect::<Vec<_>>();
+        let r = create_partitions(
+            &b,
+            req(
+                vec![
+                    cp("t", 2, None),
+                    cp("t", 1, None),
+                    cp("nope", 3, None),
+                    cp("t", 3, Some(5)),
+                    cp("t", 2 + data::MAX_PARTITIONS_PER_REQUEST + 1, None),
+                ],
+                false,
+            ),
+            3,
+        )
+        .await;
+        assert_eq!(
+            codes(r),
+            [
+                INVALID_PARTITIONS,
+                INVALID_PARTITIONS,
+                UNKNOWN_TOPIC_OR_PARTITION,
+                INVALID_REPLICA_ASSIGNMENT,
+                POLICY_VIOLATION
+            ]
+        );
+        assert_eq!(codes(create_partitions(&b, req(vec![cp("t", 5, Some(0))], true), 3).await), [0]);
+        assert_eq!(b.store.topic("t").unwrap().partitions, 2);
+        assert_eq!(
+            codes(
+                create_partitions(&b, req(vec![cp("t", 2 + data::MAX_PARTITIONS_PER_REQUEST, None)], false), 3).await
+            ),
+            [0]
+        );
+
+        let r = DeleteTopicsRequest::default().with_topics(vec![
+            DeleteTopicState::default().with_topic_id(Uuid::new_v4()),
+            DeleteTopicState::default().with_name(Some(TopicName(s("nope")))),
+        ]);
+        let out = delete_topics(&b, r, 6).await.responses;
+        assert_eq!((out[0].error_code, out[1].error_code), (UNKNOWN_TOPIC_ID, UNKNOWN_TOPIC_OR_PARTITION));
+        let id = b.store.topic("t").unwrap().id;
+        let out = delete_topics(
+            &b,
+            DeleteTopicsRequest::default().with_topics(vec![DeleteTopicState::default().with_topic_id(id)]),
+            6,
+        )
+        .await
+        .responses;
+        assert_eq!((out[0].error_code, out[0].name.as_ref().map(|n| n.to_string())), (0, Some("t".into())));
+        let again = delete_topics(&b, DeleteTopicsRequest::default().with_topic_names(vec![TopicName(s("t"))]), 5)
+            .await
+            .responses;
+        assert_eq!(again[0].error_code, UNKNOWN_TOPIC_OR_PARTITION);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

@@ -1,0 +1,1168 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (c) 2026 VayuMQ authors
+
+//! TCP listener, Kafka request framing, dispatch, and the cluster-level APIs
+//! (ApiVersions, Metadata, CreateTopics). Data-path APIs live in `data.rs`.
+
+use std::pin::Pin;
+use std::sync::Arc;
+
+use anyhow::{Context, Result, bail};
+use bytes::{BufMut, Bytes, BytesMut};
+use kafka_protocol::messages::api_versions_response::ApiVersion;
+use kafka_protocol::messages::create_topics_response::CreatableTopicResult;
+use kafka_protocol::messages::metadata_response::{
+    MetadataResponseBroker, MetadataResponsePartition, MetadataResponseTopic,
+};
+use kafka_protocol::messages::*;
+use kafka_protocol::protocol::{Decodable, Encodable, StrBytes};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
+use tokio::net::TcpListener;
+
+use crate::auth::{self, acl, apis};
+use crate::{admin, cluster, data, group, metrics, schedule};
+use std::sync::atomic::Ordering::Relaxed;
+
+pub struct Broker {
+    pub store: data::Store,
+    pub groups: group::Coordinator,
+    pub node_id: i32,
+    pub host: String,
+    pub port: i32,
+    pub default_partitions: i32,
+    /// Multi-node mode (`--peers`); None on a single node.
+    pub cluster: Option<Arc<crate::cluster::Cluster>>,
+}
+
+/// APIs handled in this file and data.rs, with the version range we advertise. Only
+/// list an API once its handler is real: clients trust this table. group.rs and
+/// admin.rs keep their own tables; `supported()` joins all three.
+const SUPPORTED: &[(ApiKey, i16, i16)] = &[
+    (ApiKey::ApiVersions, 0, 4),
+    (ApiKey::Metadata, 0, 12),
+    (ApiKey::CreateTopics, 2, 7),
+    (ApiKey::Produce, 3, 11),
+    (ApiKey::Fetch, 4, 12),
+    (ApiKey::ListOffsets, 1, 8),
+    (ApiKey::InitProducerId, 0, 5),
+    // v1 only: the token comes in SaslAuthenticate (v0 sends raw tokens, pre-KIP-152 clients).
+    (ApiKey::SaslHandshake, 1, 1),
+    (ApiKey::SaslAuthenticate, 0, 2),
+    (ApiKey::CreateAcls, 1, 3),
+    (ApiKey::DescribeAcls, 1, 3),
+    (ApiKey::DeleteAcls, 1, 3),
+    (ApiKey::DescribeUserScramCredentials, 0, 0),
+    (ApiKey::AlterUserScramCredentials, 0, 0),
+    // Answered with no quotas (none exist); kafka-configs.sh --describe --entity-type users needs it.
+    (ApiKey::DescribeClientQuotas, 0, 1),
+];
+
+fn supported() -> impl Iterator<Item = &'static (ApiKey, i16, i16)> {
+    SUPPORTED.iter().chain(group::SUPPORTED).chain(admin::SUPPORTED)
+}
+
+const UNSUPPORTED_VERSION: i16 = 35;
+const UNKNOWN_TOPIC_OR_PARTITION: i16 = 3;
+const INVALID_TOPIC_EXCEPTION: i16 = 17;
+const TOPIC_ALREADY_EXISTS: i16 = 36;
+const INVALID_PARTITIONS: i16 = 37;
+const INVALID_REPLICATION_FACTOR: i16 = 38;
+const INVALID_REQUEST: i16 = 42;
+const LEADER_NOT_AVAILABLE: i16 = 5;
+// Limit: 100 MiB frame cap, make configurable when someone needs bigger batches
+const MAX_FRAME: usize = 100 << 20;
+/// Before authentication frames are small (Kafka sasl.server.max.receive.size = 512 KiB),
+/// and a connection gets this long to authenticate.
+const MAX_PRE_AUTH_FRAME: usize = 512 << 10;
+const PRE_AUTH_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+const TLS_HANDSHAKE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// Kafka listener security protocols (security.protocol).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Protocol {
+    Plaintext,
+    Ssl,
+    SaslPlaintext,
+    SaslSsl,
+}
+
+impl Protocol {
+    pub fn tls(self) -> bool {
+        matches!(self, Protocol::Ssl | Protocol::SaslSsl)
+    }
+    pub fn sasl(self) -> bool {
+        matches!(self, Protocol::SaslPlaintext | Protocol::SaslSsl)
+    }
+}
+
+pub struct Listener {
+    pub protocol: Protocol,
+    pub addr: String,
+    pub advertised_port: i32,
+}
+
+/// `--listen`: comma-separated `[PROTOCOL://]host:port` (no protocol = PLAINTEXT), as Kafka's
+/// `listeners=SASL_SSL://:9093,PLAINTEXT://:9092` (an empty host means all interfaces).
+pub fn parse_listeners(s: &str) -> Result<Vec<(Protocol, String)>> {
+    s.split(',')
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .map(|l| {
+            let (p, addr) = match l.split_once("://") {
+                None => (Protocol::Plaintext, l),
+                Some((p, a)) => (
+                    match p.to_ascii_uppercase().as_str() {
+                        "PLAINTEXT" => Protocol::Plaintext,
+                        "SSL" => Protocol::Ssl,
+                        "SASL_PLAINTEXT" => Protocol::SaslPlaintext,
+                        "SASL_SSL" => Protocol::SaslSsl,
+                        _ => bail!("unknown listener protocol {p} (use PLAINTEXT, SSL, SASL_PLAINTEXT or SASL_SSL)"),
+                    },
+                    a,
+                ),
+            };
+            let addr = if addr.starts_with(':') { format!("0.0.0.0{addr}") } else { addr.to_string() };
+            Ok((p, addr))
+        })
+        .collect()
+}
+
+pub async fn run(
+    broker: Arc<Broker>,
+    listeners: Vec<Listener>,
+    sec: Arc<auth::Security>,
+    tls: Option<Arc<rustls::ServerConfig>>,
+) -> Result<()> {
+    let mut tasks = tokio::task::JoinSet::new();
+    for l in listeners {
+        let listen = l.addr.clone();
+        let listener = TcpListener::bind(&listen).await.with_context(|| {
+            format!("cannot listen on {listen} for the Kafka API (is another vayu or Kafka already running? use --listen to pick another port)")
+        })?;
+        tracing::info!("{:?} listener on {listen}, advertised as {}:{}", l.protocol, broker.host, l.advertised_port);
+        let acceptor = match (l.protocol.tls(), &tls) {
+            (false, _) => None,
+            (true, Some(c)) => Some(tokio_rustls::TlsAcceptor::from(c.clone())),
+            (true, None) => bail!("listener {listen} is {:?} but no --ssl-cert/--ssl-key was given", l.protocol),
+        };
+        let (broker, sec) = (broker.clone(), sec.clone());
+        tasks.spawn(async move {
+            loop {
+                // Kafka's Acceptor never exits on an accept error: out of fds (EMFILE) or a peer
+                // that reset before accept must not take the listener down for everyone else.
+                let (sock, peer) = match listener.accept().await {
+                    Ok(c) => c,
+                    Err(e) => {
+                        tracing::warn!("accept on {listen}: {e}");
+                        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                        continue;
+                    }
+                };
+                if let Err(e) = sock.set_nodelay(true) {
+                    tracing::debug!("{peer}: set TCP_NODELAY: {e}");
+                    continue;
+                }
+                let (broker, sec, acceptor) = (broker.clone(), sec.clone(), acceptor.clone());
+                let (port, sasl) = (l.advertised_port, l.protocol.sasl());
+                metrics::CONNECTIONS_TOTAL.fetch_add(1, Relaxed);
+                metrics::CONNECTIONS.fetch_add(1, Relaxed);
+                tokio::spawn(async move {
+                    let anon = || "User:ANONYMOUS".to_string();
+                    let res = match acceptor {
+                        None => {
+                            let (rd, wr) = sock.into_split();
+                            serve(broker, rd, wr, auth::Session::new(sec, anon(), peer.ip(), port, sasl)).await
+                        }
+                        Some(a) => match tokio::time::timeout(TLS_HANDSHAKE_TIMEOUT, a.accept(sock)).await {
+                            Err(_) => Err(anyhow::anyhow!("TLS handshake timed out")),
+                            Ok(Err(e)) => Err(anyhow::anyhow!("TLS handshake: {e}")),
+                            Ok(Ok(tls)) => {
+                                // SSL listeners: the client certificate's DN is the principal (Kafka DefaultKafkaPrincipalBuilder).
+                                let dn = tls
+                                    .get_ref()
+                                    .1
+                                    .peer_certificates()
+                                    .and_then(|c| c.first())
+                                    .and_then(|c| auth::tls::subject_dn(c));
+                                let principal = dn.filter(|_| !sasl).map_or_else(anon, |d| format!("User:{d}"));
+                                let (rd, wr) = tokio::io::split(tls);
+                                serve(broker, rd, wr, auth::Session::new(sec, principal, peer.ip(), port, sasl)).await
+                            }
+                        },
+                    };
+                    if let Err(e) = res {
+                        tracing::debug!("{peer}: {e:#}");
+                    }
+                    metrics::CONNECTIONS.fetch_sub(1, Relaxed);
+                });
+            }
+        });
+    }
+    match tasks.join_next().await {
+        Some(r) => r?,
+        None => Ok(()),
+    }
+}
+
+/// A response that may still be waiting (on fsync, or a fetch long-poll).
+type Reply = Pin<Box<dyn Future<Output = Result<BytesMut>> + Send>>;
+
+/// Requests read but not yet answered, per connection (backpressure bound).
+const MAX_IN_FLIGHT: usize = 64;
+
+/// Pipelined: the reader decodes each request and does its ordered work (log appends)
+/// immediately, then queues the reply; the writer awaits replies in order. So fsyncs
+/// of back-to-back produces overlap and get grouped, while order is preserved.
+///
+/// On SASL listeners nothing but ApiVersions, SaslHandshake and SaslAuthenticate is served
+/// until authentication completes; those are answered by the reader itself, in order, so a
+/// pipelining client can never get a request in ahead of its login.
+async fn serve<R, W>(broker: Arc<Broker>, rd: R, wr: W, mut sess: auth::Session) -> Result<()>
+where
+    R: AsyncRead + Unpin,
+    W: AsyncWrite + Unpin + Send + 'static,
+{
+    let mut rd = BufReader::new(rd);
+    let (tx, mut rx) = tokio::sync::mpsc::channel::<Reply>(MAX_IN_FLIGHT);
+    let writer = tokio::spawn(async move {
+        let mut wr = wr;
+        // Each reply goes out as soon as it's ready (like Kafka's one send per response);
+        // buffering until the queue drained held finished acks behind slower replies.
+        while let Some(reply) = rx.recv().await {
+            wr.write_all(&reply.await?).await?;
+        }
+        anyhow::Ok(())
+    });
+    let read = async {
+        let deadline = tokio::time::Instant::now() + PRE_AUTH_TIMEOUT;
+        loop {
+            let authed = sess.authenticated();
+            let len = if authed {
+                rd.read_i32().await
+            } else {
+                tokio::time::timeout_at(deadline, rd.read_i32())
+                    .await
+                    .map_err(|_| anyhow::anyhow!("not authenticated in time"))?
+            };
+            let len = match len {
+                Ok(n) => n as usize,
+                Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(()),
+                Err(e) => return Err(e.into()),
+            };
+            if len > if authed { MAX_FRAME } else { MAX_PRE_AUTH_FRAME } {
+                bail!("frame of {len} bytes exceeds limit");
+            }
+            let mut frame = vec![0u8; len];
+            rd.read_exact(&mut frame).await?;
+            let key = if len >= 2 { i16::from_be_bytes([frame[0], frame[1]]) } else { -1 };
+            let is_sasl = key == ApiKey::SaslHandshake as i16 || key == ApiKey::SaslAuthenticate as i16;
+            if sess.sasl && (is_sasl || (!authed && key != ApiKey::ApiVersions as i16)) {
+                if !is_sasl {
+                    // As Kafka's SaslServerAuthenticator: close, no answer.
+                    bail!("{:?} before authentication", ApiKey::try_from(key));
+                }
+                let (reply, keep) = sasl(&mut sess, Bytes::from(frame)).await?;
+                if tx.send(ready(Ok(reply))).await.is_err() || !keep {
+                    return Ok(());
+                }
+                continue;
+            }
+            if sess.expired() {
+                bail!("session expired (connections.max.reauth.ms) without re-authentication");
+            }
+            if tx.send(handle(&broker, &sess, Bytes::from(frame))?).await.is_err() {
+                return Ok(()); // writer died; its error is reported below
+            }
+        }
+    };
+    let res = read.await;
+    drop(tx);
+    writer.await??;
+    res
+}
+
+fn ready(r: Result<BytesMut>) -> Reply {
+    Box::pin(std::future::ready(r))
+}
+
+/// SaslHandshake / SaslAuthenticate on a SASL listener. Returns (response frame, keep connection).
+async fn sasl(sess: &mut auth::Session, mut frame: Bytes) -> Result<(BytesMut, bool)> {
+    if frame.len() < 8 {
+        bail!("short frame");
+    }
+    let api = ApiKey::try_from(i16::from_be_bytes([frame[0], frame[1]])).map_err(|_| anyhow::anyhow!("bad api key"))?;
+    let version = i16::from_be_bytes([frame[2], frame[3]]);
+    if !supported().any(|(k, min, max)| *k == api && (*min..=*max).contains(&version)) {
+        bail!("unsupported {api:?} v{version}");
+    }
+    let header = RequestHeader::decode(&mut frame, api.request_header_version(version)).context("request header")?;
+    let (resp, keep) = match RequestKind::decode(api, &mut frame, version).context("request body")? {
+        RequestKind::SaslHandshake(r) => {
+            let (r, keep) = sess.handshake(r);
+            (ResponseKind::SaslHandshake(r), keep)
+        }
+        RequestKind::SaslAuthenticate(r) => {
+            let (r, keep) = sess.authenticate(r, version).await;
+            (ResponseKind::SaslAuthenticate(r), keep)
+        }
+        _ => bail!("not a SASL request"),
+    };
+    Ok((encode(header.correlation_id, api.response_header_version(version), resp, version)?, keep))
+}
+
+/// Decode one request frame, do its ordered part now, and return the reply
+/// (the full response frame, length prefix included).
+fn handle(b: &Arc<Broker>, sess: &auth::Session, mut frame: Bytes) -> Result<Reply> {
+    if frame.len() < 8 {
+        bail!("short frame");
+    }
+    let key = i16::from_be_bytes([frame[0], frame[1]]);
+    let version = i16::from_be_bytes([frame[2], frame[3]]);
+    let api = ApiKey::try_from(key).map_err(|_| anyhow::anyhow!("unknown api key {key}"))?;
+
+    // ApiVersions must answer even when the client asks for a version we don't
+    // speak; it falls back to v0 with UNSUPPORTED_VERSION so the client can retry.
+    let supported = supported().find(|(k, ..)| *k == api);
+    if api == ApiKey::ApiVersions && supported.is_some_and(|(_, _, max)| version > *max) {
+        let correlation_id = i32::from_be_bytes([frame[4], frame[5], frame[6], frame[7]]);
+        let resp = ApiVersionsResponse::default().with_error_code(UNSUPPORTED_VERSION).with_api_keys(api_versions());
+        return Ok(ready(encode(correlation_id, 0, ResponseKind::ApiVersions(resp), 0)));
+    }
+    match supported {
+        Some((_, min, max)) if (*min..=*max).contains(&version) => {}
+        _ => bail!("unsupported {api:?} v{version}"),
+    }
+
+    let header = RequestHeader::decode(&mut frame, api.request_header_version(version)).context("request header")?;
+    let req = RequestKind::decode(api, &mut frame, version).context("request body")?;
+
+    let (cid, hv) = (header.correlation_id, api.response_header_version(version));
+    let done = move |resp| encode(cid, hv, resp, version);
+    let b = b.clone();
+    // Authorization (KafkaApis): filter the request, run the handler, merge the denials back.
+    let az = sess.az.clone();
+    let port = sess.port;
+    // Handler in another module: `async fn(&Broker, Request, version) -> Response`.
+    macro_rules! call {
+        ($kind:ident, $f:path, $r:expr) => {
+            Box::pin(async move { done(ResponseKind::$kind($f(&b, $r, version).await)) })
+        };
+    }
+    // An error-only response for a group API the client may not READ.
+    macro_rules! group_denied {
+        ($kind:ident, $resp:ty) => {
+            ready(done(ResponseKind::$kind(<$resp>::default().with_error_code(auth::GROUP_AUTHORIZATION_FAILED))))
+        };
+    }
+    Ok(match req {
+        RequestKind::ApiVersions(_) => {
+            ready(done(ResponseKind::ApiVersions(ApiVersionsResponse::default().with_api_keys(api_versions()))))
+        }
+        RequestKind::Metadata(r) => {
+            Box::pin(async move { done(ResponseKind::Metadata(metadata(&b, r, &az, port).await)) })
+        }
+        RequestKind::CreateTopics(mut r) => {
+            let denied = apis::create_topics(&az, &mut r);
+            Box::pin(async move {
+                let mut resp = create_topics(&b, r).await;
+                resp.topics.extend(denied);
+                done(ResponseKind::CreateTopics(resp))
+            })
+        }
+        RequestKind::Produce(mut r) => {
+            // acks=0: the client expects no response at all.
+            let acks0 = r.acks == 0;
+            let mut rejected = apis::produce(&az, &mut r);
+            rejected.extend(schedule::reject_invalid(&b, &mut r)); // bad vayu.schedule requests
+            let t0 = std::time::Instant::now();
+            let durable = data::produce(&b, r, version); // appends happen here, in request order
+            Box::pin(async move {
+                let resp = schedule::add_rejected(durable.await, rejected);
+                metrics::PRODUCE_LATENCY.record(t0.elapsed());
+                if acks0 { Ok(BytesMut::new()) } else { done(ResponseKind::Produce(resp)) }
+            })
+        }
+        RequestKind::Fetch(mut r) => {
+            let denied = apis::fetch(&az, &mut r);
+            Box::pin(async move {
+                let mut resp = data::fetch(&b, r, version).await;
+                b.store.count_fetch(&resp);
+                resp.responses.extend(denied);
+                done(ResponseKind::Fetch(resp))
+            })
+        }
+        RequestKind::ListOffsets(mut r) => {
+            let denied = apis::list_offsets(&az, &mut r);
+            Box::pin(async move {
+                let mut resp = data::list_offsets(&b, r, version).await;
+                resp.topics.extend(denied);
+                done(ResponseKind::ListOffsets(resp))
+            })
+        }
+        RequestKind::InitProducerId(r) => match apis::init_producer_id(&az, &r) {
+            Some(denied) => ready(done(ResponseKind::InitProducerId(denied))),
+            None => {
+                Box::pin(
+                    async move { done(ResponseKind::InitProducerId(data::init_producer_id(&b, r, version).await)) },
+                )
+            }
+        },
+        RequestKind::FindCoordinator(r) => {
+            let (key_type, key) = (r.key_type, r.key.to_string());
+            Box::pin(async move {
+                let mut resp =
+                    apis::find_coordinator(&az, key_type, group::find_coordinator(&b, r, version).await, version, &key);
+                // Each listener advertises its own port.
+                if resp.node_id.0 == b.node_id && resp.port == b.port {
+                    resp.port = port;
+                }
+                for c in resp.coordinators.iter_mut().filter(|c| c.node_id.0 == b.node_id && c.port == b.port) {
+                    c.port = port;
+                }
+                done(ResponseKind::FindCoordinator(resp))
+            })
+        }
+        RequestKind::JoinGroup(r) if apis::group_read_denied(&az, &r.group_id) => ready(done(ResponseKind::JoinGroup(
+            JoinGroupResponse::default().with_error_code(auth::GROUP_AUTHORIZATION_FAILED).with_generation_id(-1),
+        ))),
+        RequestKind::SyncGroup(r) if apis::group_read_denied(&az, &r.group_id) => {
+            group_denied!(SyncGroup, SyncGroupResponse)
+        }
+        RequestKind::Heartbeat(r) if apis::group_read_denied(&az, &r.group_id) => {
+            group_denied!(Heartbeat, HeartbeatResponse)
+        }
+        RequestKind::LeaveGroup(r) if apis::group_read_denied(&az, &r.group_id) => {
+            group_denied!(LeaveGroup, LeaveGroupResponse)
+        }
+        RequestKind::JoinGroup(r) => call!(JoinGroup, group::join_group, r),
+        RequestKind::SyncGroup(r) => call!(SyncGroup, group::sync_group, r),
+        RequestKind::Heartbeat(r) => call!(Heartbeat, group::heartbeat, r),
+        RequestKind::LeaveGroup(r) => call!(LeaveGroup, group::leave_group, r),
+        RequestKind::OffsetCommit(mut r) => {
+            let denied = apis::offset_commit(&az, &mut r);
+            if r.topics.is_empty() && !denied.is_empty() {
+                return Ok(ready(done(ResponseKind::OffsetCommit(
+                    OffsetCommitResponse::default().with_topics(denied),
+                ))));
+            }
+            Box::pin(async move {
+                let mut resp = group::offset_commit(&b, r, version).await;
+                resp.topics.extend(denied);
+                done(ResponseKind::OffsetCommit(resp))
+            })
+        }
+        RequestKind::OffsetFetch(r) => {
+            let scope = apis::offset_fetch_scope(&r);
+            Box::pin(async move {
+                done(ResponseKind::OffsetFetch(apis::offset_fetch(
+                    &az,
+                    &scope,
+                    group::offset_fetch(&b, r, version).await,
+                )))
+            })
+        }
+        RequestKind::ListGroups(r) => Box::pin(async move {
+            done(ResponseKind::ListGroups(apis::list_groups(&az, group::list_groups(&b, r, version).await)))
+        }),
+        RequestKind::DescribeGroups(r) => Box::pin(async move {
+            done(ResponseKind::DescribeGroups(apis::describe_groups(&az, group::describe_groups(&b, r, version).await)))
+        }),
+        RequestKind::DeleteGroups(mut r) => {
+            let denied = apis::delete_groups(&az, &mut r);
+            Box::pin(async move {
+                let mut resp = group::delete_groups(&b, r, version).await;
+                resp.results.extend(denied);
+                done(ResponseKind::DeleteGroups(resp))
+            })
+        }
+        RequestKind::DescribeConfigs(mut r) => {
+            let denied = apis::describe_configs(&az, &mut r);
+            Box::pin(async move {
+                let mut resp = admin::describe_configs(&b, r, version).await;
+                resp.results.extend(denied);
+                done(ResponseKind::DescribeConfigs(resp))
+            })
+        }
+        RequestKind::IncrementalAlterConfigs(mut r) => {
+            let denied = apis::incremental_alter_configs(&az, &mut r);
+            Box::pin(async move {
+                let mut resp = admin::incremental_alter_configs(&b, r, version).await;
+                resp.responses.extend(denied);
+                done(ResponseKind::IncrementalAlterConfigs(resp))
+            })
+        }
+        RequestKind::DeleteTopics(mut r) => {
+            let denied = apis::delete_topics(&b, &az, &mut r);
+            Box::pin(async move {
+                let mut resp = admin::delete_topics(&b, r, version).await;
+                resp.responses.extend(denied);
+                done(ResponseKind::DeleteTopics(resp))
+            })
+        }
+        RequestKind::CreatePartitions(mut r) => {
+            let denied = apis::create_partitions(&az, &mut r);
+            Box::pin(async move {
+                let mut resp = admin::create_partitions(&b, r, version).await;
+                resp.results.extend(denied);
+                done(ResponseKind::CreatePartitions(resp))
+            })
+        }
+        RequestKind::DescribeCluster(r) => Box::pin(async move {
+            let mut resp = admin::describe_cluster(&b, r, version).await;
+            for br in resp.brokers.iter_mut().filter(|br| br.broker_id.0 == b.node_id) {
+                br.port = port; // each listener advertises its own port
+            }
+            done(ResponseKind::DescribeCluster(resp))
+        }),
+        RequestKind::CreateAcls(r) => ready(done(ResponseKind::CreateAcls(apis::create_acls(&az, r)))),
+        RequestKind::DescribeAcls(r) => ready(done(ResponseKind::DescribeAcls(apis::describe_acls(&az, r)))),
+        RequestKind::DeleteAcls(r) => ready(done(ResponseKind::DeleteAcls(apis::delete_acls(&az, r)))),
+        RequestKind::AlterUserScramCredentials(r) => {
+            ready(done(ResponseKind::AlterUserScramCredentials(apis::alter_scram(&az, r))))
+        }
+        RequestKind::DescribeUserScramCredentials(r) => {
+            ready(done(ResponseKind::DescribeUserScramCredentials(apis::describe_scram(&az, r))))
+        }
+        RequestKind::DescribeClientQuotas(_) => {
+            // KafkaApis.handleDescribeClientQuotasRequest: DESCRIBE_CONFIGS on the cluster.
+            let resp = DescribeClientQuotasResponse::default().with_error_message(None);
+            let resp = if az.cluster(acl::DESCRIBE_CONFIGS) {
+                resp.with_entries(Some(vec![]))
+            } else {
+                resp.with_error_code(auth::CLUSTER_AUTHORIZATION_FAILED)
+            };
+            ready(done(ResponseKind::DescribeClientQuotas(resp)))
+        }
+        // Only reached on listeners without SASL (SASL listeners answer these in `sasl`), as Kafka.
+        RequestKind::SaslHandshake(_) => ready(done(ResponseKind::SaslHandshake(
+            SaslHandshakeResponse::default().with_error_code(auth::ILLEGAL_SASL_STATE),
+        ))),
+        RequestKind::SaslAuthenticate(_) => ready(done(ResponseKind::SaslAuthenticate(
+            SaslAuthenticateResponse::default()
+                .with_error_code(auth::ILLEGAL_SASL_STATE)
+                .with_error_message(Some(StrBytes::from_static_str("SASL is not enabled on this listener"))),
+        ))),
+        _ => bail!("no handler for {api:?}"),
+    })
+}
+
+fn encode(correlation_id: i32, header_version: i16, resp: ResponseKind, version: i16) -> Result<BytesMut> {
+    let mut out = BytesMut::new();
+    out.put_i32(0); // length placeholder
+    ResponseHeader::default().with_correlation_id(correlation_id).encode(&mut out, header_version)?;
+    resp.encode(&mut out, version)?;
+    let len = (out.len() - 4) as i32;
+    out[..4].copy_from_slice(&len.to_be_bytes());
+    Ok(out)
+}
+
+fn api_versions() -> Vec<ApiVersion> {
+    supported()
+        .map(|(k, min, max)| {
+            ApiVersion::default().with_api_key(*k as i16).with_min_version(*min).with_max_version(*max)
+        })
+        .collect()
+}
+
+fn topic_metadata(b: &Broker, t: &data::TopicInfo, cm: Option<&cluster::Meta>) -> MetadataResponseTopic {
+    let me = BrokerId(b.node_id);
+    let partitions = match cm.and_then(|m| Some((m, m.topics.get(&t.name)?))) {
+        // A cluster: leaders, epochs, replicas and ISRs from the replicated metadata.
+        Some((m, ct)) => ct
+            .parts
+            .iter()
+            .enumerate()
+            .map(|(i, p)| {
+                let ids = |v: &[i32]| v.iter().map(|r| BrokerId(*r)).collect::<Vec<_>>();
+                let offline: Vec<i32> =
+                    p.replicas.iter().copied().filter(|r| m.brokers.get(r).is_none_or(|b| b.fenced)).collect();
+                MetadataResponsePartition::default()
+                    .with_error_code(if p.leader == cluster::NO_LEADER { LEADER_NOT_AVAILABLE } else { 0 })
+                    .with_partition_index(i as i32)
+                    .with_leader_id(BrokerId(p.leader))
+                    .with_leader_epoch(p.leader_epoch)
+                    .with_replica_nodes(ids(&p.replicas))
+                    .with_isr_nodes(ids(&p.isr))
+                    .with_offline_replicas(ids(&offline))
+            })
+            .collect(),
+        None => (0..t.partitions)
+            .map(|p| {
+                MetadataResponsePartition::default()
+                    .with_partition_index(p)
+                    .with_leader_id(me)
+                    .with_replica_nodes(vec![me])
+                    .with_isr_nodes(vec![me])
+            })
+            .collect(),
+    };
+    MetadataResponseTopic::default()
+        .with_name(Some(TopicName(StrBytes::from_string(t.name.clone()))))
+        .with_topic_id(t.id)
+        .with_partitions(partitions)
+}
+
+/// Authorization as KafkaApis.handleTopicMetadataRequest: topics the client may not DESCRIBE are
+/// hidden from "all topics" and answered TOPIC_AUTHORIZATION_FAILED (without checking existence)
+/// when named; auto-creation needs CREATE on the cluster or the topic.
+impl Broker {
+    /// A topic as clients see it: from the cluster metadata in a cluster, else from the store.
+    pub fn topic_info(&self, name: &str) -> Option<data::TopicInfo> {
+        match &self.cluster {
+            Some(c) => c.meta().topics.get(name).map(|t| data::TopicInfo {
+                name: name.to_string(),
+                id: t.id,
+                partitions: t.parts.len() as i32,
+            }),
+            None => self.store.topic(name),
+        }
+    }
+
+    /// Every topic clients can see, sorted by name.
+    pub fn topic_infos(&self) -> Vec<data::TopicInfo> {
+        match &self.cluster {
+            Some(c) => c
+                .meta()
+                .topics
+                .iter()
+                .map(|(n, t)| data::TopicInfo { name: n.clone(), id: t.id, partitions: t.parts.len() as i32 })
+                .collect(),
+            None => self.store.topics(),
+        }
+    }
+
+    /// The brokers clients can reach, (id, host, port); `port` is this listener's for this node.
+    pub fn brokers(&self, port: i32) -> Vec<(i32, String, i32)> {
+        let me = (self.node_id, self.host.clone(), port);
+        let Some(c) = &self.cluster else { return vec![me] };
+        let m = c.meta();
+        let mut out: Vec<_> = m
+            .brokers
+            .iter()
+            .filter(|(id, b)| !b.fenced && **id != self.node_id)
+            .map(|(id, b)| (*id, b.host.clone(), b.port))
+            .collect();
+        out.push(me);
+        out.sort();
+        out
+    }
+
+    /// The controller's id (this node on a single node, -1 while a cluster has none).
+    pub fn controller_id(&self) -> i32 {
+        self.cluster.as_ref().map_or(self.node_id, |c| c.controller().unwrap_or(-1))
+    }
+}
+
+async fn metadata(b: &Broker, req: MetadataRequest, az: &auth::Authz, port: i32) -> MetadataResponse {
+    let denied = |name: String| {
+        MetadataResponseTopic::default()
+            .with_name(Some(TopicName(StrBytes::from_string(name))))
+            .with_error_code(auth::TOPIC_AUTHORIZATION_FAILED)
+    };
+    let mut topics = vec![];
+    match req.topics {
+        None => {
+            let cm = b.cluster.as_ref().map(|c| c.meta());
+            for t in b.topic_infos().iter().filter(|t| az.topic(acl::DESCRIBE, &t.name)) {
+                topics.push(topic_metadata(b, t, cm.as_ref()));
+            }
+        }
+        Some(wanted) => {
+            for name in wanted.into_iter().filter_map(|t| t.name) {
+                let name = name.0.to_string();
+                if !az.topic(acl::DESCRIBE, &name) {
+                    topics.push(denied(name));
+                    continue;
+                }
+                if b.topic_info(&name).is_none() && data::validate_topic_name(&name).is_err() {
+                    // KafkaApis.getTopicMetadata: an unknown topic with an illegal name.
+                    topics.push(
+                        MetadataResponseTopic::default()
+                            .with_name(Some(TopicName(StrBytes::from_string(name))))
+                            .with_error_code(INVALID_TOPIC_EXCEPTION),
+                    );
+                    continue;
+                }
+                if b.topic_info(&name).is_none() && req.allow_auto_topic_creation {
+                    if !az.cluster(acl::CREATE) && !az.topic(acl::CREATE, &name) {
+                        topics.push(denied(name));
+                        continue;
+                    }
+                    let res = match &b.cluster {
+                        Some(c) => c
+                            .create_topic(&name, b.default_partitions, -1, Default::default())
+                            .await
+                            .map_err(|(code, m)| anyhow::anyhow!("{code} {m}")),
+                        None => b.store.create_topic(&name, b.default_partitions).map(drop),
+                    };
+                    if let Err(e) = res {
+                        tracing::warn!("auto-create {name}: {e:#}");
+                    }
+                }
+                let cm = b.cluster.as_ref().map(|c| c.meta());
+                topics.push(match b.topic_info(&name) {
+                    Some(t) => topic_metadata(b, &t, cm.as_ref()),
+                    None => MetadataResponseTopic::default()
+                        .with_name(Some(TopicName(StrBytes::from_string(name))))
+                        .with_error_code(UNKNOWN_TOPIC_OR_PARTITION),
+                });
+            }
+        }
+    }
+    let brokers = b
+        .brokers(port)
+        .into_iter()
+        .map(|(id, host, port)| {
+            MetadataResponseBroker::default()
+                .with_node_id(BrokerId(id))
+                .with_host(StrBytes::from_string(host))
+                .with_port(port)
+        })
+        .collect();
+    MetadataResponse::default()
+        .with_brokers(brokers)
+        .with_cluster_id(Some(StrBytes::from_static_str("vayumq")))
+        .with_controller_id(BrokerId(b.controller_id()))
+        .with_topics(topics)
+}
+
+async fn create_topics(b: &Broker, req: CreateTopicsRequest) -> CreateTopicsResponse {
+    const INVALID_CONFIG: i16 = 40;
+    const POLICY_VIOLATION: i16 = 44;
+    // Whole request is rejected when its total partition count is too high (Kafka
+    // ReplicationControlManager.validateTotalNumberOfPartitions).
+    let total: i64 = req
+        .topics
+        .iter()
+        .map(|t| if t.num_partitions == -1 { b.default_partitions as i64 } else { t.num_partitions.max(0) as i64 })
+        .sum();
+    if total > data::MAX_PARTITIONS_PER_REQUEST as i64 {
+        let topics = req
+            .topics
+            .into_iter()
+            .map(|t| {
+                CreatableTopicResult::default()
+                    .with_name(t.name)
+                    .with_error_code(POLICY_VIOLATION)
+                    .with_error_message(Some(StrBytes::from_static_str("Too many partitions in request.")))
+            })
+            .collect();
+        return CreateTopicsResponse::default().with_topics(topics);
+    }
+    // ControllerApis.createTopics: a name given twice fails every copy of it.
+    let mut seen = std::collections::HashMap::new();
+    for t in &req.topics {
+        *seen.entry(t.name.0.to_string()).or_insert(0) += 1;
+    }
+    // A cluster checks against the replicated metadata and the live brokers.
+    let cm = b.cluster.as_ref().map(|c| c.meta());
+    let exists = |n: &str| cm.as_ref().map_or_else(|| b.store.topic(n).is_some(), |m| m.topics.contains_key(n));
+    let collides = |n: &str| match &cm {
+        Some(m) => data::colliding_name(m.topics.keys(), n),
+        None => b.store.colliding_topic(n),
+    };
+    let live = cm.as_ref().map_or(1, |m| m.live().len() as i16);
+    let default_rf = b.cluster.as_ref().map_or(1, |c| (c.default_rf as i16).min(live.max(1)));
+    let mut topics = vec![];
+    for t in req.topics {
+        {
+            let name = t.name.0.to_string();
+            let n = if t.num_partitions == -1 { b.default_partitions } else { t.num_partitions };
+            // A null value means "use the default", as in Kafka.
+            let configs: Vec<(String, String)> =
+                t.configs.iter().filter_map(|c| Some((c.name.to_string(), c.value.as_ref()?.to_string()))).collect();
+            let bad_config = configs.iter().find_map(|(k, v)| data::validate_config(k, v).err());
+            // Same checks and order as ReplicationControlManager.createTopic, so validate_only
+            // answers exactly what a real create would.
+            let (code, message) = if seen[&name] > 1 {
+                (INVALID_REQUEST, Some("Duplicate topic name.".to_string()))
+            } else if let Err(e) = data::validate_topic_name(&name) {
+                (INVALID_TOPIC_EXCEPTION, Some(e))
+            } else if exists(&name) {
+                (TOPIC_ALREADY_EXISTS, Some(format!("Topic '{name}' already exists.")))
+            } else if let Some(other) = collides(&name) {
+                (INVALID_TOPIC_EXCEPTION, Some(format!("Topic '{name}' collides with existing topic: {other}")))
+            } else if !t.assignments.is_empty() {
+                (INVALID_REQUEST, Some("manual replica assignment is not supported yet".to_string()))
+            } else if n < 1 {
+                (INVALID_PARTITIONS, Some("Number of partitions was set to an invalid non-positive value.".to_string()))
+            } else if t.replication_factor == 0 || t.replication_factor < -1 {
+                (
+                    INVALID_REPLICATION_FACTOR,
+                    Some("Replication factor must be larger than 0, or -1 to use the default value.".to_string()),
+                )
+            } else if t.replication_factor > live {
+                let msg = format!(
+                    "Unable to replicate the partition {} time(s): The target replication factor of {} cannot be reached because only {live} broker(s) are registered.",
+                    t.replication_factor, t.replication_factor
+                );
+                (INVALID_REPLICATION_FACTOR, Some(msg))
+            } else if let Some(reason) = bad_config {
+                (INVALID_CONFIG, Some(reason))
+            } else if req.validate_only {
+                (0, None)
+            } else if let Some(c) = &b.cluster {
+                let cfg = configs.iter().cloned().collect();
+                match c.create_topic(&name, n, t.replication_factor as i32, cfg).await {
+                    Ok(()) => (0, None),
+                    Err((code, msg)) => (code, Some(msg)),
+                }
+            } else {
+                match b.store.create_topic_with_configs(&name, n, &configs) {
+                    // Accepted but not acted on (compaction): say so instead of pretending.
+                    Ok(_) => (0, configs.iter().find_map(|(k, v)| data::config_note(k, v)).map(String::from)),
+                    Err(e) => {
+                        tracing::warn!("create {name}: {e:#}");
+                        (-1, Some(format!("{e:#}")))
+                    }
+                }
+            };
+            let rf = if t.replication_factor == -1 { default_rf } else { t.replication_factor };
+            topics.push(
+                CreatableTopicResult::default()
+                    .with_name(t.name)
+                    .with_error_code(code)
+                    .with_error_message(message.map(StrBytes::from_string))
+                    .with_num_partitions(n)
+                    .with_replication_factor(rf)
+                    .with_topic_id(b.topic_info(&name).map(|t| t.id).unwrap_or_default()),
+            );
+        }
+    }
+    CreateTopicsResponse::default().with_topics(topics)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::auth::{Security, scram};
+    use crate::client::{self, Conn};
+    use kafka_protocol::protocol::Request;
+
+    fn frame<R: Request>(req: R, version: i16, cid: i32) -> Vec<u8> {
+        let mut b = BytesMut::new();
+        b.put_i32(0);
+        RequestHeader::default()
+            .with_request_api_key(R::KEY)
+            .with_request_api_version(version)
+            .with_correlation_id(cid)
+            .with_client_id(Some(StrBytes::from_static_str("t")))
+            .encode(&mut b, R::header_version(version))
+            .unwrap();
+        req.encode(&mut b, version).unwrap();
+        let n = (b.len() - 4) as i32;
+        b[..4].copy_from_slice(&n.to_be_bytes());
+        b.to_vec()
+    }
+
+    async fn response(rd: &mut (impl AsyncRead + Unpin)) -> Option<(i32, Bytes)> {
+        let n = rd.read_i32().await.ok()? as usize;
+        let mut f = vec![0u8; n];
+        rd.read_exact(&mut f).await.ok()?;
+        let cid = i32::from_be_bytes([f[0], f[1], f[2], f[3]]);
+        Some((cid, Bytes::from(f)))
+    }
+
+    /// SASL listener: nothing but ApiVersions/SASL before login, even when pipelined; ACLs after.
+    #[tokio::test]
+    async fn auth_before_api_and_acls() {
+        let dir = std::env::temp_dir().join(format!("vayumq-server-auth-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let b = Arc::new(Broker {
+            store: data::Store::open(&dir).unwrap(),
+            groups: group::Coordinator::open(&dir).unwrap(),
+            node_id: 0,
+            host: "localhost".into(),
+            port: 0,
+            default_partitions: 1,
+            cluster: None,
+        });
+        b.store.create_topic("t", 1).unwrap();
+        b.store.create_topic("secret", 1).unwrap();
+        let cfg = auth::Config {
+            authorizer: true,
+            mechanisms: vec!["PLAIN".into(), "SCRAM-SHA-512".into()],
+            ..Default::default()
+        };
+        let sec = Arc::new(Security::open(&dir, cfg).unwrap());
+        sec.alter_users(|u| {
+            u.entry("alice".into())
+                .or_default()
+                .insert(scram::Mechanism::Sha512, scram::new_credential(scram::Mechanism::Sha512, "pw", 4096));
+        })
+        .unwrap();
+        sec.alter_acls(|a| {
+            a.push(acl::Acl {
+                resource_type: acl::TOPIC,
+                name: "t".into(),
+                pattern: acl::LITERAL,
+                principal: "User:alice".into(),
+                host: "*".into(),
+                operation: acl::READ,
+                permission: acl::ALLOW,
+            })
+        })
+        .unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        let (b2, sec2) = (b.clone(), sec.clone());
+        tokio::spawn(async move {
+            loop {
+                let (sock, peer) = listener.accept().await.unwrap();
+                let (rd, wr) = sock.into_split();
+                let sess = auth::Session::new(sec2.clone(), "User:ANONYMOUS".into(), peer.ip(), 9092, true);
+                tokio::spawn(serve(b2.clone(), rd, wr, sess));
+            }
+        });
+
+        // Unauthenticated: ApiVersions works, Metadata closes the connection unanswered.
+        let mut c = Conn::connect_with(&addr, &client::Security::default()).await.unwrap();
+        assert!(c.metadata(None).await.is_err());
+
+        // Pipelined login + Metadata in one write: answered in order, Metadata after the login.
+        let mut sock = tokio::net::TcpStream::connect(&addr).await.unwrap();
+        let mut burst = frame(ApiVersionsRequest::default(), 3, 1);
+        burst.extend(frame(SaslHandshakeRequest::default().with_mechanism(StrBytes::from_static_str("PLAIN")), 1, 2));
+        burst.extend(frame(
+            SaslAuthenticateRequest::default().with_auth_bytes(Bytes::from_static(b"\0alice\0pw")),
+            2,
+            3,
+        ));
+        burst.extend(frame(MetadataRequest::default().with_topics(None), 12, 4));
+        sock.write_all(&burst).await.unwrap();
+        let mut cids = vec![];
+        let mut last = Bytes::new();
+        for _ in 0..4 {
+            let (cid, f) = response(&mut sock).await.expect("response");
+            cids.push(cid);
+            last = f;
+        }
+        assert_eq!(cids, [1, 2, 3, 4]);
+        let mut body = last.clone();
+        ResponseHeader::decode(&mut body, 1).unwrap();
+        let md = MetadataResponse::decode(&mut body, 12).unwrap();
+        let names: Vec<String> = md.topics.iter().map(|t| t.name.as_ref().unwrap().to_string()).collect();
+        assert_eq!(names, ["t"]); // "secret" is hidden: no DESCRIBE
+
+        // Pipelined request after a failed login: never answered.
+        let mut sock = tokio::net::TcpStream::connect(&addr).await.unwrap();
+        let mut burst = frame(SaslHandshakeRequest::default().with_mechanism(StrBytes::from_static_str("PLAIN")), 1, 1);
+        burst.extend(frame(
+            SaslAuthenticateRequest::default().with_auth_bytes(Bytes::from_static(b"\0alice\0bad")),
+            2,
+            2,
+        ));
+        burst.extend(frame(MetadataRequest::default().with_topics(None), 12, 3));
+        sock.write_all(&burst).await.unwrap();
+        assert_eq!(response(&mut sock).await.map(|r| r.0), Some(1));
+        let (_, f) = response(&mut sock).await.unwrap();
+        let mut body = f.clone();
+        ResponseHeader::decode(&mut body, 1).unwrap();
+        assert_eq!(
+            SaslAuthenticateResponse::decode(&mut body, 2).unwrap().error_code,
+            auth::SASL_AUTHENTICATION_FAILED
+        );
+        assert!(response(&mut sock).await.is_none());
+
+        // SCRAM login through the client: ACLs apply per topic.
+        let sasl = client::Security { tls: None, sasl: Some(("SCRAM-SHA-512".into(), "alice".into(), "pw".into())) };
+        let mut c = Conn::connect_with(&addr, &sasl).await.unwrap();
+        let md = c.metadata(Some(&["t", "secret"])).await.unwrap();
+        assert_eq!(md.topics.iter().map(|t| t.error_code).collect::<Vec<_>>(), [0, auth::TOPIC_AUTHORIZATION_FAILED]);
+        let batch = client::encode_batch([(None, Some(Bytes::from("x")))], 1).unwrap();
+        let err = c.produce("t", 0, batch, -1).await.unwrap_err().to_string();
+        assert!(err.contains("TOPIC_AUTHORIZATION_FAILED"), "{err}");
+        assert!(c.fetch("t", &[(0, 0)], 0).await.is_ok());
+        assert!(c.fetch("secret", &[(0, 0)], 0).await.unwrap_err().to_string().contains("TOPIC_AUTHORIZATION_FAILED"));
+        let wrong = client::Security { tls: None, sasl: Some(("SCRAM-SHA-512".into(), "alice".into(), "nope".into())) };
+        assert!(Conn::connect_with(&addr, &wrong).await.is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn test_broker(name: &str) -> (Arc<Broker>, std::path::PathBuf) {
+        let dir = std::env::temp_dir().join(format!("vayumq-server-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let b = Arc::new(Broker {
+            store: data::Store::open(&dir).unwrap(),
+            groups: group::Coordinator::open(&dir).unwrap(),
+            node_id: 0,
+            host: "localhost".into(),
+            port: 0,
+            default_partitions: 2,
+            cluster: None,
+        });
+        (b, dir)
+    }
+
+    /// Starts `run` on a free port with no security; returns the address.
+    async fn start(b: &Arc<Broker>) -> String {
+        let addr = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().to_string();
+        let l = Listener { protocol: Protocol::Plaintext, addr: addr.clone(), advertised_port: 0 };
+        tokio::spawn(run(b.clone(), vec![l], Arc::new(Security::disabled()), None));
+        for _ in 0..100 {
+            if tokio::net::TcpStream::connect(&addr).await.is_ok() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        addr
+    }
+
+    /// ControllerApis.createTopics / ReplicationControlManager.createTopic (ReplicationControlManagerTest
+    /// testCreateTopics, testCreateTopicsWithValidateOnlyFlag, testInvalidCreateTopicsWithCollidingNames,
+    /// testCreateTopicsWithPolicy-style counts): every error has Kafka's code, and validate_only
+    /// answers what a real create would.
+    #[tokio::test]
+    async fn create_topics_validation() {
+        use kafka_protocol::messages::create_topics_request::CreatableTopic;
+        let (b, dir) = test_broker("create");
+        b.store.create_topic("a.b", 1).unwrap();
+        let t = |name: &str, parts: i32, rf: i16| {
+            CreatableTopic::default()
+                .with_name(TopicName(StrBytes::from_string(name.into())))
+                .with_num_partitions(parts)
+                .with_replication_factor(rf)
+        };
+        let cases = [
+            (t("ok", 3, 1), 0),
+            (t("dflt", -1, -1), 0),
+            (t("..", 1, 1), INVALID_TOPIC_EXCEPTION),
+            (t("bad name", 1, 1), INVALID_TOPIC_EXCEPTION),
+            (t(&"x".repeat(250), 1, 1), INVALID_TOPIC_EXCEPTION),
+            (t("a_b", 1, 1), INVALID_TOPIC_EXCEPTION),
+            (t("a.b", 1, 1), TOPIC_ALREADY_EXISTS),
+            (t("zero", 0, 1), INVALID_PARTITIONS),
+            (t("neg", -2, 1), INVALID_PARTITIONS),
+            (t("rf0", 1, 0), INVALID_REPLICATION_FACTOR),
+            (t("rf3", 1, 3), INVALID_REPLICATION_FACTOR),
+            (t("dup", 1, 1), INVALID_REQUEST),
+            (t("dup", 1, 1), INVALID_REQUEST),
+        ];
+        for validate_only in [true, false] {
+            let req = CreateTopicsRequest::default()
+                .with_validate_only(validate_only)
+                .with_topics(cases.iter().map(|c| c.0.clone()).collect());
+            let resp = create_topics(&b, req).await;
+            for (r, (_, want)) in resp.topics.iter().zip(&cases) {
+                assert_eq!(
+                    r.error_code,
+                    *want,
+                    "{} (validate_only {validate_only}): {:?}",
+                    r.name.as_str(),
+                    r.error_message
+                );
+            }
+            assert_eq!(b.store.topic("ok").is_some(), !validate_only);
+        }
+        assert_eq!(b.store.topic("dflt").unwrap().partitions, 2);
+        assert!(b.store.topic("dup").is_none());
+        // Over the per-request cap: the whole request fails.
+        let req = CreateTopicsRequest::default()
+            .with_topics(vec![t("big", data::MAX_PARTITIONS_PER_REQUEST, 1), t("one", 1, 1)]);
+        assert!(create_topics(&b, req).await.topics.iter().all(|r| r.error_code == 44));
+        // Metadata for an unknown topic with an illegal name (KafkaApis.getTopicMetadata).
+        let md = MetadataRequest::default().with_allow_auto_topic_creation(true).with_topics(Some(vec![
+            kafka_protocol::messages::metadata_request::MetadataRequestTopic::default()
+                .with_name(Some(TopicName(StrBytes::from_static_str("no/pe")))),
+        ]));
+        let az =
+            auth::Authz { sec: Arc::new(Security::disabled()), principal: "User:ANONYMOUS".into(), host: "h".into() };
+        assert_eq!(metadata(&b, md, &az, 0).await.topics[0].error_code, INVALID_TOPIC_EXCEPTION);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Clients that vanish mid-frame or right after a produce (KafkaApis is unaffected:
+    /// SocketServerTest.testClientDisconnectionUpdatesRequestMetrics / closing mid-request), and
+    /// many connections at once (SocketServerTest.testMaxConnectionsPerIp-style load).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn disconnects_and_many_connections() {
+        let (b, dir) = test_broker("conns");
+        b.store.create_topic("t", 1).unwrap();
+        let addr = start(&b).await;
+        // Half a frame, then EOF; a length bigger than the limit; then a produce whose reply is never read.
+        let mut s = tokio::net::TcpStream::connect(&addr).await.unwrap();
+        s.write_all(&[0, 0, 0, 100, 0, 18]).await.unwrap();
+        drop(s);
+        let mut s = tokio::net::TcpStream::connect(&addr).await.unwrap();
+        s.write_all(&i32::MAX.to_be_bytes()).await.unwrap();
+        drop(s);
+        let batch = client::encode_batch([(None, Some(Bytes::from("x")))], 1).unwrap();
+        let mut s = tokio::net::TcpStream::connect(&addr).await.unwrap();
+        s.write_all(&frame(client::produce_request("t", vec![(0, batch)], -1), 9, 1)).await.unwrap();
+        drop(s);
+        // 500 concurrent clients all get answers.
+        let mut tasks = tokio::task::JoinSet::new();
+        for _ in 0..500 {
+            let addr = addr.clone();
+            tasks.spawn(async move {
+                let mut c = Conn::connect(&addr).await.unwrap();
+                c.metadata(Some(&["t"])).await.unwrap().topics.len()
+            });
+        }
+        assert!(tasks.join_all().await.into_iter().all(|n| n == 1));
+        let mut c = Conn::connect(&addr).await.unwrap();
+        for _ in 0..100 {
+            if c.list_offsets("t", &[0], -1).await.unwrap() == [1] {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert_eq!(c.list_offsets("t", &[0], -1).await.unwrap(), [1], "the orphaned produce became visible");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Out of file descriptors: accept fails with EMFILE, the listener must survive it and serve
+    /// again once fds free up (Kafka's Acceptor logs and keeps going). Runs in a child process
+    /// with a low RLIMIT_NOFILE.
+    #[test]
+    fn accept_survives_fd_exhaustion() {
+        let exe = std::env::current_exe().unwrap();
+        let name = "server::tests::child_fd_exhaustion";
+        let out = std::process::Command::new("sh")
+            .arg("-c")
+            .arg(format!("ulimit -n 256; exec \"$0\" --exact {name} --ignored --nocapture --test-threads=1"))
+            .arg(exe)
+            .env("VAYU_CHILD", name)
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            out.status.success() && stdout.contains("SERVED AFTER EMFILE"),
+            "{stdout}\n{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    #[tokio::test]
+    #[ignore = "child process of accept_survives_fd_exhaustion"]
+    async fn child_fd_exhaustion() {
+        if std::env::var("VAYU_CHILD").as_deref() != Ok("server::tests::child_fd_exhaustion") {
+            return;
+        }
+        let (b, dir) = test_broker("emfile");
+        let addr = start(&b).await;
+        // Use up the fds: every connection costs one here and one in the server.
+        let mut held = vec![];
+        while let Ok(Ok(s)) =
+            tokio::time::timeout(std::time::Duration::from_millis(500), tokio::net::TcpStream::connect(&addr)).await
+        {
+            held.push(s);
+            if held.len() > 400 {
+                break;
+            }
+        }
+        let mut hog = vec![];
+        while let Ok(f) = std::fs::File::open("/dev/null") {
+            hog.push(f);
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await; // accept hits EMFILE meanwhile
+        drop(hog);
+        drop(held);
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        let mut c =
+            tokio::time::timeout(std::time::Duration::from_secs(5), Conn::connect(&addr)).await.unwrap().unwrap();
+        assert!(!c.metadata(None).await.unwrap().brokers.is_empty());
+        println!("SERVED AFTER EMFILE");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

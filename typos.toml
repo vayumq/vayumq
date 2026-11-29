@@ -1,0 +1,23 @@
+# Spell check for code and docs: `typos` (https://github.com/crate-ci/typos). CI runs it.
+[files]
+extend-exclude = [
+    "Cargo.lock",
+    "**/package-lock.json",
+    "**/go.sum",
+    "*.svg",
+    "ui/vendor/",               # third-party, minified
+    "src/banner_art.rs",        # generated ASCII art
+    "tests/fuzz-corpus/",       # binary fuzz inputs
+    "tests/fuzz-repro/",
+    "proptest-regressions/",
+    "docs/proof/raw/",          # captured program output, kept byte for byte
+    "LICENSE",
+]
+
+[default]
+# Base64 and hex blobs in tests (SCRAM vectors, cluster ids) are not words.
+extend-ignore-re = ["[A-Za-z0-9+/]{20,}={0,2}", "[0-9a-f]{16,}"]
+
+[default.extend-words]
+flate = "flate"   # flate2 crate
+ser = "ser"       # serde

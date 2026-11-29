@@ -1,0 +1,736 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (c) 2026 VayuMQ authors
+
+//! Storage and the data-path APIs (Produce, Fetch, ListOffsets, InitProducerId).
+//! This file holds the topic registry (`Store`, Kafka's `LogManager` role), background
+//! maintenance and the API handlers (Kafka's `KafkaApis` / `ReplicaManager` data path); the log
+//! itself lives in submodules:
+//!   `partition.rs`       one partition: append, fsync + high watermark, read, retention, recovery (`UnifiedLog`, `LogLoader`)
+//!   `segment.rs`         segment files, sparse indexes, the batch header (`LogSegment`, `OffsetIndex`, `TimeIndex`)
+//!   `producer_state.rs`  idempotent producers and the recovery checkpoint (`ProducerStateManager`)
+//!   `config.rs`          topic configs and names (`LogConfig`, `Topic`)
+//!   `validate.rs`        produce validation (`LogValidator`)
+//!   `compact.rs`         log compaction (`LogCleaner`)
+//!
+//! On-disk layout under the data dir:
+//!   `<topic>.topic`              "uuid\npartitions\n" then "key=value\n" config overrides, written atomically
+//!   `<topic>-<p>/<base>.log`     RecordBatches (magic v2) as received, baseOffset rewritten (and the max
+//!                                timestamp / timestamp type when Kafka's LogValidator would rewrite them);
+//!                                `<base>` is the segment's first offset, 20 digits (Kafka naming)
+//!   `<topic>-<p>/<base>.index`   sparse offset index, one entry per ~4 KiB: (batch base - segment base: u32,
+//!                                file position: u32), big-endian like Kafka's .index (Kafka stores the
+//!                                batch's last offset; we store its base, which lookups need anyway)
+//!   `<topic>-<p>/<base>.timeindex` (max timestamp so far: i64, offset of that batch - base: u32)
+//!   `<topic>-<p>/checkpoint`     recovery point + producer state at it (see `encode_checkpoint`)
+//!   `<topic>-<p>/cleaner-checkpoint` first dirty offset of a compacted partition (see `compact.rs`)
+//!   `producer_id`                next producer id to hand out
+//!
+//! Durability: every produce fdatasyncs the partitions it touched before
+//! answering (whatever acks says), and consumers only ever see data up to the
+//! last fsync (high watermark), so nothing a client saw can be lost on crash.
+//!
+//! Recovery: segments wholly before the checkpoint are trusted with their index
+//! files; only bytes after the checkpoint position are CRC-checked and re-indexed
+//! (Kafka's recovery point + producer snapshot, merged into one file). Checkpoints
+//! are written on every segment roll and every `MAINTENANCE_EVERY`, so after a
+//! crash at most the active segment is scanned.
+
+use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, BufReader, Read, Seek, SeekFrom, Write};
+use std::os::unix::fs::FileExt;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, RwLock};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use bytes::Bytes;
+use kafka_protocol::messages::fetch_response::{FetchableTopicResponse, PartitionData};
+use kafka_protocol::messages::list_offsets_response::{ListOffsetsPartitionResponse, ListOffsetsTopicResponse};
+use kafka_protocol::messages::produce_response::{PartitionProduceResponse, TopicProduceResponse};
+use kafka_protocol::messages::*;
+use tokio::sync::Notify;
+use uuid::Uuid;
+
+use crate::server::Broker;
+
+mod compact;
+mod config;
+mod partition;
+mod producer_state;
+mod replica;
+mod segment;
+mod validate;
+
+use config::*;
+use partition::*;
+use producer_state::*;
+use replica::*;
+use segment::*;
+
+pub use replica::{ReplicaFetch, ReplicaFetched, ReplicaState, Role};
+
+/// Kafka's Topic.hasCollision over any list of names (cluster metadata, here: CreateTopics).
+pub fn colliding_name<'a>(existing: impl Iterator<Item = &'a String>, name: &str) -> Option<String> {
+    colliding(existing, name)
+}
+
+pub use config::{
+    CLEANUP_POLICY_DOC, MAX_PARTITIONS_PER_REQUEST, TOPIC_CONFIGS, config_note, validate_config, validate_topic_name,
+};
+
+const OFFSET_OUT_OF_RANGE: i16 = 1;
+const CORRUPT_MESSAGE: i16 = 2;
+const UNKNOWN_TOPIC_OR_PARTITION: i16 = 3;
+const INVALID_REQUIRED_ACKS: i16 = 21;
+const INVALID_REQUEST: i16 = 42;
+const UNSUPPORTED_FOR_MESSAGE_FORMAT: i16 = 43;
+const OUT_OF_ORDER_SEQUENCE_NUMBER: i16 = 45;
+const INVALID_PRODUCER_EPOCH: i16 = 47;
+const KAFKA_STORAGE_ERROR: i16 = 56;
+const INVALID_RECORD: i16 = 87;
+
+#[cfg(test)]
+const SEGMENT: &str = "00000000000000000000.log";
+/// How often retention runs and dirty partitions are checkpointed.
+// Limit: fixed 10s (Kafka: retention 5 min, checkpoint 60s); make it a broker setting if it matters
+const MAINTENANCE_EVERY: Duration = Duration::from_secs(10);
+const CHECKPOINT: &str = "checkpoint";
+
+/// A topic's identity as other modules see it.
+#[derive(Clone)]
+pub struct TopicInfo {
+    pub name: String,
+    pub id: Uuid,
+    pub partitions: i32,
+}
+
+struct Topic {
+    info: TopicInfo,
+    /// Explicit config overrides, as persisted.
+    configs: BTreeMap<String, String>,
+    parts: Vec<Arc<Partition>>,
+}
+
+type Topics = RwLock<HashMap<String, Arc<Topic>>>;
+
+/// Every topic and its partitions (Kafka's LogManager role), plus the producer id counter.
+pub struct Store {
+    dir: PathBuf,
+    topics: Arc<Topics>,
+    next_pid: Mutex<i64>,
+    /// Woken after any produce becomes durable; long-polling fetches wait on it.
+    // Limit: one global Notify, every waiting fetch rescans on any append; per-partition wakeups if many idle consumers
+    appended: Notify,
+    /// High watermarks saved by a previous run (replicated partitions only).
+    saved_hw: Mutex<HashMap<(String, i32), i64>>,
+    /// Cluster mode: this node's id. Partitions then start Offline (serve nothing) until the
+    /// cluster metadata gives them a role.
+    cluster_node: Mutex<Option<i32>>,
+}
+
+impl Store {
+    /// Loads every topic in `dir` (recovering each partition after a crash) and, inside a tokio
+    /// runtime, starts the retention/checkpoint and compaction tasks.
+    pub fn open(dir: &Path) -> anyhow::Result<Store> {
+        fs::create_dir_all(dir)?;
+        let mut topics = HashMap::new();
+        let mut max_pid = -1;
+        for entry in fs::read_dir(dir)? {
+            let path = entry?.path();
+            let Some(name) = path.file_name().and_then(|n| n.to_str()).and_then(|n| n.strip_suffix(".topic")) else {
+                continue;
+            };
+            let meta = fs::read_to_string(&path)?;
+            let mut lines = meta.lines();
+            let (Some(id), Some(n)) = (lines.next(), lines.next()) else {
+                anyhow::bail!("bad topic metadata {}", path.display());
+            };
+            let configs: BTreeMap<_, _> =
+                lines.filter_map(|l| l.split_once('=')).map(|(k, v)| (k.to_string(), v.to_string())).collect();
+            let info = TopicInfo { name: name.to_string(), id: id.parse()?, partitions: n.parse()? };
+            let cfg = LogConfig::new(&configs);
+            let parts = (0..info.partitions)
+                .map(|p| Partition::open(&dir.join(format!("{name}-{p}")), cfg.clone()).map(Arc::new))
+                .collect::<io::Result<Vec<_>>>()?;
+            for p in &parts {
+                max_pid = max_pid.max(p.log.lock().unwrap().producers.keys().copied().max().unwrap_or(-1));
+            }
+            topics.insert(info.name.clone(), Arc::new(Topic { info, configs, parts }));
+        }
+        let stored: i64 = match fs::read_to_string(dir.join("producer_id")) {
+            Ok(s) => s.trim().parse()?,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => 0,
+            Err(e) => return Err(e.into()),
+        };
+        tracing::info!("opened {} topics from {}", topics.len(), dir.display());
+        let topics = Arc::new(RwLock::new(topics));
+        if let Ok(rt) = tokio::runtime::Handle::try_current() {
+            rt.spawn(maintenance(Arc::downgrade(&topics)));
+            rt.spawn(compact::cleaner(Arc::downgrade(&topics)));
+        }
+        Ok(Store {
+            dir: dir.to_path_buf(),
+            topics,
+            next_pid: Mutex::new(stored.max(max_pid + 1)),
+            appended: Notify::new(),
+            saved_hw: Mutex::new(load_hws(dir)),
+            cluster_node: Mutex::new(None),
+        })
+    }
+
+    /// All topics, sorted by name.
+    pub fn topics(&self) -> Vec<TopicInfo> {
+        let mut v: Vec<_> = self.topics.read().unwrap().values().map(|t| t.info.clone()).collect();
+        v.sort_by(|a, b| a.name.cmp(&b.name));
+        v
+    }
+
+    /// The topic, if it exists.
+    pub fn topic(&self, name: &str) -> Option<TopicInfo> {
+        self.get(name).map(|t| t.info.clone())
+    }
+
+    /// An existing topic whose name differs from `name` only by '.' vs '_' (see `colliding`).
+    pub fn colliding_topic(&self, name: &str) -> Option<String> {
+        colliding(self.topics.read().unwrap().keys(), name)
+    }
+
+    fn get(&self, name: &str) -> Option<Arc<Topic>> {
+        self.topics.read().unwrap().get(name).cloned()
+    }
+
+    fn partition(&self, topic: &str, p: i32) -> Option<Arc<Partition>> {
+        self.get(topic)?.parts.get(usize::try_from(p).ok()?).cloned()
+    }
+
+    /// Creates the topic with default configs; errors if it already exists.
+    pub fn create_topic(&self, name: &str, partitions: i32) -> anyhow::Result<TopicInfo> {
+        self.create_topic_with_configs(name, partitions, &[])
+    }
+
+    /// Creates the topic with config overrides (validated); errors if it already exists.
+    pub fn create_topic_with_configs(
+        &self,
+        name: &str,
+        partitions: i32,
+        configs: &[(String, String)],
+    ) -> anyhow::Result<TopicInfo> {
+        self.create_topic_with_id(name, Uuid::new_v4(), partitions, configs)
+    }
+
+    /// As `create_topic_with_configs`, with the topic id chosen by the caller (cluster metadata).
+    pub fn create_topic_with_id(
+        &self,
+        name: &str,
+        id: Uuid,
+        partitions: i32,
+        configs: &[(String, String)],
+    ) -> anyhow::Result<TopicInfo> {
+        validate_topic_name(name).map_err(anyhow::Error::msg)?;
+        if partitions < 1 {
+            anyhow::bail!("partitions must be >= 1");
+        }
+        if partitions > MAX_PARTITIONS_PER_REQUEST {
+            anyhow::bail!("Too many partitions in request.");
+        }
+        for (k, v) in configs {
+            validate_config(k, v).map_err(anyhow::Error::msg)?;
+        }
+        let configs: BTreeMap<_, _> = configs.iter().map(|(k, v)| (k.clone(), v.trim().to_string())).collect();
+        validate_configs(&configs)?;
+        let mut topics = self.topics.write().unwrap();
+        if topics.contains_key(name) {
+            anyhow::bail!("topic {name} already exists");
+        }
+        if let Some(other) = colliding(topics.keys(), name) {
+            anyhow::bail!("Topic '{name}' collides with existing topic: {other}");
+        }
+        let info = TopicInfo { name: name.to_string(), id, partitions };
+        // Partition dirs first, metadata file last: a crash in between leaves only ignored dirs.
+        let parts = self.new_partitions(name, 0..partitions, &LogConfig::new(&configs))?;
+        self.write_meta(&info, &configs)?;
+        topics.insert(name.to_string(), Arc::new(Topic { info: info.clone(), configs, parts }));
+        Ok(info)
+    }
+
+    /// Fresh partitions; leftovers of a deleted topic with the same name (crash mid-delete) are wiped.
+    fn new_partitions(
+        &self,
+        name: &str,
+        range: std::ops::Range<i32>,
+        cfg: &LogConfig,
+    ) -> io::Result<Vec<Arc<Partition>>> {
+        range
+            .map(|p| {
+                let dir = self.dir.join(format!("{name}-{p}"));
+                if dir.exists() {
+                    fs::remove_dir_all(&dir)?;
+                }
+                let p = Partition::open(&dir, cfg.clone())?;
+                if let Some(me) = *self.cluster_node.lock().unwrap() {
+                    p.log.lock().unwrap().repl = Some(Repl::offline(me));
+                }
+                Ok(Arc::new(p))
+            })
+            .collect()
+    }
+
+    fn write_meta(&self, info: &TopicInfo, configs: &BTreeMap<String, String>) -> io::Result<()> {
+        let mut s = format!("{}\n{}\n", info.id, info.partitions);
+        for (k, v) in configs {
+            s += &format!("{k}={v}\n");
+        }
+        write_atomic(&self.dir, &format!("{}.topic", info.name), s.as_bytes())
+    }
+
+    /// Deletes the topic and its data.
+    pub fn delete_topic(&self, name: &str) -> anyhow::Result<()> {
+        // Limit: data is removed while holding the topics lock (Kafka renames dirs and deletes later);
+        // rename-then-delete-async if deleting huge topics stalls other requests
+        let mut topics = self.topics.write().unwrap();
+        let Some(t) = topics.get(name).cloned() else { anyhow::bail!("unknown topic {name}") };
+        // Metadata first: after a crash past this point the topic is gone and its dirs are wiped on reuse.
+        fs::remove_file(self.dir.join(format!("{name}.topic")))?;
+        File::open(&self.dir)?.sync_all()?;
+        topics.remove(name);
+        for (i, p) in t.parts.iter().enumerate() {
+            // Stop in-flight appends and checkpoints from writing into the dir (or a recreated one).
+            p.log.lock().unwrap().deleted = true;
+            *p.ckpt.lock().unwrap() = (i64::MAX, i64::MAX);
+            fs::remove_dir_all(self.dir.join(format!("{name}-{i}")))?;
+        }
+        Ok(())
+    }
+
+    /// Grows the topic to `total` partitions (never shrinks).
+    pub fn add_partitions(&self, name: &str, total: i32) -> anyhow::Result<()> {
+        let mut topics = self.topics.write().unwrap();
+        let Some(t) = topics.get(name).cloned() else { anyhow::bail!("unknown topic {name}") };
+        if total <= t.info.partitions {
+            anyhow::bail!("topic {name} has {} partitions; the new count must be higher", t.info.partitions);
+        }
+        if total - t.info.partitions > MAX_PARTITIONS_PER_REQUEST {
+            anyhow::bail!("Too many partitions in request.");
+        }
+        let mut parts = t.parts.clone();
+        parts.extend(self.new_partitions(name, t.info.partitions..total, &LogConfig::new(&t.configs))?);
+        let info = TopicInfo { partitions: total, ..t.info.clone() };
+        self.write_meta(&info, &t.configs)?;
+        topics.insert(name.to_string(), Arc::new(Topic { info, configs: t.configs.clone(), parts }));
+        Ok(())
+    }
+
+    /// Effective topic configs (explicit overrides + defaults), e.g. retention.ms,
+    /// retention.bytes, segment.bytes, cleanup.policy. None if the topic doesn't exist.
+    /// Each entry: (name, value, is_default).
+    pub fn topic_configs(&self, name: &str) -> Option<Vec<(String, String, bool)>> {
+        let t = self.get(name)?;
+        Some(
+            TOPIC_CONFIGS
+                .iter()
+                .map(|(k, default)| match t.configs.get(*k) {
+                    Some(v) => (k.to_string(), v.clone(), false),
+                    None => (k.to_string(), default.to_string(), true),
+                })
+                .collect(),
+        )
+    }
+
+    /// Sets (Some) or resets to default (None) topic config overrides, validated and
+    /// persisted atomically with the topic metadata, then applied to its partitions.
+    pub fn set_topic_configs(&self, name: &str, changes: &[(String, Option<String>)]) -> anyhow::Result<()> {
+        let mut topics = self.topics.write().unwrap();
+        let Some(t) = topics.get(name).cloned() else { anyhow::bail!("unknown topic {name}") };
+        let configs = merge_configs(&t.configs, changes).map_err(anyhow::Error::msg)?;
+        self.write_meta(&t.info, &configs)?;
+        let cfg = LogConfig::new(&configs);
+        for p in &t.parts {
+            p.log.lock().unwrap().cfg = cfg.clone();
+        }
+        topics.insert(name.to_string(), Arc::new(Topic { info: t.info.clone(), configs, parts: t.parts.clone() }));
+        Ok(())
+    }
+
+    /// The topic's overrides with `changes` applied and validated (cluster mode proposes the result).
+    pub fn merged_topic_configs(
+        &self,
+        name: &str,
+        changes: &[(String, Option<String>)],
+    ) -> Result<BTreeMap<String, String>, String> {
+        let t = self.get(name).ok_or_else(|| format!("unknown topic {name}"))?;
+        merge_configs(&t.configs, changes)
+    }
+
+    /// The topic's explicit config overrides.
+    pub fn topic_overrides(&self, name: &str) -> Option<BTreeMap<String, String>> {
+        self.get(name).map(|t| t.configs.clone())
+    }
+
+    /// Validates `changes` against the topic's current overrides, each and together, without
+    /// applying them (IncrementalAlterConfigs validate_only). `Err` is the INVALID_CONFIG reason.
+    pub fn check_topic_configs(&self, name: &str, changes: &[(String, Option<String>)]) -> Result<(), String> {
+        let t = self.get(name).ok_or_else(|| format!("unknown topic {name}"))?;
+        merge_configs(&t.configs, changes).map(drop)
+    }
+
+    /// Cluster mode: every partition starts Offline (see `cluster_node`), and producer ids are
+    /// `node << 40 | n`, so brokers never hand out the same one.
+    /// Only this node's own `producer_id` file counts (replicated logs hold other nodes' ids).
+    pub fn enter_cluster_mode(&self, node: i32) -> anyhow::Result<()> {
+        *self.cluster_node.lock().unwrap() = Some(node);
+        for t in self.topics.read().unwrap().values() {
+            for p in &t.parts {
+                p.log.lock().unwrap().repl = Some(Repl::offline(node));
+            }
+        }
+        let base = (node as i64) << 40;
+        let stored: i64 = match fs::read_to_string(self.dir.join("producer_id")) {
+            Ok(s) => s.trim().parse()?,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => 0,
+            Err(e) => return Err(e.into()),
+        };
+        *self.next_pid.lock().unwrap() = if stored >> 40 == node as i64 { stored } else { base };
+        Ok(())
+    }
+
+    fn alloc_producer_id(&self) -> io::Result<i64> {
+        let mut next = self.next_pid.lock().unwrap();
+        let id = *next;
+        write_atomic(&self.dir, "producer_id", (id + 1).to_string().as_bytes())?;
+        *next = id + 1;
+        Ok(id)
+    }
+}
+
+/// Background task: retention and recovery-point checkpoints, until the store is dropped.
+async fn maintenance(topics: std::sync::Weak<Topics>) {
+    let mut tick = tokio::time::interval(MAINTENANCE_EVERY);
+    tick.tick().await; // the first tick is immediate
+    loop {
+        tick.tick().await;
+        let Some(topics) = topics.upgrade() else { return };
+        let parts: Vec<_> = topics.read().unwrap().values().flat_map(|t| t.parts.clone()).collect();
+        drop(topics);
+        let _ = tokio::task::spawn_blocking(move || {
+            for p in parts {
+                if let Err(e) = p.retain(now_ms()) {
+                    tracing::error!("{}: retention: {e}", p.dir.display());
+                }
+                if let Err(e) = p.checkpoint() {
+                    tracing::error!("{}: checkpoint: {e}", p.dir.display());
+                }
+            }
+        })
+        .await;
+    }
+}
+
+fn now_ms() -> i64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis() as i64)
+}
+
+/// Write via temp file + rename + fsync of file and directory.
+fn write_atomic(dir: &Path, name: &str, data: &[u8]) -> io::Result<()> {
+    // "<name>.tmp" would pass the 255-byte file name limit for a 249-char topic's "<name>.topic".
+    let tmp = dir.join(if name.len() > 240 {
+        let mut h = std::hash::DefaultHasher::new();
+        std::hash::Hash::hash(name, &mut h);
+        format!("{}.{:016x}.tmp", &name[..200], std::hash::Hasher::finish(&h))
+    } else {
+        format!("{name}.tmp")
+    });
+    let mut f = File::create(&tmp)?;
+    f.write_all(data)?;
+    f.sync_all()?;
+    fs::rename(&tmp, dir.join(name))?;
+    File::open(dir)?.sync_all()
+}
+
+// ---------------------------------------------------------------------------
+// APIs
+
+/// Appends synchronously (so pipelined requests keep their order), then returns a
+/// future that resolves once everything appended is fsynced.
+pub fn produce(
+    b: &Arc<Broker>,
+    req: ProduceRequest,
+    version: i16,
+) -> impl Future<Output = ProduceResponse> + Send + 'static {
+    // Detached tasks, not a JoinSet: if the client goes away the reply is dropped, but the fsync
+    // must still run and advance the high watermark (Kafka's append doesn't depend on the connection).
+    // Each yields the partition's error code: 0, or a replication error under acks=all.
+    let mut pending: Vec<(usize, usize, tokio::task::JoinHandle<i16>)> = vec![];
+    let mut responses = vec![];
+    let acks_all = req.acks == -1;
+    let timeout = Duration::from_millis(req.timeout_ms.max(0) as u64);
+    for t in req.topic_data {
+        let mut parts = vec![];
+        for p in t.partition_data {
+            let r = PartitionProduceResponse::default().with_index(p.index);
+            let result = if req.transactional_id.is_some() {
+                Err(INVALID_REQUEST)
+            } else if !matches!(req.acks, -1..=1) {
+                Err(INVALID_REQUIRED_ACKS)
+            } else {
+                match b.store.partition(&t.name, p.index) {
+                    None => Err(UNKNOWN_TOPIC_OR_PARTITION),
+                    Some(part) => {
+                        let records = p.records.as_deref().unwrap_or_default();
+                        validate::request(version, records).and_then(|_| part.append_as_leader(records, acks_all)).map(
+                            |(base, target, epoch)| {
+                                let start = part.log_start();
+                                // One validated batch: its record count is at offset 57 (an idempotent retry counts again).
+                                let n = i32_at(records, 57).max(0) as u64;
+                                part.rates.add_in(n, records.len() as u64);
+                                crate::metrics::TOTAL.add_in(n, records.len() as u64);
+                                let at = (responses.len(), parts.len());
+                                pending.push((
+                                    at.0,
+                                    at.1,
+                                    tokio::spawn(async move {
+                                        part.clone().make_durable(target).await;
+                                        match epoch {
+                                            Some(e) if acks_all => part.wait_replicated(target, e, timeout).await,
+                                            _ => 0,
+                                        }
+                                    }),
+                                ));
+                                (base, start)
+                            },
+                        )
+                    }
+                }
+            };
+            parts.push(match result {
+                Ok((base, start)) => r.with_base_offset(base).with_log_start_offset(start),
+                Err(code) => r.with_error_code(code).with_base_offset(-1).with_log_start_offset(-1),
+            });
+        }
+        responses.push(TopicProduceResponse::default().with_name(t.name).with_partition_responses(parts));
+    }
+    let b = b.clone();
+    if !pending.is_empty() {
+        b.store.appended.notify_waiters(); // followers fetch what is not durable yet
+    }
+    async move {
+        let durable = !pending.is_empty();
+        for (t, p, task) in pending {
+            // make_durable exits the process rather than fail; a panicked task is no ack.
+            let code = task.await.unwrap_or(KAFKA_STORAGE_ERROR);
+            if code != 0 {
+                let r: &mut PartitionProduceResponse = &mut responses[t].partition_responses[p];
+                (r.error_code, r.base_offset, r.log_start_offset) = (code, -1, -1);
+            }
+        }
+        if durable {
+            b.store.appended.notify_waiters();
+        }
+        ProduceResponse::default().with_responses(responses)
+    }
+}
+
+/// Fetch: whole batches from each partition up to the high watermark; long-polls up to
+/// max_wait_ms until min_bytes are there (Kafka's DelayedFetch).
+pub async fn fetch(b: &Broker, req: FetchRequest, _version: i16) -> FetchResponse {
+    let deadline = tokio::time::Instant::now() + Duration::from_millis(req.max_wait_ms.max(0) as u64);
+    loop {
+        // Register for wakeups before reading so an append in between isn't missed.
+        let notified = b.store.appended.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        let (resp, bytes, error) = fetch_once(b, &req);
+        if error || bytes >= req.min_bytes.max(0) as usize || tokio::time::Instant::now() >= deadline {
+            return resp;
+        }
+        let _ = tokio::time::timeout_at(deadline, notified).await;
+    }
+}
+
+fn fetch_once(b: &Broker, req: &FetchRequest) -> (FetchResponse, usize, bool) {
+    let mut total = 0usize;
+    let mut error = false;
+    let mut responses = vec![];
+    for t in &req.topics {
+        let mut parts = vec![];
+        for p in &t.partitions {
+            let r = PartitionData::default().with_partition_index(p.partition);
+            let remaining = (req.max_bytes.max(0) as usize).saturating_sub(total);
+            let limit = remaining.min(p.partition_max_bytes.max(0) as usize);
+            let result = match b.store.partition(&t.topic, p.partition) {
+                None => Err(UNKNOWN_TOPIC_OR_PARTITION),
+                Some(part) => part
+                    .check_leader(p.current_leader_epoch)
+                    .and_then(|_| part.read(p.fetch_offset, limit, total == 0))
+                    .map(|(hw, rec)| (hw, part.log_start(), rec)),
+            };
+            parts.push(match result {
+                Ok((hw, start, records)) => {
+                    total += records.len();
+                    r.with_high_watermark(hw)
+                        .with_last_stable_offset(hw)
+                        .with_log_start_offset(start)
+                        .with_records(Some(records))
+                }
+                Err(code) => {
+                    error = true;
+                    r.with_error_code(code).with_high_watermark(-1)
+                }
+            });
+        }
+        responses.push(FetchableTopicResponse::default().with_topic(t.topic.clone()).with_partitions(parts));
+    }
+    // Limit: no fetch sessions (session_id 0 = client sends full fetches every time); add KIP-227 sessions if request size matters
+    (FetchResponse::default().with_responses(responses), total, error)
+}
+
+/// ListOffsets: by timestamp, or the special values -1 latest, -2 earliest, -3 max timestamp,
+/// -4 earliest local, -5/-6 tiered storage (none here).
+pub async fn list_offsets(b: &Broker, req: ListOffsetsRequest, _version: i16) -> ListOffsetsResponse {
+    let topics = req
+        .topics
+        .into_iter()
+        .map(|t| {
+            let parts = t
+                .partitions
+                .iter()
+                .map(|p| {
+                    let r = ListOffsetsPartitionResponse::default().with_partition_index(p.partition_index);
+                    let part = b.store.partition(&t.name, p.partition_index);
+                    match part.as_ref().map(|part| part.check_leader(p.current_leader_epoch)) {
+                        None => r.with_error_code(UNKNOWN_TOPIC_OR_PARTITION).with_timestamp(-1).with_offset(-1),
+                        Some(Err(code)) => r.with_error_code(code).with_timestamp(-1).with_offset(-1),
+                        Some(Ok(_)) => {
+                            let (ts, off) = part.expect("invariant: matched Some").offset_for(p.timestamp);
+                            r.with_timestamp(ts).with_offset(off)
+                        }
+                    }
+                })
+                .collect();
+            ListOffsetsTopicResponse::default().with_name(t.name).with_partitions(parts)
+        })
+        .collect();
+    ListOffsetsResponse::default().with_topics(topics)
+}
+
+/// InitProducerId for idempotent producers: a fresh, durably allocated producer id, epoch 0.
+pub async fn init_producer_id(b: &Broker, req: InitProducerIdRequest, _version: i16) -> InitProducerIdResponse {
+    let resp = InitProducerIdResponse::default().with_producer_id((-1).into()).with_producer_epoch(-1);
+    if req.transactional_id.is_some() {
+        return resp.with_error_code(INVALID_REQUEST); // transactions are out of scope
+    }
+    // Idempotent-only producers get a fresh id even when re-initializing with an old one, as in Kafka.
+    match b.store.alloc_producer_id() {
+        Ok(id) => resp.with_producer_id(id.into()).with_producer_epoch(0),
+        Err(e) => {
+            tracing::error!("persist producer id: {e}");
+            resp.with_error_code(KAFKA_STORAGE_ERROR)
+        }
+    }
+}
+
+/// Per-partition view for the console: offsets, log size and traffic counters.
+pub struct PartStats {
+    pub start: i64,
+    pub end: i64,
+    pub bytes: u64,
+    pub segments: usize,
+    /// [in msgs, in bytes, out msgs, out bytes] since start.
+    pub rates: [u64; 4],
+}
+
+impl Store {
+    /// Offsets, size and traffic per partition of `topic` (console).
+    pub fn partition_stats(&self, topic: &str) -> Option<Vec<PartStats>> {
+        let t = self.get(topic)?;
+        Some(
+            t.parts
+                .iter()
+                .map(|p| {
+                    let log = p.log.lock().unwrap();
+                    let bytes = log.segs.iter().map(|s| s.size).sum();
+                    PartStats {
+                        start: log.segs[0].base,
+                        end: log.hw,
+                        bytes,
+                        segments: log.segs.len(),
+                        rates: p.rates.get(),
+                    }
+                })
+                .collect(),
+        )
+    }
+
+    /// Per partition: segment base offsets (empty above 200 segments) and, for compacted logs,
+    /// the cleaner checkpoint (offsets below it are cleaned). For the console's log picture.
+    pub fn partition_layout(&self, topic: &str) -> Option<Vec<(Vec<i64>, Option<i64>)>> {
+        let t = self.get(topic)?;
+        Some(
+            t.parts
+                .iter()
+                .map(|p| {
+                    let log = p.log.lock().unwrap();
+                    let bases = if log.segs.len() > 200 { vec![] } else { log.segs.iter().map(|s| s.base).collect() };
+                    (bases, compact::read_offset(&p.dir))
+                })
+                .collect(),
+        )
+    }
+
+    /// Traffic counters of every topic (atomics only, no log locks), summed over partitions.
+    pub fn traffic(&self) -> Vec<(String, [u64; 4])> {
+        let topics = self.topics.read().unwrap();
+        let sum =
+            |t: &Topic| t.parts.iter().map(|p| p.rates.get()).fold([0; 4], |a, r| std::array::from_fn(|i| a[i] + r[i]));
+        topics.values().map(|t| (t.info.name.clone(), sum(t))).collect()
+    }
+
+    /// Counts a fetch response sent to a client (called by server.rs, so the scheduler's and
+    /// console's own reads don't show up as consumer traffic).
+    // Limit: counts whole batches, including records before the fetch offset in the first one
+    pub fn count_fetch(&self, resp: &FetchResponse) {
+        for t in &resp.responses {
+            for p in &t.partitions {
+                let Some(r) = p.records.as_deref().filter(|r| !r.is_empty()) else { continue };
+                let (mut at, mut n) = (0, 0u64);
+                while at + HEADER <= r.len() {
+                    n += i32_at(r, at + 57).max(0) as u64;
+                    at += 12 + i32_at(r, at + 8).max(0) as usize;
+                }
+                crate::metrics::TOTAL.add_out(n, r.len() as u64);
+                if let Some(part) = self.partition(&t.topic, p.partition_index) {
+                    part.rates.add_out(n, r.len() as u64);
+                }
+            }
+        }
+    }
+
+    /// The data directory.
+    pub fn dir(&self) -> &Path {
+        &self.dir
+    }
+
+    /// Deletes whole segments that end at or below `offset` (and the high watermark), never the
+    /// active one: Kafka's log-start-offset breach deletion (UnifiedLog.deleteLogStartOffsetBreachedSegments)
+    /// at segment granularity. The scheduler calls it with its lowest undelivered offset.
+    pub fn delete_before(&self, topic: &str, p: i32, offset: i64) -> io::Result<usize> {
+        let Some(part) = self.partition(topic, p) else { return Ok(0) };
+        let doomed: Vec<Segment> = {
+            let mut log = part.log.lock().unwrap();
+            if log.deleted {
+                return Ok(0);
+            }
+            let limit = offset.min(log.hw);
+            let n = (1..log.segs.len()).take_while(|&i| log.segs[i].base <= limit).count();
+            log.segs.drain(..n).collect()
+        };
+        for s in &doomed {
+            for ext in ["log", "index", "timeindex"] {
+                fs::remove_file(seg_path(&part.dir, s.base, ext))?;
+            }
+        }
+        Ok(doomed.len())
+    }
+}
+
+#[cfg(test)]
+mod tests;

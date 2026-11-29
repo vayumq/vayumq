@@ -1,0 +1,5 @@
+# Stable options only, so plain `cargo fmt` works (no nightly).
+# The code favours long, flat lines over vertical sprawl, hence 120 and "Max".
+edition = "2024"
+max_width = 120
+use_small_heuristics = "Max"

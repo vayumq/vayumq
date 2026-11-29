@@ -1,0 +1,1374 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (c) 2026 VayuMQ authors
+
+//! Storage tests: round trips, recovery, retention, producer state, faults (disk full, fsync
+//! failure, permissions) and property tests. Each edge case names the Kafka test it was ported
+//! from (reference/kafka/storage/src/test/java/org/apache/kafka/storage/internals/log/).
+
+use super::*;
+
+fn tmpdir(name: &str) -> PathBuf {
+    let d = std::env::temp_dir().join(format!("vayumq-test-{name}-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&d);
+    d
+}
+
+/// A valid uncompressed v2 batch of `n` records (null key, 7-byte value) all at timestamp `ts`;
+/// 75 bytes for one record.
+fn batch(pid: i64, epoch: i16, seq: i32, n: i32, ts: i64) -> Vec<u8> {
+    let recs: Vec<_> = (0..n).map(|i| validate::tests::record(i, 0, None, b"opaque!")).collect();
+    validate::tests::encode(0, pid, epoch, seq, ts, &recs)
+}
+
+async fn append(p: &Arc<Partition>, rec: &[u8]) -> Result<i64, i16> {
+    let (base, target) = p.append(rec)?;
+    p.clone().make_durable(target).await;
+    Ok(base)
+}
+
+#[tokio::test]
+async fn roundtrip_and_recovery() {
+    let dir = tmpdir("rt");
+    let store = Store::open(&dir).unwrap();
+    store.create_topic("t", 2).unwrap();
+    assert!(store.create_topic("t", 1).is_err());
+    assert!(store.create_topic("../evil", 1).is_err());
+    let p = store.partition("t", 1).unwrap();
+    let (b1, b2) = (batch(-1, -1, -1, 3, 100), batch(-1, -1, -1, 2, 200));
+    assert_eq!(append(&p, &b1).await, Ok(0));
+    assert_eq!(append(&p, &b2).await, Ok(3));
+
+    let mut bad = b1.clone();
+    *bad.last_mut().unwrap() ^= 1;
+    assert_eq!(p.append(&bad), Err(CORRUPT_MESSAGE));
+
+    // Read from the middle of the first batch: whole batches come back, offsets rewritten.
+    let (hw, data) = p.read(1, 1 << 20, true).unwrap();
+    assert_eq!(hw, 5);
+    assert_eq!(data.len(), b1.len() + b2.len());
+    assert_eq!(i64_at(&data, 0), 0);
+    assert_eq!(&data[8..b1.len()], &b1[8..]);
+    assert_eq!(i64_at(&data, b1.len()), 3);
+    assert_eq!(p.read(3, 1, true).unwrap().1.len(), b2.len()); // at least one batch
+    assert_eq!(p.read(5, 1 << 20, true).unwrap().1.len(), 0);
+    assert_eq!(p.read(6, 1 << 20, true), Err(OFFSET_OUT_OF_RANGE));
+    assert_eq!(p.offset_for(150), (200, 3));
+    assert_eq!(p.offset_for(-1), (-1, 5));
+    drop((p, store));
+
+    // Torn tail: half a batch appended after the last good one.
+    let seg = dir.join("t-1").join(SEGMENT);
+    let good_len = fs::metadata(&seg).unwrap().len();
+    let mut f = OpenOptions::new().append(true).open(&seg).unwrap();
+    f.write_all(&b1[..30]).unwrap();
+    drop(f);
+
+    let store = Store::open(&dir).unwrap();
+    assert_eq!(store.topic("t").unwrap().partitions, 2);
+    let p = store.partition("t", 1).unwrap();
+    assert_eq!(fs::metadata(&seg).unwrap().len(), good_len);
+    assert_eq!(p.read(0, 1 << 20, true).unwrap().0, 5);
+    assert_eq!(append(&p, &b1).await, Ok(5));
+    fs::remove_dir_all(&dir).unwrap();
+}
+
+#[tokio::test]
+async fn idempotent_producer() {
+    let dir = tmpdir("idem");
+    let store = Store::open(&dir).unwrap();
+    store.create_topic("t", 1).unwrap();
+    let p = store.partition("t", 0).unwrap();
+    assert_eq!(store.alloc_producer_id().unwrap(), 0);
+    assert_eq!(append(&p, &batch(7, 0, 0, 2, 1)).await, Ok(0));
+    assert_eq!(append(&p, &batch(7, 0, 2, 3, 1)).await, Ok(2));
+    assert_eq!(append(&p, &batch(7, 0, 2, 3, 1)).await, Ok(2)); // dup of last
+    assert_eq!(append(&p, &batch(7, 0, 0, 2, 1)).await, Ok(0)); // dup within window
+    assert_eq!(p.append(&batch(7, 0, 9, 1, 1)), Err(OUT_OF_ORDER_SEQUENCE_NUMBER));
+    assert_eq!(append(&p, &batch(7, 1, 0, 1, 1)).await, Ok(5)); // epoch bump
+    assert_eq!(p.append(&batch(7, 0, 5, 1, 1)), Err(INVALID_PRODUCER_EPOCH));
+    let mut txn = batch(9, 0, 0, 1, 1);
+    txn[22] |= 0x10;
+    let crc = crc32c::crc32c(&txn[21..]);
+    txn[17..21].copy_from_slice(&crc.to_be_bytes());
+    assert_eq!(p.append(&txn), Err(INVALID_REQUEST));
+    drop((p, store));
+
+    // Producer state and id counter survive restart.
+    let store = Store::open(&dir).unwrap();
+    let p = store.partition("t", 0).unwrap();
+    assert_eq!(append(&p, &batch(7, 1, 0, 1, 1)).await, Ok(5));
+    assert_eq!(append(&p, &batch(7, 1, 1, 1, 1)).await, Ok(6));
+    assert_eq!(store.alloc_producer_id().unwrap(), 8); // > max pid seen in log
+    fs::remove_dir_all(&dir).unwrap();
+}
+
+fn cfg(segment_bytes: u64) -> LogConfig {
+    LogConfig {
+        segment_bytes,
+        segment_ms: i64::MAX,
+        retention_ms: -1,
+        retention_bytes: -1,
+        ..LogConfig::new(&BTreeMap::new())
+    }
+}
+
+fn files(dir: &Path, ext: &str) -> Vec<i64> {
+    let mut v: Vec<i64> = fs::read_dir(dir)
+        .unwrap()
+        .filter_map(|e| {
+            let p = e.unwrap().path();
+            (p.extension()? == ext).then(|| p.file_stem()?.to_str()?.parse().ok())?
+        })
+        .collect();
+    v.sort();
+    v
+}
+
+/// Appends `n` one-record batches with timestamps 1000, 1001, ... and makes them durable.
+async fn fill(p: &Arc<Partition>, n: i64) {
+    for i in 0..n {
+        append(p, &batch(-1, -1, -1, 1, 1000 + i)).await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn segments_roll_and_sparse_index() {
+    let dir = tmpdir("seg");
+    let p = Arc::new(Partition::open(&dir, cfg(10_000)).unwrap());
+    fill(&p, 1000).await; // 75-byte batches: ~133 per segment, an index entry every ~55
+    let bases = files(&dir, "log");
+    assert!(bases.len() >= 7, "{bases:?}");
+    assert_eq!(bases[0], 0);
+    for b in &bases {
+        let len = fs::metadata(seg_path(&dir, *b, "log")).unwrap().len();
+        assert!(len <= 10_000);
+        // Sparse: ~2 entries per segment, not one per batch.
+        let idx = fs::metadata(seg_path(&dir, *b, "index")).unwrap().len();
+        assert!(idx > 0 && idx <= 8 * 3, "index {idx} bytes for {len} bytes of log");
+    }
+    // Every offset reads back from the right segment, including across boundaries.
+    for off in 0..1000 {
+        let (hw, data) = p.read(off, 200, true).unwrap();
+        assert_eq!(hw, 1000);
+        assert_eq!(i64_at(&data, 0), off, "offset {off}");
+        assert!(data.len() == 75 || data.len() == 150 && off < 999); // whole batches, one segment per read
+    }
+    // Index lookups land at or before the batch, and never before the previous index entry.
+    let segs = p.log.lock().unwrap().segs.clone();
+    for (i, s) in segs.iter().enumerate() {
+        for off in s.base..segs.get(i + 1).map_or(1000, |n| n.base) {
+            let pos = s.pos_for(off).unwrap();
+            let (found, b) = s.find(off).unwrap().unwrap();
+            assert!(pos <= found && found - pos <= INDEX_INTERVAL + 75);
+            assert!(b.base == off);
+        }
+    }
+    // By-timestamp lookups go through the time index.
+    assert_eq!(p.offset_for(1000 + 777), (1777, 777));
+    assert_eq!(p.offset_for(0), (1000, 0));
+    assert_eq!(p.offset_for(5000), (-1, -1));
+    assert_eq!(p.offset_for(-3), (1999, 999));
+    drop(p);
+
+    // Clean reopen: sealed segments are trusted, the same reads work.
+    let p = Arc::new(Partition::open(&dir, cfg(10_000)).unwrap());
+    assert_eq!(p.log.lock().unwrap().segs.len(), bases.len());
+    assert_eq!(p.offset_for(1000 + 345), (1345, 345));
+    assert_eq!(i64_at(&p.read(512, 1, true).unwrap().1, 0), 512);
+    assert_eq!(append(&p, &batch(-1, -1, -1, 1, 5)).await, Ok(1000));
+    fs::remove_dir_all(&dir).unwrap();
+}
+
+#[tokio::test]
+async fn retention_deletes_segments_and_moves_log_start() {
+    let dir = tmpdir("ret");
+    let p = Arc::new(Partition::open(&dir, cfg(10_000)).unwrap());
+    fill(&p, 1000).await;
+    let total: u64 = p.log.lock().unwrap().segs.iter().map(|s| s.size).sum();
+    assert_eq!(p.retain(now_ms()).unwrap(), 0); // defaults: keep everything
+
+    // retention.bytes: delete oldest whole segments while the rest still exceeds the limit.
+    p.log.lock().unwrap().cfg.retention_bytes = (total / 2) as i64;
+    let deleted = p.retain(now_ms()).unwrap();
+    assert!(deleted >= 3, "{deleted}");
+    let start = p.log_start();
+    assert!(start > 0);
+    assert_eq!(files(&dir, "log")[0], start);
+    assert_eq!(files(&dir, "index")[0], start);
+    let left: u64 = p.log.lock().unwrap().segs.iter().map(|s| s.size).sum();
+    assert!(left >= total / 2 && left < total / 2 + 10_000);
+    assert_eq!(p.read(start - 1, 1 << 20, true), Err(OFFSET_OUT_OF_RANGE));
+    assert_eq!(i64_at(&p.read(start, 1 << 20, true).unwrap().1, 0), start);
+    assert_eq!(p.offset_for(-2), (-1, start));
+    assert_eq!(p.offset_for(0), (1000 + start, start)); // by time: first retained batch
+
+    // Data not yet durable (above the high watermark) is never deleted.
+    p.log.lock().unwrap().cfg.retention_ms = 1000;
+    let (_, target) = p.append(&batch(-1, -1, -1, 1, 1)).unwrap();
+    p.retain(now_ms()).unwrap();
+    assert!(p.log_start() < 1000);
+    p.clone().make_durable(target).await;
+
+    // retention.ms with old timestamps: everything expires; a new empty segment starts at the end.
+    assert!(p.retain(now_ms()).unwrap() > 0);
+    assert_eq!(p.log_start(), 1001);
+    assert_eq!(files(&dir, "log"), vec![1001]);
+    assert_eq!(p.read(1001, 100, true).unwrap(), (1001, Bytes::new()));
+    assert_eq!(p.read(5, 100, true), Err(OFFSET_OUT_OF_RANGE));
+    assert_eq!(append(&p, &batch(-1, -1, -1, 1, now_ms())).await, Ok(1001));
+    assert_eq!(p.retain(now_ms()).unwrap(), 0); // fresh timestamps are kept
+    drop(p);
+
+    // The log start survives a restart.
+    let p = Arc::new(Partition::open(&dir, cfg(10_000)).unwrap());
+    assert_eq!(p.log_start(), 1001);
+    assert_eq!(p.offset_for(-1), (-1, 1002));
+    fs::remove_dir_all(&dir).unwrap();
+}
+
+#[tokio::test]
+async fn recovery_scans_only_after_checkpoint() {
+    let dir = tmpdir("ckpt");
+    let p = Arc::new(Partition::open(&dir, cfg(10_000)).unwrap());
+    // An idempotent producer, so its state must come back from the checkpoint plus the rescan.
+    for seq in 0..300 {
+        assert_eq!(append(&p, &batch(3, 0, seq, 1, 1000 + seq as i64)).await, Ok(seq as i64));
+    }
+    p.checkpoint().unwrap();
+    let ckpt_pos = p.log.lock().unwrap().segs.last().unwrap().size;
+    for seq in 300..310 {
+        append(&p, &batch(3, 0, seq, 1, 1000)).await.unwrap();
+    }
+    let active = p.log.lock().unwrap().segs.last().unwrap().base;
+    drop(p);
+
+    // Corrupt a byte in a sealed segment (before the checkpoint): a reopen must not even look at it.
+    let first = seg_path(&dir, 0, "log");
+    let mut bytes = fs::read(&first).unwrap();
+    *bytes.last_mut().unwrap() ^= 1;
+    fs::write(&first, &bytes).unwrap();
+    // Torn tail after the checkpoint: truncated, the rest of the active segment re-indexed.
+    let tail = seg_path(&dir, active, "log");
+    let good = fs::metadata(&tail).unwrap().len();
+    assert!(good > ckpt_pos);
+    let mut f = OpenOptions::new().append(true).open(&tail).unwrap();
+    f.write_all(&batch(3, 0, 310, 1, 1)[..40]).unwrap();
+    drop(f);
+
+    let p = Arc::new(Partition::open(&dir, cfg(10_000)).unwrap());
+    assert_eq!(fs::metadata(&first).unwrap().len(), bytes.len() as u64); // untouched
+    assert_eq!(fs::metadata(&tail).unwrap().len(), good);
+    assert_eq!(p.offset_for(-1), (-1, 310));
+    // Dedup works for batches before and after the checkpoint, and the sequence continues.
+    assert_eq!(append(&p, &batch(3, 0, 309, 1, 1000)).await, Ok(309));
+    assert_eq!(append(&p, &batch(3, 0, 305, 1, 1000)).await, Ok(305));
+    assert_eq!(p.append(&batch(3, 0, 299, 1, 1000)), Err(OUT_OF_ORDER_SEQUENCE_NUMBER)); // outside the window
+    assert_eq!(append(&p, &batch(3, 0, 310, 1, 1000)).await, Ok(310));
+    drop(p);
+
+    // Without a checkpoint everything is scanned, so the corruption is now found and the log
+    // truncated there (Kafka does the same when it has no recovery point).
+    fs::remove_file(dir.join(CHECKPOINT)).unwrap();
+    let p = Arc::new(Partition::open(&dir, cfg(10_000)).unwrap());
+    assert_eq!(files(&dir, "log"), vec![0]);
+    assert!(p.offset_for(-1).1 < 300);
+    fs::remove_dir_all(&dir).unwrap();
+}
+
+#[tokio::test]
+async fn topic_configs_persist() {
+    let dir = tmpdir("cfg");
+    let store = Store::open(&dir).unwrap();
+    let ms = |v: &str| vec![("retention.ms".to_string(), v.to_string())];
+    assert!(store.create_topic_with_configs("bad", 1, &ms("-2")).is_err());
+    assert!(store.create_topic_with_configs("bad", 1, &[("segment.bytes".into(), "100".into())]).is_err());
+    assert!(store.create_topic_with_configs("bad", 1, &[("no.such".into(), "1".into())]).is_err());
+    assert!(store.create_topic_with_configs("bad", 1, &[("min.cleanable.dirty.ratio".into(), "1.5".into())]).is_err());
+    assert!(store.create_topic_with_configs("bad", 1, &[("max.compaction.lag.ms".into(), "0".into())]).is_err());
+    let lags = [
+        ("min.compaction.lag.ms".to_string(), "10".to_string()),
+        ("max.compaction.lag.ms".to_string(), "5".to_string()),
+    ];
+    assert!(store.create_topic_with_configs("bad", 1, &lags).is_err()); // LogConfig.validateValues
+    assert!(store.topic("bad").is_none());
+    store.create_topic_with_configs("t", 2, &ms("60000")).unwrap();
+    let get = |s: &Store, k: &str| s.topic_configs("t").unwrap().into_iter().find(|c| c.0 == k).unwrap();
+    assert_eq!(get(&store, "retention.ms"), ("retention.ms".into(), "60000".into(), false));
+    assert_eq!(get(&store, "segment.bytes"), ("segment.bytes".into(), "1073741824".into(), true));
+    store
+        .set_topic_configs(
+            "t",
+            &[
+                ("retention.ms".into(), None),
+                ("cleanup.policy".into(), Some("compact".into())),
+                ("segment.bytes".into(), Some("1048576".into())),
+            ],
+        )
+        .unwrap();
+    assert!(store.set_topic_configs("t", &[("retention.bytes".into(), Some("x".into()))]).is_err());
+    assert!(!store.partition("t", 1).unwrap().log.lock().unwrap().cfg.delete);
+    store.add_partitions("t", 4).unwrap();
+    assert!(store.add_partitions("t", 3).is_err());
+    store.create_topic("gone", 1).unwrap();
+    append(&store.partition("gone", 0).unwrap(), &batch(-1, -1, -1, 1, 1)).await.unwrap();
+    store.delete_topic("gone").unwrap();
+    assert!(store.delete_topic("gone").is_err());
+    assert!(!dir.join("gone-0").exists());
+    drop(store);
+
+    let store = Store::open(&dir).unwrap();
+    assert_eq!(store.topic("t").unwrap().partitions, 4);
+    assert!(get(&store, "retention.ms").2);
+    assert_eq!(get(&store, "cleanup.policy").1, "compact");
+    assert_eq!(store.partition("t", 3).unwrap().log.lock().unwrap().cfg.segment_bytes, 1 << 20);
+    assert!(store.topic("gone").is_none());
+    // Same name again starts empty.
+    store.create_topic("gone", 1).unwrap();
+    assert_eq!(store.partition("gone", 0).unwrap().offset_for(-1), (-1, 0));
+    fs::remove_dir_all(&dir).unwrap();
+}
+
+// ---------------------------------------------------------------------------
+// Edge cases ported from Kafka's storage tests
+// (reference/kafka/storage/src/test/java/org/apache/kafka/storage/internals/log/).
+
+/// Test-only seam: make the next fsyncs fail (see `Partition::make_durable`).
+pub(super) static FAIL_FSYNC: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Every (base offset, batch bytes) readable from `from`, following segment boundaries.
+fn read_batches(p: &Partition, from: i64) -> Vec<(i64, Vec<u8>)> {
+    let mut out = vec![];
+    let mut off = from;
+    loop {
+        let (_, data) = p.read(off, 1 << 20, true).unwrap();
+        if data.is_empty() {
+            return out;
+        }
+        let mut at = 0;
+        while at < data.len() {
+            let len = 12 + i32_at(&data, at + 8) as usize;
+            let b = data[at..at + len].to_vec();
+            off = i64_at(&b, 0) + i32_at(&b, 23) as i64 + 1;
+            out.push((i64_at(&b, 0), b));
+            at += len;
+        }
+    }
+}
+
+/// LogSegmentTest.testReadOnEmptySegment, UnifiedLogTest.testLoadEmptyLog / testReadOutOfRange,
+/// and ListOffsets on an empty log (UnifiedLog.fetchOffsetByTimestamp).
+#[tokio::test]
+async fn empty_log_reads_and_list_offsets() {
+    let dir = tmpdir("empty");
+    let p = Arc::new(Partition::open(&dir, cfg(10_000)).unwrap());
+    assert_eq!(p.read(0, 1 << 20, true), Ok((0, Bytes::new())));
+    assert_eq!(p.read(1, 1 << 20, true), Err(OFFSET_OUT_OF_RANGE));
+    assert_eq!(p.read(-1, 1 << 20, true), Err(OFFSET_OUT_OF_RANGE));
+    assert_eq!(p.read(i64::MAX, 1 << 20, true), Err(OFFSET_OUT_OF_RANGE));
+    assert_eq!(p.read(i64::MIN, 1 << 20, true), Err(OFFSET_OUT_OF_RANGE));
+    for (ts, want) in
+        [(-1, (-1, 0)), (-2, (-1, 0)), (-4, (-1, 0)), (-3, (-1, -1)), (-5, (-1, -1)), (-6, (-1, -1)), (0, (-1, -1))]
+    {
+        assert_eq!(p.offset_for(ts), want, "timestamp {ts}");
+    }
+    drop(p);
+    let p = Arc::new(Partition::open(&dir, cfg(10_000)).unwrap());
+    assert_eq!(append(&p, &batch(-1, -1, -1, 1, 1)).await, Ok(0));
+    fs::remove_dir_all(&dir).unwrap();
+}
+
+/// LogSegmentTest.testFindOffsetByTimestamp / testNonMonotonicTimestampForMultipleBatchesInMemoryRecords,
+/// UnifiedLog.fetchOffsetByTimestamp special values on a non-empty log.
+#[tokio::test]
+async fn list_offsets_by_timestamp_edges() {
+    let dir = tmpdir("ts");
+    let p = Arc::new(Partition::open(&dir, cfg(10_000)).unwrap());
+    for ts in [100, 50, 300, 200] {
+        append(&p, &batch(-1, -1, -1, 1, ts)).await.unwrap();
+    }
+    // The first batch whose max timestamp is >= the target, in offset order (not timestamp order).
+    assert_eq!(p.offset_for(60), (100, 0));
+    assert_eq!(p.offset_for(100), (100, 0));
+    assert_eq!(p.offset_for(150), (300, 2));
+    assert_eq!(p.offset_for(300), (300, 2));
+    assert_eq!(p.offset_for(301), (-1, -1));
+    assert_eq!(p.offset_for(-3), (300, 2)); // MAX_TIMESTAMP
+    assert_eq!(p.offset_for(-4), (-1, 0)); // EARLIEST_LOCAL
+    assert_eq!(p.offset_for(-5), (-1, -1)); // LATEST_TIERED, no remote storage
+    assert_eq!(p.offset_for(-6), (-1, -1)); // EARLIEST_PENDING_UPLOAD, no remote storage
+    // Not yet durable: invisible to by-time lookups as well.
+    // (ReplicaManager.fetchOffsetForTimestamp filters on the high watermark, so a newest max
+    // timestamp that isn't durable yet hides MAX_TIMESTAMP too, as in Kafka.)
+    let (_, target) = p.append(&batch(-1, -1, -1, 1, 999)).unwrap();
+    assert_eq!(p.offset_for(-3), (-1, -1));
+    assert_eq!(p.offset_for(400), (-1, -1));
+    p.clone().make_durable(target).await;
+    assert_eq!(p.offset_for(400), (999, 4));
+    fs::remove_dir_all(&dir).unwrap();
+}
+
+/// LogLoaderTest.testCorruptIndexRebuild, LogSegmentTest.testRecoveryFixesCorruptIndex /
+/// testRecoveryFixesCorruptTimeIndex: sealed segments are trusted, but not index files that
+/// fail the sanity check.
+#[tokio::test]
+async fn corrupt_index_files_are_rebuilt() {
+    let dir = tmpdir("badidx");
+    let p = Arc::new(Partition::open(&dir, cfg(10_000)).unwrap());
+    fill(&p, 1000).await;
+    drop(p);
+    let bases = files(&dir, "log");
+    // Offset index: an entry pointing past the end of the log file.
+    let mut f = OpenOptions::new().append(true).open(seg_path(&dir, bases[0], "index")).unwrap();
+    f.write_all(&[0, 0, 0, 1, 0xff, 0xff, 0xff, 0xf0]).unwrap();
+    drop(f);
+    // Time index: the last entry is older than the first.
+    let ti = seg_path(&dir, bases[1], "timeindex");
+    let mut t = fs::read(&ti).unwrap();
+    let n = t.len();
+    t[n - 12..n - 4].copy_from_slice(&0i64.to_be_bytes());
+    fs::write(&ti, &t).unwrap();
+
+    let p = Arc::new(Partition::open(&dir, cfg(10_000)).unwrap());
+    for off in 0..1000 {
+        let (_, data) = p.read(off, 1, true).unwrap();
+        assert_eq!(i64_at(&data, 0), off, "offset {off}");
+    }
+    for off in [0, 133, 200, 999] {
+        assert_eq!(p.offset_for(1000 + off), (1000 + off, off));
+    }
+    assert_eq!(fs::metadata(seg_path(&dir, bases[0], "index")).unwrap().len() % 8, 0);
+    fs::remove_dir_all(&dir).unwrap();
+}
+
+/// LogLoaderTest.testIndexRebuild: deleted index files come back on load.
+#[tokio::test]
+async fn missing_index_files_are_rebuilt() {
+    let dir = tmpdir("noidx");
+    let p = Arc::new(Partition::open(&dir, cfg(10_000)).unwrap());
+    fill(&p, 1000).await;
+    drop(p);
+    let bases = files(&dir, "log");
+    let sizes: Vec<u64> = bases.iter().map(|b| fs::metadata(seg_path(&dir, *b, "index")).unwrap().len()).collect();
+    for b in &bases[..bases.len() - 1] {
+        fs::remove_file(seg_path(&dir, *b, "index")).unwrap();
+        fs::remove_file(seg_path(&dir, *b, "timeindex")).unwrap();
+    }
+    let p = Arc::new(Partition::open(&dir, cfg(10_000)).unwrap());
+    for (b, size) in bases.iter().zip(&sizes) {
+        assert_eq!(fs::metadata(seg_path(&dir, *b, "index")).unwrap().len(), *size, "segment {b}");
+        assert!(fs::metadata(seg_path(&dir, *b, "timeindex")).unwrap().len() > 0);
+    }
+    assert_eq!(p.offset_for(1000 + 345), (1345, 345));
+    assert_eq!(p.offset_for(-3), (1999, 999));
+    assert_eq!(i64_at(&p.read(512, 1, true).unwrap().1, 0), 512);
+    fs::remove_dir_all(&dir).unwrap();
+}
+
+/// LogLoaderTest.testBogusIndexSegmentsAreRemoved / testOpenDeletesObsoleteFiles.
+#[tokio::test]
+async fn stray_index_files_are_removed() {
+    let dir = tmpdir("stray");
+    let p = Arc::new(Partition::open(&dir, cfg(10_000)).unwrap());
+    fill(&p, 10).await;
+    drop(p);
+    for ext in ["index", "timeindex"] {
+        fs::write(seg_path(&dir, 5, ext), [1u8; 24]).unwrap();
+    }
+    let p = Arc::new(Partition::open(&dir, cfg(10_000)).unwrap());
+    assert_eq!(files(&dir, "index"), vec![0]);
+    assert_eq!(files(&dir, "timeindex"), vec![0]);
+    assert_eq!(p.offset_for(-1), (-1, 10));
+    fs::remove_dir_all(&dir).unwrap();
+}
+
+/// ProducerStateManagerTest.testLoadFromEmptySnapshotFile / testLoadFromTruncatedSnapshotFile /
+/// testLoadFromCorruptSnapshotFile: a bad checkpoint means a full scan, never lost producer state.
+#[tokio::test]
+async fn unusable_checkpoint_falls_back_to_full_scan() {
+    let dir = tmpdir("badckpt");
+    let p = Arc::new(Partition::open(&dir, cfg(10_000)).unwrap());
+    for seq in 0..10 {
+        append(&p, &batch(4, 0, seq, 1, 1000)).await.unwrap();
+    }
+    p.checkpoint().unwrap();
+    drop(p);
+    let good = fs::read(dir.join(CHECKPOINT)).unwrap();
+    let mut flipped = good.clone();
+    flipped[3] ^= 0x10;
+    for (what, bytes) in [("empty", vec![]), ("truncated", good[..good.len() / 2].to_vec()), ("flipped", flipped)] {
+        fs::write(dir.join(CHECKPOINT), &bytes).unwrap();
+        let p = Arc::new(Partition::open(&dir, cfg(10_000)).unwrap());
+        assert_eq!(p.offset_for(-1), (-1, 10), "{what}");
+        assert_eq!(append(&p, &batch(4, 0, 9, 1, 1000)).await, Ok(9), "{what}: dedup from the rescanned log");
+        assert_eq!(p.append(&batch(4, 0, 11, 1, 1000)), Err(OUT_OF_ORDER_SEQUENCE_NUMBER), "{what}");
+        drop(p);
+        assert_ne!(fs::read(dir.join(CHECKPOINT)).unwrap(), bytes, "{what}: rewritten");
+    }
+    fs::remove_dir_all(&dir).unwrap();
+}
+
+/// LogLoaderTest.testLogRecoversToCorrectOffset: a checkpoint naming a position past the end of
+/// the log (file truncated behind our back), or a segment that is gone, is ignored.
+#[tokio::test]
+async fn checkpoint_past_log_end_is_ignored() {
+    let dir = tmpdir("ckptend");
+    let p = Arc::new(Partition::open(&dir, cfg(1 << 20)).unwrap());
+    fill(&p, 20).await;
+    p.checkpoint().unwrap();
+    drop(p);
+    let log = seg_path(&dir, 0, "log");
+    let f = OpenOptions::new().write(true).open(&log).unwrap();
+    f.set_len(10 * 75).unwrap();
+    drop(f);
+    let p = Arc::new(Partition::open(&dir, cfg(1 << 20)).unwrap());
+    assert_eq!(p.offset_for(-1), (-1, 10));
+    assert_eq!(append(&p, &batch(-1, -1, -1, 1, 5)).await, Ok(10));
+    drop(p);
+
+    // A checkpoint for a segment that no longer exists.
+    let p = Arc::new(Partition::open(&dir, cfg(1 << 20)).unwrap());
+    let other = encode_checkpoint(&p.log.lock().unwrap());
+    drop(p);
+    let mut c = decode_checkpoint(&other).unwrap();
+    c.base = 5;
+    let mut ghost = vec![1u8];
+    for v in [c.next, c.base, c.pos as i64, c.max_ts, c.max_ts_off] {
+        ghost.extend(v.to_be_bytes());
+    }
+    ghost.extend(0u32.to_be_bytes());
+    let crc = crc32c::crc32c(&ghost);
+    ghost.extend(crc.to_be_bytes());
+    fs::write(dir.join(CHECKPOINT), &ghost).unwrap();
+    let p = Arc::new(Partition::open(&dir, cfg(1 << 20)).unwrap());
+    assert_eq!(p.offset_for(-1), (-1, 11));
+    fs::remove_dir_all(&dir).unwrap();
+}
+
+/// LogLoaderTest.testCorruptLog / LogLoader.recoverLog: corruption in a segment truncates it there
+/// and deletes every later segment; appends continue at the first lost offset.
+#[tokio::test]
+async fn corruption_mid_log_truncates_and_drops_later_segments() {
+    let dir = tmpdir("midcorrupt");
+    let p = Arc::new(Partition::open(&dir, cfg(10_000)).unwrap());
+    fill(&p, 500).await;
+    drop(p);
+    let bases = files(&dir, "log");
+    assert!(bases.len() >= 3, "{bases:?}");
+    fs::remove_file(dir.join(CHECKPOINT)).unwrap();
+    // Flip a byte inside the 10th batch of the second segment.
+    let seg = seg_path(&dir, bases[1], "log");
+    let mut bytes = fs::read(&seg).unwrap();
+    bytes[9 * 75 + 70] ^= 1;
+    fs::write(&seg, &bytes).unwrap();
+
+    let p = Arc::new(Partition::open(&dir, cfg(10_000)).unwrap());
+    let lost = bases[1] + 9;
+    assert_eq!(files(&dir, "log"), bases[..2].to_vec());
+    assert_eq!(fs::metadata(&seg).unwrap().len(), 9 * 75);
+    assert_eq!(p.offset_for(-1), (-1, lost));
+    let got: Vec<i64> = read_batches(&p, 0).iter().map(|b| b.0).collect();
+    assert_eq!(got, (0..lost).collect::<Vec<_>>());
+    assert_eq!(append(&p, &batch(-1, -1, -1, 1, 5)).await, Ok(lost));
+    fs::remove_dir_all(&dir).unwrap();
+}
+
+/// LogLoaderTest.testRecoverWithEmptyActiveSegment.
+#[tokio::test]
+async fn empty_active_segment_recovers() {
+    let dir = tmpdir("emptyactive");
+    let p = Arc::new(Partition::open(&dir, cfg(10_000)).unwrap());
+    fill(&p, 10).await;
+    p.roll(&mut p.log.lock().unwrap()).unwrap();
+    drop(p);
+    fs::remove_file(dir.join(CHECKPOINT)).unwrap();
+    let p = Arc::new(Partition::open(&dir, cfg(10_000)).unwrap());
+    assert_eq!(files(&dir, "log"), vec![0, 10]);
+    assert_eq!((p.offset_for(-2), p.offset_for(-1)), ((-1, 0), (-1, 10)));
+    assert_eq!(append(&p, &batch(-1, -1, -1, 1, 5)).await, Ok(10));
+    assert_eq!(read_batches(&p, 0).len(), 11);
+    fs::remove_dir_all(&dir).unwrap();
+}
+
+/// ProducerStateManagerTest.testProducerSequenceWrapAround / testProducerSequenceWithWrapAroundBatchRecord /
+/// testProducerSequenceInvalidWrapAround.
+#[tokio::test]
+async fn producer_sequence_wraps_around() {
+    let dir = tmpdir("wrap");
+    let p = Arc::new(Partition::open(&dir, cfg(1 << 20)).unwrap());
+    append(&p, &batch(-1, -1, -1, 1, 1)).await.unwrap(); // log no longer empty
+    assert_eq!(append(&p, &batch(5, 0, i32::MAX - 1, 1, 1)).await, Ok(1));
+    assert_eq!(append(&p, &batch(5, 0, i32::MAX, 2, 1)).await, Ok(2)); // last sequence wraps to 0
+    assert_eq!(append(&p, &batch(5, 0, i32::MAX, 2, 1)).await, Ok(2)); // duplicate across the wrap
+    assert_eq!(p.append(&batch(5, 0, 0, 1, 1)), Err(OUT_OF_ORDER_SEQUENCE_NUMBER));
+    assert_eq!(append(&p, &batch(5, 0, 1, 1, 1)).await, Ok(4));
+    assert_eq!(p.append(&batch(5, 0, i32::MAX, 1, 1)), Err(OUT_OF_ORDER_SEQUENCE_NUMBER));
+    fs::remove_dir_all(&dir).unwrap();
+}
+
+/// ProducerStateManagerTest.testRejectNonZeroFirstSequenceWithEmptyStateOnEmptyLog /
+/// testAllowNonZeroFirstSequenceWithEmptyStateOnNonEmptyLog, UnifiedLogTest.testRejectOutOfOrderFirstRequestOnNewlyCreatedLog
+/// / testNonZeroFirstSequenceAcceptedAfterProducerStateExpiration, and a duplicate that only
+/// matches the first sequence (ProducerStateEntry.findDuplicateBatch needs both ends).
+#[tokio::test]
+async fn unknown_producer_and_duplicate_rules() {
+    let dir = tmpdir("unknownpid");
+    let p = Arc::new(Partition::open(&dir, cfg(1 << 20)).unwrap());
+    assert_eq!(p.append(&batch(3, 0, 5, 1, 1)), Err(OUT_OF_ORDER_SEQUENCE_NUMBER)); // empty log
+    assert_eq!(append(&p, &batch(3, 0, 0, 2, 1)).await, Ok(0));
+    assert_eq!(p.append(&batch(3, 0, 0, 3, 1)), Err(OUT_OF_ORDER_SEQUENCE_NUMBER)); // same first seq, other count
+    assert_eq!(append(&p, &batch(4, 0, 7, 1, 1)).await, Ok(2)); // unknown producer, non-empty log
+    assert_eq!(p.append(&batch(4, 0, 9, 1, 1)), Err(OUT_OF_ORDER_SEQUENCE_NUMBER));
+    assert_eq!(append(&p, &batch(4, 0, 8, 1, 1)).await, Ok(3));
+    // An older epoch is fenced even with an in-order sequence; a newer one must restart at 0.
+    assert_eq!(append(&p, &batch(4, 3, 0, 1, 1)).await, Ok(4));
+    assert_eq!(p.append(&batch(4, 2, 1, 1, 1)), Err(INVALID_PRODUCER_EPOCH));
+    assert_eq!(p.append(&batch(4, 4, 1, 1, 1)), Err(OUT_OF_ORDER_SEQUENCE_NUMBER));
+    // Batches older than the dedup window (5 per producer) are out of order, not duplicates.
+    for seq in 1..=5 {
+        append(&p, &batch(4, 3, seq, 1, 1)).await.unwrap();
+    }
+    assert_eq!(p.append(&batch(4, 3, 0, 1, 1)), Err(OUT_OF_ORDER_SEQUENCE_NUMBER));
+    assert_eq!(append(&p, &batch(4, 3, 1, 1, 1)).await, Ok(5));
+    fs::remove_dir_all(&dir).unwrap();
+}
+
+/// UnifiedLogTest.shouldDeleteTimeBasedSegmentsReadyToBeDeleted / shouldNotDeleteTimeBasedSegmentsWhenNoneReadyToBeDeleted /
+/// shouldNotDeleteSegmentsWhenPolicyDoesNotIncludeDelete / shouldDeleteSegmentsReadyToBeDeletedWhenCleanupPolicyIsCompactAndDelete /
+/// shouldDeleteSizeBasedSegments / shouldNotDeleteSizeBasedSegmentsWhenUnderRetentionSize /
+/// shouldNotDeleteLocalLogSegmentsWithFutureTimestampWhenLastModifiedWithinRetention.
+#[tokio::test]
+async fn retention_boundaries() {
+    let dir = tmpdir("retedge");
+    let p = Arc::new(Partition::open(&dir, cfg(10_000)).unwrap());
+    fill(&p, 300).await; // timestamps 1000..1299, 133 batches per segment
+    let first_max = p.log.lock().unwrap().segs[0].max_ts;
+    assert_eq!(first_max, 1132);
+    // retention.ms: a segment exactly retention.ms old stays; one ms older goes.
+    p.log.lock().unwrap().cfg.retention_ms = 1000;
+    assert_eq!(p.retain(first_max + 1000).unwrap(), 0);
+    assert_eq!(p.retain(500).unwrap(), 0); // timestamps in the future of `now`: never deleted
+    // compact-only keeps everything; compact,delete deletes.
+    p.log.lock().unwrap().cfg.delete = false;
+    assert_eq!(p.retain(first_max + 1001).unwrap(), 0);
+    p.log.lock().unwrap().cfg.compact = true;
+    p.log.lock().unwrap().cfg.delete = true;
+    assert_eq!(p.retain(first_max + 1001).unwrap(), 1);
+    assert_eq!(p.log_start(), 133);
+
+    // retention.bytes: under the limit nothing goes; 0 deletes everything, leaving an empty
+    // active segment at the end of the log.
+    let mut log = p.log.lock().unwrap();
+    log.cfg.retention_ms = -1;
+    log.cfg.retention_bytes = log.segs.iter().map(|s| s.size as i64).sum();
+    drop(log);
+    assert_eq!(p.retain(now_ms()).unwrap(), 0);
+    p.log.lock().unwrap().cfg.retention_bytes = 0;
+    assert!(p.retain(now_ms()).unwrap() >= 2);
+    assert_eq!((p.log_start(), p.offset_for(-1)), (300, (-1, 300)));
+    assert_eq!(files(&dir, "log"), vec![300]);
+    assert_eq!(p.retain(now_ms()).unwrap(), 0); // never the empty active segment
+    fs::remove_dir_all(&dir).unwrap();
+}
+
+/// UnifiedLogTest.shouldDeleteLocalLogSegmentsWithFutureTimestampBasedOnLastModifiedTime: a
+/// segment without timestamps ages by the file's mtime.
+#[tokio::test]
+async fn retention_without_timestamps_uses_mtime() {
+    let dir = tmpdir("mtime");
+    let p = Arc::new(Partition::open(&dir, cfg(10_000)).unwrap());
+    for _ in 0..200 {
+        append(&p, &batch(-1, -1, -1, 1, -1)).await.unwrap();
+    }
+    p.log.lock().unwrap().cfg.retention_ms = 60_000;
+    assert_eq!(p.retain(now_ms()).unwrap(), 0); // just written
+    let old = SystemTime::now() - Duration::from_secs(3600);
+    File::open(seg_path(&dir, 0, "log")).unwrap().set_modified(old).unwrap();
+    assert_eq!(p.retain(now_ms()).unwrap(), 1);
+    assert_eq!(p.log_start(), 133);
+    fs::remove_dir_all(&dir).unwrap();
+}
+
+/// UnifiedLogTest.testTimeBasedLogRollDuringAppend / testSizeBasedLogRoll, LogSegment.shouldRoll.
+#[tokio::test]
+async fn segments_roll_by_time_and_size() {
+    let dir = tmpdir("rollms");
+    let p = Arc::new(Partition::open(&dir, LogConfig { segment_ms: 100, ..cfg(1 << 20) }).unwrap());
+    for ts in [1000, 1050, 1100, 1101, 1300] {
+        append(&p, &batch(-1, -1, -1, 1, ts)).await.unwrap();
+    }
+    // 1101 - 1000 > 100 rolls; 1100 - 1000 does not.
+    assert_eq!(files(&dir, "log"), vec![0, 3, 4]);
+    drop(p);
+    // A batch that exactly fills segment.bytes stays; the next one rolls.
+    let dir2 = tmpdir("rollsize");
+    let p = Arc::new(Partition::open(&dir2, cfg(150)).unwrap());
+    fill(&p, 3).await;
+    assert_eq!(files(&dir2, "log"), vec![0, 2]);
+    fs::remove_dir_all(&dir).unwrap();
+    fs::remove_dir_all(&dir2).unwrap();
+}
+
+/// UnifiedLog.deleteLogStartOffsetBreachedSegments (testLogDeletionAfterDeleteRecords,
+/// shouldDeleteStartOffsetBreachedSegmentsWhenPolicyDoesNotIncludeDelete): whole segments only,
+/// never the active one, never past the high watermark.
+#[tokio::test]
+async fn delete_before_keeps_active_segment_and_unacked_data() {
+    let dir = tmpdir("delbefore");
+    let store = Store::open(&dir).unwrap();
+    store.create_topic_with_configs("t", 1, &[("cleanup.policy".into(), "".into())]).unwrap(); // no retention
+    let p = store.partition("t", 0).unwrap();
+    p.log.lock().unwrap().cfg.segment_bytes = 10_000;
+    for i in 0..300 {
+        append(&p, &batch(-1, -1, -1, 1, 1000 + i)).await.unwrap();
+    }
+    assert_eq!(store.delete_before("t", 0, 132).unwrap(), 0); // offset inside the first segment
+    assert_eq!(store.delete_before("t", 0, 133).unwrap(), 1);
+    assert_eq!(p.log_start(), 133);
+    let (_, target) = p.append(&batch(-1, -1, -1, 1, 1)).unwrap();
+    assert_eq!(store.delete_before("t", 0, i64::MAX).unwrap(), 1); // stops at the active segment
+    assert_eq!(p.log_start(), 266);
+    p.clone().make_durable(target).await;
+    assert_eq!(store.delete_before("t", 0, i64::MAX).unwrap(), 0);
+    assert_eq!(store.delete_before("nope", 0, 5).unwrap(), 0);
+    assert_eq!(store.delete_before("t", 7, 5).unwrap(), 0);
+    fs::remove_dir_all(&dir).unwrap();
+}
+
+/// UnifiedLogTest.testMessageSizeCheck / LogValidatorTest zero-size records: empty and null keys
+/// and values round-trip; a ~1 MiB record fits the default max.message.bytes.
+#[tokio::test]
+async fn zero_size_and_large_records_roundtrip() {
+    let dir = tmpdir("sizes");
+    let p = Arc::new(Partition::open(&dir, LogConfig::new(&BTreeMap::new())).unwrap());
+    let empty = validate::tests::encode(0, -1, -1, -1, 1, &[validate::tests::record(0, 0, Some(b""), b"")]);
+    let null = validate::tests::encode(0, -1, -1, -1, 1, &[validate::tests::record(0, 0, None, b"")]);
+    let big_value = vec![0xabu8; 1_048_500];
+    let big = validate::tests::encode(1, -1, -1, -1, 1, &[validate::tests::record(0, 0, Some(b"k"), &big_value)]);
+    for (i, b) in [&empty, &null, &big].into_iter().enumerate() {
+        assert_eq!(append(&p, b).await, Ok(i as i64));
+    }
+    let got = read_batches(&p, 0);
+    assert_eq!(got.len(), 3);
+    for (i, b) in [&empty, &null, &big].into_iter().enumerate() {
+        assert_eq!(&got[i].1[8..], &b[8..], "batch {i} stored as received");
+    }
+    fs::remove_dir_all(&dir).unwrap();
+}
+
+/// Produce request with no records, null records, or a record batch for an unknown partition
+/// (ProduceRequest.validateRecords, ReplicaManager.appendToLocalLog).
+#[tokio::test]
+async fn produce_request_edges() {
+    use kafka_protocol::messages::produce_request::{PartitionProduceData, TopicProduceData};
+    let dir = tmpdir("produce");
+    let b = broker(&dir);
+    b.store.create_topic("t", 1).unwrap();
+    let req = |records: Option<Bytes>, index: i32, acks: i16| {
+        ProduceRequest::default().with_acks(acks).with_topic_data(vec![
+            TopicProduceData::default()
+                .with_name(TopicName("t".into()))
+                .with_partition_data(vec![PartitionProduceData::default().with_index(index).with_records(records)]),
+        ])
+    };
+    let code = |r: ProduceResponse| r.responses[0].partition_responses[0].error_code;
+    let one = Bytes::from(batch(-1, -1, -1, 1, 1));
+    assert_eq!(code(produce(&b, req(None, 0, -1), 9).await), INVALID_RECORD);
+    assert_eq!(code(produce(&b, req(Some(Bytes::new()), 0, -1), 9).await), INVALID_RECORD);
+    assert_eq!(code(produce(&b, req(Some(one.clone()), 1, -1), 9).await), UNKNOWN_TOPIC_OR_PARTITION);
+    assert_eq!(code(produce(&b, req(Some(one.clone()), -1, -1), 9).await), UNKNOWN_TOPIC_OR_PARTITION);
+    assert_eq!(code(produce(&b, req(Some(one.clone()), 0, 2), 9).await), INVALID_REQUIRED_ACKS);
+    assert_eq!(code(produce(&b, req(Some(one.clone()), 0, 0), 9).await), 0);
+    assert_eq!(code(produce(&b, req(Some(one), 0, 1), 9).await), 0);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+fn broker(dir: &Path) -> Arc<Broker> {
+    Arc::new(Broker {
+        store: Store::open(dir).unwrap(),
+        groups: crate::group::Coordinator::open(dir).unwrap(),
+        node_id: 0,
+        host: "localhost".into(),
+        port: 9092,
+        default_partitions: 1,
+        cluster: None,
+    })
+}
+
+/// A client that disconnects right after sending a produce drops its reply future; the append
+/// must still become durable and visible (Kafka's appends don't depend on the connection).
+#[tokio::test]
+async fn produce_survives_client_going_away() {
+    let dir = tmpdir("gone");
+    let b = broker(&dir);
+    b.store.create_topic("t", 1).unwrap();
+    let req = crate::client::produce_request("t", vec![(0, Bytes::from(batch(-1, -1, -1, 1, 1)))], -1);
+    drop(produce(&b, req, 9)); // appended, reply never awaited
+    let p = b.store.partition("t", 0).unwrap();
+    for _ in 0..100 {
+        if p.read(0, 1 << 20, true).unwrap().0 == 1 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(p.read(0, 1 << 20, true).unwrap().0, 1, "high watermark advanced without the client");
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// A child test process: runs only when the parent test set `VAYU_CHILD` to its name.
+fn child_mode(name: &str) -> Option<PathBuf> {
+    (std::env::var("VAYU_CHILD").ok()? == name).then(|| PathBuf::from(std::env::var("VAYU_CHILD_DIR").unwrap()))
+}
+
+/// Runs test `name` of this binary in a child process under `sh` with the given prelude (ulimits).
+fn run_child(name: &str, dir: &Path, prelude: &str) -> std::process::Output {
+    let exe = std::env::current_exe().unwrap();
+    std::process::Command::new("sh")
+        .arg("-c")
+        .arg(format!("{prelude}; exec \"$0\" --exact {name} --ignored --nocapture --test-threads=1"))
+        .arg(exe)
+        .env("VAYU_CHILD", name)
+        .env("VAYU_CHILD_DIR", dir)
+        .output()
+        .unwrap()
+}
+
+/// Disk full (RLIMIT_FSIZE, so writes fail with EFBIG like ENOSPC): the produce fails with
+/// KAFKA_STORAGE_ERROR, nothing partial stays in the log, and the partition refuses further
+/// writes until restart (Kafka: LogDirFailureChannel takes the dir offline). Acked data survives.
+#[test]
+fn disk_full_fails_produce_and_takes_partition_offline() {
+    let dir = tmpdir("diskfull");
+    // 64 KiB file size limit (128 blocks of 512 bytes; 128 KiB where the shell counts KiB).
+    let out = run_child("data::tests::child_disk_full", &dir, "trap '' XFSZ; ulimit -f 128");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(out.status.success(), "child failed: {stdout}\n{}", String::from_utf8_lossy(&out.stderr));
+    let acked: i64 = stdout
+        .lines()
+        .find_map(|l| l.split("ACKED ").nth(1))
+        .unwrap_or_else(|| panic!("child reported nothing: {stdout}\n{}", String::from_utf8_lossy(&out.stderr)))
+        .trim()
+        .parse()
+        .unwrap();
+    assert!(acked > 50, "{stdout}");
+    let p = Arc::new(Partition::open(&dir, cfg(1 << 30)).unwrap());
+    assert_eq!(p.offset_for(-1), (-1, acked));
+    assert_eq!(read_batches(&p, 0).len() as i64, acked);
+    fs::remove_dir_all(&dir).unwrap();
+}
+
+#[tokio::test]
+#[ignore = "child process of disk_full_fails_produce_and_takes_partition_offline"]
+async fn child_disk_full() {
+    let Some(dir) = child_mode("data::tests::child_disk_full") else { return };
+    let p = Arc::new(Partition::open(&dir, cfg(1 << 30)).unwrap());
+    // 1100-byte batches: the limit (64 or 128 KiB, by the shell's block size) is not a multiple,
+    // so after the failure a small batch would still fit.
+    let big = validate::tests::encode(0, -1, -1, -1, 1, &[validate::tests::record(0, 0, None, &[7u8; 1030])]);
+    assert_eq!(big.len(), 1100);
+    let mut acked: i64 = 0;
+    let err = loop {
+        match append(&p, &big).await {
+            Ok(_) => acked += 1,
+            Err(e) => break e,
+        }
+        assert!(acked < 10_000, "the file size limit never hit");
+    };
+    assert_eq!(err, KAFKA_STORAGE_ERROR);
+    let size = fs::metadata(seg_path(&dir, 0, "log")).unwrap().len();
+    assert_eq!(size, acked as u64 * 1100, "no partial batch left behind");
+    // Offline: even a tiny batch that would fit is refused now.
+    assert_eq!(p.append(&batch(-1, -1, -1, 1, 1)), Err(KAFKA_STORAGE_ERROR));
+    assert_eq!(p.read(0, 1 << 20, true).unwrap().0, acked, "acked data stays readable");
+    println!("ACKED {acked}");
+}
+
+/// fsync failure: the broker exits before answering (fsyncgate: a retried fsync can report
+/// success for lost pages), so the produce is never acked; the data that was written is found
+/// again by recovery, but only data the client never saw acked can be missing.
+#[test]
+fn fsync_failure_exits_without_ack() {
+    let dir = tmpdir("fsyncfail");
+    let out = run_child("data::tests::child_fsync_failure", &dir, "true");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert_eq!(out.status.code(), Some(1), "child must exit(1): {stdout}");
+    assert!(stdout.contains("FIRST ACKED"), "{stdout}");
+    assert!(!stdout.contains("SECOND ACKED"), "{stdout}");
+    let p = Arc::new(Partition::open(&dir, cfg(1 << 30)).unwrap());
+    assert!(p.offset_for(-1).1 >= 1, "the acked batch survived");
+    drop(p);
+    fs::remove_dir_all(&dir).unwrap();
+}
+
+#[tokio::test]
+#[ignore = "child process of fsync_failure_exits_without_ack"]
+async fn child_fsync_failure() {
+    let Some(dir) = child_mode("data::tests::child_fsync_failure") else { return };
+    let p = Arc::new(Partition::open(&dir, cfg(1 << 30)).unwrap());
+    append(&p, &batch(-1, -1, -1, 1, 1)).await.unwrap();
+    println!("FIRST ACKED");
+    FAIL_FSYNC.store(true, std::sync::atomic::Ordering::Relaxed);
+    let _ = append(&p, &batch(-1, -1, -1, 1, 1)).await;
+    println!("SECOND ACKED");
+}
+
+/// Startup with unreadable files is an error, never a panic or an empty log
+/// (LogManagerTest / LogDirFailureChannel at startup). Skipped as root.
+#[test]
+fn unreadable_data_fails_startup() {
+    if std::env::var("USER").as_deref() == Ok("root")
+        || fs::metadata("/root").is_ok_and(|_| File::open("/root/.").is_ok())
+    {
+        return;
+    }
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tmpdir("perm");
+    {
+        let store = Store::open(&dir).unwrap();
+        store.create_topic("t", 2).unwrap();
+    }
+    let pdir = dir.join("t-1");
+    fs::set_permissions(&pdir, fs::Permissions::from_mode(0o000)).unwrap();
+    assert!(std::panic::catch_unwind(|| Store::open(&dir).is_err()).unwrap());
+    fs::set_permissions(&pdir, fs::Permissions::from_mode(0o755)).unwrap();
+    let meta = dir.join("t.topic");
+    fs::set_permissions(&meta, fs::Permissions::from_mode(0o000)).unwrap();
+    assert!(Store::open(&dir).is_err());
+    fs::set_permissions(&meta, fs::Permissions::from_mode(0o644)).unwrap();
+    assert_eq!(Store::open(&dir).unwrap().topic("t").unwrap().partitions, 2);
+    fs::remove_dir_all(&dir).unwrap();
+}
+
+/// Kafka Topic.validate (TopicTest.shouldRecognizeInvalidCharactersInTopicNames /
+/// testTopicHasCollision): names, the 249-char limit and '.'/'_' collisions.
+#[test]
+fn topic_names_and_collisions() {
+    let dir = tmpdir("names");
+    let store = Store::open(&dir).unwrap();
+    for bad in ["", ".", "..", "a/b", "a b", "tópico", "a\0", "a:b", &"x".repeat(250)] {
+        assert!(validate_topic_name(bad).is_err(), "{bad:?}");
+        assert!(store.create_topic(bad, 1).is_err(), "{bad:?}");
+    }
+    for good in ["...", "a.b", "A-Z_09", &"x".repeat(249)] {
+        assert!(validate_topic_name(good).is_ok(), "{good:?}");
+    }
+    store.create_topic(&"x".repeat(249), 1).unwrap();
+    store.create_topic("a.b", 1).unwrap();
+    let e = store.create_topic("a_b", 1).err().unwrap().to_string();
+    assert!(e.contains("collides with existing topic: a.b"), "{e}");
+    assert_eq!(store.colliding_topic("a_b").as_deref(), Some("a.b"));
+    assert_eq!(store.colliding_topic("a.b"), None); // the same topic is not a collision
+    assert!(store.create_topic("a-b", 1).is_ok());
+    store.delete_topic("a.b").unwrap();
+    store.create_topic("a_b", 1).unwrap(); // free again once the other is gone
+    // Partition counts: 0 and negative fail, the per-request cap is inclusive.
+    assert!(store.create_topic("p0", 0).is_err());
+    assert!(store.create_topic("pneg", -1).is_err());
+    assert!(store.create_topic("pmax", MAX_PARTITIONS_PER_REQUEST + 1).is_err());
+    fs::remove_dir_all(&dir).unwrap();
+}
+
+/// LogConfigTest.testInvalidCompactionLagConfig / ensureNoStaticAndDynamicConfigs-style range
+/// checks: every boundary of the topic configs VayuMQ accepts (LogConfig.CONFIG definitions).
+#[test]
+fn topic_config_boundaries() {
+    let ok = |k: &str, v: &str| validate_config(k, v).is_ok();
+    assert!(ok("segment.bytes", "1048576") && !ok("segment.bytes", "1048575"));
+    assert!(ok("segment.bytes", "2147483647") && !ok("segment.bytes", "2147483648"));
+    assert!(ok("retention.ms", "-1") && !ok("retention.ms", "-2") && ok("retention.ms", "0"));
+    assert!(ok("retention.bytes", "-5") && !ok("retention.bytes", "1e9"));
+    assert!(ok("segment.ms", "1") && !ok("segment.ms", "0"));
+    assert!(ok("max.message.bytes", "0") && !ok("max.message.bytes", "-1") && !ok("max.message.bytes", "2147483648"));
+    assert!(
+        ok("min.cleanable.dirty.ratio", "0")
+            && ok("min.cleanable.dirty.ratio", "1")
+            && !ok("min.cleanable.dirty.ratio", "1.01")
+    );
+    assert!(!ok("min.cleanable.dirty.ratio", "NaN") && !ok("min.cleanable.dirty.ratio", "-0.1"));
+    assert!(
+        ok("cleanup.policy", "")
+            && ok("cleanup.policy", "compact,delete")
+            && ok("cleanup.policy", " delete , compact ")
+    );
+    assert!(!ok("cleanup.policy", "Compact") && !ok("cleanup.policy", "delete,forever"));
+    assert!(ok("message.timestamp.type", "LogAppendTime") && !ok("message.timestamp.type", "logappendtime"));
+    assert!(ok("max.compaction.lag.ms", "1") && !ok("max.compaction.lag.ms", "0"));
+    assert!(ok("retention.ms", "9223372036854775807") && !ok("retention.ms", "9223372036854775808"));
+    assert!(!ok("retention.ms", "") && !ok("retention.ms", "ten") && ok("retention.ms", " 5 "));
+    assert!(!ok("unclean.leader.election.enable", "true"));
+}
+
+/// LogManagerTest-style scale check: one topic with the per-request maximum of 10k partitions is
+/// created, written, reopened and deleted; one more partition than the cap is refused.
+#[tokio::test]
+async fn ten_thousand_partitions() {
+    let dir = tmpdir("10k");
+    let store = Store::open(&dir).unwrap();
+    assert!(store.create_topic("over", MAX_PARTITIONS_PER_REQUEST + 1).is_err());
+    store.create_topic("big", MAX_PARTITIONS_PER_REQUEST).unwrap();
+    for p in [0, 1, 4999, 9999] {
+        assert_eq!(append(&store.partition("big", p).unwrap(), &batch(-1, -1, -1, 1, 1)).await, Ok(0));
+    }
+    assert!(store.partition("big", 10_000).is_none());
+    drop(store);
+    let store = Store::open(&dir).unwrap();
+    assert_eq!(store.topic("big").unwrap().partitions, 10_000);
+    assert_eq!(store.partition("big", 9999).unwrap().offset_for(-1), (-1, 1));
+    assert_eq!(store.partition("big", 9998).unwrap().offset_for(-1), (-1, 0));
+    store.delete_topic("big").unwrap();
+    assert!(fs::read_dir(&dir).unwrap().all(|e| !e.unwrap().file_name().to_string_lossy().starts_with("big")));
+    fs::remove_dir_all(&dir).unwrap();
+}
+
+mod prop {
+    use proptest::prelude::*;
+
+    use super::*;
+
+    /// One produce: (records, value size, idempotent?).
+    fn workload() -> impl Strategy<Value = (Vec<(i32, usize, bool)>, usize, u64, u8)> {
+        (
+            proptest::collection::vec((1..5i32, 0..300usize, any::<bool>()), 1..60),
+            0..8usize, // batches appended after the last ack (not fsynced, may be torn)
+            any::<u64>(),
+            0..3u8, // crash kind: 0 cut anywhere in the unacked tail, 1 flip a byte there, 2 append garbage
+        )
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig { cases: 48, ..ProptestConfig::default() })]
+
+        /// Crash model of LogLoaderTest.testLogRecoveryIsCalledUponBrokerCrash: random batches are
+        /// acked, more are appended but not acked, then the unacked tail is torn, corrupted or
+        /// followed by garbage. Recovery must keep every acked batch byte for byte and return a
+        /// batch-aligned prefix of everything written.
+        #[test]
+        fn recovery_returns_a_prefix_of_acked_data((acked, unacked, seed, kind) in workload()) {
+            let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+            let dir = tmpdir(&format!("prop-{seed:x}"));
+            rt.block_on(async {
+                let p = Arc::new(Partition::open(&dir, cfg(4000)).unwrap());
+                let mut written = vec![];
+                let mut seq = 0;
+                for (n, size, idem) in &acked {
+                    let recs: Vec<_> = (0..*n).map(|i| validate::tests::record(i, 0, None, &vec![b'v'; *size])).collect();
+                    let b = if *idem {
+                        let b = validate::tests::encode(0, 9, 0, seq, 1, &recs);
+                        seq += n;
+                        b
+                    } else {
+                        validate::tests::encode(0, -1, -1, -1, 1, &recs)
+                    };
+                    let base = append(&p, &b).await.unwrap();
+                    written.push((base, b));
+                }
+                let durable = written.len();
+                for i in 0..unacked {
+                    let b = batch(-1, -1, -1, 1 + i as i32 % 3, 1);
+                    let (base, _) = p.append(&b).unwrap();
+                    written.push((base, b));
+                }
+                let active = p.log.lock().unwrap().segs.last().unwrap().clone();
+                drop(p);
+                // Only bytes after the last ack can be damaged by a crash.
+                let path = seg_path(&dir, active.base, "log");
+                let mut bytes = fs::read(&path).unwrap();
+                let acked_end = written[..durable].iter().filter(|w| w.0 >= active.base).map(|w| w.1.len()).sum::<usize>();
+                let tail = bytes.len() - acked_end;
+                let at = acked_end + (seed as usize % (tail + 1));
+                match kind {
+                    0 => bytes.truncate(at),
+                    1 if at < bytes.len() => bytes[at] ^= 0x5a,
+                    _ => bytes.extend((0..seed % 200).map(|i| (seed >> (i % 64)) as u8)),
+                }
+                fs::write(&path, &bytes).unwrap();
+
+                let p = Arc::new(Partition::open(&dir, cfg(4000)).unwrap());
+                let got = read_batches(&p, 0);
+                prop_assert!(got.len() >= durable, "lost acked data: {} < {durable}", got.len());
+                prop_assert!(got.len() <= written.len());
+                for (g, w) in got.iter().zip(&written) {
+                    // Base offset and everything the CRC covers. The partition leader epoch
+                    // (bytes 12..16) is outside the CRC in Kafka's format too, so a flip there
+                    // in the unacked tail can't be detected.
+                    prop_assert_eq!(g.0, w.0);
+                    prop_assert_eq!(&g.1[8..12], &w.1[8..12]);
+                    prop_assert_eq!(&g.1[16..], &w.1[16..]);
+                }
+                // The log stays appendable, right after what was recovered.
+                let next = got.last().map_or(0, |(base, b)| base + i32_at(b, 23) as i64 + 1);
+                prop_assert_eq!(append(&p, &batch(-1, -1, -1, 1, 1)).await, Ok(next));
+                // The idempotent producer's state is rebuilt too: its next sequence continues.
+                if acked.iter().any(|a| a.2) {
+                    prop_assert_eq!(p.append(&validate::tests::encode(0, 9, 0, seq + 1, 1, &[validate::tests::record(0, 0, None, b"")])), Err(OUT_OF_ORDER_SEQUENCE_NUMBER));
+                }
+                Ok(())
+            })?;
+            fs::remove_dir_all(&dir).unwrap();
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Replication (replica.rs). Ported from Kafka's PartitionTest (high watermark, ISR expand/shrink,
+// min.insync.replicas), LeaderEpochFileCacheTest (endOffsetFor) and AbstractFetcherThreadTest
+// (truncation on a diverging epoch).
+
+mod replication {
+    use super::*;
+    use std::time::Instant;
+
+    fn part(name: &str, min_isr: &str) -> Arc<Partition> {
+        let cfg = LogConfig::new(&[("min.insync.replicas".to_string(), min_isr.to_string())].into());
+        Arc::new(Partition::open(&tmpdir(name), cfg).unwrap())
+    }
+
+    fn st(role: Role, leader_epoch: i32, partition_epoch: i32, isr: &[i32]) -> ReplicaState {
+        ReplicaState { role, leader_epoch, partition_epoch, replicas: vec![1, 2, 3], isr: isr.to_vec() }
+    }
+
+    fn fetch(replica: i32, leader_epoch: i32, offset: i64, last_epoch: i32) -> ReplicaFetch {
+        ReplicaFetch { topic: "t".into(), partition: 0, replica, leader_epoch, offset, last_epoch, max_bytes: 1 << 20 }
+    }
+
+    /// Leader appends `n` one-record batches; returns the last target offset.
+    async fn lead(p: &Arc<Partition>, n: usize) -> i64 {
+        let mut target = 0;
+        for _ in 0..n {
+            let (_, t, _) = p.append_as_leader(&batch(-1, -1, -1, 1, 100), false).unwrap();
+            p.clone().make_durable(t).await;
+            target = t;
+        }
+        target
+    }
+
+    /// Copies the leader's log from `from` into the follower, as a fetch would.
+    async fn replicate(leader: &Arc<Partition>, follower: &Arc<Partition>, from: i64) {
+        let (_, bytes) = leader.read_upto(from, 1 << 20, true, true).unwrap();
+        let next = follower.append_replica(&bytes).unwrap();
+        follower.clone().make_durable(next).await;
+    }
+
+    fn hw(p: &Partition) -> i64 {
+        p.log.lock().unwrap().hw
+    }
+
+    /// PartitionTest.testUpdateFollowerFetchState / testHighWatermarkAdvance-style: the high
+    /// watermark is the lowest log end among ISR members; the leader stamps its epoch on batches.
+    #[tokio::test]
+    async fn leader_high_watermark_follows_the_slowest_isr_member() {
+        let l = part("repl-hw", "2");
+        l.set_state(1, &st(Role::Leader, 4, 0, &[1, 2, 3]), None).unwrap();
+        let target = lead(&l, 3).await;
+        assert_eq!(target, 3);
+        assert_eq!(hw(&l), 0, "nothing replicated yet");
+        assert_eq!(l.read(0, 1 << 20, true).unwrap().1.len(), 0, "consumers see nothing past hw");
+        assert_eq!(l.note_fetch(&fetch(2, 4, 3, 4)), Ok(false)); // 3 hasn't fetched: unknown
+        assert_eq!(l.note_fetch(&fetch(3, 4, 1, 4)), Ok(true));
+        assert_eq!(hw(&l), 1);
+        assert_eq!(l.note_fetch(&fetch(3, 4, 3, 4)), Ok(true));
+        assert_eq!(hw(&l), 3);
+        let (_, bytes) = l.read(0, 1 << 20, true).unwrap();
+        assert_eq!(i32_at(&bytes, 12), 4, "partitionLeaderEpoch stamped");
+        assert_eq!(l.log.lock().unwrap().epochs, [(4, 0)]);
+        assert_eq!(l.wait_replicated(3, 4, Duration::from_millis(10)).await, 0);
+        // Not replicated in time: no ack.
+        let t = lead(&l, 1).await;
+        assert_eq!(l.wait_replicated(t, 4, Duration::from_millis(50)).await, REQUEST_TIMED_OUT);
+        // Fetches with the wrong leader epoch are fenced (Partition.getLeaderEpoch checks).
+        assert_eq!(l.note_fetch(&fetch(2, 3, 3, 4)).unwrap_err().error, FENCED_LEADER_EPOCH);
+        assert_eq!(l.note_fetch(&fetch(2, 5, 3, 4)).unwrap_err().error, UNKNOWN_LEADER_EPOCH);
+        assert_eq!(l.note_fetch(&fetch(2, 4, 99, -1)).unwrap_err().error, OFFSET_OUT_OF_RANGE);
+        // Past the end with a known epoch: the epoch check answers first (Partition.readRecords).
+        assert_eq!(l.note_fetch(&fetch(2, 4, 99, 4)).unwrap_err().diverging, Some((4, 4)));
+    }
+
+    /// PartitionTest.testAppendRecordsAsLeaderWithMinIsr / testHighWatermarkNotAdvancedUnderMinIsr
+    /// (KIP-966): below min.insync.replicas acks=all is refused and the high watermark stops;
+    /// a waiting acks=all produce fails when leadership moves (Partition.makeFollower).
+    #[tokio::test]
+    async fn min_isr_and_leadership_change_fail_acks_all() {
+        let l = part("repl-minisr", "2");
+        l.set_state(1, &st(Role::Leader, 0, 1, &[1]), None).unwrap();
+        assert_eq!(l.append_as_leader(&batch(-1, -1, -1, 1, 100), true).unwrap_err(), NOT_ENOUGH_REPLICAS);
+        lead(&l, 1).await; // acks=1 is still accepted...
+        assert_eq!(hw(&l), 0, "...but not visible under min ISR");
+        l.set_state(1, &st(Role::Leader, 0, 2, &[1, 2]), None).unwrap();
+        let (_, t, e) = l.append_as_leader(&batch(-1, -1, -1, 1, 100), true).unwrap();
+        l.clone().make_durable(t).await;
+        let waiting = tokio::spawn({
+            let l = l.clone();
+            async move { l.wait_replicated(t, e.unwrap(), Duration::from_secs(10)).await }
+        });
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        l.set_state(1, &st(Role::Follower(2), 1, 3, &[2, 3]), None).unwrap();
+        assert_eq!(waiting.await.unwrap(), NOT_LEADER_OR_FOLLOWER);
+        assert_eq!(l.append_as_leader(&batch(-1, -1, -1, 1, 100), false).unwrap_err(), NOT_LEADER_OR_FOLLOWER);
+        assert_eq!(l.check_leader(-1), Err(NOT_LEADER_OR_FOLLOWER));
+    }
+
+    /// PartitionTest.testShrinkIsr* / testIsrExpansion: a follower that has not caught up for
+    /// replica.lag.time.max.ms leaves the ISR; one that reaches the high watermark (and this
+    /// epoch's start) joins again; one change in flight at a time.
+    #[tokio::test]
+    async fn isr_shrinks_on_lag_and_expands_on_catch_up() {
+        let l = part("repl-isr", "1");
+        l.set_state(1, &st(Role::Leader, 0, 0, &[1, 2, 3]), None).unwrap();
+        lead(&l, 5).await;
+        l.note_fetch(&fetch(2, 0, 5, 0)).unwrap();
+        l.note_fetch(&fetch(3, 0, 2, 0)).unwrap();
+        assert_eq!(l.isr_proposal(Instant::now()), None, "3 lags, but not for long yet");
+        l.log.lock().unwrap().repl.as_mut().unwrap().followers.get_mut(&3).unwrap().caught_up =
+            Instant::now() - REPLICA_LAG_MAX - Duration::from_secs(1);
+        assert_eq!(l.isr_proposal(Instant::now()), Some((0, 0, vec![1, 2])));
+        assert_eq!(l.isr_proposal(Instant::now()), None, "already proposed");
+        l.set_state(1, &st(Role::Leader, 0, 1, &[1, 2]), None).unwrap();
+        assert_eq!(hw(&l), 5, "hw moves without the removed replica");
+        l.note_fetch(&fetch(3, 0, 4, 0)).unwrap();
+        assert_eq!(l.isr_proposal(Instant::now()), None, "3 is below the high watermark");
+        l.note_fetch(&fetch(3, 0, 5, 0)).unwrap();
+        assert_eq!(l.isr_proposal(Instant::now()), Some((0, 1, vec![1, 2, 3])));
+    }
+
+    /// LeaderEpochFileCacheTest.shouldReturnLogEndOffsetIfLatestEpochRequested,
+    /// shouldReturnNextAvailableEpochIfThereIsNoExactEpochForTheOneRequested,
+    /// shouldReturnUnsupportedIfNoEpochRecorded..., and the follower's truncationOffset.
+    #[test]
+    fn epoch_end_offsets_and_truncation_offset() {
+        let p = part("repl-epochs", "1");
+        let mut log = p.log.lock().unwrap();
+        assert_eq!(log.end_offset_for(0), (-1, -1));
+        log.epochs = vec![(2, 6), (3, 8), (5, 12)];
+        log.next = 20;
+        assert_eq!(log.end_offset_for(5), (5, 20));
+        assert_eq!(log.end_offset_for(3), (3, 12));
+        assert_eq!(log.end_offset_for(4), (3, 12));
+        assert_eq!(log.end_offset_for(1), (1, 6));
+        assert_eq!(log.end_offset_for(6), (-1, -1));
+        assert_eq!(log.end_offset_for(-1), (-1, -1));
+        // Follower with log end 20 and epochs above; leader says diverged at...
+        assert_eq!(truncation_offset(&log, (3, 10)), 10); // same epoch known: min(12, 10)
+        assert_eq!(truncation_offset(&log, (4, 15)), 12); // epoch 4 unknown here: end of epoch 3
+        assert_eq!(truncation_offset(&log, (5, 25)), 20); // never past our own end
+        log.epochs = vec![(7, 0)];
+        assert_eq!(truncation_offset(&log, (1, 3)), 0, "leader epoch below all of ours: start of our next epoch");
+        // assign keeps the cache monotonic and persists it.
+        log.epochs.clear();
+        log.next = 0;
+        log.assign_epoch(&p.dir, 1, 0).unwrap();
+        log.assign_epoch(&p.dir, 1, 5).unwrap();
+        log.assign_epoch(&p.dir, 3, 5).unwrap();
+        assert_eq!(log.epochs, [(1, 0), (3, 5)]);
+        assert_eq!(load_epochs(&p.dir, 10).unwrap(), [(1, 0), (3, 5)]);
+        assert_eq!(load_epochs(&p.dir, 4).unwrap(), [(1, 0)], "entries past the log end dropped on load");
+    }
+
+    /// AbstractFetcherThreadTest.testTruncateToEpochEndOffsetsDuringRemovePartitions-style end to
+    /// end: an old leader with an unreplicated tail rejoins as follower, is told where its log
+    /// diverges, truncates, and ends byte-identical to the new leader; producer state follows.
+    #[tokio::test]
+    async fn rejoining_old_leader_truncates_to_the_divergence_point() {
+        let a = part("repl-div-a", "1"); // old leader
+        let b = part("repl-div-b", "1"); // follower, then new leader
+        a.set_state(1, &st(Role::Leader, 0, 0, &[1, 2]), None).unwrap();
+        b.set_state(2, &st(Role::Follower(1), 0, 0, &[1, 2]), None).unwrap();
+        // Idempotent producer 7: seq 0..1 replicated, seq 2..3 only on A.
+        for seq in 0..4 {
+            let (_, t, _) = a.append_as_leader(&batch(7, 0, seq, 1, 100), false).unwrap();
+            a.clone().make_durable(t).await;
+        }
+        let (_, two) = a.read_upto(0, 1 << 20, true, true).unwrap();
+        let first_two: usize = (0..2).fold(0, |at, _| at + 12 + i32_at(&two, at + 8) as usize);
+        let next = b.append_replica(&two[..first_two]).unwrap();
+        b.clone().make_durable(next).await;
+        assert_eq!(b.log.lock().unwrap().next, 2);
+        // A dies; B leads epoch 1 from offset 2 and takes new writes (producer 7 retries seq 2).
+        b.set_state(2, &st(Role::Leader, 1, 1, &[2]), None).unwrap();
+        let (_, t, _) = b.append_as_leader(&batch(7, 0, 2, 1, 100), false).unwrap();
+        b.clone().make_durable(t).await;
+        lead(&b, 2).await;
+        // A comes back as follower of B and fetches from its log end (4) with last epoch 0.
+        a.set_state(1, &st(Role::Follower(2), 1, 2, &[2, 1]), None).unwrap();
+        let (offset, last_epoch) = {
+            let log = a.log.lock().unwrap();
+            (log.next, log.latest_epoch())
+        };
+        assert_eq!((offset, last_epoch), (4, 0));
+        let reply = b.note_fetch(&fetch(1, 1, offset, last_epoch)).unwrap_err();
+        assert_eq!(reply.diverging, Some((0, 2)), "epoch 0 ended at 2 on the leader");
+        let to = truncation_offset(&a.log.lock().unwrap(), reply.diverging.unwrap());
+        assert_eq!(to, 2);
+        a.truncate_to(to).unwrap();
+        assert_eq!(a.log.lock().unwrap().next, 2);
+        assert_eq!(a.log.lock().unwrap().epochs, [(0, 0)]);
+        // The retried seq 2 lives on at B's offset 2; A must not think it already has seq 2..3.
+        assert_eq!(a.log.lock().unwrap().producers[&7].recent.back().map(|r| r.1), Some(1));
+        b.note_fetch(&fetch(1, 1, 2, 0)).unwrap();
+        replicate(&b, &a, 2).await;
+        let all = |p: &Partition| p.read_upto(0, 1 << 20, true, true).unwrap().1;
+        assert_eq!(all(&a), all(&b), "byte-identical after truncation");
+        assert_eq!(a.log.lock().unwrap().epochs, [(0, 0), (1, 2)]);
+        // A reopened (crash) keeps the truncated log and its epochs.
+        let reopened = Partition::open(&a.dir, a.log.lock().unwrap().cfg.clone()).unwrap();
+        assert_eq!(reopened.log.lock().unwrap().next, 5);
+        assert_eq!(reopened.log.lock().unwrap().epochs, [(0, 0), (1, 2)]);
+    }
+
+    /// A node leads for an instant (epoch 1, nothing written), then follows a leader in epoch 2
+    /// that never saw epoch 1. Truncating at its own log end must drop the empty epoch, or every
+    /// fetch diverges again and it never rejoins the ISR (found by tests/failover.sh, 2 of 3 down).
+    #[tokio::test]
+    async fn empty_epoch_of_a_brief_leader_is_dropped() {
+        let l = part("repl-empty-l", "1");
+        let f = part("repl-empty-f", "1");
+        l.set_state(3, &st(Role::Leader, 0, 0, &[3, 2]), None).unwrap();
+        f.set_state(2, &st(Role::Follower(3), 0, 0, &[3, 2]), None).unwrap();
+        lead(&l, 3).await;
+        replicate(&l, &f, 0).await;
+        f.set_state(2, &st(Role::Leader, 1, 1, &[2]), None).unwrap(); // leads epoch 1, writes nothing
+        f.set_state(2, &st(Role::Follower(3), 2, 2, &[3]), None).unwrap();
+        l.set_state(3, &st(Role::Leader, 2, 2, &[3]), None).unwrap();
+        assert_eq!(f.log.lock().unwrap().epochs, [(0, 0), (1, 3)]);
+        let reply = l.note_fetch(&fetch(2, 2, 3, 1)).unwrap_err();
+        assert_eq!(reply.diverging, Some((0, 3)));
+        let to = truncation_offset(&f.log.lock().unwrap(), reply.diverging.unwrap());
+        f.truncate_to(to).unwrap();
+        assert_eq!(f.log.lock().unwrap().epochs, [(0, 0)]);
+        assert_eq!(load_epochs(&f.dir, 3).unwrap(), [(0, 0)]);
+        assert_eq!(l.note_fetch(&fetch(2, 2, 3, 0)), Ok(false), "no divergence any more");
+    }
+
+    /// AbstractFetcherThread.fetchOffsetAndTruncate: a follower behind the leader's log start
+    /// starts over there (truncateFullyAndStartAt); one ahead of the leader's end cuts back.
+    #[tokio::test]
+    async fn follower_out_of_range_wipes_or_cuts() {
+        let f = part("repl-wipe", "1");
+        f.set_state(2, &st(Role::Follower(1), 0, 0, &[1, 2]), None).unwrap();
+        let src = part("repl-wipe-src", "1");
+        src.set_state(1, &st(Role::Leader, 0, 0, &[1]), None).unwrap();
+        lead(&src, 4).await;
+        replicate(&src, &f, 0).await;
+        f.truncate_to(100).unwrap(); // leader's log now starts at 100
+        let log = f.log.lock().unwrap();
+        assert_eq!((log.segs.len(), log.segs[0].base, log.next, log.epochs.len()), (1, 100, 100, 0));
+        assert!(log.producers.is_empty());
+        drop(log);
+        assert_eq!(f.read_upto(100, 1 << 20, true, true).unwrap().1.len(), 0);
+        assert_eq!(f.read_upto(99, 1, true, true), Err(OFFSET_OUT_OF_RANGE));
+    }
+
+    /// A cluster partition serves nothing until metadata gives it a role.
+    #[tokio::test]
+    async fn cluster_partitions_start_offline() {
+        let dir = tmpdir("repl-offline");
+        let store = Store::open(&dir).unwrap();
+        store.create_topic("t", 1).unwrap();
+        store.enter_cluster_mode(1).unwrap();
+        store.create_topic("u", 1).unwrap();
+        for t in ["t", "u"] {
+            let p = store.partition(t, 0).unwrap();
+            assert_eq!(p.append_as_leader(&batch(-1, -1, -1, 1, 100), false).unwrap_err(), NOT_LEADER_OR_FOLLOWER);
+            assert_eq!(p.check_leader(-1), Err(NOT_LEADER_OR_FOLLOWER));
+        }
+        assert_eq!(store.alloc_producer_id().unwrap(), 1 << 40, "node 1's producer ids");
+    }
+}

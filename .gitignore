@@ -1,0 +1,25 @@
+# Rust
+/target
+**/*.rs.bk
+
+# Broker data dirs (`vayu start` writes ./data by default)
+/data
+
+# Website / Node
+node_modules/
+dist/
+.astro/
+
+# Logs, editors, OS
+*.log
+.DS_Store
+.idea/
+.vscode/
+*.swp
+
+# Local tool caches
+.impeccable/
+bench/RESULTS.md
+
+# Launch videos are published as release assets / video sites, not kept in git history.
+*.mp4

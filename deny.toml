@@ -1,0 +1,41 @@
+# cargo-deny: `cargo deny check` (CI runs it on every push).
+# Based on tansu's deny.toml. Every dependency must be under a license that may be
+# combined into an AGPL-3.0-only binary and redistributed: permissive licenses only.
+
+[graph]
+all-features = true
+
+[advisories]
+# RustSec advisory database. A vulnerable or yanked crate fails the check; an
+# accepted advisory goes in `ignore` with the reason, as tansu does.
+yanked = "deny"
+ignore = []
+
+[licenses]
+# All are GPL-compatible permissive licenses (FSF list), so the combined work can ship as AGPL-3.0.
+allow = [
+    "MIT",
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "ISC",
+    "Zlib",
+    "0BSD",
+    "Unicode-3.0",
+    "Unlicense",
+    "AGPL-3.0-only", # VayuMQ itself
+]
+confidence-threshold = 0.8
+
+[bans]
+multiple-versions = "warn"
+# "allow" (as tansu): cargo-deny counts the pinned git dependency below as a wildcard.
+wildcards = "allow"
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+# No git dependencies: the Kafka protocol codec is our own copy in crates/vayumq-protocol.
+allow-git = []

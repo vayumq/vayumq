@@ -1,0 +1,10 @@
+#!/bin/bash
+# acked-progress SECONDS: show the producer's sent/acked counters (tests/crash.py writes them each second)
+end=$((SECONDS + $1))
+while [ $SECONDS -lt $end ]; do
+  read -r s a < /var/tmp/vayu-demo/acked/progress 2>/dev/null
+  printf '\r  sent \033[1m%9s\033[0m   acked \033[1;38;5;214m%9s\033[0m ' "${s:-0}" "${a:-0}"
+  echo "$(date +%s.%N) ${s:-0} ${a:-0}" >> /var/tmp/vayu-demo/acked/progress.log
+  sleep 0.25
+done
+echo

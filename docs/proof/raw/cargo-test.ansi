@@ -1,0 +1,100 @@
+[1m[92m   Compiling[0m tokio v1.54.1
+[1m[92m   Compiling[0m tokio-util v0.7.20
+[1m[92m   Compiling[0m http-body-util v0.1.5
+[1m[92m   Compiling[0m tokio-stream v0.1.19
+[1m[92m   Compiling[0m tokio-rustls v0.26.6
+[1m[92m   Compiling[0m sse-stream v0.2.6
+[1m[92m   Compiling[0m h2 v0.4.21
+[1m[92m   Compiling[0m rmcp v3.12.0
+[1m[92m   Compiling[0m hyper v1.13.0
+[1m[92m   Compiling[0m hyper-util v0.1.21
+[1m[92m   Compiling[0m vayumq v0.0.1 (/build/vayumq)
+[1m[33mwarning[0m[1m: calls to `std::mem::drop` with a value that implements `Copy` does nothing[0m
+   [1m[94m--> [0mtests/fuzz.rs:312:80
+    [1m[94m|[0m
+[1m[94m312[0m [1m[94m|[0m [1m[94m...[0mch(|i| drop(run_case(ADDR, &gen_case(case_seed(i), corpus), Duration::from_millis(100), false))));
+    [1m[94m|[0m           [1m[33m^^^^^[0m[1m[94m----------------------------------------------------------------------------------[0m[1m[33m^[0m
+    [1m[94m|[0m                [1m[94m|[0m
+    [1m[94m|[0m                [1m[94margument has type `usize`[0m
+    [1m[94m|[0m
+    [1m[94m= [0m[1mnote[0m: use `let _ = ...` to ignore the expression or result
+    [1m[94m= [0m[1mnote[0m: `#[warn(dropping_copy_types)]` on by default
+
+[1m[33mwarning[0m: `vayumq` (test "fuzz") generated 1 warning
+[1m[92m    Finished[0m ]8;;https://doc.rust-lang.org/cargo/reference/profiles.html#default-profiles\`release` profile [optimized]]8;;\ target(s) in 4m 12s
+[1m[92m     Running[0m unittests src/main.rs (target/release/build/vayumq/fa1651e048f2a177/out/vayu-fa1651e048f2a177)
+
+running 54 tests
+test auth::acl::tests::idempotent_by_resource_type ... [32mok(B[m
+test auth::acl::tests::host_match_and_filters ... [32mok(B[m
+test auth::acl::tests::implied_operations ... [32mok(B[m
+test auth::acl::tests::validation_and_names ... [32mok(B[m
+test auth::scram::tests::plain_parsing ... [32mok(B[m
+test auth::acl::tests::literal_prefix_wildcard_and_deny_wins ... [32mok(B[m
+test auth::scram::tests::sasl_name_encoding ... [32mok(B[m
+test auth::tests::super_users_and_disabled_authorizer ... [32mok(B[m
+test auth::tls::tests::dn_from_der ... [32mok(B[m
+test bench::tests::histogram_buckets_and_percentiles ... [32mok(B[m
+test console::tests::host_and_origin_checks ... [32mok(B[m
+test client::tests::batch_roundtrip_and_truncated_tail ... [32mok(B[m
+test cli::tests::murmur2_matches_kafka ... [32mok(B[m
+test console::tests::render_and_decode ... [32mok(B[m
+test auth::scram::tests::rfc7677_vector_both_sides ... [32mok(B[m
+test console::tests::payload_under_budget ... [32mok(B[m
+test data::tests::idempotent_producer ... [32mok(B[m
+test auth::tests::sasl_state_machine ... [32mok(B[m
+test auth::scram::tests::sha512_roundtrip_and_plain_check ... [32mok(B[m
+test data::tests::roundtrip_and_recovery ... [32mok(B[m
+test data::compact::tests::producer_dedup_after_cleaning ... [32mok(B[m
+test data::tests::topic_configs_persist ... [32mok(B[m
+test data::validate::tests::accepts_every_codec ... [32mok(B[m
+test data::validate::tests::append_stamps_the_header ... [32mok(B[m
+test data::validate::tests::batch_rules ... [32mok(B[m
+test data::validate::tests::keys_on_compacted_topics ... [32mok(B[m
+test data::validate::tests::record_rules ... [32mok(B[m
+test data::validate::tests::request_rules ... [32mok(B[m
+test data::validate::tests::timestamps ... [32mok(B[m
+test group::tests::join_sync_rebalance_and_leave ... [32mok(B[m
+test data::compact::tests::keeps_latest_per_key_and_offsets ... [32mok(B[m
+test group::tests::session_expiry_removes_member ... [32mok(B[m
+test group::tests::static_member_rejoin_keeps_assignment ... [32mok(B[m
+test mcp::tests::consume_args ... [32mok(B[m
+test mcp::tests::render_truncates_and_marks ... [32mok(B[m
+test mcp::tests::topic_names ... [32mok(B[m
+test mcp::tests::write_tools_hidden_unless_allowed ... [32mok(B[m
+test metrics::tests::buckets_are_contiguous_and_quantiles_close ... [32mok(B[m
+test group::tests::offsets_survive_reopen ... [32mok(B[m
+test data::compact::tests::dirty_ratio_and_lags ... [32mok(B[m
+test data::compact::tests::tombstones_go_after_delete_retention ... [32mok(B[m
+test schedule::tests::big_rounds_split_into_batches_and_survive_a_crash_mid_delivery ... [32mok(B[m
+test schedule::tests::bounded_index_rereads_far_future_from_log ... [32mok(B[m
+test schedule::tests::iso_times ... [32mok(B[m
+test schedule::tests::due_order_past_due_and_headers ... [32mok(B[m
+test schedule::tests::state_roundtrip ... [32mok(B[m
+test schedule::tests::invalid_requests_are_rejected ... [32mok(B[m
+test schedule::tests::delivered_segments_are_deleted ... [32mok(B[m
+test data::tests::recovery_scans_only_after_checkpoint ... [32mok(B[m
+test schedule::tests::restart_and_crash_never_lose_or_duplicate ... [32mok(B[m
+test data::compact::tests::crash_during_swap_recovers ... [32mok(B[m
+test data::tests::retention_deletes_segments_and_moves_log_start ... [32mok(B[m
+test data::tests::segments_roll_and_sparse_index ... [32mok(B[m
+test server::tests::auth_before_api_and_acls ... [32mok(B[m
+
+test result: [32mok(B[m. 54 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 2.98s
+
+[1m[92m     Running[0m tests/fuzz.rs (target/release/build/vayumq/de6fd03e95d561f1/out/fuzz-de6fd03e95d561f1)
+
+running 3 tests
+user fuzz saved in /tmp/vayumq-sasl-2891639/data; a running broker picks it up on restart
+user limited saved in /tmp/vayumq-sasl-2891639/data; a running broker picks it up on restart
+test known_crashers ... [32mok(B[m
+test fuzz_tcp ... [32mok(B[m
+test fuzz_sasl ... [32mok(B[m
+
+test result: [32mok(B[m. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 34.16s
+
+
+real	4m49.878s
+user	8m24.603s
+sys	0m13.372s
+exit=0

@@ -1,0 +1,84 @@
+VayuMQ
+Copyright (c) 2026 VayuMQ authors
+
+VayuMQ is licensed under the GNU Affero General Public License, version 3 only
+(AGPL-3.0-only); see LICENSE. A commercial license is also available.
+
+This product includes or adapts the third-party work listed below. Each part
+remains under its own license, reproduced or referenced here.
+
+================================================================
+Kafka wire-protocol codec (crates/vayumq-protocol)
+================================================================
+
+kafka-protocol-rs, upstream commit 37fed76 (release 0.18.0 plus #217)
+  Copyright (c) Diggory Blake, Charlotte McElwain, belltoy and contributors
+  (full list in crates/vayumq-protocol/AUTHORS)
+  Dual-licensed MIT OR Apache-2.0, full texts in crates/vayumq-protocol/LICENSE-MIT
+  and crates/vayumq-protocol/LICENSE-APACHE
+  https://github.com/tychedelia/kafka-protocol-rs
+  VayuMQ maintains this copy; its changes are listed in crates/vayumq-protocol/README.md.
+
+================================================================
+Bundled in the web console (ui/)
+================================================================
+
+Preact 10.29.8 (ui/vendor/preact.mjs, ui/vendor/hooks.mjs)
+  Copyright (c) 2015-present Jason Miller
+  MIT License, full text in ui/vendor/preact-LICENSE.txt
+  https://github.com/preactjs/preact
+
+htm 3.1.1 (ui/vendor/htm.mjs)
+  Copyright Google LLC
+  Apache License 2.0, full text in ui/vendor/htm-LICENSE.txt
+  https://github.com/developit/htm
+
+IBM Plex Sans (ui/plex-sans.woff2)
+  Copyright 2019 IBM Corp. All rights reserved.
+  SIL Open Font License 1.1, full text in ui/plex-sans-OFL.txt
+  https://github.com/IBM/plex
+
+================================================================
+Code adapted from Apache-2.0 projects
+================================================================
+
+Apache Kafka
+  Copyright The Apache Software Foundation.
+  This product includes software developed at The Apache Software Foundation
+  (https://www.apache.org/).
+  VayuMQ follows the behaviour, error codes and validation order of Apache Kafka
+  classes named in source comments, and ports several of its tests (marked with the
+  Kafka test name).
+  Apache License 2.0: https://www.apache.org/licenses/LICENSE-2.0
+
+Apache Iggy
+  Copyright The Apache Software Foundation.
+  This product includes software developed at The Apache Software Foundation
+  (https://www.apache.org/).
+  src/auth/scram.rs follows the SASL/PLAIN parsing rules of Iggy's
+  core/kafka_wire/src/sasl.rs.
+  Apache License 2.0: https://www.apache.org/licenses/LICENSE-2.0
+
+Debezium
+  Copyright Debezium Authors.
+  src/cdc/ produces Debezium-compatible change events; its value conversions,
+  source-info layout and snapshot/streaming hand-off follow the Debezium
+  PostgreSQL connector classes named in source comments.
+  Apache License 2.0: https://www.apache.org/licenses/LICENSE-2.0
+
+openraft (MIT OR Apache-2.0)
+  Copyright openraft authors (Databend Labs).
+  VayuMQ uses the openraft crate for its metadata quorum. The wire form of
+  AppendEntries replies in src/cluster/raft.rs (AppendReply) is adapted from
+  openraft's examples/utils/append_reply.rs; the log store and state machine
+  follow examples/log-mem and examples/sm-mem.
+  https://github.com/databendlabs/openraft
+  Apache License 2.0: https://www.apache.org/licenses/LICENSE-2.0
+
+================================================================
+Rust dependencies
+================================================================
+
+The `vayu` binary statically links the crates listed in Cargo.lock, each under
+its own permissive license (MIT, Apache-2.0, BSD, ISC, Zlib, Unicode-3.0,
+Unlicense; checked by `cargo deny check licenses`, see deny.toml).

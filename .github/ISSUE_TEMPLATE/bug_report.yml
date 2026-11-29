@@ -1,0 +1,48 @@
+name: Bug report
+description: Something doesn't work as documented, or works differently from Apache Kafka.
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting! Security problems: please don't file them here, see SECURITY.md.
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened
+      description: What you did, what you expected, what happened instead. Paste errors as text.
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: How to reproduce
+      description: The smallest set of commands or client code that shows it.
+      placeholder: |
+        vayu start --data-dir /tmp/x
+        kafka-console-producer.sh --bootstrap-server localhost:9092 --topic t ...
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: VayuMQ version
+      description: Output of `vayu version`, or the commit.
+    validations:
+      required: true
+  - type: input
+    id: client
+    attributes:
+      label: Client and version
+      description: e.g. Java kafka-clients 4.3.1, confluent-kafka 2.16.2, franz-go 1.22, kafkajs 2.2.4, Kafka Connect, Debezium
+  - type: input
+    id: env
+    attributes:
+      label: How VayuMQ runs
+      description: OS / Docker image, listeners (PLAINTEXT, SASL_SSL, ...), console or MCP enabled
+  - type: textarea
+    id: logs
+    attributes:
+      label: Broker log
+      description: The relevant part of the broker's output (`RUST_LOG=debug` gives more).
+      render: text

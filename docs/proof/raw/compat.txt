@@ -1,0 +1,15 @@
+Target: external broker at localhost:9592   logs: /tmp/vayumq-compat.XlyY91
+
+client     a-connect  b-create   c-produce  d-consume  e-group    f-perf    
+java-cli   PASS       PASS       PASS       PASS       PASS       PASS      
+java       PASS       PASS       PASS       PASS       PASS       -         
+python     PASS       PASS       PASS       PASS       PASS       -         
+go         PASS       PASS       PASS       PASS       PASS       -         
+node       PASS       PASS       PASS       PASS       PASS       -         
+
+OK (XFAIL = expected 'not yet'; XPASS = remove it from XFAIL in run.sh)
+
+real	0m57.004s
+user	0m0.128s
+sys	0m0.165s
+exit=0

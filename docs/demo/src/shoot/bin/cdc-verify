@@ -1,0 +1,4 @@
+#!/bin/bash
+# cdc-verify TOPIC: count the topic's change events per op against the committed changes (cdc_verify.py)
+docker run --rm --network host -v "$VAYU_SHOOT:/s:ro" -v vayumq-compat-py-2.16.2:/deps -e PYTHONPATH=/deps \
+  -e EXPECTED='{"r":1000,"c":10001,"u":5002,"d":1000}' python:3.12.16-slim python /s/cdc_verify.py "$1" | tee /var/tmp/vayu-demo/cdc-verify.txt

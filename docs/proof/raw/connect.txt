@@ -1,0 +1,14 @@
+1. start Connect worker (apache/kafka:4.3.1, distributed mode) against localhost:9592
+2. file -> topic -> file: 500 of 500 lines copied
+3. Connect's internal topics (created by the worker) on VayuMQ:
+   connect-configs-1795861732  cleanup.policy=compact
+   connect-offsets-1795861732  cleanup.policy=compact
+   connect-status-1795861732  cleanup.policy=compact
+4. restart the worker; it must resume from offsets stored in the compacted topic
+   connectors restored after restart: ["file-source","file-sink"] source "state":"RUNNING"
+PASS: 600 lines out, identical to the 600 lines in, none duplicated after the restart
+
+real	1m34.200s
+user	0m0.265s
+sys	0m0.619s
+exit=0

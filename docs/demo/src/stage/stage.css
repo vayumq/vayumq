@@ -1,0 +1,56 @@
+/* IBM Plex Sans (the console's own woff2, ui/plex-sans.woff2, weights 100-700) and IBM Plex Mono, both OFL-1.1 */
+@font-face { font-family: "Plex Sans"; src: url("/repo/ui/plex-sans.woff2") format("woff2"); font-weight: 100 700; }
+@font-face { font-family: "Plex Mono"; src: url("/nm/@fontsource/ibm-plex-mono/files/ibm-plex-mono-latin-400-normal.woff2") format("woff2"); font-weight: 400; }
+@font-face { font-family: "Plex Mono"; src: url("/nm/@fontsource/ibm-plex-mono/files/ibm-plex-mono-latin-500-normal.woff2") format("woff2"); font-weight: 500; }
+@font-face { font-family: "Plex Mono"; src: url("/nm/@fontsource/ibm-plex-mono/files/ibm-plex-mono-latin-600-normal.woff2") format("woff2"); font-weight: 600; }
+
+:root {
+  --ink: #0F172A; --ink-2: #111B30; --ink-3: #16213A; --line: #1E293B; --line-2: #273449;
+  --white: #F8FAFC; --slate-1: #E2E8F0; --slate-3: #CBD5E1; --slate-4: #94A3B8; --slate-5: #64748B;
+  --s1: #FFC46B; --s2: #FF9933; --s3: #E8590C;
+  --breeze: linear-gradient(90deg, #FFC46B, #FF9933 55%, #E8590C);
+  --sans: "Plex Sans", sans-serif; --mono: "Plex Mono", "DejaVu Sans Mono", monospace;
+}
+* { box-sizing: border-box; margin: 0; padding: 0; }
+html, body { background: var(--ink); overflow: hidden; }
+#stage { position: relative; overflow: hidden; background: var(--ink); font-family: var(--sans); color: var(--white);
+  -webkit-font-smoothing: antialiased; }
+.layer { position: absolute; inset: 0; }
+.scene { position: absolute; inset: 0; display: none; }
+.abs { position: absolute; }
+.center { display: flex; align-items: center; justify-content: center; flex-direction: column; text-align: center; }
+.mono { font-family: var(--mono); }
+.tnum { font-variant-numeric: tabular-nums; }
+.kicker { font-weight: 600; letter-spacing: .14em; text-transform: uppercase; color: var(--s2); }
+.saffron { background: var(--breeze); -webkit-background-clip: text; background-clip: text; color: transparent; }
+
+/* window chrome around real captures: thin border, layered shadow, no traffic lights */
+.win { position: absolute; overflow: hidden; background: #0B1222; border-radius: 14px;
+  box-shadow: 0 0 0 1px rgba(148,163,184,.16), 0 30px 60px -20px rgba(0,0,0,.65), 0 12px 24px -12px rgba(0,0,0,.5); }
+.win .bar { position: absolute; left: 0; right: 0; top: 0; display: flex; align-items: center; gap: 10px; padding: 0 18px;
+  color: var(--slate-5); font: 500 15px var(--mono); background: #0D1527; border-bottom: 1px solid rgba(148,163,184,.1); }
+.win .bar i { width: 8px; height: 8px; border-radius: 4px; background: #273449; }
+.win .bar b { color: var(--slate-4); font-weight: 500; }
+.win .view { position: absolute; left: 0; right: 0; bottom: 0; overflow: hidden; }
+.win img { position: absolute; left: 0; top: 0; transform-origin: 0 0; will-change: transform; }
+.term { position: absolute; }
+.term .xterm { padding: 0; }
+.term .xterm-viewport { background: transparent !important; overflow: hidden !important; }
+.term .xterm-cursor-layer, .term .xterm-helpers { display: none; }
+
+.caption { position: absolute; display: flex; flex-direction: column; gap: 6px; }
+.caption .k { font: 600 15px var(--sans); letter-spacing: .16em; text-transform: uppercase; color: var(--s2); }
+.caption .t { font: 600 30px/1.25 var(--sans); color: var(--white); letter-spacing: -.01em; }
+.caption .d { font: 400 21px/1.4 var(--sans); color: var(--slate-4); }
+
+.card { position: absolute; border-radius: 16px; background: linear-gradient(180deg, #131D33, #0F182B);
+  box-shadow: 0 0 0 1px rgba(148,163,184,.14), 0 20px 40px -24px rgba(0,0,0,.7); }
+.chip { display: inline-flex; align-items: center; gap: 10px; padding: 10px 18px; border-radius: 999px;
+  background: rgba(15,23,42,.82); box-shadow: 0 0 0 1px rgba(148,163,184,.18); font: 500 20px var(--sans); color: var(--slate-1); }
+.chip .dot { width: 8px; height: 8px; border-radius: 4px; background: var(--s2); }
+/* atmosphere: a faint dot grid and a soft vignette, static so it costs nothing per frame */
+#stage::before { content: ""; position: absolute; inset: 0; pointer-events: none;
+  background-image: radial-gradient(rgba(148,163,184,.07) 1px, transparent 1.2px); background-size: 28px 28px;
+  -webkit-mask-image: radial-gradient(ellipse at 50% 45%, #000 20%, transparent 75%); }
+#stage::after { content: ""; position: absolute; inset: 0; pointer-events: none;
+  background: radial-gradient(ellipse at 50% 40%, transparent 55%, rgba(5,10,22,.55)); }

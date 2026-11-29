@@ -1,0 +1,186 @@
+{
+ "load": {
+  "records": 31580156,
+  "by_stream": {
+   "profiles": 4063134,
+   "clicks": 23681345,
+   "orders": 3835677
+  },
+  "data_dir_bytes": 1810899664
+ },
+ "binary": {
+  "size_mb": 19.9
+ },
+ "crash_on_screen": {
+  "result": "PASS",
+  "acked": 516107,
+  "found": 516107,
+  "lost": 0,
+  "duplicated": 0
+ },
+ "crash5": {
+  "result": "PASS",
+  "acked": 425896,
+  "lost": 0,
+  "duplicated": 0,
+  "kills": 5
+ },
+ "cdc": {
+  "events": 18003,
+  "missed": 0,
+  "duplicated": 0,
+  "result": "PASS",
+  "ops": {
+   "snapshot": 1000,
+   "insert": 10001,
+   "update": 5002,
+   "delete": 1000
+  }
+ },
+ "compat": {
+  "pass": 25,
+  "total": 25,
+  "clients": 5,
+  "perf_test": [
+   "PASS"
+  ]
+ },
+ "fuzz": {
+  "passed": 3,
+  "failed": 0,
+  "tcp_cases": 20000
+ },
+ "debezium": {
+  "pg": "19/19",
+  "mysql": "21/21",
+  "rerun_for_video": false
+ },
+ "bench": {
+  "records_per_s": 125199
+ },
+ "proof_wall": [
+  {
+   "value": "25/25",
+   "label": "Kafka client scenarios pass: Java, Kafka CLI, Python, Go, Node",
+   "cmd": "compat/run.sh"
+  },
+  {
+   "value": "0 lost",
+   "label": "425,896 acked records, 5 \u00d7 kill -9, 0 duplicated",
+   "cmd": "tests/crash.sh"
+  },
+  {
+   "value": "0 missed",
+   "label": "18,003 CDC events checked, 0 duplicated",
+   "cmd": "docs/demo/src/shoot/cdc_verify.py"
+  },
+  {
+   "value": "19/19 \u00b7 21/21",
+   "label": "Debezium Postgres and MySQL records, exactly once",
+   "cmd": "docs/proof/debezium.sh"
+  },
+  {
+   "value": "20,000",
+   "label": "malformed and mutated frames: no crash, no hang",
+   "cmd": "cargo test --release --test fuzz"
+  },
+  {
+   "value": "125k/s",
+   "label": "1 KiB records, acks=all, fsync before ack, one producer",
+   "cmd": "vayu bench --acks all"
+  }
+ ],
+ "sources": {
+  "load.records": {
+   "value": 31580156,
+   "source": "/var/tmp/vayu-demo/work/counts.log",
+   "command": "docs/demo/src/shoot/shoot.sh (workload.py produce, acks=all)"
+  },
+  "load.data_dir_bytes": {
+   "value": 1810899664,
+   "source": "/var/tmp/vayu-video/datadir.txt",
+   "command": "du -sb /var/tmp/vayu-demo/data"
+  },
+  "binary.size_mb": {
+   "value": 19.9,
+   "source": "/var/tmp/vayu-demo/bin/vayu",
+   "command": "stat -c %s vayu (release build)"
+  },
+  "crash_on_screen": {
+   "value": {
+    "result": "PASS",
+    "acked": 516107,
+    "found": 516107,
+    "lost": 0,
+    "duplicated": 0
+   },
+   "source": "/var/tmp/vayu-demo/acked/verify.txt",
+   "command": "docs/demo/src/shoot/session-crash.sh (tests/crash.py produce + verify)"
+  },
+  "crash5": {
+   "value": {
+    "result": "PASS",
+    "acked": 425896,
+    "lost": 0,
+    "duplicated": 0,
+    "kills": 5
+   },
+   "source": "/var/tmp/vayu-video/proof-crash.txt",
+   "command": "KILLS=5 PORT=9494 tests/crash.sh (with the prebuilt binary)"
+  },
+  "cdc": {
+   "value": {
+    "events": 18003,
+    "missed": 0,
+    "duplicated": 0,
+    "result": "PASS",
+    "ops": {
+     "snapshot": 1000,
+     "insert": 10001,
+     "update": 5002,
+     "delete": 1000
+    }
+   },
+   "source": "/var/tmp/vayu-demo/cdc-verify.txt",
+   "command": "docs/demo/src/shoot/session-cdc.sh (cdc-verify)"
+  },
+  "compat": {
+   "value": {
+    "pass": 25,
+    "total": 25,
+    "clients": 5,
+    "perf_test": [
+     "PASS"
+    ]
+   },
+   "source": "/var/tmp/vayu-video/compat.txt",
+   "command": "BOOTSTRAP=localhost:9492 compat/run.sh"
+  },
+  "fuzz": {
+   "value": {
+    "passed": 3,
+    "failed": 0,
+    "tcp_cases": 20000
+   },
+   "source": "/var/tmp/vayu-video/fuzz-run.txt + tests/fuzz.rs default FUZZ_CASES",
+   "command": "CARGO_TARGET_DIR=/var/tmp/vayu-video/target cargo test --release --test fuzz"
+  },
+  "debezium": {
+   "value": {
+    "pg": "19/19",
+    "mysql": "21/21",
+    "rerun_for_video": false
+   },
+   "source": "docs/proof/raw/debezium.txt",
+   "command": "docs/proof/debezium.sh"
+  },
+  "bench": {
+   "value": {
+    "records_per_s": 125199
+   },
+   "source": "/var/tmp/vayu-video/bench.txt",
+   "command": "vayu bench -b localhost:9492 --num-records 1000000 --record-size 1024 --acks all"
+  }
+ },
+ "generated": "2026-11-29T16:32:25+05:30"
+}

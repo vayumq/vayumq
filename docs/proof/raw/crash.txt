@@ -1,0 +1,22 @@
+Crash test: VayuMQ (target/release/vayu) at localhost:49092, 5 kills, seed 29601, work dir /tmp/vayumq-crash.lvS37F
+kill  1/5: sent=40059    acked=39928
+kill  2/5: sent=100586   acked=100442
+kill  3/5: sent=160653   acked=160548
+kill  4/5: sent=220262   acked=220261
+kill  5/5: sent=260877   acked=260302
+%6|1795861514.621|FAIL|rdkafka#producer-1| [thrd:localhost:49092/0]: localhost:49092/0: Disconnected: connection closed by peer: receive 0 after POLLIN (after 2144ms in state UP)
+%6|1795861517.639|FAIL|rdkafka#producer-1| [thrd:localhost:49092/0]: localhost:49092/0: Disconnected: connection closed by peer: receive 0 after POLLIN (after 1160ms in state UP)
+%6|1795861521.356|FAIL|rdkafka#producer-1| [thrd:localhost:49092/0]: localhost:49092/0: Disconnected: connection closed by peer: receive 0 after POLLIN (after 1876ms in state UP)
+%3|1795861521.482|FAIL|rdkafka#producer-1| [thrd:localhost:49092/bootstrap]: localhost:49092/bootstrap: Connect to ipv4#127.0.0.1:49092 failed: Connection refused (after 0ms in state CONNECT)
+%6|1795861523.771|FAIL|rdkafka#producer-1| [thrd:localhost:49092/0]: localhost:49092/0: Disconnected: connection closed by peer: receive 0 after POLLIN (after 287ms in state UP)
+%3|1795861523.771|FAIL|rdkafka#producer-1| [thrd:localhost:49092/0]: localhost:49092/0: Connect to ipv4#127.0.0.1:49092 failed: Connection refused (after 0ms in state CONNECT)
+%6|1795861525.886|FAIL|rdkafka#producer-1| [thrd:localhost:49092/0]: localhost:49092/0: Disconnected: connection closed by peer: receive 0 after POLLIN (after 401ms in state UP)
+%3|1795861525.886|FAIL|rdkafka#producer-1| [thrd:localhost:49092/0]: localhost:49092/0: Connect to ipv4#127.0.0.1:49092 failed: Connection refused (after 0ms in state CONNECT)
+producer: sent=340216 acked=340216 unflushed=0 errors={} producer_fatal=None
+
+PASS: acked=340216 found=340216 lost=0 duplicated=0 order_violations=0 wrong_offset=0 acks_without_offset=0 producer_fatal=None (read 340216 records, 0 were sent but their ack was lost in a crash)
+
+real	0m20.144s
+user	0m0.526s
+sys	0m0.888s
+exit=0

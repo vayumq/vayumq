@@ -1,0 +1,1 @@
+{"url": "http://127.0.0.1:9480/", "seconds": 18, "settle": 3, "steps": [{"t": 0, "hash": "#/messages?topic=payments"}, {"t": 5, "eval": "[...document.querySelectorAll('button')].find(b=>b.textContent.includes('Live tail')).click()"}], "scale": 2, "quality": 88}

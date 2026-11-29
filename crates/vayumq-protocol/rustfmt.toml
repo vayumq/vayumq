@@ -1,0 +1,2 @@
+# Upstream kafka-protocol-rs formatting (rustfmt defaults), kept so upstream changes apply cleanly.
+edition = "2021"

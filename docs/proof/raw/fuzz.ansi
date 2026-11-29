@@ -1,0 +1,34 @@
+[1m[33mwarning[0m[1m: calls to `std::mem::drop` with a value that implements `Copy` does nothing[0m
+   [1m[94m--> [0mtests/fuzz.rs:312:80
+    [1m[94m|[0m
+[1m[94m312[0m [1m[94m|[0m [1m[94m...[0mch(|i| drop(run_case(ADDR, &gen_case(case_seed(i), corpus), Duration::from_millis(100), false))));
+    [1m[94m|[0m           [1m[33m^^^^^[0m[1m[94m----------------------------------------------------------------------------------[0m[1m[33m^[0m
+    [1m[94m|[0m                [1m[94m|[0m
+    [1m[94m|[0m                [1m[94margument has type `usize`[0m
+    [1m[94m|[0m
+    [1m[94m= [0m[1mnote[0m: use `let _ = ...` to ignore the expression or result
+    [1m[94m= [0m[1mnote[0m: `#[warn(dropping_copy_types)]` on by default
+
+[1m[33mwarning[0m: `vayumq` (test "fuzz") generated 1 warning
+[1m[92m    Finished[0m ]8;;https://doc.rust-lang.org/cargo/reference/profiles.html#default-profiles\`release` profile [optimized]]8;;\ target(s) in 0.63s
+[1m[92m     Running[0m tests/fuzz.rs (target/release/build/vayumq/de6fd03e95d561f1/out/fuzz-de6fd03e95d561f1)
+
+running 3 tests
+user fuzz saved in /tmp/vayumq-sasl-2894056/data; a running broker picks it up on restart
+fuzz: seed 493898062, cases 0..20000, 170 seed requests, broker pid 2894063, log /tmp/vayumq-fuzz-2894056/broker.log
+user limited saved in /tmp/vayumq-sasl-2894056/data; a running broker picks it up on restart
+fuzz_sasl: seed 498805441, cases 5000, broker pid 2894110, log /tmp/vayumq-sasl-2894056/broker.log
+test known_crashers ... [32mok(B[m
+fuzz: 20000 cases in 19.0s, by kind {"mutated": 6147, "oversized-length": 2041, "pipeline": 1941, "random-frame": 1973, "random-stream": 1964, "splice": 1992, "truncated-body": 1925, "truncated-wire": 2017}
+fuzz: broker sockets 4 -> 8, RSS 10436 -> 116160 KiB, threads 9 -> 12
+fuzz: replayed 170 real client requests, 132 answered
+fuzz: PASS
+test fuzz_tcp ... [32mok(B[m
+fuzz_sasl: 5000 cases in 30.1s
+fuzz_sasl: broker sockets 5, RSS 15172 KiB
+fuzz_sasl: PASS
+test fuzz_sasl ... [32mok(B[m
+
+test result: [32mok(B[m. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 33.39s
+
+exit=0

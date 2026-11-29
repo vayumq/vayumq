@@ -1,0 +1,3 @@
+#!/bin/bash
+# psql inside the demo Postgres container
+exec docker exec -i -e PGPASSWORD=vayu-demo vayu-demo-pg psql -h 127.0.0.1 -U cdc -d shop "$@"

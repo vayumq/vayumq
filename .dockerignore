@@ -1,0 +1,11 @@
+target
+data
+.git
+.github
+compat
+docs
+bench
+examples
+tests
+**/node_modules
+*.log

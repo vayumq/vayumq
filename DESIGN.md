@@ -1,0 +1,128 @@
+# VayuMQ design
+
+**VayuMQ is a native, open-source, Kafka-compatible message broker written in Rust.**
+It is not a wrapper, a fork or a mirror of Kafka. It speaks the Kafka wire protocol, so existing Kafka apps in any language work by changing one URL. The Kafka protocol codec (`crates/vayumq-protocol`, our maintained copy of kafka-protocol-rs) only encodes and decodes the wire format; server, storage, groups and everything else are VayuMQ's own code.
+
+## Problem statement
+
+Teams stitch together 3–4 separate systems to handle event data:
+
+| Need | Typical tool today |
+|---|---|
+| Event streaming, logs, replay | Kafka / MSK |
+| Database changes into topics (CDC) | Kafka Connect + Debezium (a separate JVM cluster) |
+| Delayed jobs: retries, reminders, timeouts | RabbitMQ / Redis / SQS / cron |
+| Message schemas | Schema Registry (another service) |
+
+Each one has to be installed, monitored, secured, upgraded and paid for, and each needs its own expertise. Small and mid-size teams, especially in India, don't have those experts. On top of that, default settings in popular brokers can lose acknowledged data on a crash.
+
+AI apps (Nov 2026) make it worse: LLM calls fail and get rate-limited (they need delayed retries), RAG indexes go stale unless database changes flow to the vector DB, and agents need a durable, replayable log of what they did.
+
+## USP
+
+> **VayuMQ: all your event data in one open binary. Kafka-compatible streaming, scheduled messages, database change capture and schemas, safe by default.**
+
+Short form: **Simple. Fast. Proven.**
+
+- **Simple:** one binary (`vayu`) replaces up to 4 systems. Drop-in for Kafka. ~70 MB Docker image (measured 2026-11-29: 70.6 MB, 18.4 MB compressed), no JVM, no tuning.
+- **Fast:** Rust, no GC pauses, batches stored as received, pipelined requests with grouped fsyncs.
+- **Proven:** every claim is backed by a test anyone can rerun; crash tests and (from v1) millions of simulated failures. No data loss is the core promise.
+
+## License
+
+- AGPL-3.0, with a commercial license for companies that can't use the AGPL. Contributors sign a
+  CLA, which is what makes the commercial license possible.
+- Basic security (TLS, SASL, ACLs) is part of the open-source broker and always will be.
+- Third-party code is only adapted from Apache-2.0/MIT projects, with their notices kept in
+  [NOTICE](NOTICE).
+
+## How we build
+
+- **Study the proven implementation first.** Before designing a part, we read how Apache Kafka (and
+  where useful Apache Iggy, Tansu, openraft, SlateDB, AutoMQ) solves it, and the code names the
+  Kafka class it follows, so the two can be read side by side.
+
+## Architecture
+
+| Part | File | Based on |
+|---|---|---|
+| TCP server, framing, pipelined dispatch, ApiVersions, Metadata, CreateTopics | `src/server.rs` | Kafka `SocketServer` / `KafkaApis` |
+| Log storage: segments, sparse `.index`/`.timeindex`, retention, checkpointed recovery; Produce, Fetch, ListOffsets, idempotent producers | `src/data.rs` | Kafka `LogSegment`, `OffsetIndex`, `UnifiedLog`, `LogLoader`; Iggy segments |
+| Consumer group coordinator (classic protocol) and durable offsets | `src/group.rs`, `src/group/offsets.rs` | Kafka `GroupMetadataManager`, `ClassicGroup`, `OffsetMetadataManager`; Iggy gateway |
+| Log compaction: background cleaner, offset map, crash-safe `.cleaned`/`.swap` replacement, tombstones | `src/data/compact.rs` | Kafka `LogCleaner`, `LogCleanerManager`, `Cleaner`, `SkimpyOffsetMap`, `LocalLog.replaceSegments` |
+| Security: listeners (PLAINTEXT/SSL/SASL_PLAINTEXT/SASL_SSL, rustls), SASL PLAIN + SCRAM-SHA-256/512, ACLs + Create/Describe/DeleteAcls, SCRAM user APIs, console login | `src/auth/` | Kafka `SaslServerAuthenticator`, `ScramSaslServer`, `ScramFormatter`, `StandardAuthorizer`, `AclApis`, `KafkaApis` checks; Iggy `kafka_wire/sasl.rs` (Apache-2.0) |
+| Built-in Postgres CDC (`vayu cdc add`): pgoutput logical replication, consistent exported snapshot, Debezium-compatible JSON, exactly-once via per-record position headers | `src/cdc/` | Postgres protocol docs; Debezium `PgOutputMessageDecoder`, `PostgresChangeRecordEmitter`, `WalPositionLocator` (Apache-2.0) |
+| Admin APIs: DescribeConfigs, IncrementalAlterConfigs, DeleteTopics, CreatePartitions, DescribeCluster | `src/admin.rs` | Kafka message specs, Tansu config handling |
+| `vayu` CLI (start, topic, produce, consume, bench, version) and its minimal Kafka client | `src/main.rs`, `src/cli.rs`, `src/client.rs`, `src/bench.rs` | Kafka tools, Iggy bench, OMB metrics |
+| Web console: built in (`vayu start --console`) or standalone for any Kafka-compatible cluster (`vayu console -b host:9092`, VayuMQ / Apache Kafka / Redpanda, several clusters switchable). Live traffic over SSE, topics (partitions, config editing), message browser (server-side filters, live tail, export), produce, groups/lag with offset reset (dry-run preview), brokers, ACL editor, Settings (clusters, display, server-side data masking) in a 0600 TOML file; enterprise hook trait (`docs/enterprise-console.md`); Prometheus `/metrics` | `src/console.rs` (HTTP, auth, routing, settings API), `src/console/{local,remote,ops,settings}.rs` (built-in backend, Kafka-protocol backend, shared scan/reset/ACL logic, settings + masking), `src/metrics.rs`, `ui/` (Preact + htm vendored, no build step) | Kafka UI (Kafbat) and AKHQ screens; MCP HTTP safety model |
+| Kafka message encode/decode | `crates/vayumq-protocol` (our copy of kafka-protocol-rs, MIT/Apache) | vendored, see its README |
+| Replication: Raft metadata quorum (openraft), Kafka-style ISR / high watermark / leader epochs, failover, replicated consumer groups (docs/replication.md) | `src/cluster.rs`, `src/cluster/`, `src/data/replica.rs` | KRaft `ReplicationControlManager`, `Partition.scala`, `ReplicaFetcherThread`, `LeaderEpochFileCache` |
+
+Compatibility target: Kafka 4.x clients (KRaft era).
+
+Storage modes (later, chosen per topic): **fast** (local disk + Raft) and **cheap** (S3, higher latency). One topic cannot be both.
+
+## Roadmap
+
+| Stage | Scope |
+|---|---|
+| **0.1** (first release) | Kafka 4.x wire protocol (produce/fetch, idempotent producers, classic consumer groups, admin and ACL APIs); segments, retention, compaction; TLS, SASL PLAIN/SCRAM, ACLs; **scheduled topics**; **built-in Postgres CDC**; **web console** (built in, and standalone for Apache Kafka and Redpanda); **MCP server**; **3-node replication** (Raft metadata quorum, ISR, leader epochs, failover); `vayu` CLI and bench; crash, failover and fuzz tests; 5-client compatibility suite |
+| **Next** | Deterministic simulation testing; adding and removing nodes, leader rebalancing; scheduled topics and CDC in cluster mode; TLS on the internal cluster port; tiered storage on S3; Schema Registry (Confluent-compatible REST API) |
+| **Later** | Transactions/exactly-once; MySQL CDC; large payloads (claim-check to S3); KIP-848 consumer protocol; share groups (queues); Helm chart and Kubernetes operator; Jepsen |
+| **Enterprise** | SSO + RBAC, audit logs, migration tool with offset preservation, multi-region replication, BYOC control plane, Indian compliance pack (RBI/SEBI), **Oracle / SQL Server / DB2 CDC** |
+
+## New features beyond Kafka
+
+### Scheduled topics (delayed delivery)
+
+A message is delivered to its target topic at a chosen time: payment retries, reminders, order timeouts. Kafka, Redpanda and AutoMQ don't have this; Pulsar (`deliverAt`), RabbitMQ (plugin) and SQS (max 15 min) do.
+
+- No new SDK: the producer sends to `vayu.schedule` with standard Kafka headers `vayu-deliver-at` (timestamp) and `vayu-target` (topic). Any Kafka client can do this today.
+- Must survive crashes (durable schedule store), never deliver twice (idempotent move), and scale to millions of pending messages (time-bucketed index, not one timer each).
+- Study first: Pulsar's delayed delivery tracker design, Kafka's timing wheel (`server-common/.../timer`).
+
+### Built-in CDC (change data capture)
+
+Database changes stream into topics without running a Kafka Connect cluster: `vayu cdc add postgres://... --tables orders,payments`.
+
+- Debezium on Kafka Connect also works (verified for Postgres and MySQL); built-in CDC is the simpler option: no Connect cluster, no JVM.
+- Postgres (logical replication, pgoutput) is built in today; MySQL (binlog) is planned. Enterprise: Oracle, SQL Server, DB2, which banks run.
+- Snapshot then stream, Debezium-compatible JSON, exactly once across crashes; details in [docs/cdc.md](docs/cdc.md).
+
+### Built-in MCP server
+
+`vayu start --mcp` exposes Model Context Protocol tools so AI agents can list/create topics, produce, consume from an offset or time, and inspect consumer lag, with no extra service. Study first: the official MCP specification and SDKs, Confluent's open-source MCP server tool set (behaviour only). Safe by default: read-only unless write tools are enabled explicitly.
+
+### Web console
+
+A modern, very lightweight UI built into the same binary: `vayu start --console` serves it, so there's no separate service like Kafka UI or AKHQ.
+
+- Lightweight: no heavy SPA framework; small bundle (target under 200 KB), fast on low-end laptops and phones; live updates over Server-Sent Events.
+- Modern look: clean, light and dark themes, keyboard-first, saffron accent from the logo.
+- Screens: topics, message browser (search by key, time, offset), consumer groups and lag, live throughput, scheduled messages, MCP/agent activity, and broker health (including crash-safety status).
+
+### Large payloads (claim-check), planned
+
+Messages above a size threshold are stored in S3-compatible storage and replaced by a reference; consumers using `vayu` (and a small serializer for popular clients) get the original bytes transparently. Use cases: images, audio, documents for AI pipelines. Study first: the claim-check pattern as implemented in existing Kafka serializers.
+
+## Testing: proof, not promises
+
+Every claim we make must be backed by a test anyone can rerun.
+
+1. **Unit tests** (`cargo test`): storage, segments, retention, recovery, idempotence, group state machine, offset persistence, client encoding.
+2. **Client compatibility matrix** (`compat/run.sh`): Java, Kafka CLI, Python (librdkafka), Go (franz-go), Node (kafkajs) run the same scenarios against VayuMQ and against real Apache Kafka as a baseline.
+3. **Crash tests:** kill -9 the broker repeatedly during heavy writes, restart, verify every acknowledged message is present exactly once and in order.
+4. **Protocol fuzzing:** random, truncated and mutated frames must never crash or hang the broker.
+5. **Head-to-head scoreboard** (`bench/`): compatibility, throughput/latency, crash safety and footprint against Kafka, Redpanda, AutoMQ, Nisshi and Iggy on the same hardware. Check each competitor's license for benchmark-publication limits before publishing.
+6. **Deterministic simulation** (v1): the whole cluster runs in a simulated world with injected crashes, network splits and disk faults, millions of runs, reproducible from a seed.
+7. **Jepsen** (v2): independent correctness testing, report published.
+8. **Benchmarks:** built-in `vayu bench` plus OpenMessaging Benchmark with full configs and 12h+ runs.
+
+## Rules
+
+- Never lose acknowledged data. Safe defaults (fsync before ack).
+- Verify, never assume: every feature, number and claim is checked by running it (tests, real clients, real databases) before it ships or is written down.
+- Simple to install, simple to run, simple to maintain: one binary, sane defaults, no required tuning, no extra services. If a feature adds operational complexity, it needs a very good reason.
+- Only advertise an API version once its handler is real and tested.
+- Match Kafka's validation rules exactly (for example one record batch per partition per produce).
+- Mark deliberate shortcuts with `// Limit: <limit>, <upgrade path>`.

@@ -1,0 +1,7 @@
+#!/bin/bash
+# acked-verify TOPIC: stop the producer, then read the topic back and check every acked record (tests/crash.py verify)
+D=/var/tmp/vayu-demo/acked; touch "$D/stop"
+while docker ps -q --filter name=vayu-demo-acked | grep -q .; do sleep 0.5; done
+cat "$D/produced"
+docker run --rm --network host -v "$VAYU_TESTS:/t:ro" -v "$D:/work" -v vayumq-compat-py-2.16.2:/deps -e PYTHONPATH=/deps \
+  python:3.12.16-slim python /t/crash.py verify localhost:9492 "$1" /work | tee "$D/verify.txt" | sed 's/ (read/\n(read/; s/ order_violations/\n      order_violations/'
