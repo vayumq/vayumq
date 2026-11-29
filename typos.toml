@@ -12,6 +12,8 @@ extend-exclude = [
     "proptest-regressions/",
     "docs/proof/raw/",          # captured program output, kept byte for byte
     "LICENSE",
+    "crates/vayumq-protocol/",  # upstream kafka-protocol-rs code, kept identical to upstream
+    "ui/*-OFL.txt",             # font license text (font axis names like wdth)
 ]
 
 [default]
@@ -21,3 +23,9 @@ extend-ignore-re = ["[A-Za-z0-9+/]{20,}={0,2}", "[0-9a-f]{16,}"]
 [default.extend-words]
 flate = "flate"   # flate2 crate
 ser = "ser"       # serde
+LSO = "LSO"       # Kafka: last stable offset
+IST = "IST"       # India Standard Time
+pn = "pn"         # short local names (protocol name, x/y in drawing code)
+iy = "iy"
+fo = "fo"
+abd = "abd"       # test data

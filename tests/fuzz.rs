@@ -31,10 +31,14 @@ fn port(i: u16) -> u16 {
 }
 static ADDR: LazyLock<String> = LazyLock::new(|| format!("127.0.0.1:{}", port(0)));
 static REPRO_ADDR: LazyLock<String> = LazyLock::new(|| format!("127.0.0.1:{}", port(1)));
-/// SASL fuzzing: fuzz cases go to the IPv4 listener; the liveness probe logs in over IPv6, so the
+/// SASL fuzzing: fuzz cases go to 127.0.0.1; the liveness probe logs in from another loopback
+/// address (IPv6 ::1, or 127.0.0.2 where the machine has no IPv6, like some CI runners), so the
 /// broker's per-IP brake on failed logins (which the fuzzing trips at once) doesn't block it.
 static SASL_ADDR: LazyLock<String> = LazyLock::new(|| format!("127.0.0.1:{}", port(2)));
-static SASL_PROBE_ADDR: LazyLock<String> = LazyLock::new(|| format!("[::1]:{}", port(3)));
+static SASL_PROBE_ADDR: LazyLock<String> = LazyLock::new(|| {
+    let ip = if std::net::TcpListener::bind("[::1]:0").is_ok() { "[::1]" } else { "127.0.0.2" };
+    format!("{ip}:{}", port(3))
+});
 const WORKERS: usize = 8;
 const ROUND: usize = 500; // cases between liveness checks
 const MAX_FRAME: i32 = 100 << 20; // server.rs MAX_FRAME
@@ -277,8 +281,11 @@ fn start_with(
         .unwrap();
     let broker = Broker(child, dir);
     let t0 = Instant::now();
-    while probe().is_err() {
-        assert!(t0.elapsed() < Duration::from_secs(10), "broker did not start");
+    while let Err(e) = probe() {
+        if t0.elapsed() > Duration::from_secs(10) {
+            let out = fs::read_to_string(&log).unwrap_or_default();
+            panic!("broker did not start ({e}); its log:\n{out}");
+        }
         thread::sleep(Duration::from_millis(50));
     }
     (broker, log)
