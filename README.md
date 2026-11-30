@@ -18,6 +18,12 @@
   <img src="https://img.shields.io/badge/status-early%20%C2%B7%20replication%20new-orange" alt="Status: early, replication is new">
 </p>
 
+<p align="center">
+  <a href="https://vayumq.github.io/demo/"><b>▶ Try the live console demo</b></a> ·
+  <a href="https://vayumq.github.io/quickstart/">Quickstart</a> ·
+  <a href="https://vayumq.github.io">Docs</a>
+</p>
+
 <p align="center"><img src="docs/demo/hero.webp" alt="VayuMQ: one binary between your producers and consumer groups (animated)" width="900"></p>
 
 > [!WARNING]
@@ -74,7 +80,7 @@ Runnable clients for Python, Go, Node and Java are in [`examples/`](examples/).
 | **Built-in benchmark** | `vayu bench` load-tests any Kafka-compatible broker and reports throughput and latency percentiles the way `kafka-producer-perf-test` does. |
 
 <p align="center">
-  <img src="docs/screenshots/overview-desktop-dark.png" alt="VayuMQ console: live data flow from producers through topics to consumer groups, with lag and durability" width="900">
+  <a href="https://vayumq.github.io/demo/"><img src="docs/screenshots/overview-desktop-dark.png" alt="VayuMQ console: live data flow from producers through topics to consumer groups, with lag and durability (click for the live demo)" width="900"></a>
 </p>
 
 ## Proof
