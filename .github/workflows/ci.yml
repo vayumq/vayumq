@@ -44,7 +44,7 @@ jobs:
       # Release mode, as in CONTRIBUTING.md: the property, fault-injection and fuzz tests are slow in debug.
       - run: cargo test --release --locked
         env:
-          FUZZ_PORT_BASE: "49150"
+          FUZZ_PORT_BASE: "21150"
 
   deny:
     runs-on: ubuntu-latest

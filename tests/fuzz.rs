@@ -24,10 +24,12 @@ use std::sync::LazyLock;
 use std::time::{Duration, Instant};
 use std::{env, fs, thread};
 
-/// Listener ports are FUZZ_PORT_BASE (default 49150) to +3, so checkouts fuzzing side by side
-/// don't probe each other's brokers.
+/// Listener ports are FUZZ_PORT_BASE (default 21150) to +3, so checkouts fuzzing side by side
+/// don't probe each other's brokers. Below Linux's ephemeral range (32768-60999, macOS
+/// 49152-65535): there any outgoing connection, these tests' own clients included, can hold the
+/// port first (CI saw "Address already in use" at the old default, 49150).
 fn port(i: u16) -> u16 {
-    env::var("FUZZ_PORT_BASE").ok().and_then(|v| v.parse().ok()).unwrap_or(49150) + i
+    env::var("FUZZ_PORT_BASE").ok().and_then(|v| v.parse().ok()).unwrap_or(21150) + i
 }
 static ADDR: LazyLock<String> = LazyLock::new(|| format!("127.0.0.1:{}", port(0)));
 static REPRO_ADDR: LazyLock<String> = LazyLock::new(|| format!("127.0.0.1:{}", port(1)));

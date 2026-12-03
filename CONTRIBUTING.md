@@ -93,7 +93,7 @@ Fetch is the mirror image: `data::fetch` reads whole batches below the high wate
 | What | Command | Notes |
 |---|---|---|
 | Unit + property tests | `CARGO_INCREMENTAL=0 cargo test --release --bin vayu` | ~2 min; includes child-process fault tests (disk full, fsync failure, fd exhaustion) |
-| Fuzz | `FUZZ_PORT_BASE=49650 cargo test --release --test fuzz` | starts brokers on FUZZ_PORT_BASE..+3; pick your own base when running beside other checkouts |
+| Fuzz | `FUZZ_PORT_BASE=21650 cargo test --release --test fuzz` | starts brokers on FUZZ_PORT_BASE..+3; pick your own base when running beside other checkouts |
 | Client compatibility | `VAYUMQ_LISTEN=127.0.0.1:9492 target/release/vayu start` then `BOOTSTRAP=localhost:9492 compat/run.sh` | Java, librdkafka (Python), franz-go, kafkajs in Docker; 25 scenarios |
 | Crash (kill -9) | `PORT=9492 KILLS=5 tests/crash.sh` | idempotent acks=all producer; must report 0 lost, 0 duplicated |
 | 3-node cluster | `tests/cluster.sh` | ports 29192-29393, data in /var/tmp/vayu-repl; replicas must be byte-identical |
