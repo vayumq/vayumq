@@ -66,9 +66,10 @@ Storage modes (later, chosen per topic): **fast** (local disk + Raft) and **chea
 
 | Stage | Scope |
 |---|---|
-| **0.1** (first release) | Kafka 4.x wire protocol (produce/fetch, idempotent producers, classic consumer groups, admin and ACL APIs); segments, retention, compaction; TLS, SASL PLAIN/SCRAM, ACLs; **scheduled topics**; **built-in Postgres CDC**; **web console** (built in, and standalone for Apache Kafka and Redpanda); **MCP server**; **3-node replication** (Raft metadata quorum, ISR, leader epochs, failover); `vayu` CLI and bench; crash, failover and fuzz tests; 5-client compatibility suite |
-| **Next** | Deterministic simulation testing; adding and removing nodes, leader rebalancing; scheduled topics and CDC in cluster mode; TLS on the internal cluster port; tiered storage on S3; Schema Registry (Confluent-compatible REST API) |
-| **Later** | Transactions/exactly-once; MySQL CDC; large payloads (claim-check to S3); KIP-848 consumer protocol; share groups (queues); Helm chart and Kubernetes operator; Jepsen |
+| **0.1** (first release) | Kafka 4.x wire protocol (produce/fetch, idempotent producers, classic consumer groups, admin and ACL APIs); segments, retention, compaction; TLS, SASL PLAIN/SCRAM, ACLs; **scheduled topics**; **built-in Postgres CDC**; **web console** (built in, and standalone for Apache Kafka and Redpanda); **MCP server**; **3-node replication** (Raft metadata quorum, ISR, leader epochs, failover; users and ACLs replicated; mutual TLS between nodes); `vayu` CLI and bench; crash, failover and fuzz tests; 5-client compatibility suite |
+| **Now** | Adding and removing nodes, partition reassignment with throttle, leader rebalancing (ElectLeaders); DeleteRecords, OffsetDelete, OffsetForLeaderEpoch, DescribeTopicPartitions; rolling-upgrade checks, disk-full guard; producer-id expiry; Helm chart, Grafana dashboards; deterministic simulation testing |
+| **Next** | Transactions/exactly-once (incl. KIP-890); KIP-848 consumer protocol; share groups (queues) with scheduled delivery; MCP for any Kafka (agent identities, audit, OAuth); scheduled topics and CDC in cluster mode |
+| **Then** | Tiered storage on S3; Schema Registry (Confluent-compatible REST API) with broker-side validation; quotas; rack awareness and follower fetching; Iceberg topics; migration tool; Kubernetes operator; MySQL CDC; large payloads (claim-check to S3); Jepsen |
 | **Enterprise** | SSO + RBAC, audit logs, migration tool with offset preservation, multi-region replication, BYOC control plane, Indian compliance pack (RBI/SEBI), **Oracle / SQL Server / DB2 CDC** |
 
 ## New features beyond Kafka

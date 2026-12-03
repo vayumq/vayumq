@@ -76,6 +76,7 @@ Runnable clients for Python, Go, Node and Java are in [`examples/`](examples/).
 | **Debezium and Kafka Connect** | Prefer the standard stack? Kafka Connect and Debezium 3.7 (Postgres and MySQL) run on VayuMQ unchanged, verified across broker `kill -9`s. [Guide](https://vayumq.github.io/guides/compaction-connect/) |
 | **Web console** | `vayu start --console` for this broker, or `vayu console -b kafka1:9092` as a **standalone console for Apache Kafka and Redpanda** too: live data flow, topics, message browser with live tail, consumer lag and offset reset with dry run, ACLs, data masking. [Guide](https://vayumq.github.io/guides/console/) |
 | **MCP for AI agents** | `vayu mcp` lets Claude, Cursor and other agents list topics, read messages and check lag. Read-only unless you allow writes. [Guide](https://vayumq.github.io/guides/mcp/) |
+| **Replication** | `vayu start --node-id N --peers ...`: a Raft metadata quorum with Kafka-style ISR, high watermark and leader epochs; acks=all survives losing a node. Users and ACLs are replicated too, and node-to-node traffic can be mutual TLS. [Guide](https://vayumq.github.io/guides/cluster/) |
 | **Security** | TLS (rustls, optional mTLS), SASL PLAIN and SCRAM-SHA-256/512, Kafka-style ACLs managed with `vayu acl` or `kafka-acls.sh`, console login. [Guide](https://vayumq.github.io/guides/security/) |
 | **Built-in benchmark** | `vayu bench` load-tests any Kafka-compatible broker and reports throughput and latency percentiles the way `kafka-producer-perf-test` does. |
 
@@ -93,7 +94,8 @@ Every number here comes from a run you can repeat; the screenshots and raw outpu
 |---|---|---|
 | Client compatibility | **25/25** scenarios pass across Java, Kafka CLI tools, librdkafka (Python), franz-go, kafkajs, plus `kafka-producer-perf-test` | `compat/run.sh` |
 | Crash safety | 5 × `kill -9` during writes: **340,216 acked, 0 lost, 0 duplicated**, all in order | `tests/crash.sh` |
-| 3-node failover | 10 × `kill -9` of the partition leader under acks=all load: **612,105 acked, 0 lost, 0 duplicated**; consumer group resumed with 0 reprocessed; with 2 of 3 nodes down, 0 writes acked | `tests/failover.sh` |
+| 3-node failover | 10 × `kill -9` of the partition leader under acks=all load: **799,358 acked, 0 lost, 0 duplicated**; consumer group resumed with 0 reprocessed; with 2 of 3 nodes down, 0 writes acked (2026-12-04) | `tests/failover.sh` |
+| Cluster security | users and ACLs changed through any node apply on every node; a deleted user stays deleted after restarts; node-to-node mutual TLS refuses plain TCP, other CAs and unauthorized certificates | `tests/cluster-security.sh`, `tests/cluster-tls.sh` |
 | Protocol fuzzing | 20,000 malformed and mutated frames + 5,000 SASL cases: **no crash, no hang** | `cargo test --release --test fuzz` |
 | Kafka Connect | worker restart resumes from compacted topics: **600 lines in, 600 out, none duplicated** | `docs/proof/connect.sh` |
 | Debezium (Postgres + MySQL) | **19/19 and 21/21 records exactly once** across a worker restart and 2 broker `kill -9`s | `docs/proof/debezium.sh` |
@@ -153,8 +155,9 @@ VayuMQ is early. What works is tested hard (see [Proof](#proof)); what is missin
   [design and limits](docs/replication.md)). Proven by `tests/cluster.sh` (replicas byte-identical) and
   `tests/failover.sh` (10 × `kill -9` of the leader under acks=all load: 0 acked records lost or
   duplicated; consumer groups resume at their committed offsets; with 2 of 3 nodes down no write is
-  acked). Not done yet: adding/removing nodes, leader rebalancing, scheduled topics and CDC in
-  cluster mode. Without `--peers` VayuMQ is a single node exactly as before.
+  acked). Users and ACLs are replicated, and node-to-node traffic can be mutual TLS. Not done
+  yet: adding/removing nodes, leader rebalancing, scheduled topics and CDC in cluster mode.
+  Without `--peers` VayuMQ is a single node exactly as before.
 - **No transactions** (`transactional.id`, exactly-once across partitions) and no KIP-848 consumer
   protocol yet; the classic consumer group protocol is used by every client today.
 - **Not yet for critical production.** Fine for development, testing, CI and internal tools; run a
@@ -162,9 +165,9 @@ VayuMQ is early. What works is tested hard (see [Proof](#proof)); what is missin
 
 ## Roadmap
 
-| Next | Later |
-|---|---|
-| Cluster membership changes and leader rebalancing, deterministic simulation testing, tiered storage on S3, Schema Registry (Confluent-compatible API) | Transactions, MySQL CDC, large payloads via S3, Helm chart, KIP-848, Jepsen |
+| Now | Next | Then |
+|---|---|---|
+| Adding and removing nodes, partition reassignment, leader rebalancing, DeleteRecords and the other missing admin APIs, Helm chart, deterministic simulation testing | Transactions and exactly-once, KIP-848 consumer protocol, share groups (queues), MCP for any Kafka with agent identities and audit | Tiered storage on S3, Schema Registry (Confluent-compatible API), quotas, Iceberg topics, migration tool, Kubernetes operator, Jepsen |
 
 Full roadmap: [DESIGN.md](DESIGN.md#roadmap).
 
