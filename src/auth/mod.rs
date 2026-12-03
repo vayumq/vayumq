@@ -7,9 +7,10 @@
 //! Users and ACLs are small JSON files in the data dir (`users.json`, `acls.json`), written
 //! atomically (temp file + fsync + rename + dir fsync). Only SCRAM credentials are stored
 //! (salt, StoredKey, ServerKey), never passwords.
-// Limit: single-node files; when Raft replication lands, move users/ACLs into an internal
-// compacted topic (as Kafka's UserScramCredentialRecord / AccessControlEntryRecord in
-// __cluster_metadata) so every node has the same view.
+//!
+//! In a cluster the replicated metadata (`cluster::meta`) is the source of truth: changes are
+//! proposed through Raft, every node applies them, and the files become a local cache. Each
+//! node merges the files it had before joining once, when it first catches up.
 
 pub mod acl;
 pub mod apis;
@@ -21,14 +22,15 @@ use std::collections::{BTreeMap, HashMap};
 use std::io::Write;
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::{Duration, Instant};
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, anyhow};
 use bytes::Bytes;
 use kafka_protocol::messages::*;
 use kafka_protocol::protocol::StrBytes;
 
+use crate::cluster::meta::{Cmd, Meta};
 use acl::Acl;
 use scram::{Credential, Mechanism};
 
@@ -82,6 +84,11 @@ pub struct Security {
     acls: RwLock<Vec<Acl>>,
     pub cfg: Config,
     failures: Mutex<HashMap<IpAddr, (u32, Instant)>>,
+    /// Set in cluster mode: users and ACLs live in the replicated metadata.
+    cluster: OnceLock<Arc<crate::cluster::Cluster>>,
+    /// One `sync` at a time: the request that made a change and the task following the metadata
+    /// both sync, and two concurrent writes of the same temp file would race on its rename.
+    sync_lock: Mutex<()>,
 }
 
 fn write_atomic(dir: &Path, name: &str, data: &[u8]) -> std::io::Result<()> {
@@ -110,6 +117,31 @@ pub fn save_users(dir: &Path, u: &Users) -> Result<()> {
     Ok(write_atomic(dir, USERS_FILE, &serde_json::to_vec_pretty(u)?)?)
 }
 
+fn save_acls(dir: &Path, a: &[Acl]) -> Result<()> {
+    std::fs::create_dir_all(dir)?;
+    Ok(write_atomic(dir, ACLS_FILE, &serde_json::to_vec_pretty(a)?)?)
+}
+
+/// The credential changes that turn `cur` into `next`: Some = add or replace, None = remove.
+fn users_diff(cur: &Users, next: &Users) -> Vec<(String, Mechanism, Option<Credential>)> {
+    let mut ops = Vec::new();
+    for (n, creds) in next {
+        for (m, c) in creds {
+            if cur.get(n).and_then(|x| x.get(m)) != Some(c) {
+                ops.push((n.clone(), *m, Some(c.clone())));
+            }
+        }
+    }
+    for (n, creds) in cur {
+        for m in creds.keys() {
+            if !next.get(n).is_some_and(|x| x.contains_key(m)) {
+                ops.push((n.clone(), *m, None));
+            }
+        }
+    }
+    ops
+}
+
 impl Security {
     pub fn open(dir: &Path, cfg: Config) -> Result<Security> {
         let users = load_users(dir)?;
@@ -120,6 +152,8 @@ impl Security {
             acls: RwLock::new(acls),
             cfg,
             failures: Mutex::default(),
+            cluster: OnceLock::new(),
+            sync_lock: Mutex::default(),
         })
     }
 
@@ -131,6 +165,8 @@ impl Security {
             acls: RwLock::default(),
             cfg: Config::default(),
             failures: Mutex::default(),
+            cluster: OnceLock::new(),
+            sync_lock: Mutex::default(),
         }
     }
 
@@ -161,32 +197,99 @@ impl Security {
         self.users.read().unwrap().clone()
     }
 
-    /// Apply upserts and deletes all-or-nothing and persist.
-    pub fn alter_users(&self, f: impl FnOnce(&mut Users)) -> Result<()> {
-        let mut g = self.users.write().unwrap();
-        let mut next = g.clone();
+    /// Apply upserts and deletes all-or-nothing and persist; in a cluster, through Raft.
+    pub async fn alter_users(&self, f: impl FnOnce(&mut Users)) -> Result<()> {
+        let Some(c) = self.cluster.get() else {
+            let mut g = self.users.write().unwrap();
+            let mut next = g.clone();
+            f(&mut next);
+            next.retain(|_, c| !c.is_empty());
+            save_users(&self.dir, &next)?;
+            *g = next;
+            return Ok(());
+        };
+        let cur = self.users();
+        let mut next = cur.clone();
         f(&mut next);
-        next.retain(|_, c| !c.is_empty());
-        save_users(&self.dir, &next)?;
-        *g = next;
-        Ok(())
+        let ops = users_diff(&cur, &next);
+        if ops.is_empty() {
+            return Ok(());
+        }
+        c.propose(Cmd::AlterUsers { ops: ops.clone() }).await.map_err(|(code, msg)| anyhow!("{msg} (error {code})"))?;
+        c.wait_for(|m| ops.iter().all(|(n, mech, cred)| m.users.get(n).and_then(|x| x.get(mech)) == cred.as_ref()))
+            .await;
+        self.sync(c.me, &c.meta())
     }
 
     pub fn acls(&self) -> Vec<Acl> {
         self.acls.read().unwrap().clone()
     }
 
-    /// Add/remove ACLs and persist. Returns what `f` returns.
-    pub fn alter_acls<T>(&self, f: impl FnOnce(&mut Vec<Acl>) -> T) -> Result<T> {
-        let mut g = self.acls.write().unwrap();
-        let mut next = g.clone();
-        let out = f(&mut next);
-        if next != *g {
-            std::fs::create_dir_all(&self.dir)?;
-            write_atomic(&self.dir, ACLS_FILE, &serde_json::to_vec_pretty(&next)?)?;
-            *g = next;
+    /// Add ACLs (duplicates are skipped) and persist; in a cluster, through Raft.
+    pub async fn add_acls(&self, add: Vec<Acl>) -> Result<()> {
+        self.change_acls(add, Vec::new()).await.map(|_| ())
+    }
+
+    /// Delete the ACLs matching each filter; returns the matches per filter. In a cluster the
+    /// filters are matched against the replicated ACLs; the returned matches come from this
+    /// node's copy just before (Kafka returns the controller's, which can be newer).
+    pub async fn delete_acls(&self, filters: Vec<acl::Filter>) -> Result<Vec<Vec<Acl>>> {
+        self.change_acls(Vec::new(), filters).await
+    }
+
+    async fn change_acls(&self, add: Vec<Acl>, filters: Vec<acl::Filter>) -> Result<Vec<Vec<Acl>>> {
+        let matched = |acls: &[Acl]| -> Vec<Vec<Acl>> {
+            filters.iter().map(|f| acls.iter().filter(|a| f.matches(a)).cloned().collect()).collect()
+        };
+        let Some(c) = self.cluster.get() else {
+            let mut g = self.acls.write().unwrap();
+            let out = matched(&g);
+            let mut next = g.clone();
+            next.retain(|a| !filters.iter().any(|f| f.matches(a)));
+            for a in add {
+                if !next.contains(&a) {
+                    next.push(a);
+                }
+            }
+            if next != *g {
+                save_acls(&self.dir, &next)?;
+                *g = next;
+            }
+            return Ok(out);
+        };
+        let out = matched(&self.acls());
+        if add.is_empty() && filters.is_empty() {
+            return Ok(out);
         }
+        let gone: Vec<Acl> = out.iter().flatten().cloned().collect();
+        let cmd = Cmd::AlterAcls { add: add.clone(), remove_matching: filters.clone() };
+        c.propose(cmd).await.map_err(|(code, msg)| anyhow!("{msg} (error {code})"))?;
+        c.wait_for(|m| add.iter().all(|a| m.acls.contains(a)) && !gone.iter().any(|a| m.acls.contains(a))).await;
+        self.sync(c.me, &c.meta())?;
         Ok(out)
+    }
+
+    /// Cluster mode from now on: users and ACLs come from the replicated metadata.
+    pub fn attach(&self, c: Arc<crate::cluster::Cluster>) {
+        let _ = self.cluster.set(c);
+    }
+
+    /// Take users and ACLs from the replicated metadata (and cache them in the files), once this
+    /// node's own pre-cluster files are merged in; until then the local files stay in force.
+    pub fn sync(&self, me: i32, m: &Meta) -> Result<()> {
+        if !m.imported.contains(&me) {
+            return Ok(());
+        }
+        let _one_at_a_time = self.sync_lock.lock().unwrap();
+        if *self.users.read().unwrap() != m.users {
+            save_users(&self.dir, &m.users)?;
+            *self.users.write().unwrap() = m.users.clone();
+        }
+        if *self.acls.read().unwrap() != m.acls {
+            save_acls(&self.dir, &m.acls)?;
+            *self.acls.write().unwrap() = m.acls.clone();
+        }
+        Ok(())
     }
 
     pub fn allowed(&self, principal: &str, host: &str, op: i8, resource_type: i8, name: &str) -> bool {
@@ -413,11 +516,12 @@ mod tests {
     fn sec(dir: &Path, mechs: &[&str]) -> Arc<Security> {
         let cfg = Config { mechanisms: mechs.iter().map(|m| m.to_string()).collect(), ..Config::default() };
         let s = Security::open(dir, cfg).unwrap();
-        s.alter_users(|u| {
+        futures_util::FutureExt::now_or_never(s.alter_users(|u| {
             for m in Mechanism::ALL {
                 u.entry("alice".into()).or_default().insert(m, scram::new_credential(m, "pw", 4096));
             }
-        })
+        }))
+        .expect("single node: completes at once")
         .unwrap();
         Arc::new(s)
     }

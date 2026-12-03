@@ -300,8 +300,35 @@ impl Cluster {
 
 /// Starts the internal listener and the background tasks: heartbeats, the controller's session
 /// checks, metadata reconciliation (with one fetcher per followed partition) and ISR updates.
-pub fn run(b: Arc<Broker>, listener: tokio::net::TcpListener) {
+pub fn run(b: Arc<Broker>, listener: tokio::net::TcpListener, sec: Arc<crate::auth::Security>) {
     let c = b.cluster.clone().expect("invariant: run is only called in cluster mode");
+
+    // Users and ACLs: merge this node's pre-cluster files once, then follow the metadata.
+    sec.attach(c.clone());
+    let c2 = c.clone();
+    tokio::spawn(async move {
+        let mut rx = c2.changed.clone();
+        loop {
+            if c2.caught_up() {
+                if !c2.meta().imported.contains(&c2.me) {
+                    let cmd = Cmd::ImportSecurity { node: c2.me, users: sec.users(), acls: sec.acls() };
+                    match c2.propose(cmd).await {
+                        Ok(()) => c2.wait_for(|m| m.imported.contains(&c2.me)).await,
+                        Err((code, msg)) => {
+                            tracing::warn!("cluster: importing local users/ACLs: {msg} ({code}); retrying")
+                        }
+                    }
+                }
+                if let Err(e) = sec.sync(c2.me, &c2.meta()) {
+                    tracing::error!("cluster: saving users/ACLs locally: {e:#}");
+                }
+            }
+            // Woken by every metadata change; the timeout covers catching up (not signalled).
+            if let Ok(Err(_)) = tokio::time::timeout(Duration::from_secs(1), rx.changed()).await {
+                tokio::time::sleep(Duration::from_secs(1)).await;
+            }
+        }
+    });
     let (b2, c2) = (b.clone(), c.clone());
     tokio::spawn(async move {
         let res = rpc::serve(listener, move |kind, body| {

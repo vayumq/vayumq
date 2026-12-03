@@ -72,7 +72,7 @@ mod b64 {
 }
 
 /// What the server keeps per user and mechanism (Kafka ScramCredential).
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Credential {
     #[serde(with = "b64")]
     pub salt: Vec<u8>,
@@ -81,6 +81,13 @@ pub struct Credential {
     #[serde(with = "b64")]
     pub server_key: Vec<u8>,
     pub iterations: u32,
+}
+
+/// Keys stay out of logs and panic messages.
+impl std::fmt::Debug for Credential {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Credential {{ iterations: {}, .. }}", self.iterations)
+    }
 }
 
 fn mac(m: Mechanism, key: &[u8], data: &[u8]) -> Vec<u8> {

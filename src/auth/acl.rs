@@ -135,6 +135,7 @@ pub fn authorize_any(
 }
 
 /// A DescribeAcls / DeleteAcls filter (AclBindingFilter). `None` strings mean "any".
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Filter {
     pub resource_type: i8,
     pub name: Option<String>,

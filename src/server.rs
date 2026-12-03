@@ -514,11 +514,15 @@ fn handle(b: &Arc<Broker>, sess: &auth::Session, mut frame: Bytes) -> Result<Rep
             }
             done(ResponseKind::DescribeCluster(resp))
         }),
-        RequestKind::CreateAcls(r) => ready(done(ResponseKind::CreateAcls(apis::create_acls(&az, r)))),
+        RequestKind::CreateAcls(r) => {
+            Box::pin(async move { done(ResponseKind::CreateAcls(apis::create_acls(&az, r).await)) })
+        }
         RequestKind::DescribeAcls(r) => ready(done(ResponseKind::DescribeAcls(apis::describe_acls(&az, r)))),
-        RequestKind::DeleteAcls(r) => ready(done(ResponseKind::DeleteAcls(apis::delete_acls(&az, r)))),
+        RequestKind::DeleteAcls(r) => {
+            Box::pin(async move { done(ResponseKind::DeleteAcls(apis::delete_acls(&az, r).await)) })
+        }
         RequestKind::AlterUserScramCredentials(r) => {
-            ready(done(ResponseKind::AlterUserScramCredentials(apis::alter_scram(&az, r))))
+            Box::pin(async move { done(ResponseKind::AlterUserScramCredentials(apis::alter_scram(&az, r).await)) })
         }
         RequestKind::DescribeUserScramCredentials(r) => {
             ready(done(ResponseKind::DescribeUserScramCredentials(apis::describe_scram(&az, r))))
@@ -890,18 +894,18 @@ mod tests {
                 .or_default()
                 .insert(scram::Mechanism::Sha512, scram::new_credential(scram::Mechanism::Sha512, "pw", 4096));
         })
+        .await
         .unwrap();
-        sec.alter_acls(|a| {
-            a.push(acl::Acl {
-                resource_type: acl::TOPIC,
-                name: "t".into(),
-                pattern: acl::LITERAL,
-                principal: "User:alice".into(),
-                host: "*".into(),
-                operation: acl::READ,
-                permission: acl::ALLOW,
-            })
-        })
+        sec.add_acls(vec![acl::Acl {
+            resource_type: acl::TOPIC,
+            name: "t".into(),
+            pattern: acl::LITERAL,
+            principal: "User:alice".into(),
+            host: "*".into(),
+            operation: acl::READ,
+            permission: acl::ALLOW,
+        }])
+        .await
         .unwrap();
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap().to_string();

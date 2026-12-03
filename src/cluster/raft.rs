@@ -40,9 +40,25 @@ use tokio::sync::watch;
 use super::meta::{Cmd, Meta, Reply};
 use super::rpc;
 
+/// For logs. Security commands show names only: credentials (salted keys) never reach a log.
 impl fmt::Display for Cmd {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{self:?}")
+        match self {
+            Cmd::AlterUsers { ops } => {
+                let names: Vec<_> =
+                    ops.iter().map(|(n, m, c)| (n, m, if c.is_some() { "set" } else { "delete" })).collect();
+                write!(f, "AlterUsers {names:?}")
+            }
+            Cmd::ImportSecurity { node, users, acls } => {
+                write!(
+                    f,
+                    "ImportSecurity {{ node: {node}, users: {:?}, acls: {} }}",
+                    users.keys().collect::<Vec<_>>(),
+                    acls.len()
+                )
+            }
+            _ => write!(f, "{self:?}"),
+        }
     }
 }
 

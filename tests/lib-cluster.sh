@@ -18,8 +18,10 @@ wait_port() { for _ in $(seq "$2"); do (exec 3<>"/dev/tcp/${1%:*}/${1##*:}") 2>/
 node_start() { # node
   local i=$1
   mkdir -p "$DATA/n$i"
-  RUST_LOG=${RUST_LOG:-info} "$VAYU" start --listen "0.0.0.0:$(client_port "$i")" --advertised-host localhost \
-    --data-dir "$DATA/n$i" --node-id "$i" --peers "$PEERS" >> "$WORK/n$i.log" 2>&1 &
+  # LISTEN_PROTO (e.g. SASL_PLAINTEXT) and START_ARGS (extra flags) for tests that need them.
+  # shellcheck disable=SC2086
+  RUST_LOG=${RUST_LOG:-info} "$VAYU" start --listen "${LISTEN_PROTO:+$LISTEN_PROTO://}0.0.0.0:$(client_port "$i")" \
+    --advertised-host localhost --data-dir "$DATA/n$i" --node-id "$i" --peers "$PEERS" ${START_ARGS:-} >> "$WORK/n$i.log" 2>&1 &
   PID[$i]=$!
 }
 

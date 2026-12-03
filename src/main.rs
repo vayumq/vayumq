@@ -342,7 +342,7 @@ async fn start(s: Start) -> anyhow::Result<()> {
         Some(l) => {
             // Limit: scheduled topics and CDC are single-node only for now (docs/replication.md)
             tracing::warn!("cluster mode: scheduled topics (vayu.schedule) and built-in CDC are not available yet");
-            cluster::run(broker.clone(), l);
+            cluster::run(broker.clone(), l, sec.clone());
         }
         None => {
             schedule::spawn(broker.clone())?;

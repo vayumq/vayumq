@@ -145,6 +145,20 @@ node becomes the partition's leader it reads the whole partition back and rebuil
 offsets (`GroupMetadataManager.loadGroupsAndOffsets`); until then it answers
 `COORDINATOR_LOAD_IN_PROGRESS`, other nodes answer `NOT_COORDINATOR`, and clients re-discover it.
 
+## Users and ACLs
+
+SCRAM users and ACLs are part of the replicated metadata (Kafka's `UserScramCredentialRecord` and
+`AccessControlEntryRecord` in the KRaft log, `ScramControlManager` / `AclControlManager`). A
+change through any node (`vayu user`, `vayu acl`, `kafka-configs.sh`, `kafka-acls.sh`, the
+console) is proposed through Raft and applied by every node; `users.json` / `acls.json` become a
+local copy. DeleteAcls sends its filters, which are matched against the replicated ACLs when
+applied, as Kafka's controller does, so an ACL another node added a moment earlier is not missed.
+
+Before a node first joins, `vayu user add --data-dir` can seed users into its files; each node
+merges its files into the cluster once, when it first catches up (what the cluster already has
+wins). A node that restarts with an old file therefore cannot bring back a user or ACL deleted
+in the meantime. Only salted SCRAM keys are stored, and log lines name users, never keys.
+
 ## Guarantees (what the tests prove)
 
 - `tests/cluster.sh`: 3 nodes form a cluster; Metadata lists 3 brokers and the same leaders,
@@ -157,7 +171,12 @@ offsets (`GroupMetadataManager.loadGroupsAndOffsets`); until then it answers
   duplicated 0`). A consumer group commits, its coordinator is killed, and a new member resumes
   exactly at the committed offsets (0 reprocessed, 0 missing). With 2 of 3 nodes down, 100
   acks=all writes all fail and none is acked.
-- Unit tests: placement, fencing and election, ISR change validation (`cluster/meta.rs`); high
+- `tests/cluster-security.sh`: users seeded offline on nodes 1 and 3 log in on all three nodes;
+  a user added through node 2 logs in on nodes 1 and 3; an ACL added through node 3 is enforced
+  through node 1 and, removed through node 2, stops applying; a deleted user stays deleted after
+  the node that brought it restarts.
+- Unit tests: placement, fencing and election, ISR change validation, users/ACLs replay, one-time
+  import and no resurrection, credentials kept out of logs (`cluster/meta.rs`); high
   watermark, min ISR, ISR shrink/expand, epoch cache, divergence truncation end to end, wipe on
   out-of-range, dropping the empty epoch of a brief leader (a bug the 2-of-3-down test found),
   offline-until-assigned (`data/tests.rs` `replication`).

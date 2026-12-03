@@ -736,8 +736,8 @@ impl Console {
                     }
                     ["api", "groups", g, "reset", "preview"] => res(l.reset(g, &v, false, &az()).await),
                     ["api", "groups", g, "reset"] => res(l.reset(g, &v, true, &az()).await),
-                    ["api", "acls"] => res(l.create_acl(&v, &az())),
-                    ["api", "acls", "delete"] => res(l.delete_acl(&v, &az())),
+                    ["api", "acls"] => res(l.create_acl(&v, &az()).await),
+                    ["api", "acls", "delete"] => res(l.delete_acl(&v, &az()).await),
                     _ => err(StatusCode::NOT_FOUND, "not found"),
                 }
             }

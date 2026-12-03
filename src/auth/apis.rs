@@ -448,7 +448,7 @@ fn opt(v: &Option<StrBytes>) -> Option<String> {
     v.as_ref().map(|x| x.to_string())
 }
 
-pub fn create_acls(az: &Authz, r: CreateAclsRequest) -> CreateAclsResponse {
+pub async fn create_acls(az: &Authz, r: CreateAclsRequest) -> CreateAclsResponse {
     let fail = |code, msg: &str| AclCreationResult::default().with_error_code(code).with_error_message(Some(s(msg)));
     let results = if !az.cluster(acl::ALTER) {
         r.creations.iter().map(|_| fail(CLUSTER_AUTHORIZATION_FAILED, "Cluster authorization failed.")).collect()
@@ -471,13 +471,7 @@ pub fn create_acls(az: &Authz, r: CreateAclsRequest) -> CreateAclsResponse {
                 acl::validate(&a).map(|_| a)
             })
             .collect();
-        let saved = az.sec.alter_acls(|acls| {
-            for a in new.iter().flatten() {
-                if !acls.contains(a) {
-                    acls.push(a.clone());
-                }
-            }
-        });
+        let saved = az.sec.add_acls(new.iter().flatten().cloned().collect()).await;
         new.iter()
             .map(|a| match (a, &saved) {
                 (Err(e), _) => fail(INVALID_REQUEST, e),
@@ -551,7 +545,7 @@ pub fn describe_acls(az: &Authz, r: DescribeAclsRequest) -> DescribeAclsResponse
     resp.with_resources(resources)
 }
 
-pub fn delete_acls(az: &Authz, r: DeleteAclsRequest) -> DeleteAclsResponse {
+pub async fn delete_acls(az: &Authz, r: DeleteAclsRequest) -> DeleteAclsResponse {
     let fail =
         |code, msg: &str| DeleteAclsFilterResult::default().with_error_code(code).with_error_message(Some(s(msg)));
     if !az.cluster(acl::ALTER) || !az.sec.cfg.authorizer {
@@ -577,12 +571,7 @@ pub fn delete_acls(az: &Authz, r: DeleteAclsRequest) -> DeleteAclsResponse {
             )
         })
         .collect();
-    let removed = az.sec.alter_acls(|acls| {
-        let out: Vec<Vec<Acl>> =
-            filters.iter().map(|f| acls.iter().filter(|a| f.matches(a)).cloned().collect()).collect();
-        acls.retain(|a| !filters.iter().any(|f| f.matches(a)));
-        out
-    });
+    let removed = az.sec.delete_acls(filters).await;
     let results = match removed {
         Err(e) => r.filters.iter().map(|_| fail(-1, &format!("{e:#}"))).collect(),
         Ok(removed) => removed
@@ -614,7 +603,7 @@ pub fn delete_acls(az: &Authz, r: DeleteAclsRequest) -> DeleteAclsResponse {
 // KafkaApis.handleDescribeUserScramCredentialsRequest -> ScramImage.describe). The client sends
 // salt + salted password, never the password, as kafka-configs.sh does.
 
-pub fn alter_scram(az: &Authz, r: AlterUserScramCredentialsRequest) -> AlterUserScramCredentialsResponse {
+pub async fn alter_scram(az: &Authz, r: AlterUserScramCredentialsRequest) -> AlterUserScramCredentialsResponse {
     let mut errors: BTreeMap<String, (i16, String)> = BTreeMap::new();
     let mut seen = std::collections::HashSet::new();
     let mut ops: Vec<(String, Mechanism, Option<scram::Credential>)> = vec![];
@@ -669,15 +658,18 @@ pub fn alter_scram(az: &Authz, r: AlterUserScramCredentialsRequest) -> AlterUser
     let mut users: Vec<String> = ops.iter().map(|o| o.0.clone()).collect();
     users.dedup();
     if !ops.is_empty()
-        && let Err(e) = az.sec.alter_users(|u| {
-            for (name, m, cred) in ops {
-                let creds = u.entry(name).or_default();
-                match cred {
-                    Some(c) => creds.insert(m, c),
-                    None => creds.remove(&m),
-                };
-            }
-        })
+        && let Err(e) = az
+            .sec
+            .alter_users(|u| {
+                for (name, m, cred) in ops {
+                    let creds = u.entry(name).or_default();
+                    match cred {
+                        Some(c) => creds.insert(m, c),
+                        None => creds.remove(&m),
+                    };
+                }
+            })
+            .await
     {
         for n in users.drain(..) {
             errors.insert(n, (-1, format!("{e:#}")));
@@ -772,8 +764,9 @@ mod tests {
     /// An authorizer with `acls` for alice from 10.0.0.1.
     fn authz(dir: &std::path::Path, acls: Vec<Acl>, allow_if_no_acl: bool) -> Authz {
         let cfg = Config { authorizer: true, allow_if_no_acl, ..Config::default() };
+        let _ = std::fs::remove_file(dir.join(crate::auth::ACLS_FILE)); // exactly `acls`, nothing left from before
         let sec = Security::open(dir, cfg).unwrap();
-        sec.alter_acls(|a| *a = acls).unwrap();
+        futures_util::FutureExt::now_or_never(sec.add_acls(acls)).expect("single node: completes at once").unwrap();
         Authz { sec: Arc::new(sec), principal: ALICE.into(), host: "10.0.0.1".into() }
     }
 

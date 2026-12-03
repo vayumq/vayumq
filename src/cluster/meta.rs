@@ -22,6 +22,10 @@ use std::collections::{BTreeMap, BTreeSet};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+use crate::auth::Users;
+use crate::auth::acl::{Acl, Filter};
+use crate::auth::scram::{Credential, Mechanism};
+
 pub const NO_LEADER: i32 = -1;
 
 const UNKNOWN_TOPIC_OR_PARTITION: i16 = 3;
@@ -40,6 +44,16 @@ pub struct Meta {
     pub topics: BTreeMap<String, Topic>,
     /// Ids of deleted topics, so a node that was down drops its local copy (and only that).
     pub deleted: BTreeSet<Uuid>,
+    /// SCRAM users and ACLs, the same on every node (Kafka keeps them in the metadata log as
+    /// UserScramCredentialRecord / AccessControlEntryRecord). Only salted keys, never passwords.
+    #[serde(default)]
+    pub users: Users,
+    #[serde(default)]
+    pub acls: Vec<Acl>,
+    /// Nodes that have imported their pre-cluster `users.json` / `acls.json` (once each, so a
+    /// node restarting with an old file never brings back a user or ACL deleted since).
+    #[serde(default)]
+    pub imported: BTreeSet<i32>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -108,6 +122,24 @@ pub enum Cmd {
         leader_epoch: i32,
         epoch: i32,
         isr: Vec<i32>,
+    },
+    /// Add, replace (Some) or remove (None) SCRAM credentials (AlterUserScramCredentials).
+    AlterUsers {
+        ops: Vec<(String, Mechanism, Option<Credential>)>,
+    },
+    /// CreateAcls adds exact entries; DeleteAcls sends its filters, matched here against the
+    /// replicated ACLs (as Kafka's controller does), so an ACL another node added a moment ago
+    /// is not missed by a node whose copy is behind.
+    AlterAcls {
+        add: Vec<Acl>,
+        remove_matching: Vec<Filter>,
+    },
+    /// A node's local users/ACLs from before it joined the cluster, merged in once per node;
+    /// what the cluster already has wins.
+    ImportSecurity {
+        node: i32,
+        users: Users,
+        acls: Vec<Acl>,
     },
 }
 
@@ -224,6 +256,43 @@ impl Meta {
                 p.epoch += 1;
                 Ok(())
             }
+            Cmd::AlterUsers { ops } => {
+                for (name, m, cred) in ops {
+                    let creds = self.users.entry(name.clone()).or_default();
+                    match cred {
+                        Some(c) => creds.insert(*m, c.clone()),
+                        None => creds.remove(m),
+                    };
+                }
+                self.users.retain(|_, c| !c.is_empty());
+                Ok(())
+            }
+            Cmd::AlterAcls { add, remove_matching } => {
+                self.acls.retain(|a| !remove_matching.iter().any(|f| f.matches(a)));
+                for a in add {
+                    if !self.acls.contains(a) {
+                        self.acls.push(a.clone());
+                    }
+                }
+                Ok(())
+            }
+            Cmd::ImportSecurity { node, users, acls } => {
+                if self.imported.insert(*node) {
+                    for (name, creds) in users {
+                        let have = self.users.entry(name.clone()).or_default();
+                        for (m, c) in creds {
+                            have.entry(*m).or_insert_with(|| c.clone());
+                        }
+                    }
+                    self.users.retain(|_, c| !c.is_empty());
+                    for a in acls {
+                        if !self.acls.contains(a) {
+                            self.acls.push(a.clone());
+                        }
+                    }
+                }
+                Ok(())
+            }
         }
     }
 
@@ -287,6 +356,112 @@ mod tests {
 
     fn part(m: &Meta, t: &str, p: usize) -> Part {
         m.topics[t].parts[p].clone()
+    }
+
+    fn cred(pw: &str) -> Credential {
+        crate::auth::scram::new_credential(Mechanism::Sha512, pw, 4096)
+    }
+
+    fn acl(principal: &str, op: i8) -> Acl {
+        use crate::auth::acl::*;
+        Acl {
+            resource_type: TOPIC,
+            name: "t".into(),
+            pattern: LITERAL,
+            principal: principal.into(),
+            host: "*".into(),
+            operation: op,
+            permission: ALLOW,
+        }
+    }
+
+    fn users(pairs: &[(&str, &Credential)]) -> Users {
+        pairs.iter().map(|(n, c)| (n.to_string(), [(Mechanism::Sha512, (*c).clone())].into())).collect()
+    }
+
+    /// ScramControlManager.replay: upsert and remove per (user, mechanism); a user with no
+    /// mechanism left is gone. Replayed on another copy, the result is the same.
+    #[test]
+    fn users_replicate_deterministically() {
+        let (a, b) = (cred("a"), cred("b"));
+        let cmds = [
+            Cmd::AlterUsers { ops: vec![("alice".into(), Mechanism::Sha512, Some(a.clone()))] },
+            Cmd::AlterUsers { ops: vec![("bob".into(), Mechanism::Sha512, Some(b.clone()))] },
+            Cmd::AlterUsers { ops: vec![("alice".into(), Mechanism::Sha512, None)] },
+        ];
+        let (mut m1, mut m2) = (Meta::default(), Meta::default());
+        for c in &cmds {
+            m1.apply(c).unwrap();
+            m2.apply(c).unwrap();
+        }
+        assert_eq!(m1, m2);
+        assert_eq!(m1.users, users(&[("bob", &b)]));
+    }
+
+    /// A node merges its pre-cluster files once; the cluster's entries win, and a node that
+    /// restarts with an old file can't bring back a user deleted since.
+    #[test]
+    fn import_once_per_node_and_no_resurrection() {
+        let (old, new) = (cred("old"), cred("new"));
+        let mut m = Meta::default();
+        m.apply(&Cmd::AlterUsers { ops: vec![("alice".into(), Mechanism::Sha512, Some(new.clone()))] }).unwrap();
+        let file = users(&[("alice", &old), ("carol", &old)]);
+        m.apply(&Cmd::ImportSecurity { node: 2, users: file.clone(), acls: vec![acl("User:carol", 3)] }).unwrap();
+        assert_eq!(m.users, users(&[("alice", &new), ("carol", &old)]), "cluster's alice wins, carol is merged");
+        assert_eq!(m.acls, vec![acl("User:carol", 3)]);
+
+        m.apply(&Cmd::AlterUsers { ops: vec![("carol".into(), Mechanism::Sha512, None)] }).unwrap();
+        m.apply(&Cmd::AlterAcls { add: vec![], remove_matching: vec![filter("User:carol")] }).unwrap();
+        m.apply(&Cmd::ImportSecurity { node: 2, users: file, acls: vec![acl("User:carol", 3)] }).unwrap();
+        assert_eq!(m.users, users(&[("alice", &new)]), "second import from node 2 is ignored");
+        assert!(m.acls.is_empty());
+        assert_eq!(m.imported, BTreeSet::from([2]));
+    }
+
+    fn filter(principal: &str) -> crate::auth::acl::Filter {
+        use crate::auth::acl::*;
+        Filter {
+            resource_type: ANY,
+            name: None,
+            pattern: ANY,
+            principal: Some(principal.into()),
+            host: None,
+            operation: ANY,
+            permission: ANY,
+        }
+    }
+
+    /// DeleteAcls filters are matched against the replicated ACLs at apply time, so an ACL
+    /// added by another node just before is removed too; adds are deduplicated.
+    #[test]
+    fn acl_filters_match_replicated_state() {
+        let mut m = Meta::default();
+        m.apply(&Cmd::AlterAcls { add: vec![acl("User:x", 3), acl("User:y", 3)], remove_matching: vec![] }).unwrap();
+        m.apply(&Cmd::AlterAcls { add: vec![acl("User:x", 4), acl("User:x", 3)], remove_matching: vec![] }).unwrap();
+        assert_eq!(m.acls.len(), 3);
+        m.apply(&Cmd::AlterAcls { add: vec![], remove_matching: vec![filter("User:x")] }).unwrap();
+        assert_eq!(m.acls, vec![acl("User:y", 3)]);
+    }
+
+    /// Metadata snapshots from before users/ACLs were replicated still load.
+    #[test]
+    fn old_snapshot_loads() {
+        let m: Meta = serde_json::from_str(r#"{"brokers":{},"topics":{},"deleted":[]}"#).unwrap();
+        assert!(m.users.is_empty() && m.acls.is_empty() && m.imported.is_empty());
+    }
+
+    /// Credentials never reach logs: Display of a security command shows names only.
+    #[test]
+    fn security_commands_log_no_keys() {
+        let c = cred("secret");
+        let key = serde_json::to_value(&c).unwrap()["stored_key"].as_str().unwrap().to_string();
+        let shown = format!(
+            "{} {} {:?}",
+            Cmd::AlterUsers { ops: vec![("alice".into(), Mechanism::Sha512, Some(c.clone()))] },
+            Cmd::ImportSecurity { node: 1, users: users(&[("alice", &c)]), acls: vec![] },
+            c
+        );
+        assert!(shown.contains("alice") && !shown.contains(&key), "{shown}");
     }
 
     /// StripedReplicaPlacerTest-style: every partition gets rf distinct live replicas, leaders spread.

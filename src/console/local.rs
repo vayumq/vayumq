@@ -465,12 +465,12 @@ impl Local {
         ops::create_partitions_result(resp)
     }
 
-    pub fn create_acl(&self, v: &Value, az: &Authz) -> Result<Value> {
-        ops::create_acls_result(apis::create_acls(az, ops::create_acls_request(&ops::acl_spec(v)?)))
+    pub async fn create_acl(&self, v: &Value, az: &Authz) -> Result<Value> {
+        ops::create_acls_result(apis::create_acls(az, ops::create_acls_request(&ops::acl_spec(v)?)).await)
     }
 
-    pub fn delete_acl(&self, v: &Value, az: &Authz) -> Result<Value> {
-        ops::delete_acls_result(apis::delete_acls(az, ops::delete_acls_request(&ops::acl_spec(v)?)))
+    pub async fn delete_acl(&self, v: &Value, az: &Authz) -> Result<Value> {
+        ops::delete_acls_result(apis::delete_acls(az, ops::delete_acls_request(&ops::acl_spec(v)?)).await)
     }
 
     pub fn brokers(&self) -> Value {
