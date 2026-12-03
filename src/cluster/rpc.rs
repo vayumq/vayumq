@@ -1,19 +1,23 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Copyright (c) 2026 VayuMQ authors
 
-//! Node-to-node transport on the `--peers` address: plain TCP, one request at a time per
-//! connection. Request `u32 len | u8 kind | body`, reply `u32 len | body`. Bodies are JSON, except
-//! that a replica fetch reply is `u32 json_len | JSON | record batches` (batches go as stored).
+//! Node-to-node transport on the `--peers` address, one request at a time per connection.
+//! Request `u32 len | u8 kind | body`, reply `u32 len | body`. Bodies are JSON, except that a
+//! replica fetch reply is `u32 json_len | JSON | record batches` (batches go as stored).
 //!
-//! The port is unauthenticated, like Kafka's PLAINTEXT controller listener: keep it on a private
-//! network. // Limit: no TLS/auth on the internal port; mTLS with the --ssl-* certs when needed
+//! With `use_tls` (cluster certificates given) every connection is mutual TLS: both ends present a
+//! certificate signed by the cluster CA, and the server also checks that the client's principal
+//! (`User:<subject DN>`) may act as a broker, as Kafka requires CLUSTER_ACTION on the cluster for
+//! inter-broker and controller requests (`KafkaApis`, `ControllerApis`). Without it the port is
+//! plain TCP and unauthenticated, like Kafka's PLAINTEXT controller listener.
 
 use std::future::Future;
 use std::io;
-use std::sync::Arc;
+use std::net::IpAddr;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 
 pub const RAFT_APPEND: u8 = 1;
@@ -29,11 +33,49 @@ pub const FETCH: u8 = 7;
 
 /// Snapshots and fetch replies fit well below this.
 const MAX_FRAME: usize = 256 << 20;
+const TLS_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Mutual TLS for the internal port.
+pub struct Tls {
+    pub server: Arc<rustls::ServerConfig>,
+    pub client: Arc<rustls::ClientConfig>,
+    /// May this principal, connecting from this address, act as a broker?
+    pub authorize: Box<dyn Fn(&str, IpAddr) -> bool + Send + Sync>,
+}
+
+/// Limit: process-wide (one broker per process), like schedule::STATS
+static TLS: OnceLock<Tls> = OnceLock::new();
+
+/// From now on every internal connection, in and out, is mutual TLS. Call before `serve`/`Conn`.
+pub fn use_tls(t: Tls) {
+    let _ = TLS.set(t);
+}
+
+trait Io: AsyncRead + AsyncWrite + Unpin + Send + Sync {}
+impl<T: AsyncRead + AsyncWrite + Unpin + Send + Sync> Io for T {}
 
 /// A lazily (re)connected client connection to one peer.
 pub struct Conn {
     addr: String,
-    sock: Option<TcpStream>,
+    sock: Option<Box<dyn Io>>,
+}
+
+/// The host part of `host:port` / `[v6]:port`, as the name the peer's certificate must carry.
+fn host_of(addr: &str) -> &str {
+    let h = addr.rsplit_once(':').map_or(addr, |(h, _)| h);
+    h.strip_prefix('[').and_then(|h| h.strip_suffix(']')).unwrap_or(h)
+}
+
+async fn connect(addr: &str) -> io::Result<Box<dyn Io>> {
+    let s = TcpStream::connect(addr).await?;
+    s.set_nodelay(true)?;
+    let Some(t) = TLS.get() else {
+        return Ok(Box::new(s));
+    };
+    let name = rustls_pki_types::ServerName::try_from(host_of(addr).to_string())
+        .map_err(|e| io::Error::other(format!("{addr}: not a valid TLS server name: {e}")))?;
+    let tls = tokio_rustls::TlsConnector::from(t.client.clone()).connect(name, s).await?;
+    Ok(Box::new(tls))
 }
 
 impl Conn {
@@ -58,9 +100,7 @@ impl Conn {
 
     async fn exchange(&mut self, kind: u8, body: &[u8]) -> io::Result<Vec<u8>> {
         if self.sock.is_none() {
-            let s = TcpStream::connect(&self.addr).await?;
-            s.set_nodelay(true)?;
-            self.sock = Some(s);
+            self.sock = Some(connect(&self.addr).await?);
         }
         let s = self.sock.as_mut().expect("invariant: connected above");
         let mut req = Vec::with_capacity(body.len() + 5);
@@ -86,7 +126,7 @@ where
 {
     let handle = Arc::new(handle);
     loop {
-        let (mut sock, peer) = match listener.accept().await {
+        let (sock, peer) = match listener.accept().await {
             Ok(c) => c,
             Err(e) => {
                 tracing::warn!("internal listener accept: {e}");
@@ -97,28 +137,18 @@ where
         let _ = sock.set_nodelay(true);
         let handle = handle.clone();
         tokio::spawn(async move {
-            let res: io::Result<()> = async {
-                loop {
-                    let len = match sock.read_u32().await {
-                        Ok(n) => n as usize,
-                        Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => return Ok(()),
-                        Err(e) => return Err(e),
-                    };
-                    if len == 0 || len > MAX_FRAME {
-                        return Err(io::Error::other(format!("bad frame length {len}")));
+            let res = match TLS.get() {
+                None => session(sock, &*handle).await,
+                Some(t) => match accept(t, sock, peer.ip()).await {
+                    Ok(tls) => session(tls, &*handle).await,
+                    Err(e) => {
+                        // Refused before any request is read: an unauthenticated peer can't
+                        // make the server allocate a frame or touch Raft.
+                        tracing::warn!("internal connection from {peer} refused: {e}");
+                        return;
                     }
-                    let mut buf = vec![0u8; len];
-                    sock.read_exact(&mut buf).await?;
-                    let kind = buf[0];
-                    buf.remove(0);
-                    let reply = handle(kind, buf).await?;
-                    let mut out = Vec::with_capacity(reply.len() + 4);
-                    out.extend((reply.len() as u32).to_be_bytes());
-                    out.extend(reply);
-                    sock.write_all(&out).await?;
-                }
-            }
-            .await;
+                },
+            };
             if let Err(e) = res {
                 tracing::debug!("internal connection from {peer}: {e}");
             }
@@ -126,9 +156,63 @@ where
     }
 }
 
+/// TLS handshake (the client must present a certificate the cluster CA signed), then the
+/// broker check on the certificate's principal.
+async fn accept(t: &Tls, sock: TcpStream, ip: IpAddr) -> io::Result<impl Io + use<>> {
+    let acceptor = tokio_rustls::TlsAcceptor::from(t.server.clone());
+    let tls = tokio::time::timeout(TLS_HANDSHAKE_TIMEOUT, acceptor.accept(sock))
+        .await
+        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "TLS handshake timed out"))??;
+    let dn = tls.get_ref().1.peer_certificates().and_then(|c| c.first()).and_then(|c| crate::auth::tls::subject_dn(c));
+    let principal = format!("User:{}", dn.ok_or_else(|| io::Error::other("no client certificate subject"))?);
+    if !(t.authorize)(&principal, ip) {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!(
+                "{principal} may not act as a broker (add it to --super-users, or allow ClusterAction on the cluster)"
+            ),
+        ));
+    }
+    Ok(tls)
+}
+
+/// Requests and replies on one connection until the peer closes it.
+async fn session<F, Fut>(mut sock: impl AsyncRead + AsyncWrite + Unpin, handle: &F) -> io::Result<()>
+where
+    F: Fn(u8, Vec<u8>) -> Fut,
+    Fut: Future<Output = io::Result<Vec<u8>>>,
+{
+    loop {
+        let len = match sock.read_u32().await {
+            Ok(n) => n as usize,
+            Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => return Ok(()),
+            Err(e) => return Err(e),
+        };
+        if len == 0 || len > MAX_FRAME {
+            return Err(io::Error::other(format!("bad frame length {len}")));
+        }
+        let mut buf = vec![0u8; len];
+        sock.read_exact(&mut buf).await?;
+        let kind = buf[0];
+        buf.remove(0);
+        let reply = handle(kind, buf).await?;
+        let mut out = Vec::with_capacity(reply.len() + 4);
+        out.extend((reply.len() as u32).to_be_bytes());
+        out.extend(reply);
+        sock.write_all(&out).await?;
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tls_server_name_is_the_peer_host() {
+        assert_eq!(host_of("node1.internal:9193"), "node1.internal");
+        assert_eq!(host_of("10.0.0.5:9193"), "10.0.0.5");
+        assert_eq!(host_of("[fd00::5]:9193"), "fd00::5");
+    }
 
     #[tokio::test]
     async fn request_reply_and_reconnect() {

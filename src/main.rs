@@ -132,6 +132,20 @@ struct Start {
     /// e.g. 1@host1:9193,2@host2:9193,3@host3:9193. Without it the broker runs as a single node
     #[arg(long, env = "VAYUMQ_PEERS", requires = "node_id")]
     peers: Option<String>,
+    /// Certificate (PEM) this node shows the other nodes. With --cluster-ssl-key and
+    /// --cluster-ssl-ca, node-to-node traffic is mutual TLS (default: --ssl-cert/--ssl-key/--ssl-ca
+    /// when all three are given). Each node's certificate needs its --peers host name or IP
+    /// (subjectAltName) and both serverAuth and clientAuth key usage
+    #[arg(long, env = "VAYUMQ_CLUSTER_SSL_CERT", requires_all = ["cluster_ssl_key", "cluster_ssl_ca"])]
+    cluster_ssl_cert: Option<String>,
+    /// Private key (PEM) of --cluster-ssl-cert
+    #[arg(long, env = "VAYUMQ_CLUSTER_SSL_KEY", requires = "cluster_ssl_cert")]
+    cluster_ssl_key: Option<String>,
+    /// CA (PEM) that signs every node's certificate; only nodes with such a certificate connect.
+    /// With --authorizer, a node's principal (User:<certificate subject>) must also be in
+    /// --super-users or be allowed ClusterAction on the cluster, as in Kafka
+    #[arg(long, env = "VAYUMQ_CLUSTER_SSL_CA", requires = "cluster_ssl_cert")]
+    cluster_ssl_ca: Option<String>,
     /// Replication factor of topics created without one (default: 3, or the node count if smaller)
     #[arg(long, env = "VAYUMQ_DEFAULT_REPLICATION_FACTOR")]
     default_replication_factor: Option<i32>,
@@ -159,6 +173,39 @@ struct Start {
     /// (default ~/.config/vayu/console.toml)
     #[arg(long, value_name = "PATH", env = "VAYU_CONSOLE_CONFIG", requires = "console")]
     console_config: Option<std::path::PathBuf>,
+}
+
+/// Mutual TLS on the internal port when cluster certificates are given; else a loud warning.
+fn cluster_tls(s: &Start, sec: &Arc<auth::Security>) -> anyhow::Result<()> {
+    let certs = match (&s.cluster_ssl_cert, &s.cluster_ssl_key, &s.cluster_ssl_ca) {
+        (Some(c), Some(k), Some(ca)) => Some((c, k, ca)),
+        _ => match (&s.ssl_cert, &s.ssl_key, &s.ssl_ca) {
+            (Some(c), Some(k), Some(ca)) => Some((c, k, ca)),
+            _ => None,
+        },
+    };
+    let Some((cert, key, ca)) = certs else {
+        tracing::warn!(
+            "cluster: node-to-node traffic is NOT encrypted or authenticated: anyone who reaches a --peers port can read data or act as a node. Give --cluster-ssl-cert, --cluster-ssl-key and --cluster-ssl-ca, or keep these ports on a private network"
+        );
+        return Ok(());
+    };
+    let sec = sec.clone();
+    cluster::rpc::use_tls(cluster::rpc::Tls {
+        server: auth::tls::server_config(cert, key, Some(ca), auth::tls::ClientAuth::Required)?,
+        client: auth::tls::client_config(ca, Some(cert), Some(key))?,
+        authorize: Box::new(move |principal, ip| {
+            sec.allowed(
+                principal,
+                &ip.to_string(),
+                auth::acl::CLUSTER_ACTION,
+                auth::acl::CLUSTER,
+                auth::acl::CLUSTER_NAME,
+            )
+        }),
+    });
+    tracing::info!("cluster: node-to-node traffic is mutual TLS (certificate {cert}, CA {ca})");
+    Ok(())
 }
 
 /// `vayu console`: the web console on its own, for clusters it reaches over the Kafka protocol.
@@ -323,6 +370,7 @@ async fn start(s: Start) -> anyhow::Result<()> {
         (Some(peers), Some(me)) => {
             let peers = cluster::parse_peers(peers)?;
             let rf = s.default_replication_factor.unwrap_or(3).clamp(1, peers.len() as i32);
+            cluster_tls(&s, &sec)?;
             store.enter_cluster_mode(me)?;
             let (c, l) = cluster::Cluster::open(me, peers, s.data_dir.as_ref(), rf).await?;
             (Some(c), Some(l))

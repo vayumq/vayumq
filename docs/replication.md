@@ -145,6 +145,17 @@ node becomes the partition's leader it reads the whole partition back and rebuil
 offsets (`GroupMetadataManager.loadGroupsAndOffsets`); until then it answers
 `COORDINATOR_LOAD_IN_PROGRESS`, other nodes answer `NOT_COORDINATOR`, and clients re-discover it.
 
+## Node-to-node security
+
+With `--cluster-ssl-cert/key/ca` (or the client `--ssl-*` certificates when all three are set),
+every internal connection is mutual TLS: both ends present a certificate the cluster CA signed.
+The server then checks the client's principal (`User:<subject DN>`) as Kafka checks
+CLUSTER_ACTION on the cluster for inter-broker and controller requests (`KafkaApis`,
+`ControllerApis`): with `--authorizer` it must be a super user or allowed ClusterAction. All of
+this happens before the first frame is read, so an unauthenticated peer cannot make a node
+allocate a frame or reach Raft. Without certificates the port is plain TCP and the node warns at
+startup.
+
 ## Users and ACLs
 
 SCRAM users and ACLs are part of the replicated metadata (Kafka's `UserScramCredentialRecord` and
@@ -171,6 +182,10 @@ in the meantime. Only salted SCRAM keys are stored, and log lines name users, ne
   duplicated 0`). A consumer group commits, its coordinator is killed, and a new member resumes
   exactly at the committed offsets (0 reprocessed, 0 missing). With 2 of 3 nodes down, 100
   acks=all writes all fail and none is acked.
+- `tests/cluster-tls.sh`: 3 nodes with mutual TLS form a cluster (RF=3 topic, full ISR, 3000/3000
+  records read back) and a node killed with `kill -9` rejoins the ISR; plain TCP, a certificate
+  from another CA, and a cluster-CA certificate whose principal may not act as a broker are all
+  refused (each for its own logged reason).
 - `tests/cluster-security.sh`: users seeded offline on nodes 1 and 3 log in on all three nodes;
   a user added through node 2 logs in on nodes 1 and 3; an ACL added through node 3 is enforced
   through node 1 and, removed through node 2, stops applying; a deleted user stays deleted after
@@ -194,7 +209,6 @@ in the meantime. Only salted SCRAM keys are stored, and log lines name users, ne
 - `__consumer_offsets` is a single partition (one coordinator for all groups) and is not
   compacted (it grows with commits; the single-node offsets file is compacted on open).
 - Deleting a topic in a cluster does not drop the committed offsets of that topic in groups yet.
-- The internal port has no TLS or authentication: keep it on a private network.
 - The `vayu` CLI routes produce/consume to partition leaders but does not retry on a leader change.
 - Followers don't serve consumers (no KIP-392 rack-aware fetching), no fetch sessions.
 - Fixed timings: heartbeat 500 ms, session timeout 5 s, replica lag 10 s, Raft election

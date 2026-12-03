@@ -19,7 +19,7 @@
 
 pub mod meta;
 mod raft;
-mod rpc;
+pub mod rpc;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io;
