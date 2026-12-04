@@ -7,29 +7,36 @@
 //! Kafka-compatible broker. Transports: stdio (`vayu mcp`) and Streamable HTTP on
 //! loopback (`vayu start --mcp`), both from the official `rmcp` SDK.
 //!
-//! Safe by default: write tools (create_topic, delete_topic, produce) are not even
-//! listed unless `--allow-writes` is given, and every read result is capped in
-//! records and bytes so a big topic never floods the model's context.
+//! Safe by default: write tools (create_topic, delete_topic, produce, reset_group_offsets) are
+//! not even listed unless `--allow-writes` is given; delete_topic also needs the topic name
+//! repeated as `confirm`, and reset_group_offsets only plans unless `dry_run: false`. Every read
+//! result is capped in records and bytes so a big topic never floods the model's context, record
+//! data passes through the console's masking rules, and every call can be written to an audit
+//! log (`audit.rs`). Diagnosis tools (`cluster_health`, `diagnose_group`) turn metadata and lag
+//! into plain-language findings (`diagnose.rs`).
 
-use std::collections::BTreeMap;
+mod audit;
+mod diagnose;
+
+use std::collections::{BTreeMap, HashMap};
 use std::future::Future;
-use std::pin::Pin;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow};
 use base64::Engine;
 use bytes::Bytes;
-use kafka_protocol::messages::*;
-use kafka_protocol::protocol::StrBytes;
 use rmcp::handler::server::{router::tool::ToolRouter, wrapper::Parameters};
 use rmcp::model::{Implementation, ServerCapabilities, ServerConfig};
 use rmcp::{ServerHandler, ServiceExt, schemars, tool, tool_handler, tool_router};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
-use tokio::sync::Mutex;
 
-use crate::client::{self, Conn, check};
+use crate::client;
+use crate::console::remote::{Meta, PartMeta, Remote, TopicMeta};
+use crate::console::settings::{ClusterCfg, Masker};
+use audit::Audit;
 
 const CALL_TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_RECORDS: usize = 500;
@@ -39,18 +46,52 @@ const DEFAULT_BYTES: usize = 32 << 10;
 const DEFAULT_VALUE_BYTES: usize = 2 << 10;
 const DEFAULT_LAST: i64 = 10;
 const MAX_LISTED: usize = 500;
+const WRITE_TOOLS: [&str; 4] = ["create_topic", "delete_topic", "produce", "reset_group_offsets"];
+const DEFAULT_SAMPLE_SECS: u64 = 10;
+const MAX_SAMPLE_SECS: u64 = 60;
 
 #[derive(clap::Args)]
 pub struct Mcp {
-    /// Enable the write tools: create_topic, delete_topic, produce
+    /// Enable the write tools: create_topic, delete_topic, produce, reset_group_offsets
     #[arg(long)]
     allow_writes: bool,
+    /// Append one JSON line per tool call (who, tool, arguments without record data, outcome)
+    #[arg(long, value_name = "FILE", env = "VAYU_MCP_AUDIT_LOG")]
+    audit_log: Option<PathBuf>,
+    /// Console settings file whose masking rules apply to records the agent reads
+    /// (default ~/.config/vayu/console.toml)
+    #[arg(long, value_name = "FILE")]
+    config: Option<PathBuf>,
+}
+
+/// What every MCP session shares: the write switch, the audit log and the masking rules.
+#[derive(Clone)]
+pub struct Opts {
+    pub allow_writes: bool,
+    pub audit: Option<Arc<Audit>>,
+    pub mask: Masker,
+}
+
+impl Opts {
+    /// `config`: the console settings file (missing = no masking rules).
+    pub fn new(allow_writes: bool, audit_log: Option<&Path>, config: &Path) -> Result<Opts> {
+        let audit = audit_log.map(Audit::open).transpose()?.map(Arc::new);
+        let mask = Masker::new(&crate::console::settings::load(config)?.masks)?;
+        if let Some(a) = &audit {
+            tracing::info!("MCP audit log: {}", a.path().display());
+        }
+        Ok(Opts { allow_writes, audit, mask })
+    }
 }
 
 /// stdio transport: the agent launches `vayu mcp` and talks JSON-RPC on stdin/stdout.
 /// Nothing else may be written to stdout.
 pub async fn run(bootstrap: &str, a: Mcp) -> Result<()> {
-    let service = Vayu::new(bootstrap, a.allow_writes).serve(rmcp::transport::stdio()).await?;
+    let config = a.config.clone().unwrap_or_else(crate::console::default_config_path);
+    let opts = Opts::new(a.allow_writes, a.audit_log.as_deref(), &config)?;
+    let sec = client::security();
+    let who = sec.sasl.as_ref().map_or_else(|| "ANONYMOUS".to_string(), |s| format!("User:{}", s.1));
+    let service = Vayu::new(bootstrap, &opts, sec, &who, "stdio").serve(rmcp::transport::stdio()).await?;
     service.waiting().await?;
     Ok(())
 }
@@ -64,7 +105,7 @@ pub async fn run(bootstrap: &str, a: Mcp) -> Result<()> {
 pub async fn serve_http(
     addr: &str,
     bootstrap: String,
-    allow_writes: bool,
+    opts: Opts,
     sec: Arc<crate::auth::Security>,
     sasl: bool,
 ) -> Result<()> {
@@ -93,7 +134,7 @@ pub async fn serve_http(
             config.clone(),
         ))
     };
-    let anon = make(Vayu::new(&bootstrap, allow_writes));
+    let anon = make(Vayu::new(&bootstrap, &opts, client::Security::default(), "ANONYMOUS", "http"));
     // The broker-side mechanism for per-user connections: the strongest one enabled.
     let mech = ["SCRAM-SHA-512", "SCRAM-SHA-256", "PLAIN"]
         .into_iter()
@@ -104,7 +145,7 @@ pub async fn serve_http(
     let per_user: Arc<PerUser> = Arc::default();
     tracing::info!(
         "MCP (Streamable HTTP) on http://{addr}/mcp, writes {}",
-        if allow_writes { "enabled" } else { "disabled" }
+        if opts.allow_writes { "enabled" } else { "disabled" }
     );
     loop {
         // An accept error (out of fds, peer reset) must not end the MCP server (Kafka's Acceptor).
@@ -116,11 +157,11 @@ pub async fn serve_http(
                 continue;
             }
         };
-        let (sec, anon, per_user, make, bootstrap) =
-            (sec.clone(), anon.clone(), per_user.clone(), make.clone(), bootstrap.clone());
+        let (sec, anon, per_user, make, bootstrap, opts) =
+            (sec.clone(), anon.clone(), per_user.clone(), make.clone(), bootstrap.clone(), opts.clone());
         let svc = hyper::service::service_fn(move |req: hyper::Request<hyper::body::Incoming>| {
-            let (sec, anon, per_user, make, bootstrap) =
-                (sec.clone(), anon.clone(), per_user.clone(), make.clone(), bootstrap.clone());
+            let (sec, anon, per_user, make, bootstrap, opts) =
+                (sec.clone(), anon.clone(), per_user.clone(), make.clone(), bootstrap.clone(), opts.clone());
             async move {
                 if !sec.has_users() {
                     return Ok::<_, std::convert::Infallible>(anon.handle(req).await);
@@ -146,8 +187,9 @@ pub async fn serve_http(
                     .unwrap()
                     .entry(key)
                     .or_insert_with(|| {
+                        let who = format!("User:{user}");
                         let sasl = sasl.then(|| (mech.to_string(), user, pass));
-                        make(Vayu::new(&bootstrap, allow_writes).with_security(client::Security { tls: None, sasl }))
+                        make(Vayu::new(&bootstrap, &opts, client::Security { tls: None, sasl }, &who, "http"))
                     })
                     .clone();
                 Ok(svc.handle(req).await)
@@ -172,70 +214,87 @@ fn unauthorized(msg: &str) -> hyper::Response<http_body_util::combinators::BoxBo
 pub struct Vayu {
     bootstrap: Arc<str>,
     allow_writes: bool,
-    // Limit: one shared broker connection, calls are serialized; pool if agents run many in parallel.
-    conn: Arc<Mutex<Option<Conn>>>,
-    /// None = the process-wide client settings (`vayu mcp --tls/--sasl-mechanism ...`).
-    sec: Option<client::Security>,
+    /// The console's client for any Kafka-compatible cluster: one connection per broker, each
+    /// request sent to the partition leader or group coordinator it is for.
+    remote: Arc<Remote>,
+    mask: Masker,
+    audit: Option<Arc<Audit>>,
+    /// Who the calls run as, for the audit log: `User:<name>` or `ANONYMOUS`.
+    who: Arc<str>,
+    transport: &'static str,
     tool_router: ToolRouter<Vayu>,
 }
 
-type ConnFuture<'a> = Pin<Box<dyn Future<Output = Result<Value>> + Send + 'a>>;
-
 impl Vayu {
-    pub fn new(bootstrap: &str, allow_writes: bool) -> Vayu {
+    pub fn new(bootstrap: &str, opts: &Opts, sec: client::Security, who: &str, transport: &'static str) -> Vayu {
         let mut tool_router = Self::tool_router();
-        if !allow_writes {
-            for t in ["create_topic", "delete_topic", "produce"] {
+        if !opts.allow_writes {
+            for t in WRITE_TOOLS {
                 tool_router.remove_route(t);
             }
         }
-        Vayu { bootstrap: bootstrap.into(), allow_writes, conn: Arc::new(Mutex::new(None)), sec: None, tool_router }
+        let cfg = ClusterCfg {
+            name: "mcp".into(),
+            bootstrap: bootstrap.into(),
+            writes: opts.allow_writes,
+            ..ClusterCfg::default()
+        };
+        Vayu {
+            bootstrap: bootstrap.into(),
+            allow_writes: opts.allow_writes,
+            remote: Remote::with_security(cfg, sec),
+            mask: opts.mask.clone(),
+            audit: opts.audit.clone(),
+            who: who.into(),
+            transport,
+            tool_router,
+        }
     }
 
-    pub fn with_security(mut self, sec: client::Security) -> Vayu {
-        self.sec = Some(sec);
-        self
-    }
-
-    /// Run `f` on the (lazily connected) broker connection. Errors become tool errors
-    /// (`isError: true`) the model can read and act on; the connection is dropped on
-    /// any error or timeout so the next call starts clean.
-    async fn run<F>(&self, f: F) -> Result<String, String>
-    where
-        F: for<'a> FnOnce(&'a mut Conn) -> ConnFuture<'a>,
-    {
-        let mut g = self.conn.lock().await;
-        let res = tokio::time::timeout(CALL_TIMEOUT, async {
-            if g.is_none() {
-                *g = Some(match &self.sec {
-                    Some(s) => Conn::connect_with(&self.bootstrap, s).await?,
-                    None => Conn::connect(&self.bootstrap).await?,
-                });
+    /// Run one tool call and write its audit entry (when an audit log is configured).
+    async fn audited(
+        &self,
+        tool: &str,
+        args: Value,
+        call: impl Future<Output = Result<String, String>>,
+    ) -> Result<String, String> {
+        let t0 = Instant::now();
+        let res = call.await;
+        if let Some(a) = &self.audit {
+            let entry = json!({
+                "ts_ms": client::now_ms(), "principal": &*self.who, "transport": self.transport, "tool": tool,
+                "args": audit::redact(tool, args), "ok": res.is_ok(), "error": res.as_ref().err(),
+                "ms": t0.elapsed().as_millis() as u64, "result_bytes": res.as_ref().map_or(0, String::len),
+            });
+            if let Err(e) = a.write(&entry) {
+                tracing::error!("MCP audit log {}: {e}", a.path().display());
             }
-            f(g.as_mut().expect("invariant: connected just above")).await
-        })
-        .await
-        .unwrap_or_else(|_| Err(anyhow!("timed out after {CALL_TIMEOUT:?} talking to {}", self.bootstrap)));
-        res.map(|v| v.to_string()).map_err(|e| {
-            *g = None;
-            format!("{e:#}")
-        })
+        }
+        res
+    }
+
+    /// A broker call as a tool result: errors and timeouts become messages the model can act on.
+    async fn call(&self, f: impl Future<Output = Result<Value>>) -> Result<String, String> {
+        match tokio::time::timeout(CALL_TIMEOUT, f).await {
+            Ok(r) => to_text(r),
+            Err(_) => Err(format!("timed out after {CALL_TIMEOUT:?} talking to {}", self.bootstrap)),
+        }
     }
 }
 
-#[derive(Deserialize, schemars::JsonSchema)]
+#[derive(Deserialize, Serialize, schemars::JsonSchema)]
 pub struct ListTopicsArgs {
     /// Only topics whose name contains this text
     contains: Option<String>,
 }
 
-#[derive(Deserialize, schemars::JsonSchema)]
+#[derive(Deserialize, Serialize, schemars::JsonSchema)]
 pub struct TopicArgs {
     /// Topic name
     topic: String,
 }
 
-#[derive(Deserialize, schemars::JsonSchema)]
+#[derive(Deserialize, Serialize, schemars::JsonSchema)]
 pub struct CreateTopicArgs {
     /// Topic name: letters, digits, '.', '_' and '-', at most 249 characters
     topic: String,
@@ -245,7 +304,7 @@ pub struct CreateTopicArgs {
     replication_factor: Option<i16>,
 }
 
-#[derive(Deserialize, schemars::JsonSchema)]
+#[derive(Deserialize, Serialize, schemars::JsonSchema)]
 pub struct ProduceArgs {
     /// Topic to write to. For scheduled delivery on VayuMQ write to `vayu.schedule` and set
     /// headers `vayu-target` (destination topic) plus `vayu-deliver-at` or `vayu-deliver-after`
@@ -260,7 +319,7 @@ pub struct ProduceArgs {
     partition: Option<i32>,
 }
 
-#[derive(Deserialize, schemars::JsonSchema, Default)]
+#[derive(Deserialize, Serialize, schemars::JsonSchema, Default)]
 pub struct ConsumeArgs {
     /// Topic to read
     topic: String,
@@ -282,10 +341,122 @@ pub struct ConsumeArgs {
     max_value_bytes: Option<usize>,
 }
 
-#[derive(Deserialize, schemars::JsonSchema)]
+#[derive(Deserialize, Serialize, schemars::JsonSchema)]
 pub struct GroupArgs {
     /// Consumer group id
     group: String,
+}
+
+#[derive(Deserialize, Serialize, schemars::JsonSchema)]
+pub struct DeleteTopicArgs {
+    /// Topic to delete
+    topic: String,
+    /// The topic name again, exactly: a guard against deleting the wrong topic
+    confirm: String,
+}
+
+#[derive(Deserialize, Serialize, schemars::JsonSchema, Default)]
+pub struct SearchArgs {
+    /// Topic to search
+    topic: String,
+    /// Text to find, case-insensitive
+    text: Option<String>,
+    /// Where to look for `text`: any (default), key, value or headers
+    look_in: Option<String>,
+    /// Dot path of a field in JSON values, e.g. `customer.id` or `items.0.sku`. With `equals` the
+    /// field must equal it; alone, the field must exist
+    json_path: Option<String>,
+    /// Value the `json_path` field must equal (numbers and booleans as written, e.g. 499 or true)
+    equals: Option<String>,
+    /// Only records with a timestamp at or before this (Unix epoch milliseconds)
+    until_ms: Option<i64>,
+    /// Only this partition (default: all)
+    partition: Option<i32>,
+    /// Search forward from the oldest retained records (default: the newest records, newest first)
+    from_beginning: Option<bool>,
+    /// Maximum matches to return (default 20, at most 500)
+    max_records: Option<usize>,
+    /// Records to examine at most (default 10000, at most 200000); `next` says where to continue
+    scan_limit: Option<usize>,
+    /// Longer keys, values and header values are cut to this many bytes (default 2048)
+    max_value_bytes: Option<usize>,
+}
+
+#[derive(Deserialize, Serialize, schemars::JsonSchema)]
+pub struct DiagnoseArgs {
+    /// Consumer group id
+    group: String,
+    /// Seconds between the two lag samples used for rates and the trend (default 10, at most 60;
+    /// 0 = one snapshot, no trend)
+    sample_seconds: Option<u64>,
+}
+
+#[derive(Deserialize, Serialize, schemars::JsonSchema)]
+pub struct ResetArgs {
+    /// Consumer group id
+    group: String,
+    /// earliest, latest, offset (needs `offset`), shift (needs `by`) or time (needs `at_ms`)
+    to: String,
+    /// Target offset for to=offset (clamped to the partition's retained range)
+    offset: Option<i64>,
+    /// Records to move for to=shift: negative re-reads, positive skips
+    by: Option<i64>,
+    /// Timestamp for to=time (Unix epoch milliseconds): the first record at or after it
+    at_ms: Option<i64>,
+    /// Only this topic (default: every partition the group has committed)
+    topic: Option<String>,
+    /// Only these partitions of `topic`
+    partitions: Option<Vec<i32>>,
+    /// Plan only (default true). Set false to commit the new offsets; the group must have no
+    /// running consumers, as with kafka-consumer-groups.sh --reset-offsets --execute
+    dry_run: Option<bool>,
+}
+
+/// Search arguments as the console's message query (ops::ScanOpts / ops::Filter).
+fn search_query(a: &SearchArgs) -> Result<HashMap<String, String>, String> {
+    if a.text.as_deref().is_none_or(str::is_empty)
+        && a.json_path.as_deref().is_none_or(str::is_empty)
+        && a.until_ms.is_none()
+    {
+        return Err("give text, json_path or until_ms (to read without a filter use consume)".into());
+    }
+    if a.equals.is_some() && a.json_path.is_none() {
+        return Err("equals needs json_path".into());
+    }
+    if a.partition.is_some_and(|p| p < 0) {
+        return Err("partition must be >= 0".into());
+    }
+    let mut q = HashMap::new();
+    let mut put = |k: &str, v: Option<String>| {
+        if let Some(v) = v {
+            q.insert(k.to_string(), v);
+        }
+    };
+    put("q", a.text.clone());
+    put("in", a.look_in.clone());
+    put("path", a.json_path.clone());
+    put("eq", a.equals.clone());
+    put("until", a.until_ms.map(|t| t.to_string()));
+    put("partition", a.partition.map(|p| p.to_string()));
+    put("from", Some(if a.from_beginning == Some(true) { "earliest" } else { "latest" }.into()));
+    put("limit", Some(a.max_records.unwrap_or(DEFAULT_RECORDS).to_string()));
+    put("scan", a.scan_limit.map(|n| n.to_string()));
+    put("value_bytes", Some(a.max_value_bytes.unwrap_or(DEFAULT_VALUE_BYTES).to_string()));
+    Ok(q)
+}
+
+/// Reset arguments as the console's reset body (ops::ResetTo / ops::reset_scope).
+fn reset_body(a: &ResetArgs) -> Value {
+    json!({"to": a.to, "offset": a.offset, "by": a.by, "at": a.at_ms, "topic": a.topic, "partitions": a.partitions})
+}
+
+fn to_text(r: Result<Value>) -> Result<String, String> {
+    r.map(|v| v.to_string()).map_err(|e| format!("{e:#}"))
+}
+
+/// Arguments as JSON for the audit log.
+fn logged(a: &impl Serialize) -> Value {
+    serde_json::to_value(a).unwrap_or(Value::Null)
 }
 
 #[tool_router]
@@ -295,7 +466,7 @@ impl Vayu {
         annotations(read_only_hint = true, open_world_hint = false)
     )]
     async fn list_topics(&self, Parameters(a): Parameters<ListTopicsArgs>) -> Result<String, String> {
-        self.run(move |c| Box::pin(list_topics(c, a))).await
+        self.audited("list_topics", logged(&a), self.call(list_topics(&self.remote, a))).await
     }
 
     #[tool(
@@ -303,8 +474,12 @@ impl Vayu {
         annotations(read_only_hint = true, open_world_hint = false)
     )]
     async fn describe_topic(&self, Parameters(a): Parameters<TopicArgs>) -> Result<String, String> {
-        valid_topic(&a.topic)?;
-        self.run(move |c| Box::pin(describe_topic(c, a.topic))).await
+        let args = logged(&a);
+        self.audited("describe_topic", args, async {
+            valid_topic(&a.topic)?;
+            self.call(describe_topic(&self.remote, a.topic)).await
+        })
+        .await
     }
 
     #[tool(
@@ -312,13 +487,34 @@ impl Vayu {
             Start with one of: offset (with partition), timestamp_ms, from_beginning, or last (default: last 10 per partition). \
             Reads up to the current end and stops; results are capped by max_records and max_bytes, and long keys/values are cut. \
             Values are UTF-8 text, or {\"base64\": ...} for binary; cut ones are {\"text\"|\"base64\": ..., \"truncated_from_bytes\": N}. \
-            `next` gives the offset to continue from per partition.",
+            `next` gives the offset to continue from per partition. Masking rules configured for the console apply. \
+            To find specific records use search_messages.",
         annotations(read_only_hint = true, open_world_hint = false)
     )]
     async fn consume(&self, Parameters(a): Parameters<ConsumeArgs>) -> Result<String, String> {
-        valid_topic(&a.topic)?;
-        let plan = plan(&a)?;
-        self.run(move |c| Box::pin(consume(c, a, plan))).await
+        let args = logged(&a);
+        self.audited("consume", args, async {
+            valid_topic(&a.topic)?;
+            let plan = plan(&a)?;
+            self.call(consume(&self.remote, a, plan, &self.mask)).await
+        })
+        .await
+    }
+
+    #[tool(
+        description = "Find records in a topic by text (in key, value or headers), by a JSON field (json_path, optionally equals), \
+            or by time (until_ms). Scans the newest records first (or from_beginning) up to scan_limit records and returns the matches, \
+            `scanned` (records examined) and `next` (offset to continue from per partition). Masking rules apply before matching.",
+        annotations(read_only_hint = true, open_world_hint = false)
+    )]
+    async fn search_messages(&self, Parameters(a): Parameters<SearchArgs>) -> Result<String, String> {
+        let args = logged(&a);
+        self.audited("search_messages", args, async {
+            valid_topic(&a.topic)?;
+            let q = search_query(&a)?;
+            self.call(self.remote.messages(&a.topic, &q, &self.mask)).await
+        })
+        .await
     }
 
     #[tool(
@@ -326,7 +522,7 @@ impl Vayu {
         annotations(read_only_hint = true, open_world_hint = false)
     )]
     async fn list_groups(&self) -> Result<String, String> {
-        self.run(|c| Box::pin(list_groups(c))).await
+        self.audited("list_groups", json!({}), self.call(self.remote.groups())).await
     }
 
     #[tool(
@@ -334,10 +530,58 @@ impl Vayu {
         annotations(read_only_hint = true, open_world_hint = false)
     )]
     async fn describe_group(&self, Parameters(a): Parameters<GroupArgs>) -> Result<String, String> {
-        if a.group.is_empty() {
-            return Err("group must not be empty".into());
-        }
-        self.run(move |c| Box::pin(describe_group(c, a.group))).await
+        let args = logged(&a);
+        self.audited("describe_group", args, async {
+            if a.group.is_empty() {
+                return Err("group must not be empty".into());
+            }
+            let g = &a.group;
+            self.call(async { self.remote.group(g).await?.ok_or_else(|| anyhow!("no group {g}")) }).await
+        })
+        .await
+    }
+
+    #[tool(
+        description = "Diagnose a consumer group: samples lag twice (sample_seconds apart) and reports findings in plain words \
+            with a severity (critical, warning, info): no running consumers, stuck or slow consumers, falling behind or catching up \
+            (with rates and an estimate), rebalancing, idle consumers, partitions nobody consumes, and lag concentrated on one partition. \
+            Also lists the partitions with the most lag and who owns them.",
+        annotations(read_only_hint = true, open_world_hint = false)
+    )]
+    async fn diagnose_group(&self, Parameters(a): Parameters<DiagnoseArgs>) -> Result<String, String> {
+        let args = logged(&a);
+        self.audited("diagnose_group", args, async {
+            if a.group.is_empty() {
+                return Err("group must not be empty".into());
+            }
+            let secs = a.sample_seconds.unwrap_or(DEFAULT_SAMPLE_SECS).min(MAX_SAMPLE_SECS);
+            let snap = || async {
+                self.remote
+                    .group(&a.group)
+                    .await
+                    .map_err(|e| format!("{e:#}"))?
+                    .ok_or_else(|| format!("no group {}", a.group))
+            };
+            let first = snap().await?;
+            if secs == 0 {
+                return Ok(diagnose::group(&first, None).to_string());
+            }
+            let t0 = Instant::now();
+            tokio::time::sleep(Duration::from_secs(secs)).await;
+            let second = snap().await?;
+            Ok(diagnose::group(&first, Some((&second, t0.elapsed().as_secs_f64()))).to_string())
+        })
+        .await
+    }
+
+    #[tool(
+        description = "Check cluster health the way kafka-topics.sh --describe does: partitions without a live leader (unavailable), \
+            below min.insync.replicas (acks=all writes fail), at min.insync.replicas (one more failure stops them), and \
+            under-replicated; plus brokers and controller. Returns status healthy, degraded or critical and plain-language findings.",
+        annotations(read_only_hint = true, open_world_hint = false)
+    )]
+    async fn cluster_health(&self) -> Result<String, String> {
+        self.audited("cluster_health", json!({}), self.call(self.health())).await
     }
 
     #[tool(
@@ -350,32 +594,31 @@ impl Vayu {
         )
     )]
     async fn create_topic(&self, Parameters(a): Parameters<CreateTopicArgs>) -> Result<String, String> {
-        valid_topic(&a.topic)?;
-        if a.partitions.is_some_and(|p| p < 1) || a.replication_factor.is_some_and(|r| r < 1) {
-            return Err("partitions and replication_factor must be at least 1".into());
-        }
-        self.run(move |c| {
-            Box::pin(async move {
-                let code =
-                    c.create_topic(&a.topic, a.partitions.unwrap_or(-1), a.replication_factor.unwrap_or(-1)).await?;
-                check(code, &format!("create topic {}", a.topic))?;
-                Ok(json!({"created": a.topic}))
-            })
+        let args = logged(&a);
+        self.audited("create_topic", args, async {
+            valid_topic(&a.topic)?;
+            if a.partitions.is_some_and(|p| p < 1) || a.replication_factor.is_some_and(|r| r < 1) {
+                return Err("partitions and replication_factor must be at least 1".into());
+            }
+            let body = json!({"name": a.topic, "partitions": a.partitions, "replication_factor": a.replication_factor});
+            self.call(self.remote.create_topic(&body)).await
         })
         .await
     }
 
     #[tool(
-        description = "Delete a topic and all its records. Cannot be undone.",
+        description = "Delete a topic and all its records. Cannot be undone. `confirm` must repeat the topic name exactly; \
+            ask the user before calling this.",
         annotations(read_only_hint = false, destructive_hint = true, idempotent_hint = true, open_world_hint = false)
     )]
-    async fn delete_topic(&self, Parameters(a): Parameters<TopicArgs>) -> Result<String, String> {
-        valid_topic(&a.topic)?;
-        self.run(move |c| {
-            Box::pin(async move {
-                c.delete_topic(&a.topic).await?;
-                Ok(json!({"deleted": a.topic}))
-            })
+    async fn delete_topic(&self, Parameters(a): Parameters<DeleteTopicArgs>) -> Result<String, String> {
+        let args = logged(&a);
+        self.audited("delete_topic", args, async {
+            valid_topic(&a.topic)?;
+            if a.confirm != a.topic {
+                return Err(format!("not deleted: confirm must be exactly the topic name {:?}", a.topic));
+            }
+            self.call(self.remote.delete_topic(&a.topic)).await
         })
         .await
     }
@@ -390,8 +633,67 @@ impl Vayu {
         )
     )]
     async fn produce(&self, Parameters(a): Parameters<ProduceArgs>) -> Result<String, String> {
-        valid_topic(&a.topic)?;
-        self.run(move |c| Box::pin(produce(c, a))).await
+        let args = logged(&a);
+        self.audited("produce", args, async {
+            valid_topic(&a.topic)?;
+            self.call(produce(&self.remote, a)).await
+        })
+        .await
+    }
+
+    #[tool(
+        description = "Move a consumer group's committed offsets, like kafka-consumer-groups.sh --reset-offsets. \
+            Plans by default (dry_run true): returns per partition the current and new offset and lag before/after. \
+            With dry_run false it commits them; the group must have no running consumers. Show the plan to the user first.",
+        annotations(read_only_hint = false, destructive_hint = true, idempotent_hint = true, open_world_hint = false)
+    )]
+    async fn reset_group_offsets(&self, Parameters(a): Parameters<ResetArgs>) -> Result<String, String> {
+        let args = logged(&a);
+        self.audited("reset_group_offsets", args, async {
+            if a.group.is_empty() {
+                return Err("group must not be empty".into());
+            }
+            if let Some(t) = &a.topic {
+                valid_topic(t)?;
+            }
+            if a.partitions.is_some() && a.topic.is_none() {
+                return Err("partitions needs topic".into());
+            }
+            let execute = a.dry_run == Some(false);
+            self.call(self.remote.reset(&a.group, &reset_body(&a), execute)).await
+        })
+        .await
+    }
+}
+
+impl Vayu {
+    async fn health(&self) -> Result<Value> {
+        let m = self.remote.meta().await?;
+        let parts: Vec<diagnose::Part> = m
+            .topics
+            .iter()
+            .flat_map(|t| {
+                t.parts.iter().map(|p| diagnose::Part {
+                    topic: t.name.clone(),
+                    p: p.p,
+                    leader: p.leader,
+                    replicas: p.replicas.clone(),
+                    isr: p.isr.clone(),
+                })
+            })
+            .collect();
+        // min.insync.replicas matters only where it can exceed 1: topics with more than one replica.
+        let mut min_isr = HashMap::new();
+        for t in m.topics.iter().filter(|t| t.parts.iter().any(|p| p.replicas.len() > 1)).take(MAX_LISTED) {
+            // Limit: one DescribeConfigs per replicated topic (first 500); batch the resources if clusters have thousands.
+            if let Some(n) =
+                self.remote.topic_config(&t.name, "min.insync.replicas").await?.and_then(|v| v.parse().ok())
+            {
+                min_isr.insert(t.name.clone(), n);
+            }
+        }
+        let brokers: Vec<i32> = m.brokers.iter().map(|b| b.id).collect();
+        Ok(diagnose::health(&brokers, m.controller, &parts, &min_isr))
     }
 }
 
@@ -401,7 +703,7 @@ impl ServerHandler for Vayu {
         let mode = if self.allow_writes {
             "Write tools are enabled."
         } else {
-            "Read-only: create_topic, delete_topic and produce are disabled; the user can enable them with `vayu mcp --allow-writes` (or `vayu start --mcp-allow-writes`)."
+            "Read-only: create_topic, delete_topic, produce and reset_group_offsets are disabled; the user can enable them with `vayu mcp --allow-writes` (or `vayu start --mcp-allow-writes`)."
         };
         ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
             .with_server_info(Implementation::new("vayu", env!("CARGO_PKG_VERSION")))
@@ -499,24 +801,20 @@ fn opt(b: &Option<Bytes>, max: usize) -> Value {
     b.as_deref().map_or(Value::Null, |b| render(b, max))
 }
 
-async fn list_topics(c: &mut Conn, a: ListTopicsArgs) -> Result<Value> {
-    let md = c.metadata(None).await?;
-    let mut topics: Vec<(String, usize, bool)> = md
-        .topics
-        .into_iter()
-        .filter_map(|t| Some((t.name?.0.to_string(), t.partitions.len(), t.is_internal)))
-        .filter(|t| a.contains.as_deref().is_none_or(|s| t.0.contains(s)))
-        .collect();
-    topics.sort();
+async fn list_topics(r: &Remote, a: ListTopicsArgs) -> Result<Value> {
+    let m = r.meta().await?;
+    let mut topics: Vec<&TopicMeta> =
+        m.topics.iter().filter(|t| a.contains.as_deref().is_none_or(|s| t.name.contains(s))).collect();
+    topics.sort_by(|x, y| x.name.cmp(&y.name));
     let total = topics.len();
     let list: Vec<Value> = topics
         .into_iter()
         .take(MAX_LISTED)
-        .map(|(n, p, internal)| {
-            if internal {
-                json!({"name": n, "partitions": p, "internal": true})
+        .map(|t| {
+            if t.internal {
+                json!({"name": t.name, "partitions": t.parts.len(), "internal": true})
             } else {
-                json!({"name": n, "partitions": p})
+                json!({"name": t.name, "partitions": t.parts.len()})
             }
         })
         .collect();
@@ -534,119 +832,122 @@ fn capped(key: &str, list: Vec<Value>, total: usize) -> Value {
     Value::Object(m)
 }
 
-async fn describe_topic(c: &mut Conn, topic: String) -> Result<Value> {
-    let md = c.metadata(Some(&[&topic])).await?;
-    let t = md.topics.into_iter().next().ok_or_else(|| anyhow!("no metadata for {topic}"))?;
-    check(t.error_code, &format!("topic {topic}"))?;
-    let mut parts = t.partitions;
-    parts.sort_by_key(|p| p.partition_index);
-    let ids: Vec<i32> = parts.iter().map(|p| p.partition_index).collect();
-    let earliest = c.list_offsets(&topic, &ids, -2).await?;
-    let latest = c.list_offsets(&topic, &ids, -1).await?;
-    let ns = |v: &[BrokerId]| v.iter().map(|b| b.0).collect::<Vec<_>>();
+fn topic_meta<'a>(m: &'a Meta, topic: &str) -> Result<&'a TopicMeta> {
+    m.topic(topic).ok_or_else(|| anyhow!("no topic {topic}"))
+}
+
+async fn describe_topic(r: &Remote, topic: String) -> Result<Value> {
+    let m = r.meta().await?;
+    let t = topic_meta(&m, &topic)?;
+    let mut parts: Vec<&PartMeta> = t.parts.iter().collect();
+    parts.sort_by_key(|p| p.p);
+    let tps: Vec<(String, i32)> = parts.iter().map(|p| (topic.clone(), p.p)).collect();
+    let (earliest, latest) = (r.offsets(&m, &tps, -2).await, r.offsets(&m, &tps, -1).await);
+    let at = |o: &HashMap<(String, i32), i64>, p: i32| o.get(&(topic.clone(), p)).copied();
     let list: Vec<Value> = parts
         .iter()
-        .zip(earliest.iter().zip(&latest))
         .take(MAX_LISTED)
-        .map(|(p, (e, l))| {
-            json!({"partition": p.partition_index, "leader": p.leader_id.0, "replicas": ns(&p.replica_nodes),
-                   "isr": ns(&p.isr_nodes), "earliest_offset": e, "latest_offset": l})
+        .map(|p| {
+            json!({"partition": p.p, "leader": p.leader, "replicas": p.replicas, "isr": p.isr,
+                   "earliest_offset": at(&earliest, p.p), "latest_offset": at(&latest, p.p)})
         })
         .collect();
+    let messages: i64 = parts.iter().filter_map(|p| Some(at(&latest, p.p)? - at(&earliest, p.p)?)).sum();
     let mut out = capped("partitions", list, parts.len());
-    let messages: i64 = latest.iter().zip(&earliest).map(|(l, e)| l - e).sum();
-    let configs = c.topic_configs(&topic).await?.map(|cs| cs.into_iter().collect::<BTreeMap<_, _>>());
-    let m = out.as_object_mut().expect("invariant: capped() returns an object");
-    m.insert("topic".into(), json!(topic));
-    m.insert("topic_id".into(), json!(t.topic_id.to_string()));
-    m.insert("messages".into(), json!(messages));
-    m.insert("configs".into(), configs.map_or(json!("DescribeConfigs not supported by this broker"), |c| json!(c)));
+    let configs = match r.topic_configs(&topic).await {
+        Ok(rows) => json!(
+            rows.iter()
+                .filter(|c| c["default"] == false)
+                .filter_map(|c| Some((c["name"].as_str()?.to_string(), c["value"].clone())))
+                .collect::<BTreeMap<_, _>>()
+        ),
+        Err(e) => json!(format!("configs unavailable: {e:#}")),
+    };
+    let o = out.as_object_mut().expect("invariant: capped() returns an object");
+    o.insert("topic".into(), json!(topic));
+    o.insert("topic_id".into(), json!(t.id));
+    o.insert("messages".into(), json!(messages));
+    o.insert("configs".into(), configs);
     Ok(out)
 }
 
-async fn produce(c: &mut Conn, a: ProduceArgs) -> Result<Value> {
-    let n = c.partitions(&a.topic, false).await?;
-    let key = a.key.map(Bytes::from);
-    let p = match (a.partition, &key) {
-        (Some(p), _) => p,
-        (None, Some(k)) => (crate::cli::murmur2(k) & 0x7fff_ffff) % n,
-        (None, None) => (client::now_ms() % n as i64) as i32,
-    };
-    if p < 0 || p >= n {
-        anyhow::bail!("partition {p} does not exist ({} has {n})", a.topic);
+async fn produce(r: &Remote, a: ProduceArgs) -> Result<Value> {
+    let body = json!({"key": a.key, "value": a.value, "tombstone": a.value.is_none(), "headers": a.headers,
+                      "partition": a.partition});
+    let mut v = r.produce(&a.topic, &body).await?;
+    if let Some(o) = v.as_object_mut() {
+        o.remove("scheduled");
     }
-    let headers = a
-        .headers
-        .unwrap_or_default()
-        .into_iter()
-        .map(|(k, v)| (StrBytes::from_string(k), Some(Bytes::from(v))))
-        .collect();
-    let batch = client::encode_records([(key, a.value.map(Bytes::from), headers)], client::now_ms())?;
-    let offset = c.produce(&a.topic, p, batch, -1).await?;
-    Ok(json!({"topic": a.topic, "partition": p, "offset": offset}))
+    Ok(v)
 }
 
-async fn consume(c: &mut Conn, a: ConsumeArgs, plan: Plan) -> Result<Value> {
-    let n = c.partitions(&a.topic, false).await?;
+/// Read up to the end offsets seen at the start, from each partition's leader; never waits for
+/// new records.
+async fn consume(r: &Remote, a: ConsumeArgs, plan: Plan, mask: &Masker) -> Result<Value> {
+    let m = r.meta().await?;
+    let t = topic_meta(&m, &a.topic)?;
+    let n = t.parts.len() as i32;
     let parts: Vec<i32> = match a.partition {
         Some(p) if p >= n => anyhow::bail!("partition {p} does not exist ({} has {n})", a.topic),
         Some(p) => vec![p],
         None => (0..n).collect(),
     };
-    let end = c.list_offsets(&a.topic, &parts, -1).await?;
-    let from = match plan.start {
+    let tps: Vec<(String, i32)> = parts.iter().map(|p| (a.topic.clone(), *p)).collect();
+    let at = |o: &HashMap<(String, i32), i64>, p: i32| o.get(&(a.topic.clone(), p)).copied();
+    let ends = r.offsets(&m, &tps, -1).await;
+    let end: Vec<i64> = parts
+        .iter()
+        .map(|p| at(&ends, *p).ok_or_else(|| anyhow!("can't read the end offset of {}-{p} (no leader?)", a.topic)))
+        .collect::<Result<_>>()?;
+    let earliest = || async { r.offsets(&m, &tps, -2).await };
+    let from: Vec<i64> = match plan.start {
         Start::Offset(o) => vec![o],
-        Start::Earliest => c.list_offsets(&a.topic, &parts, -2).await?,
-        // -1 back from ListOffsets = no record at or after the timestamp: nothing to read.
-        Start::Timestamp(t) => c
-            .list_offsets(&a.topic, &parts, t)
-            .await?
-            .into_iter()
-            .zip(&end)
-            .map(|(o, e)| if o < 0 { *e } else { o })
-            .collect(),
+        Start::Earliest => {
+            let s = earliest().await;
+            parts.iter().map(|p| at(&s, *p).unwrap_or(0)).collect()
+        }
+        // No record at or after the timestamp (missing or -1): nothing to read there.
+        Start::Timestamp(ts) => {
+            let by = r.offsets(&m, &tps, ts).await;
+            parts.iter().zip(&end).map(|(p, e)| at(&by, *p).filter(|o| *o >= 0).unwrap_or(*e)).collect()
+        }
         Start::Last(k) => {
-            let earliest = c.list_offsets(&a.topic, &parts, -2).await?;
-            end.iter().zip(earliest).map(|(e, s)| (e - k).max(s)).collect()
+            let s = earliest().await;
+            parts.iter().zip(&end).map(|(p, e)| (e - k).max(at(&s, *p).unwrap_or(0))).collect()
         }
     };
-    // Read up to the end offsets seen now, never wait for new records.
     let mut pos: Vec<(i32, i64, i64)> = parts.iter().zip(from).zip(&end).map(|((p, f), e)| (*p, f, *e)).collect();
     let (mut records, mut bytes, mut truncated) = (Vec::new(), 0usize, None);
-    'outer: loop {
-        let at: Vec<(i32, i64)> = pos.iter().filter(|(_, f, e)| f < e).map(|(p, f, _)| (*p, *f)).collect();
-        if at.is_empty() {
-            break;
-        }
-        let mut progress = false;
-        for (p, _hw, recs) in c.fetch(&a.topic, &at, 100).await? {
-            let Some(slot) = pos.iter_mut().find(|x| x.0 == p) else { continue }; // not asked for
-            for r in recs.into_iter().filter(|r| r.offset < slot.2) {
+    'outer: for slot in pos.iter_mut() {
+        while slot.1 < slot.2 {
+            let recs = r.read(&m, &a.topic, slot.0, slot.1).await?;
+            // Only control records / gaps left before the end (e.g. transaction markers).
+            let Some(last) = recs.iter().map(|r| r.offset).max().filter(|o| *o >= slot.1) else { break };
+            let (from, end) = (slot.1, slot.2);
+            for rec in recs.into_iter().filter(|x| x.offset >= from && x.offset < end) {
                 if records.len() >= plan.max_records {
                     truncated = Some("max_records");
                     break 'outer;
                 }
-                let mut rec = json!({"partition": p, "offset": r.offset, "timestamp": r.timestamp,
-                                     "key": opt(&r.key, plan.max_value_bytes), "value": opt(&r.value, plan.max_value_bytes)});
-                if !r.headers.is_empty() {
+                let rec_off = rec.offset;
+                let rec = mask.apply(&a.topic, rec);
+                let mut v = json!({"partition": slot.0, "offset": rec.offset, "timestamp": rec.timestamp,
+                                   "key": opt(&rec.key, plan.max_value_bytes), "value": opt(&rec.value, plan.max_value_bytes)});
+                if !rec.headers.is_empty() {
                     let h: Map<String, Value> =
-                        r.headers.iter().map(|(k, v)| (k.to_string(), opt(v, plan.max_value_bytes))).collect();
-                    rec["headers"] = Value::Object(h);
+                        rec.headers.iter().map(|(k, v)| (k.to_string(), opt(v, plan.max_value_bytes))).collect();
+                    v["headers"] = Value::Object(h);
                 }
-                let size = rec.to_string().len();
+                let size = v.to_string().len();
                 if bytes + size > plan.max_bytes {
                     truncated = Some("max_bytes");
                     break 'outer;
                 }
                 bytes += size;
-                records.push(rec);
-                slot.1 = r.offset + 1;
-                progress = true;
+                records.push(v);
+                slot.1 = rec_off + 1;
             }
-        }
-        // Only control records / gaps left before the end (e.g. transaction markers).
-        if !progress {
-            break;
+            slot.1 = slot.1.max((last + 1).min(slot.2));
         }
     }
     let next: BTreeMap<String, i64> = pos.iter().map(|(p, f, _)| (p.to_string(), *f)).collect();
@@ -655,65 +956,6 @@ async fn consume(c: &mut Conn, a: ConsumeArgs, plan: Plan) -> Result<Value> {
     if let Some(t) = truncated {
         out["truncated"] = json!(format!("stopped at {t}; continue from `next`"));
     }
-    Ok(out)
-}
-
-async fn list_groups(c: &mut Conn) -> Result<Value> {
-    let resp = c.call(ListGroupsRequest::default()).await?;
-    check(resp.error_code, "list groups")?;
-    let mut gs: Vec<(String, String, String)> = resp
-        .groups
-        .into_iter()
-        .map(|g| (g.group_id.0.to_string(), g.group_state.to_string(), g.protocol_type.to_string()))
-        .collect();
-    gs.sort();
-    let total = gs.len();
-    let list =
-        gs.into_iter().take(MAX_LISTED).map(|(g, s, t)| json!({"group": g, "state": s, "protocol_type": t})).collect();
-    Ok(capped("groups", list, total))
-}
-
-async fn describe_group(c: &mut Conn, group: String) -> Result<Value> {
-    let gid = GroupId(StrBytes::from_string(group.clone()));
-    let d = c.call(DescribeGroupsRequest::default().with_groups(vec![gid.clone()])).await?;
-    let g = d.groups.into_iter().next().ok_or_else(|| anyhow!("empty DescribeGroups response"))?;
-    check(g.error_code, &format!("describe group {group}"))?;
-    let members: Vec<Value> = g
-        .members
-        .iter()
-        .take(MAX_LISTED)
-        .map(|m| json!({"member_id": m.member_id.to_string(), "client_id": m.client_id.to_string(), "host": m.client_host.to_string()}))
-        .collect();
-    let o = c.call(OffsetFetchRequest::default().with_group_id(gid).with_topics(None)).await?;
-    check(o.error_code, &format!("offsets of group {group}"))?;
-    let mut offsets = Vec::new();
-    let mut total_lag = 0;
-    for t in o.topics {
-        let name = t.name.0.to_string();
-        let ps: Vec<_> = t.partitions.iter().filter(|p| p.error_code == 0 && p.committed_offset >= 0).collect();
-        let ids: Vec<i32> = ps.iter().map(|p| p.partition_index).collect();
-        if ids.is_empty() {
-            continue;
-        }
-        let end = c.list_offsets(&name, &ids, -1).await?;
-        for (p, e) in ps.iter().zip(end) {
-            let lag = (e - p.committed_offset).max(0);
-            total_lag += lag;
-            offsets.push(json!({"topic": name, "partition": p.partition_index, "committed": p.committed_offset, "end": e, "lag": lag}));
-        }
-    }
-    let n_offsets = offsets.len();
-    offsets.truncate(MAX_LISTED);
-    let mut out = capped("offsets", offsets, n_offsets);
-    let m = out.as_object_mut().expect("invariant: capped() returns an object");
-    m.remove("total");
-    m.insert("group".into(), json!(group));
-    m.insert("state".into(), json!(g.group_state.to_string()));
-    m.insert("protocol_type".into(), json!(g.protocol_type.to_string()));
-    m.insert("protocol".into(), json!(g.protocol_data.to_string()));
-    m.insert("members".into(), json!(members));
-    m.insert("member_count".into(), json!(g.members.len()));
-    m.insert("total_lag".into(), json!(total_lag));
     Ok(out)
 }
 
@@ -768,11 +1010,13 @@ mod tests {
     #[test]
     fn write_tools_hidden_unless_allowed() {
         let names = |v: &Vayu| v.tool_router.list_all().into_iter().map(|t| t.name.to_string()).collect::<Vec<_>>();
-        let ro = names(&Vayu::new("x:1", false));
-        assert!(
-            ro.contains(&"consume".into())
-                && !ro.iter().any(|n| ["produce", "create_topic", "delete_topic"].contains(&n.as_str()))
-        );
-        assert_eq!(names(&Vayu::new("x:1", true)).len(), 8);
+        let mk = |w: bool| {
+            let o = Opts { allow_writes: w, audit: None, mask: Masker::default() };
+            Vayu::new("x:1", &o, client::Security::default(), "ANONYMOUS", "stdio")
+        };
+        let ro = names(&mk(false));
+        assert!(ro.contains(&"consume".into()) && !ro.iter().any(|n| WRITE_TOOLS.contains(&n.as_str())));
+        assert_eq!(ro.len(), 8);
+        assert_eq!(names(&mk(true)).len(), 12);
     }
 }

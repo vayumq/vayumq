@@ -4,6 +4,9 @@ name: Release
 # Intel), attaches them to a draft GitHub release, and pushes a multi-arch image to
 # ghcr.io/<owner>/vayumq. Asset names carry no version, so install.sh can always fetch
 # releases/latest/download/vayu-<target>.tar.gz once the draft is published.
+# Every archive and the image get a signed build-provenance attestation (SLSA) and an SBOM:
+#   gh attestation verify vayu-x86_64-unknown-linux-gnu.tar.gz --repo vayumq/vayumq
+#   gh attestation verify oci://ghcr.io/vayumq/vayumq:v0.1.0 --repo vayumq/vayumq
 on:
   push:
     tags: ["v*"]
@@ -11,6 +14,8 @@ on:
 permissions:
   contents: write
   packages: write
+  id-token: write
+  attestations: write
 
 env:
   CARGO_TERM_COLOR: always
@@ -42,6 +47,9 @@ jobs:
           cp target/${{ matrix.target }}/release/vayu README.md LICENSE NOTICE "$name"/
           tar czf "$name.tar.gz" "$name"
           if command -v sha256sum >/dev/null; then sha256sum "$name.tar.gz"; else shasum -a 256 "$name.tar.gz"; fi > "$name.tar.gz.sha256"
+      - uses: actions/attest-build-provenance@v4
+        with:
+          subject-path: vayu-*.tar.gz
       - uses: actions/upload-artifact@v7
         with:
           name: ${{ matrix.target }}
@@ -54,10 +62,25 @@ jobs:
       - uses: actions/download-artifact@v8
         with:
           merge-multiple: true
+      - uses: actions/checkout@v7
+        with:
+          path: src
+      - name: SBOM of the Rust dependencies
+        uses: anchore/sbom-action@v0
+        with:
+          path: src
+          format: spdx-json
+          output-file: vayu.spdx.json
+          upload-artifact: false
+          upload-release-assets: false
+      - uses: actions/attest-sbom@v4
+        with:
+          subject-path: vayu-*.tar.gz
+          sbom-path: vayu.spdx.json
       - name: draft release
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --draft --generate-notes vayu-*.tar.gz*
+        run: gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --draft --generate-notes vayu-*.tar.gz* vayu.spdx.json
 
   image:
     runs-on: ubuntu-latest
@@ -74,10 +97,18 @@ jobs:
         id: img
         run: echo "name=ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/vayumq" >> "$GITHUB_OUTPUT"
       - uses: docker/build-push-action@v7
+        id: push
         with:
           context: .
           platforms: linux/amd64,linux/arm64
           push: true
+          sbom: true
+          provenance: mode=max
           tags: |
             ${{ steps.img.outputs.name }}:${{ github.ref_name }}
             ${{ steps.img.outputs.name }}:latest
+      - uses: actions/attest-build-provenance@v4
+        with:
+          subject-name: ${{ steps.img.outputs.name }}
+          subject-digest: ${{ steps.push.outputs.digest }}
+          push-to-registry: true

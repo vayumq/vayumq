@@ -37,6 +37,8 @@
 //! comes near. Bound: <= 2 x INDEX_CAP x 16 B (Vec growth) per schedule partition.
 // Limit: no on-disk index snapshot, restart re-reads the pending part of the log; Pulsar-style
 // bucket snapshots (bucket/ImmutableBucket.java) if startup with 100M+ pending is too slow.
+// Limit: a delivery replayed after a restart is deduplicated by producer state, which expires after
+// producer.id.expiration.ms (default 1 day): a broker down longer than that may deliver it twice
 
 use std::cmp::Reverse;
 use std::collections::{BinaryHeap, HashMap, HashSet};
@@ -822,9 +824,13 @@ mod tests {
     }
 
     fn broker(dir: &std::path::Path) -> Arc<Broker> {
+        // Deliveries carry simulated timestamps far in the past: keep their producer ids across
+        // restarts (no test here relies on the default expiry).
+        data::PRODUCER_ID_EXPIRATION_MS.store(i64::MAX, std::sync::atomic::Ordering::Relaxed);
         let b = Arc::new(Broker {
             store: data::Store::open(dir).unwrap(),
             groups: crate::group::Coordinator::open(dir).unwrap(),
+            txn: crate::txn::Coordinator::open(dir).unwrap(),
             node_id: 0,
             host: "localhost".into(),
             port: 0,

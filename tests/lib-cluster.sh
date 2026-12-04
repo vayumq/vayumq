@@ -1,27 +1,32 @@
-# Helpers for the 3-node tests (tests/cluster.sh, tests/failover.sh); source it, don't run it.
-# Node i (1..3) serves Kafka clients on 29092+100*i (29192, 29292, 29392) and cluster traffic on
-# the next port (29193, ...), with its data in $DATA/n$i. Env: DATA (default /var/tmp/vayu-repl).
+# Helpers for the cluster tests (tests/cluster.sh, tests/failover.sh, tests/cluster-ops.sh); source
+# it, don't run it. Node i (1..3, and 4+ for nodes added later) serves Kafka clients on
+# 29092+100*i (29192, 29292, 29392) and cluster traffic on the next port (29193, ...), with its data
+# in $DATA/n$i. Env: DATA (default /var/tmp/vayu-repl), PORT_BASE (default 29092) to run beside
+# another cluster. Nodes not in the first three start with --join (`vayu cluster add-node` adds them).
 T=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 ROOT=$(dirname "$T")
 VAYU=$ROOT/target/release/vayu
 DATA=${DATA:-/var/tmp/vayu-repl}
 NODES="1 2 3"
-PEERS=1@127.0.0.1:29193,2@127.0.0.1:29293,3@127.0.0.1:29393
-BOOTSTRAP=localhost:29192,localhost:29292,localhost:29392
+PB=${PORT_BASE:-29092}
+PEERS=1@127.0.0.1:$((PB + 101)),2@127.0.0.1:$((PB + 201)),3@127.0.0.1:$((PB + 301))
+BOOTSTRAP=localhost:$((PB + 100)),localhost:$((PB + 200)),localhost:$((PB + 300))
 PY_IMAGE=python:3.12.16-slim CONFLUENT_KAFKA=2.16.2 # same pins as compat/
 declare -A PID
 
-client_port() { echo $((29092 + 100 * $1)); }
+client_port() { echo $((PB + 100 * $1)); }
+internal_port() { echo $((PB + 100 * $1 + 1)); }
 
 wait_port() { for _ in $(seq "$2"); do (exec 3<>"/dev/tcp/${1%:*}/${1##*:}") 2>/dev/null && return 0; sleep 0.2; done; return 1; }
 
 node_start() { # node
-  local i=$1
+  local i=$1 peers=$PEERS join=
   mkdir -p "$DATA/n$i"
+  case ",$PEERS," in *",$i@"*) ;; *) peers="$PEERS,$i@127.0.0.1:$(internal_port "$i")" join=--join ;; esac
   # LISTEN_PROTO (e.g. SASL_PLAINTEXT) and START_ARGS (extra flags) for tests that need them.
   # shellcheck disable=SC2086
   RUST_LOG=${RUST_LOG:-info} "$VAYU" start --listen "${LISTEN_PROTO:+$LISTEN_PROTO://}0.0.0.0:$(client_port "$i")" \
-    --advertised-host localhost --data-dir "$DATA/n$i" --node-id "$i" --peers "$PEERS" ${START_ARGS:-} >> "$WORK/n$i.log" 2>&1 &
+    --advertised-host localhost --data-dir "$DATA/n$i" --node-id "$i" --peers "$peers" $join ${START_ARGS:-} >> "$WORK/n$i.log" 2>&1 &
   PID[$i]=$!
 }
 

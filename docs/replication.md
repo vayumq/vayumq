@@ -29,11 +29,16 @@ node), simplified.
 | Metadata -> local roles, follower fetchers | `src/cluster.rs` (`reconcile`, `follow`) | `ReplicaManager.applyDelta`, `ReplicaFetcherThread`, `AbstractFetcherThread` |
 | High watermark, ISR, epochs, truncation | `src/data/replica.rs` | `core/.../cluster/Partition.scala`, `storage/.../epoch/LeaderEpochFileCache.java` |
 | Internal transport | `src/cluster/rpc.rs` | the controller and inter-broker listeners |
+| Membership changes, rebalancing, replication throttle | `src/cluster.rs` (`add_node`, `remove_node`, `rebalance_leaders`, `Throttle`) | `KafkaRaftClient` AddVoterHandler/RemoveVoterHandler (KIP-853), `QuorumController` leader balancing, `ReplicationQuotaManager` |
+| Cluster-ops Kafka APIs | `src/cluster/apis.rs` | `ControllerApis` / `KafkaApis` (AlterPartitionReassignments, ListPartitionReassignments, ElectLeaders, AddRaftVoter, RemoveRaftVoter, DescribeQuorum, OffsetForLeaderEpoch, DescribeTopicPartitions) |
+| `vayu cluster status/add-node/remove-node` | `src/cluster/cli.rs` | `kafka-metadata-quorum.sh`, `kafka-reassign-partitions.sh` |
+| Disk-full guard | `src/data/disk.rs` | none (Kafka takes the log dir offline) |
 
 ## Metadata quorum (openraft)
 
 The Raft log carries `Cmd`s (`meta.rs`): `BrokerUp`, `Fence`, `CreateTopic`, `DeleteTopic`,
-`AddPartitions`, `SetConfigs`, `AlterIsr`. Every node applies the same commands in the same order
+`AddPartitions`, `SetConfigs`, `AlterIsr`, users/ACLs, and from metadata level 1 `Reassign`,
+`Elect`, `RemoveBroker`, `AdmitBroker`, `SetVersion`, `SetBrokerConfigs`. Every node applies the same commands in the same order
 to the same `Meta` (brokers; topics with id, configs and per-partition replicas, leader, leader
 epoch, ISR, partition epoch; tombstones of deleted topic ids). `apply` is pure and deterministic:
 ids are chosen by the proposer, never in `apply`.
@@ -47,7 +52,143 @@ rewritten on the rare truncate or purge. Shaped like openraft's `examples/log-me
 is adapted from `examples/utils/append_reply.rs` (see NOTICE).
 
 All nodes call `Raft::initialize` with the same membership on first start; openraft documents
-that as safe (`docs/cluster_control/cluster-formation.md`). Membership is fixed by `--peers`.
+that as safe (`docs/cluster_control/cluster-formation.md`). `--peers` is only the initial
+membership; after that the membership lives in the Raft log and every node finds the others'
+internal addresses there (`Cluster::addr_of`).
+
+## Adding and removing nodes
+
+Kafka's dynamic quorum (KIP-853), with brokers and controllers in one process:
+
+```sh
+# on the new host: an empty data dir, --join (never bootstrap a second membership)
+vayu start --node-id 4 --peers 4@host4:9193 --join --data-dir /data ...
+# from anywhere
+vayu cluster add-node 4 host4:9193 -b host1:9092     # AddRaftVoter
+vayu cluster status -b host1:9092                    # DescribeQuorum + Metadata
+vayu cluster remove-node 1 -b host2:9092 [--throttle BYTES/S]
+```
+
+**Add** (`Cluster::add_node`, on the controller): the node must answer on its internal address
+with the id it is being added as, have no Raft state yet (a node from another cluster, or an old
+member with stale data, is refused: wipe it first) and support the cluster's metadata level. It is
+added as a learner, the controller waits (up to 60 s) until it has caught up, then makes it a
+voter. openraft runs each change as a joint-consensus change and refuses a second one while the
+first is uncommitted (retried for up to 15 s); a controller failover in the middle leaves the old
+or the new membership, never a mix. Repeating the command is safe (already a voter at the same
+address: done; still a learner: promote). Once a member, the node heartbeats and registers as a
+broker like any other. `kafka-metadata-quorum.sh describe --status/--replication` works too.
+
+**Remove** (`Cluster::remove_node`): refused while the node holds any replica, including one a
+reassignment is adding (`Cmd::RemoveBroker` checks it inside the state machine, so a topic
+created meanwhile can't slip through), and refused when fewer than a majority of the remaining
+voters have heartbeated in the last session timeout (never lose the quorum), and for the last
+voter. The broker registration goes first (nothing is placed on it any more, its heartbeats no
+longer register it: `Meta::removed`), then the Raft membership change. Removing the controller
+itself works: openraft hands leadership to the most up-to-date voter once the change commits.
+`vayu cluster remove-node` drains first: every partition with a replica on the node is reassigned
+to the live broker with the fewest replicas (same position in the replica list, so preferred
+leaders shift as little as possible), optionally throttled, then it calls RemoveRaftVoter; rerun
+it after an interruption and it continues. Stop the removed process afterwards. Re-adding the
+same id later works (`AdmitBroker`) with an empty data dir.
+
+## Partition reassignment (KIP-455)
+
+`kafka-reassign-partitions.sh --execute/--verify/--cancel` work as against Kafka.
+AlterPartitionReassignments proposes `Cmd::Reassign` per partition, applied by the rules of
+`ReplicationControlManager.changePartitionReassignment`, `PartitionReassignmentReplicas` and
+`PartitionChangeBuilder` (`meta.rs` `settle`):
+
+1. The target is validated (non-empty, no duplicates, every broker registered; replication
+   factor unchanged unless the request allows it). The partition's replicas become target +
+   replicas being removed, with `adding` / `removing` recorded. No leader change yet.
+2. New replicas get a follower role and fetch from the leader from their log start; the leader
+   starts tracking them (and refuses fetches from brokers that are not replicas). They join the
+   ISR like any follower (`AlterIsr`).
+3. Every partition change (an ISR change, fencing, an election) checks for completion: once every
+   adding replica is in the ISR and some non-removed replica is too (and, when shrinking the
+   replica count, every target replica), replicas become the target and the ISR loses the
+   removed ones. If the leader was removed, the first in-sync target replica leads. The leader
+   epoch is bumped whenever a replica leaves, so a removed replica is fenced. The removed node
+   drops its copy of the partition (Kafka's StopReplica with delete).
+
+A reassignment to a fenced (dead but registered) broker is accepted and waits for it; cancel
+with `--cancel`: replicas go back to the original set and adding replicas leave the ISR
+(`PartitionReassignmentRevert`). A revert that would need an unclean election (only adding
+replicas in sync) is refused, since unclean.leader.election.enable is never on. A node dying
+mid-reassignment is just a fenced replica: if it led, the ISR elects another leader and the
+reassignment carries on; `tests/cluster-ops.sh` kills one in the middle.
+
+**Throttle** (`kafka-reassign-partitions.sh --throttle`, Kafka's ReplicationQuotaManager): the
+tool sets the dynamic broker configs `leader.replication.throttled.rate` /
+`follower.replication.throttled.rate` (bytes/s, IncrementalAlterConfigs on BROKER resources,
+replicated in `Meta::broker_configs`) and the topic configs `leader.replication.throttled.replicas`
+/ `follower.replication.throttled.replicas` (`*` or `partition:broker,...`). A leader delays
+fetches of listed partitions from followers that are **not in the ISR** until a token bucket at the
+rate allows them and caps each at a second's worth; a follower does the same on its side. In-sync
+replicas are never throttled, so acks=all latency is unaffected. `--verify` clears the configs
+when everything is done.
+
+## Leader elections and balancing
+
+ElectLeaders (`kafka-leader-election.sh`), `Cmd::Elect`, as `ReplicationControlManager.electLeader`:
+**preferred** moves leadership to the first replica if it is in the ISR and unfenced
+(`ELECTION_NOT_NEEDED` if it already leads, `PREFERRED_LEADER_NOT_AVAILABLE` otherwise);
+**unclean** only applies to a partition without a leader and picks the first live replica even if
+it is not in the ISR (ISR := that replica; acked data may be lost: an operator's explicit choice,
+`ELIGIBLE_LEADERS_NOT_AVAILABLE` if no replica is alive). With all partitions (null list), those
+not needing an election are left out of the answer, as Kafka does.
+
+Automatic rebalancing (`--auto-leader-rebalance-enable`, default true;
+`--leader-imbalance-check-interval-seconds`, default 300; `--leader-imbalance-per-broker-percentage`,
+default 10): every interval the controller counts, per broker, the partitions whose preferred
+replica it is but that another broker leads (preferred replica in the ISR and live, no
+reassignment running); above the percentage it runs preferred elections for them. That is the
+ZooKeeper-era controller's rule; KRaft dropped the percentage and moves every such partition.
+
+## OffsetForLeaderEpoch and DescribeTopicPartitions
+
+OffsetForLeaderEpoch v2-4 (`Partition.lastOffsetForLeaderEpoch`): the leader answers with the
+largest epoch <= the requested one in its epoch cache and where it ends (its log end for the
+current epoch), after the same current-leader-epoch checks as Fetch. Consumers use it after a
+leader change to detect that their position was truncated (KIP-320). A single node has no epoch
+cache and answers `-1, -1`, as its batches carry no leader epoch for a consumer to ask about.
+DescribeTopicPartitions (KIP-966) pages through topics in name order with a cursor, at most
+`response_partition_limit` (<= 2000) partitions per answer; eligible leader replicas are always
+empty (no ELR).
+
+## Rolling upgrades (metadata level)
+
+Kafka refuses to let an old broker join a cluster whose `metadata.version` it doesn't support,
+and new record types are only written once the version is finalized. Here:
+
+- `meta::LEVEL` is the newest metadata level a binary reads and writes (1 in this release:
+  reassignment fields, the commands above, dynamic broker configs). `Meta::version` is the
+  cluster's finalized level, 0 for clusters made before levels existed.
+- A command above the finalized level is refused before it reaches the log (`Cluster::propose`
+  and the controller both check, `UNSUPPORTED_VERSION`), so a node still on the old binary never
+  meets a command it can't parse. New fields are omitted from JSON while empty, so snapshots look
+  exactly like the old format until the new features are used.
+- Every heartbeat carries the node's supported level (a new RPC kind; a controller still on the
+  old binary closes the connection and the node falls back to the old heartbeat, counted as
+  level 0). The controller finalizes the next level (`Cmd::SetVersion`) once every voter,
+  learner and registered broker reports it: upgrading the last node turns the features on.
+  Levels never go down.
+- A node whose binary is older than the cluster's level stops instead of corrupting state: a
+  checksummed Raft log entry it can't parse is an error at startup (never cut off as a torn
+  tail), and a snapshot or an applied `SetVersion` above its `LEVEL` exits the process.
+  `add-node` refuses a node that reports a lower level than the cluster's.
+
+## Disk-full guard
+
+`--min-free-disk-bytes` (default 256 MiB, 0 = off): a task checks the data dir's file system
+every second (`statvfs`); below the threshold produce is refused with `KAFKA_STORAGE_ERROR`
+(retriable: Kafka clients back off and retry), internal writers (consumer-group commits) too,
+and followers pause fetching (they fall out of the ISR rather than fill the disk). Retention and
+compaction keep running. Once free space is back above the threshold plus 10% (at most 256 MiB), everything
+resumes by itself. If the disk fills anyway (another process), a failed append is cut back to the
+last whole batch and that partition goes offline until restart, as before: no segment ever ends
+in a partial batch.
 
 **A restarted node does not act on stale metadata.** Until its state machine has applied what the
 cluster has committed (`Cluster::caught_up`: `last_applied >= cluster_committed` with a known
@@ -145,6 +286,23 @@ node becomes the partition's leader it reads the whole partition back and rebuil
 offsets (`GroupMetadataManager.loadGroupsAndOffsets`); until then it answers
 `COORDINATOR_LOAD_IN_PROGRESS`, other nodes answer `NOT_COORDINATOR`, and clients re-discover it.
 
+## Transactions
+
+The transaction coordinator for every transactional id is the leader of `__transaction_state`
+partition 0 (one partition, the default replication factor, `min.insync.replicas=2`, created on
+the first FindCoordinator with key type 1). Its state changes are appended to that partition with
+acks=all, the same way group records go to `__consumer_offsets`; a new leader reads them back
+(`TransactionStateManager.loadTransactionsForTxnTopicPartition`), uses the partition's leader
+epoch as its coordinator epoch, and finishes any transaction it finds in PrepareCommit /
+PrepareAbort by sending its markers again. Markers go to each partition's leader over the
+internal port (`rpc::TXN`, Kafka's WriteTxnMarkers) carrying that coordinator epoch, so a
+partition refuses markers from a deposed coordinator (`TRANSACTION_COORDINATOR_FENCED`). A
+transactional produce is verified with the coordinator the same way (KIP-890). Markers are
+ordinary control batches in the partition log, replicated like any batch, so every replica
+derives the same producer state, last stable offset and aborted-transaction list, and a new
+partition leader serves `read_committed` fetches correctly at once. Details:
+[transactions.md](transactions.md).
+
 ## Node-to-node security
 
 With `--cluster-ssl-cert/key/ca` (or the client `--ssl-*` certificates when all three are set),
@@ -182,6 +340,10 @@ in the meantime. Only salted SCRAM keys are stored, and log lines name users, ne
   duplicated 0`). A consumer group commits, its coordinator is killed, and a new member resumes
   exactly at the committed offsets (0 reprocessed, 0 missing). With 2 of 3 nodes down, 100
   acks=all writes all fail and none is acked.
+- `tests/transactions.sh`: a Java exactly-once consume-transform-produce loop runs while the
+  transaction coordinator and partition leaders are killed with `kill -9` in turns; a
+  `read_committed` consumer then sees **every input exactly once and no aborted record**, a
+  `read_uncommitted` one sees the aborted ones; the same on a single node.
 - `tests/cluster-tls.sh`: 3 nodes with mutual TLS form a cluster (RF=3 topic, full ISR, 3000/3000
   records read back) and a node killed with `kill -9` rejoins the ISR; plain TCP, a certificate
   from another CA, and a cluster-CA certificate whose principal may not act as a broker are all
@@ -190,6 +352,19 @@ in the meantime. Only salted SCRAM keys are stored, and log lines name users, ne
   a user added through node 2 logs in on nodes 1 and 3; an ACL added through node 3 is enforced
   through node 1 and, removed through node 2, stops applying; a deleted user stays deleted after
   the node that brought it restarts.
+- `tests/cluster-ops.sh` (Kafka 4.3.1's own tools against the cluster): under continuous
+  idempotent acks=all load and a consuming group, a 4th node is added (`--join` + `add-node`),
+  `kafka-reassign-partitions.sh --throttle` moves replicas onto it while a node is `kill -9`ed and
+  restarted mid-move, `--verify` completes and clears the throttles, `kafka-leader-election.sh`
+  restores preferred leaders, `kafka-metadata-quorum.sh` and `kafka-topics.sh --describe`
+  (DescribeTopicPartitions) show the result, node 1 is decommissioned with `remove-node`: every
+  acked record is found exactly once and in order, the consumer read every one, each partition's
+  replicas are byte-identical and former replicas hold no data.
+- Unit tests: reassignment stages, completion, moving the leader, reorder and shrink, cancel and
+  the unclean-revert refusal, validation, dead nodes mid-reassignment, preferred and unclean
+  elections, broker removal, level gating and old-format JSON (`cluster/meta.rs`); unreadable
+  log entries kept vs torn tails cut (`cluster/raft.rs`); token bucket and throttled-replica
+  lists (`cluster.rs`); disk-guard hysteresis (`data/disk.rs`).
 - Unit tests: placement, fencing and election, ISR change validation, users/ACLs replay, one-time
   import and no resurrection, credentials kept out of logs (`cluster/meta.rs`); high
   watermark, min ISR, ISR shrink/expand, epoch cache, divergence truncation end to end, wipe on
@@ -198,16 +373,22 @@ in the meantime. Only salted SCRAM keys are stored, and log lines name users, ne
 
 ## Not done yet (honest list)
 
-- **Membership changes**: `--peers` is fixed; adding or replacing a node with a new id needs a
-  Raft membership change (openraft supports it; no command yet). A node that lost its disk can
-  rejoin with the same id and an empty data dir (it re-replicates), but this is not tested yet.
-- **Partition reassignment / preferred-leader rebalancing**: leaders stay where failover put them.
+- **Every node is a Raft voter**: `add-node` makes the node a voter (an even count tolerates no
+  more failures than one less). Broker-only nodes (learners) exist only transiently while being
+  added.
+- A node that lost its disk must be removed and added back (`remove-node`, wipe, `--join`,
+  `add-node`); restarting it with an empty dir under the same id is not supported.
+- Reassignment moves whole partitions between brokers; there is one log dir per broker (no
+  AlterReplicaLogDirs). No ELR (KIP-966 eligible leader replicas); unclean election only on
+  request.
+- The rebalancer's imbalance percentage counts partitions, not load.
 - **Scheduled topics (`vayu.schedule`) and built-in CDC are disabled in cluster mode** (warning at
   start); they assume one node owns the topics.
 - **Converting an existing single-node data dir into a cluster** is not supported: start the
   cluster on empty data dirs.
 - `__consumer_offsets` is a single partition (one coordinator for all groups) and is not
-  compacted (it grows with commits; the single-node offsets file is compacted on open).
+  compacted (it grows with commits; the single-node offsets file is compacted on open). The
+  same holds for `__transaction_state` (one coordinator for all transactional ids).
 - Deleting a topic in a cluster does not drop the committed offsets of that topic in groups yet.
 - The `vayu` CLI routes produce/consume to partition leaders but does not retry on a leader change.
 - Followers don't serve consumers (no KIP-392 rack-aware fetching), no fetch sessions.

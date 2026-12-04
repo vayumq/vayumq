@@ -22,6 +22,8 @@ mod mcp;
 mod metrics;
 mod schedule;
 mod server;
+mod share;
+mod txn;
 
 use std::sync::Arc;
 
@@ -44,7 +46,7 @@ struct Cli {
 #[derive(Subcommand)]
 enum Cmd {
     /// Run the broker
-    Start(Start),
+    Start(Box<Start>),
     /// Create, list, describe and delete topics
     #[command(subcommand)]
     Topic(cli::Topic),
@@ -61,6 +63,9 @@ enum Cmd {
     /// Add, list and delete SASL/SCRAM users
     #[command(subcommand)]
     User(auth::cli::User),
+    /// Cluster operations: status, add a node, decommission a node
+    #[command(subcommand)]
+    Cluster(cluster::cli::ClusterCmd),
     /// Add, list and remove ACLs (like kafka-acls.sh)
     #[command(subcommand)]
     Acl(auth::cli::Acl),
@@ -146,18 +151,65 @@ struct Start {
     /// --super-users or be allowed ClusterAction on the cluster, as in Kafka
     #[arg(long, env = "VAYUMQ_CLUSTER_SSL_CA", requires = "cluster_ssl_cert")]
     cluster_ssl_ca: Option<String>,
+    /// Join a running cluster instead of forming one: start with an empty --data-dir, then run
+    /// `vayu cluster add-node ID HOST:PORT` against the cluster (Kafka: a controller formatted
+    /// with --no-initial-controllers, then kafka-metadata-quorum.sh add-controller)
+    #[arg(long, env = "VAYUMQ_JOIN", requires = "node_id")]
+    join: bool,
+    /// Move partition leadership back to each partition's preferred (first) replica when it
+    /// drifted (Kafka auto.leader.rebalance.enable)
+    #[arg(long, env = "VAYUMQ_AUTO_LEADER_REBALANCE_ENABLE", default_value_t = true, action = clap::ArgAction::Set)]
+    auto_leader_rebalance_enable: bool,
+    /// How often the controller checks leader balance (Kafka leader.imbalance.check.interval.seconds)
+    #[arg(long, env = "VAYUMQ_LEADER_IMBALANCE_CHECK_INTERVAL_SECONDS", default_value_t = 300)]
+    leader_imbalance_check_interval_seconds: u64,
+    /// Rebalance a broker's partitions once more than this percentage of those it should lead
+    /// are led elsewhere (Kafka leader.imbalance.per.broker.percentage)
+    #[arg(long, env = "VAYUMQ_LEADER_IMBALANCE_PER_BROKER_PERCENTAGE", default_value_t = 10)]
+    leader_imbalance_per_broker_percentage: u32,
+    /// Refuse produce (KAFKA_STORAGE_ERROR, retriable) while the data dir's disk has less than
+    /// this many bytes free, and accept it again once space is back; 0 disables the guard
+    #[arg(long, env = "VAYUMQ_MIN_FREE_DISK_BYTES", default_value_t = 256 << 20)]
+    min_free_disk_bytes: u64,
     /// Replication factor of topics created without one (default: 3, or the node count if smaller)
     #[arg(long, env = "VAYUMQ_DEFAULT_REPLICATION_FACTOR")]
     default_replication_factor: Option<i32>,
+    /// Forget a producer id idle this long with no open transaction (Kafka producer.id.expiration.ms)
+    #[arg(long, env = "VAYUMQ_PRODUCER_ID_EXPIRATION_MS", default_value_t = 86_400_000)]
+    producer_id_expiration_ms: i64,
+    /// How often idle producer ids are looked for (Kafka producer.id.expiration.check.interval.ms)
+    #[arg(long, env = "VAYUMQ_PRODUCER_ID_EXPIRATION_CHECK_INTERVAL_MS", default_value_t = 600_000)]
+    producer_id_expiration_check_interval_ms: i64,
+    /// Finalized transaction.version feature: 2 lets clients use transactions V2 (KIP-890),
+    /// 0 keeps them on V1
+    #[arg(long, env = "VAYUMQ_TRANSACTION_VERSION", default_value_t = 2, value_parser = clap::value_parser!(i16).range(0..=2))]
+    transaction_version: i16,
     /// Partitions for auto-created topics and CreateTopics with no count
     #[arg(long, env = "VAYUMQ_DEFAULT_PARTITIONS", default_value_t = 1)]
     default_partitions: i32,
+    /// Consumer group protocol (KIP-848) server-side assignors, the first is the default
+    /// (Kafka's group.consumer.assignors)
+    #[arg(long, env = "VAYUMQ_GROUP_CONSUMER_ASSIGNORS", value_delimiter = ',', default_value = "uniform,range")]
+    group_consumer_assignors: Vec<String>,
+    /// Converting groups between the classic and the consumer protocol (Kafka's
+    /// group.consumer.migration.policy)
+    #[arg(long, env = "VAYUMQ_GROUP_CONSUMER_MIGRATION_POLICY", value_enum, default_value = "bidirectional")]
+    group_consumer_migration_policy: group::Migration,
+    /// Consumer protocol session timeout (Kafka's group.consumer.session.timeout.ms)
+    #[arg(long, env = "VAYUMQ_GROUP_CONSUMER_SESSION_TIMEOUT_MS", default_value_t = 45_000)]
+    group_consumer_session_timeout_ms: i32,
+    /// Consumer protocol heartbeat interval (Kafka's group.consumer.heartbeat.interval.ms)
+    #[arg(long, env = "VAYUMQ_GROUP_CONSUMER_HEARTBEAT_INTERVAL_MS", default_value_t = 5_000)]
+    group_consumer_heartbeat_interval_ms: i32,
     /// Also serve MCP (Streamable HTTP) at http://ADDR/mcp; loopback only
     #[arg(long, value_name = "ADDR", num_args = 0..=1, default_missing_value = "127.0.0.1:9093")]
     mcp: Option<String>,
-    /// Enable MCP write tools (create_topic, delete_topic, produce)
+    /// Enable MCP write tools (create_topic, delete_topic, produce, reset_group_offsets)
     #[arg(long, requires = "mcp")]
     mcp_allow_writes: bool,
+    /// Append one JSON line per MCP tool call (who, tool, arguments without record data, outcome)
+    #[arg(long, value_name = "FILE", requires = "mcp", env = "VAYUMQ_MCP_AUDIT_LOG")]
+    mcp_audit_log: Option<std::path::PathBuf>,
     /// Serve the web console (live traffic, topics, messages, groups) and /metrics at http://ADDR.
     /// Requires a login once SASL users exist; a non-loopback ADDR needs that login plus
     /// --ssl-cert (HTTPS), or --console-insecure-no-auth
@@ -287,7 +339,7 @@ async fn main() -> anyhow::Result<()> {
         client::set_security(&cli.security)?;
     }
     match cli.cmd {
-        Cmd::Start(s) => start(s).await,
+        Cmd::Start(s) => start(*s).await,
         Cmd::Topic(t) => cli::topic(b, t).await,
         Cmd::Produce(p) => cli::produce(b, p).await,
         Cmd::Consume(c) => cli::consume(b, c).await,
@@ -296,6 +348,7 @@ async fn main() -> anyhow::Result<()> {
         Cmd::Console(c) => console_cmd(c, &cli.bootstrap, &cli.security).await,
         Cmd::User(u) => auth::cli::user(b, u).await,
         Cmd::Acl(a) => auth::cli::acl(b, a).await,
+        Cmd::Cluster(c) => cluster::cli::run(b, c).await,
         Cmd::Cdc(c) => cdc::cli(b, c).await,
         Cmd::Version => {
             println!("vayu {}", env!("CARGO_PKG_VERSION"));
@@ -365,27 +418,54 @@ async fn start(s: Start) -> anyhow::Result<()> {
             "--authorizer without --super-users: only ACLs grant access, and none can be added without an ACL allowing ALTER on the cluster"
         );
     }
+    anyhow::ensure!(
+        s.producer_id_expiration_ms > 0 && s.producer_id_expiration_check_interval_ms > 0,
+        "--producer-id-expiration-ms and --producer-id-expiration-check-interval-ms must be > 0"
+    );
+    {
+        use std::sync::atomic::Ordering::Relaxed;
+        data::PRODUCER_ID_EXPIRATION_MS.store(s.producer_id_expiration_ms, Relaxed);
+        data::PRODUCER_ID_EXPIRATION_CHECK_MS.store(s.producer_id_expiration_check_interval_ms, Relaxed);
+        txn::TRANSACTION_VERSION.store(s.transaction_version, Relaxed);
+    }
     let store = data::Store::open(s.data_dir.as_ref())?;
+    data::disk::spawn(s.data_dir.as_ref(), s.min_free_disk_bytes);
     let (cluster, internal) = match (&s.peers, s.node_id) {
         (Some(peers), Some(me)) => {
             let peers = cluster::parse_peers(peers)?;
             let rf = s.default_replication_factor.unwrap_or(3).clamp(1, peers.len() as i32);
             cluster_tls(&s, &sec)?;
             store.enter_cluster_mode(me)?;
-            let (c, l) = cluster::Cluster::open(me, peers, s.data_dir.as_ref(), rf).await?;
+            let rebalance = cluster::Rebalance {
+                enable: s.auto_leader_rebalance_enable,
+                interval: std::time::Duration::from_secs(s.leader_imbalance_check_interval_seconds.max(1)),
+                imbalance_pct: s.leader_imbalance_per_broker_percentage,
+            };
+            let (c, l) = cluster::Cluster::open(me, peers, s.data_dir.as_ref(), rf, s.join, rebalance).await?;
             (Some(c), Some(l))
         }
         _ => (None, None),
     };
+    let consumer_cfg = group::ConsumerConfig {
+        assignors: s.group_consumer_assignors.iter().map(|a| a.trim().to_string()).collect(),
+        migration: s.group_consumer_migration_policy,
+        session_ms: s.group_consumer_session_timeout_ms,
+        heartbeat_ms: s.group_consumer_heartbeat_interval_ms,
+    };
+    consumer_cfg.validate().map_err(anyhow::Error::msg)?;
+    let groups = group::Coordinator::open(s.data_dir.as_ref())?;
+    groups.configure(consumer_cfg);
     let broker = Arc::new(server::Broker {
         store,
-        groups: group::Coordinator::open(s.data_dir.as_ref())?,
+        groups,
+        txn: txn::Coordinator::open(s.data_dir.as_ref())?,
         node_id: s.node_id.unwrap_or(0),
         host: s.advertised_host,
         port,
         default_partitions: s.default_partitions,
         cluster,
     });
+    share::spawn(broker.clone());
     match internal {
         Some(l) => {
             // Limit: scheduled topics and CDC are single-node only for now (docs/replication.md)
@@ -397,6 +477,7 @@ async fn start(s: Start) -> anyhow::Result<()> {
             cdc::spawn(broker.clone())?;
         }
     }
+    txn::spawn(broker.clone());
     // The MCP server is a Kafka client of this broker over loopback, on a listener without TLS.
     let mcp_listener = listeners
         .iter()
@@ -410,7 +491,9 @@ async fn start(s: Start) -> anyhow::Result<()> {
     let mcp = async {
         match (&s.mcp, mcp_listener) {
             (Some(addr), Some((bootstrap, sasl))) => {
-                mcp::serve_http(addr, bootstrap, s.mcp_allow_writes, sec.clone(), sasl).await
+                let config = s.console_config.clone().unwrap_or_else(console::default_config_path);
+                let opts = mcp::Opts::new(s.mcp_allow_writes, s.mcp_audit_log.as_deref(), &config)?;
+                mcp::serve_http(addr, bootstrap, opts, sec.clone(), sasl).await
             }
             _ => std::future::pending().await,
         }

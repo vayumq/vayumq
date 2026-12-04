@@ -50,6 +50,8 @@ New source files start with the two-line SPDX header used everywhere else
 | `src/data/validate.rs` | Produce validation, in Kafka's order with Kafka's error codes | `LogValidator`, `ProduceRequest.validateRecords` |
 | `src/data/replica.rs` | Replication inside a partition: high watermark, ISR changes, leader epoch cache, follower append and truncation | `Partition`, `LeaderEpochFileCache`, `AbstractFetcherThread` |
 | `src/cluster.rs`, `src/cluster/{meta,raft,rpc}.rs` | Multi-node mode: metadata state + rules, openraft quorum, heartbeats/fencing, reconcile, follower fetchers, internal transport | `ReplicationControlManager`, KRaft, `ReplicaManager`, `ReplicaFetcherThread` |
+| `src/cluster/apis.rs`, `src/cluster/cli.rs` | Cluster-ops Kafka APIs (reassignment, ElectLeaders, Add/RemoveRaftVoter, DescribeQuorum, OffsetForLeaderEpoch, DescribeTopicPartitions, DescribeLogDirs) and `vayu cluster` | `ControllerApis`, `KafkaApis`, `ReassignPartitionsCommand`, `MetadataQuorumCommand` |
+| `src/data/disk.rs` | Disk-full guard: refuse writes below `--min-free-disk-bytes` | none (Kafka takes the log dir offline) |
 | `src/data/compact.rs` | Log compaction (offset map, cleaning, crash-safe swap) | `LogCleaner`, `Cleaner`, `SkimpyOffsetMap` |
 | `src/group.rs` | Group coordinator: request handlers, groups map, timer task | `GroupCoordinatorService`, `GroupMetadataManager` |
 | `src/group/state.rs` | Classic group state machine (pure, no I/O) | `ClassicGroup`, `ClassicGroupState` |

@@ -30,6 +30,19 @@ pub const PROPOSE: u8 = 5;
 pub const HEARTBEAT: u8 = 6;
 /// A follower fetching from a partition leader.
 pub const FETCH: u8 = 7;
+/// Transactions: produce verification to the coordinator, markers to partition leaders (`crate::txn`).
+pub const TXN: u8 = 8;
+/// A heartbeat that also carries the metadata level the node supports (older controllers close
+/// the connection on it; the node then falls back to HEARTBEAT).
+pub const HEARTBEAT_LEVEL: u8 = 9;
+/// "Who are you": (node id, supported metadata level, has no Raft state yet).
+pub const NODE_INFO: u8 = 10;
+/// Add or remove a node (Raft membership + broker registration), for the controller.
+pub const MEMBERSHIP: u8 = 11;
+/// The controller's view of the quorum (DescribeQuorum).
+pub const QUORUM: u8 = 12;
+/// A partition leader reading/writing share-group state at the group coordinator (share.rs).
+pub const SHARE: u8 = 13;
 
 /// Snapshots and fetch replies fit well below this.
 const MAX_FRAME: usize = 256 << 20;

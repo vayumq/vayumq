@@ -96,6 +96,8 @@ pub(super) struct Group {
     pub(super) new_member_added: bool,
     /// The metadata record must be written (see `take_store`).
     pub(super) store: bool,
+    /// A background write of it is on its way.
+    pub(super) queued: bool,
 }
 
 pub(super) fn join_err(code: i16, member_id: &str) -> JoinGroupResponse {
@@ -122,6 +124,7 @@ impl Group {
             sync_timer: None,
             new_member_added: false,
             store: false,
+            queued: false,
         }
     }
 
@@ -200,6 +203,19 @@ impl Group {
             }
             self.propagate_assignment(COORDINATOR_NOT_AVAILABLE, now);
             self.maybe_prepare_rebalance_or_complete_join(now);
+        }
+    }
+
+    /// Answers every parked JoinGroup/SyncGroup with `code` (the group is converted to a consumer
+    /// group: ClassicGroup.completeAllJoinFutures / completeAllSyncFutures).
+    pub(super) fn fail_parked(&mut self, code: i16) {
+        for (id, m) in self.members.iter_mut() {
+            if let Some(tx) = m.join_tx.take() {
+                send(tx, join_err(code, id));
+            }
+            if let Some(tx) = m.sync_tx.take() {
+                send(tx, SyncGroupResponse::default().with_error_code(code));
+            }
         }
     }
 

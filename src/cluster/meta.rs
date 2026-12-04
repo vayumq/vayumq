@@ -3,11 +3,19 @@
 
 //! Cluster metadata: what every node replicates through Raft, and the pure rules that change it.
 //! The role of Kafka's KRaft metadata log (BrokerRegistrationRecord, TopicRecord, PartitionRecord,
-//! PartitionChangeRecord) and of the controller code that writes it:
+//! PartitionChangeRecord, FeatureLevelRecord) and of the controller code that writes it:
 //! `metadata/.../ReplicationControlManager.java` (createTopic, handleBrokerFenced /
-//! handleBrokerUnfenced, alterPartition), `PartitionChangeBuilder.java` (electLeader: the first
-//! replica, in replica order, that is in the ISR and not fenced; unclean election never) and
+//! handleBrokerUnfenced, alterPartition, alterPartitionReassignments, electLeaders),
+//! `PartitionChangeBuilder.java` (`settle`: complete a reassignment once its new replicas are in
+//! sync, then elect: keep a valid leader, else the first replica in the ISR and not fenced; unclean
+//! only when asked), `PartitionReassignmentReplicas.java` / `PartitionReassignmentRevert.java` and
 //! `StripedReplicaPlacer.java` (replicas spread round-robin over live brokers).
+//!
+//! Rolling upgrades (Kafka's metadata.version): `Meta::version` is the finalized metadata level.
+//! A command newer than it is refused before it reaches the log (`Cmd::level`), so a node running
+//! an older binary never meets a command or field it can't read; the controller raises the level
+//! only once every node reports it supports it (`cluster.rs` `maybe_finalize`). New fields are
+//! skipped when empty, so the JSON stays what older binaries wrote.
 //!
 //! No I/O here. `Meta::apply` runs with the same commands in the same order on every node, so
 //! every node ends with the same state; it must stay deterministic (no clocks, no randomness:
@@ -27,14 +35,23 @@ use crate::auth::acl::{Acl, Filter};
 use crate::auth::scram::{Credential, Mechanism};
 
 pub const NO_LEADER: i32 = -1;
+/// The newest metadata level this binary reads and writes. Level 1: partition reassignment,
+/// leader elections, broker removal, dynamic broker configs (replication throttles).
+pub const LEVEL: u32 = 1;
 
 const UNKNOWN_TOPIC_OR_PARTITION: i16 = 3;
 const NOT_LEADER_OR_FOLLOWER: i16 = 6;
+const UNSUPPORTED_VERSION: i16 = 35;
 const TOPIC_ALREADY_EXISTS: i16 = 36;
 const INVALID_PARTITIONS: i16 = 37;
 const INVALID_REPLICATION_FACTOR: i16 = 38;
+const INVALID_REPLICA_ASSIGNMENT: i16 = 39;
 const INVALID_REQUEST: i16 = 42;
 const FENCED_LEADER_EPOCH: i16 = 74;
+const PREFERRED_LEADER_NOT_AVAILABLE: i16 = 80;
+const ELIGIBLE_LEADERS_NOT_AVAILABLE: i16 = 83;
+const ELECTION_NOT_NEEDED: i16 = 84;
+const NO_REASSIGNMENT_IN_PROGRESS: i16 = 85;
 const INELIGIBLE_REPLICA: i16 = 107;
 const INVALID_UPDATE_VERSION: i16 = 108;
 
@@ -54,6 +71,21 @@ pub struct Meta {
     /// node restarting with an old file never brings back a user or ACL deleted since).
     #[serde(default)]
     pub imported: BTreeSet<i32>,
+    /// Finalized metadata level (Kafka's metadata.version); 0 for clusters made before levels.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub version: u32,
+    /// Dynamic broker configs by broker id, -1 = every broker (Kafka's ConfigRecord for BROKER
+    /// resources): the replication throttle rates.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub broker_configs: BTreeMap<i32, BTreeMap<String, String>>,
+    /// Brokers removed from the cluster: their heartbeats no longer register them, until a node
+    /// with that id is added again.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub removed: BTreeSet<i32>,
+}
+
+fn is_zero(v: &u32) -> bool {
+    *v == 0
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -80,6 +112,39 @@ pub struct Part {
     pub isr: Vec<i32>,
     /// Bumped on every change (Kafka's partition epoch), so a stale ISR change is refused.
     pub epoch: i32,
+    /// A reassignment in progress (KIP-455): `replicas` is the target followed by `removing`;
+    /// `adding` are the target replicas that are not caught up yet.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub adding: Vec<i32>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub removing: Vec<i32>,
+}
+
+impl Part {
+    pub fn reassigning(&self) -> bool {
+        !self.adding.is_empty() || !self.removing.is_empty()
+    }
+
+    /// The replicas before the reassignment in progress (PartitionReassignmentReplicas.originalReplicas).
+    pub fn original(&self) -> Vec<i32> {
+        self.replicas.iter().copied().filter(|r| !self.adding.contains(r)).collect()
+    }
+
+    /// The replicas after it.
+    pub fn target(&self) -> Vec<i32> {
+        self.replicas.iter().copied().filter(|r| !self.removing.contains(r)).collect()
+    }
+}
+
+/// PartitionChangeBuilder.Election.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Election {
+    /// Keep a valid leader, else the first valid replica (every automatic change).
+    Online,
+    /// The first replica if it is valid (ElectLeaders PREFERRED, auto rebalance).
+    Preferred,
+    /// Online, else any unfenced replica even outside the ISR: may lose data (ElectLeaders UNCLEAN).
+    Unclean,
 }
 
 /// A change to the metadata. Proposed to the Raft leader (the controller), applied everywhere.
@@ -141,6 +206,54 @@ pub enum Cmd {
         users: Users,
         acls: Vec<Acl>,
     },
+    /// Level 1 and up (see `level`).
+    /// Start (Some target replicas) or cancel (None) a reassignment (AlterPartitionReassignments).
+    Reassign {
+        topic: String,
+        partition: i32,
+        target: Option<Vec<i32>>,
+        allow_rf_change: bool,
+    },
+    /// ElectLeaders, and the controller's preferred-leader rebalancing.
+    Elect {
+        topic: String,
+        partition: i32,
+        election: Election,
+    },
+    /// Decommission: the broker's registration goes; refused while it holds any replica.
+    RemoveBroker {
+        node: i32,
+    },
+    /// A node with this id is being added (again): its heartbeats register it.
+    AdmitBroker {
+        node: i32,
+    },
+    /// Raise the finalized metadata level (only proposed once every node supports it).
+    SetVersion {
+        level: u32,
+    },
+    /// Replaces broker `broker`'s (-1: every broker's) dynamic configs.
+    SetBrokerConfigs {
+        broker: i32,
+        configs: BTreeMap<String, String>,
+    },
+}
+
+impl Cmd {
+    /// The metadata level a command needs: older binaries can't read newer commands, so a
+    /// command above the finalized level never enters the log.
+    pub fn level(&self) -> u32 {
+        match self {
+            Cmd::Reassign { .. }
+            | Cmd::Elect { .. }
+            | Cmd::RemoveBroker { .. }
+            | Cmd::AdmitBroker { .. }
+            | Cmd::SetBrokerConfigs { .. } => 1,
+            // Proposed only once every node supports `level`.
+            Cmd::SetVersion { .. } => 0,
+            _ => 0,
+        }
+    }
 }
 
 /// Ok, or a Kafka error code and message.
@@ -157,38 +270,28 @@ impl Meta {
     }
 
     pub fn apply(&mut self, cmd: &Cmd) -> Reply {
+        if cmd.level() > self.version {
+            return err(UNSUPPORTED_VERSION, self.level_error(cmd));
+        }
         match cmd {
             Cmd::BrokerUp { node, host, port } => {
+                if self.removed.contains(node) {
+                    return err(INVALID_REQUEST, format!("broker {node} was removed from the cluster"));
+                }
                 self.brokers.insert(*node, Broker { host: host.clone(), port: *port, fenced: false });
                 // Leaderless partitions whose last ISR member is back get it as leader.
-                for p in self.parts_mut() {
-                    if p.leader == NO_LEADER && p.isr.contains(node) {
-                        p.leader = *node;
-                        p.leader_epoch += 1;
-                        p.epoch += 1;
-                    }
-                }
+                self.settle_all(|_| {});
                 Ok(())
             }
             Cmd::Fence { node } => {
                 let Some(b) = self.brokers.get_mut(node) else { return Ok(()) };
                 b.fenced = true;
-                let fenced: BTreeSet<i32> = self.brokers.iter().filter(|(_, b)| b.fenced).map(|(id, _)| *id).collect();
-                for p in self.parts_mut() {
-                    let mut changed = false;
-                    if p.isr.len() > 1 && p.isr.contains(node) {
+                // Out of every ISR (unless the last member), and leaderships move.
+                self.settle_all(|p| {
+                    if p.isr.len() > 1 {
                         p.isr.retain(|r| r != node);
-                        changed = true;
                     }
-                    if p.leader == *node {
-                        p.leader = elect(p, &fenced);
-                        p.leader_epoch += 1;
-                        changed = true;
-                    }
-                    if changed {
-                        p.epoch += 1;
-                    }
-                }
+                });
                 Ok(())
             }
             Cmd::CreateTopic { name, id, partitions, replication_factor, configs } => {
@@ -234,6 +337,7 @@ impl Meta {
             },
             Cmd::AlterIsr { topic, partition, leader, leader_epoch, epoch, isr } => {
                 let fenced: BTreeSet<i32> = self.brokers.iter().filter(|(_, b)| b.fenced).map(|(id, _)| *id).collect();
+                let live: BTreeSet<i32> = self.live().into_iter().collect();
                 let Some(p) = self.topics.get_mut(topic).and_then(|t| t.parts.get_mut(*partition as usize)) else {
                     return err(UNKNOWN_TOPIC_OR_PARTITION, format!("unknown partition {topic}-{partition}"));
                 };
@@ -252,8 +356,10 @@ impl Meta {
                 if let Some(r) = isr.iter().find(|r| !p.isr.contains(r) && fenced.contains(r)) {
                     return err(INELIGIBLE_REPLICA, format!("broker {r} is fenced"));
                 }
+                let before = p.clone();
                 p.isr = isr.clone();
-                p.epoch += 1;
+                // A reassignment completes once its new replicas joined the ISR.
+                settle(p, &before, &live, Election::Online);
                 Ok(())
             }
             Cmd::AlterUsers { ops } => {
@@ -293,7 +399,130 @@ impl Meta {
                 }
                 Ok(())
             }
+            Cmd::Reassign { topic, partition, target, allow_rf_change } => {
+                let registered: BTreeSet<i32> = self.brokers.keys().copied().collect();
+                let live: BTreeSet<i32> = self.live().into_iter().collect();
+                let p = self.part_mut(topic, *partition)?;
+                let mut n = p.clone();
+                match target {
+                    None => revert(&mut n)?,
+                    Some(t) => reassign(&mut n, t, *allow_rf_change, &registered)?,
+                }
+                settle(&mut n, p, &live, Election::Online);
+                *p = n;
+                Ok(())
+            }
+            Cmd::Elect { topic, partition, election } => {
+                let live: BTreeSet<i32> = self.live().into_iter().collect();
+                let p = self.part_mut(topic, *partition)?;
+                // ReplicationControlManager.electLeader
+                let needed = match election {
+                    Election::Preferred => p.leader != p.replicas[0],
+                    _ => p.leader == NO_LEADER,
+                };
+                if !needed {
+                    return err(ELECTION_NOT_NEEDED, "Leader election not needed for topic partition.");
+                }
+                let mut n = p.clone();
+                settle(&mut n, p, &live, *election);
+                if n.leader == p.leader {
+                    return match election {
+                        Election::Preferred => err(
+                            PREFERRED_LEADER_NOT_AVAILABLE,
+                            format!(
+                                "Failed to elect leader for partition {topic}-{partition} under strategy PreferredReplicaPartitionLeaderElectionStrategy"
+                            ),
+                        ),
+                        _ => err(
+                            ELIGIBLE_LEADERS_NOT_AVAILABLE,
+                            format!("Failed to elect leader for partition {topic}-{partition}: no live replica"),
+                        ),
+                    };
+                }
+                *p = n;
+                Ok(())
+            }
+            Cmd::RemoveBroker { node } => {
+                let holding: Vec<String> = self
+                    .topics
+                    .iter()
+                    .flat_map(|(t, topic)| {
+                        topic
+                            .parts
+                            .iter()
+                            .enumerate()
+                            .filter(|(_, p)| p.replicas.contains(node))
+                            .map(move |(i, _)| format!("{t}-{i}"))
+                    })
+                    .take(5)
+                    .collect();
+                if !holding.is_empty() {
+                    return err(
+                        INVALID_REQUEST,
+                        format!("broker {node} still holds replicas (of {}); move them away first", holding.join(", ")),
+                    );
+                }
+                self.brokers.remove(node);
+                self.broker_configs.remove(node);
+                self.removed.insert(*node);
+                Ok(())
+            }
+            Cmd::AdmitBroker { node } => {
+                self.removed.remove(node);
+                Ok(())
+            }
+            Cmd::SetVersion { level } => {
+                if *level < self.version {
+                    return err(
+                        UNSUPPORTED_VERSION,
+                        format!("metadata level {} can't go down to {level}", self.version),
+                    );
+                }
+                self.version = *level;
+                Ok(())
+            }
+            Cmd::SetBrokerConfigs { broker, configs } => {
+                if configs.is_empty() {
+                    self.broker_configs.remove(broker);
+                } else {
+                    self.broker_configs.insert(*broker, configs.clone());
+                }
+                Ok(())
+            }
         }
+    }
+
+    fn part_mut(&mut self, topic: &str, partition: i32) -> Result<&mut Part, (i16, String)> {
+        self.topics
+            .get_mut(topic)
+            .and_then(|t| t.parts.get_mut(usize::try_from(partition).ok()?))
+            .ok_or_else(|| (UNKNOWN_TOPIC_OR_PARTITION, format!("Unable to find partition {topic}:{partition}.")))
+    }
+
+    /// Runs `change` on every partition, then settles each one that `change` or the brokers'
+    /// state (fencing) affects.
+    fn settle_all(&mut self, change: impl Fn(&mut Part)) {
+        let live: BTreeSet<i32> = self.live().into_iter().collect();
+        for p in self.parts_mut() {
+            let before = p.clone();
+            change(p);
+            settle(p, &before, &live, Election::Online);
+        }
+    }
+
+    /// A dynamic broker config of `node`: its own, else the cluster default (Kafka's
+    /// DynamicBrokerConfig precedence).
+    pub fn broker_config(&self, node: i32, key: &str) -> Option<&str> {
+        [node, -1].iter().find_map(|b| self.broker_configs.get(b)?.get(key)).map(String::as_str)
+    }
+
+    /// Why `cmd` is refused at the current level.
+    pub fn level_error(&self, cmd: &Cmd) -> String {
+        format!(
+            "this needs metadata level {} but the cluster is at {}: finish upgrading every node first",
+            cmd.level(),
+            self.version
+        )
     }
 
     fn parts_mut(&mut self) -> impl Iterator<Item = &mut Part> {
@@ -319,16 +548,135 @@ impl Meta {
             .map(|p| {
                 let replicas: Vec<i32> =
                     (0..rf as usize).map(|i| live[(start + p as usize + i) % live.len()]).collect();
-                Part { leader: replicas[0], leader_epoch: 0, isr: replicas.clone(), replicas, epoch: 0 }
+                Part {
+                    leader: replicas[0],
+                    leader_epoch: 0,
+                    isr: replicas.clone(),
+                    replicas,
+                    epoch: 0,
+                    adding: vec![],
+                    removing: vec![],
+                }
             })
             .collect())
     }
 }
 
-/// PartitionChangeBuilder.electLeader without unclean election: the first replica that is in the
-/// ISR and not fenced, else none.
-fn elect(p: &Part, fenced: &BTreeSet<i32>) -> i32 {
-    p.replicas.iter().copied().find(|r| p.isr.contains(r) && !fenced.contains(r)).unwrap_or(NO_LEADER)
+/// PartitionChangeBuilder.build for a partition whose target replicas, ISR, adding and removing
+/// are already in `p` (`before` is the registration it replaces): complete the reassignment if its
+/// new replicas are in sync (completeReassignmentIfNeeded), elect (tryElection), then bump the
+/// leader epoch when the leader changes or a replica leaves (so removed replicas are fenced), and
+/// the partition epoch on any change. `live`: registered, unfenced brokers.
+fn settle(p: &mut Part, before: &Part, live: &BTreeSet<i32>, election: Election) {
+    if p.reassigning()
+        && let Some((replicas, isr)) = completed(p)
+    {
+        (p.replicas, p.isr) = (replicas, isr);
+        p.adding.clear();
+        p.removing.clear();
+    }
+    let valid = |r: &i32| p.isr.contains(r) && live.contains(r);
+    let elected = match election {
+        Election::Preferred if valid(&p.replicas[0]) => Some(p.replicas[0]),
+        _ if valid(&p.leader) => Some(p.leader),
+        _ => p.replicas.iter().copied().find(|r| valid(r)),
+    };
+    p.leader = match elected {
+        Some(l) => l,
+        None if election == Election::Unclean => match p.replicas.iter().copied().find(|r| live.contains(r)) {
+            Some(l) => {
+                tracing::warn!("unclean leader election: {l} leads without the ISR's data");
+                p.isr = vec![l];
+                l
+            }
+            None => NO_LEADER,
+        },
+        None => NO_LEADER,
+    };
+    if p.leader != before.leader || before.replicas.iter().any(|r| !p.replicas.contains(r)) {
+        p.leader_epoch = before.leader_epoch + 1;
+    }
+    if p != before {
+        p.epoch = before.epoch + 1;
+    }
+}
+
+/// PartitionReassignmentReplicas.maybeCompleteReassignment: (replicas, ISR) once every adding
+/// replica is in the ISR and some replica outside `removing` is too; when shrinking the replica
+/// count, only once every target replica is in sync (so the ISR doesn't shrink needlessly).
+fn completed(p: &Part) -> Option<(Vec<i32>, Vec<i32>)> {
+    let isr: Vec<i32> = p.isr.iter().copied().filter(|r| !p.removing.contains(r)).collect();
+    let replicas = p.target();
+    if isr.is_empty() || replicas.is_empty() || !p.adding.iter().all(|r| isr.contains(r)) {
+        return None;
+    }
+    if p.adding.len() < p.removing.len() && !replicas.iter().all(|r| isr.contains(r)) {
+        return None;
+    }
+    Some((replicas, isr))
+}
+
+/// ReplicationControlManager.changePartitionReassignment + validateManualPartitionAssignment.
+fn reassign(p: &mut Part, target: &[i32], allow_rf_change: bool, registered: &BTreeSet<i32>) -> Reply {
+    if target.is_empty() {
+        return err(INVALID_REPLICA_ASSIGNMENT, "The manual partition assignment includes an empty replica list.");
+    }
+    let mut sorted = target.to_vec();
+    sorted.sort();
+    for (i, b) in sorted.iter().enumerate() {
+        if !registered.contains(b) {
+            return err(
+                INVALID_REPLICA_ASSIGNMENT,
+                format!("The manual partition assignment includes broker {b}, but no such broker is registered."),
+            );
+        }
+        if i > 0 && sorted[i - 1] == *b {
+            return err(
+                INVALID_REPLICA_ASSIGNMENT,
+                format!("The manual partition assignment includes the broker {b} more than once."),
+            );
+        }
+    }
+    let rf = p.original().len();
+    if !allow_rf_change && target.len() != rf {
+        return err(
+            INVALID_REPLICATION_FACTOR,
+            format!(
+                "The replication factor is changed from {rf} to {} but allowReplicationFactorChange is false.",
+                target.len()
+            ),
+        );
+    }
+    // Sorted, as Kafka's TreeSet; replicas = target then the ones being removed.
+    let removing: Vec<i32> = sorted_diff(&p.replicas, target);
+    p.adding = sorted_diff(target, &p.replicas);
+    p.replicas = target.iter().chain(&removing).copied().collect();
+    p.removing = removing;
+    Ok(())
+}
+
+/// PartitionReassignmentRevert: back to the original replicas; replicas being added leave the
+/// ISR. If only those were in sync, reverting needs an unclean election: refused (VayuMQ never
+/// enables unclean.leader.election.enable).
+fn revert(p: &mut Part) -> Reply {
+    if !p.reassigning() {
+        return err(NO_REASSIGNMENT_IN_PROGRESS, "No partition reassignment is in progress for this topic-partition.");
+    }
+    let isr: Vec<i32> = p.isr.iter().copied().filter(|r| !p.adding.contains(r)).collect();
+    if isr.is_empty() {
+        return err(
+            INVALID_REPLICA_ASSIGNMENT,
+            "Unable to revert partition assignment because it would require an unclean leader election.",
+        );
+    }
+    (p.replicas, p.isr) = (p.original(), isr);
+    p.adding.clear();
+    p.removing.clear();
+    Ok(())
+}
+
+fn sorted_diff(a: &[i32], b: &[i32]) -> Vec<i32> {
+    a.iter().copied().filter(|r| !b.contains(r)).collect::<BTreeSet<_>>().into_iter().collect()
 }
 
 #[cfg(test)]
@@ -568,6 +916,256 @@ mod tests {
             .0,
             UNKNOWN_TOPIC_OR_PARTITION
         );
+    }
+
+    fn upgraded(n: i32) -> Meta {
+        let mut m = cluster(n);
+        m.apply(&Cmd::SetVersion { level: LEVEL }).unwrap();
+        m
+    }
+
+    fn reassign_cmd(t: &str, target: Option<Vec<i32>>) -> Cmd {
+        Cmd::Reassign { topic: t.into(), partition: 0, target, allow_rf_change: true }
+    }
+
+    fn elect(t: &str, election: Election) -> Cmd {
+        Cmd::Elect { topic: t.into(), partition: 0, election }
+    }
+
+    /// The leader reports an ISR (AlterPartition) at the partition's current epochs.
+    fn set_isr(m: &mut Meta, t: &str, isr: Vec<i32>) -> Reply {
+        let p = part(m, t, 0);
+        m.apply(&Cmd::AlterIsr {
+            topic: t.into(),
+            partition: 0,
+            leader: p.leader,
+            leader_epoch: p.leader_epoch,
+            epoch: p.epoch,
+            isr,
+        })
+    }
+
+    /// A topic "t" with one partition on replicas [1, 2, 3], led by 1.
+    fn on_123(m: &mut Meta) {
+        create(m, "t", 1, 3).unwrap();
+        let p = m.topics.get_mut("t").unwrap().parts.get_mut(0).unwrap();
+        (p.replicas, p.isr, p.leader) = (vec![1, 2, 3], vec![1, 2, 3], 1);
+    }
+
+    fn code(r: Reply) -> i16 {
+        r.unwrap_err().0
+    }
+
+    /// ReplicationControlManagerTest.testReassignPartitions, PartitionReassignmentReplicasTest:
+    /// stage 1 adds the new replica (replicas = target then removing); stage 2 completes once it
+    /// is in the ISR: the removed replica goes, and the leader epoch moves so it is fenced.
+    #[test]
+    fn reassignment_adds_catches_up_then_removes() {
+        let mut m = upgraded(4);
+        on_123(&mut m);
+        let p0 = part(&m, "t", 0);
+        m.apply(&reassign_cmd("t", Some(vec![1, 2, 4]))).unwrap();
+        let p = part(&m, "t", 0);
+        assert_eq!((p.replicas.clone(), p.adding.clone(), p.removing.clone()), (vec![1, 2, 4, 3], vec![4], vec![3]));
+        assert_eq!((p.leader, p.leader_epoch, p.epoch), (1, p0.leader_epoch, p0.epoch + 1), "no leader change yet");
+        assert_eq!((p.original(), p.target()), (vec![1, 2, 3], vec![1, 2, 4]));
+        // 3 leaving the ISR is not enough: 4 must be in sync first.
+        set_isr(&mut m, "t", vec![1, 2]).unwrap();
+        assert!(part(&m, "t", 0).reassigning());
+        set_isr(&mut m, "t", vec![1, 2, 4]).unwrap();
+        let p = part(&m, "t", 0);
+        assert_eq!((p.replicas.clone(), p.isr.clone(), p.reassigning()), (vec![1, 2, 4], vec![1, 2, 4], false));
+        assert_eq!((p.leader, p.leader_epoch), (1, p0.leader_epoch + 1), "a replica left: epoch bump, same leader");
+        // Done: cancelling now finds nothing.
+        assert_eq!(code(m.apply(&reassign_cmd("t", None))), NO_REASSIGNMENT_IN_PROGRESS);
+    }
+
+    /// Moving the leader's replica away: on completion the first in-sync target replica leads.
+    #[test]
+    fn reassignment_moves_the_leader() {
+        let mut m = upgraded(4);
+        on_123(&mut m);
+        m.apply(&reassign_cmd("t", Some(vec![4, 2, 3]))).unwrap();
+        assert_eq!(part(&m, "t", 0).leader, 1);
+        set_isr(&mut m, "t", vec![1, 2, 3, 4]).unwrap();
+        let p = part(&m, "t", 0);
+        assert_eq!((p.replicas.clone(), p.isr.clone(), p.leader), (vec![4, 2, 3], vec![2, 3, 4], 4));
+        assert_eq!(p.leader_epoch, 1);
+    }
+
+    /// A pure reorder completes at once; shrinking the replica count waits for every target
+    /// replica to be in sync (PartitionReassignmentReplicasTest.testDoesNotCompleteReassignmentIfIsrDoesNotHaveAllTargetReplicas).
+    #[test]
+    fn reorder_and_shrink() {
+        let mut m = upgraded(3);
+        on_123(&mut m);
+        m.apply(&reassign_cmd("t", Some(vec![3, 2, 1]))).unwrap();
+        let p = part(&m, "t", 0);
+        assert_eq!((p.replicas.clone(), p.reassigning(), p.leader), (vec![3, 2, 1], false, 1));
+        // ISR [1, 3]; shrink to [1, 2]: 2 is not in sync, so it waits.
+        set_isr(&mut m, "t", vec![1, 3]).unwrap();
+        m.apply(&reassign_cmd("t", Some(vec![1, 2]))).unwrap();
+        assert!(part(&m, "t", 0).reassigning());
+        set_isr(&mut m, "t", vec![1, 2, 3]).unwrap();
+        let p = part(&m, "t", 0);
+        assert_eq!((p.replicas.clone(), p.isr.clone(), p.reassigning()), (vec![1, 2], vec![1, 2], false));
+    }
+
+    /// ReplicationControlManagerTest.testCancelReassignPartitions / PartitionReassignmentRevertTest:
+    /// back to the original replicas, adding ones leave the ISR; a revert that would need an
+    /// unclean election is refused.
+    #[test]
+    fn cancel_reassignment() {
+        let mut m = upgraded(5);
+        on_123(&mut m);
+        m.apply(&reassign_cmd("t", Some(vec![1, 4, 5]))).unwrap();
+        // 4 caught up (in the ISR) but 5 did not: still reassigning.
+        set_isr(&mut m, "t", vec![1, 2, 3, 4]).unwrap();
+        let before = part(&m, "t", 0);
+        m.apply(&reassign_cmd("t", None)).unwrap();
+        let p = part(&m, "t", 0);
+        assert_eq!((p.replicas.clone(), p.isr.clone(), p.reassigning()), (vec![1, 2, 3], vec![1, 2, 3], false));
+        assert_eq!(p.leader_epoch, before.leader_epoch + 1, "replicas 4 and 5 left: fenced by the epoch");
+        // Only adding replicas in sync: reverting would be unclean.
+        m.apply(&reassign_cmd("t", Some(vec![4, 5, 1]))).unwrap();
+        set_isr(&mut m, "t", vec![1, 4, 5]).unwrap(); // completes: [4, 5, 1]
+        m.apply(&reassign_cmd("t", Some(vec![2, 3]))).unwrap();
+        let p = part(&m, "t", 0);
+        assert_eq!((p.adding.clone(), p.removing.clone()), (vec![2, 3], vec![1, 4, 5]));
+        // 2 catches up, then every original replica dies: only an adding replica is in sync.
+        set_isr(&mut m, "t", vec![1, 4, 5, 2]).unwrap();
+        for n in [1, 4, 5] {
+            m.apply(&Cmd::Fence { node: n }).unwrap();
+        }
+        assert_eq!((part(&m, "t", 0).leader, part(&m, "t", 0).isr), (2, vec![2]));
+        assert_eq!(code(m.apply(&reassign_cmd("t", None))), INVALID_REPLICA_ASSIGNMENT);
+    }
+
+    /// validateManualPartitionAssignment and the other refusals; a refused command changes nothing.
+    #[test]
+    fn reassignment_validation() {
+        let mut m = upgraded(3);
+        on_123(&mut m);
+        let before = m.clone();
+        assert_eq!(code(m.apply(&reassign_cmd("t", Some(vec![])))), INVALID_REPLICA_ASSIGNMENT);
+        assert_eq!(code(m.apply(&reassign_cmd("t", Some(vec![1, 2, 9])))), INVALID_REPLICA_ASSIGNMENT);
+        assert_eq!(code(m.apply(&reassign_cmd("t", Some(vec![1, 2, 2])))), INVALID_REPLICA_ASSIGNMENT);
+        assert_eq!(code(m.apply(&reassign_cmd("x", Some(vec![1])))), UNKNOWN_TOPIC_OR_PARTITION);
+        let p9 = Cmd::Reassign { topic: "t".into(), partition: 9, target: None, allow_rf_change: true };
+        assert_eq!(code(m.apply(&p9)), UNKNOWN_TOPIC_OR_PARTITION);
+        let rf = Cmd::Reassign { topic: "t".into(), partition: 0, target: Some(vec![1, 2]), allow_rf_change: false };
+        assert_eq!(code(m.apply(&rf)), INVALID_REPLICATION_FACTOR);
+        assert_eq!(code(m.apply(&reassign_cmd("t", None))), NO_REASSIGNMENT_IN_PROGRESS);
+        assert_eq!(m, before);
+        // Below metadata level 1 nothing new applies (an old binary could not read it).
+        let mut old = cluster(3);
+        on_123(&mut old);
+        assert_eq!(code(old.apply(&reassign_cmd("t", Some(vec![3, 2, 1])))), UNSUPPORTED_VERSION);
+        assert_eq!(code(old.apply(&elect("t", Election::Preferred))), UNSUPPORTED_VERSION);
+        assert_eq!(code(old.apply(&Cmd::RemoveBroker { node: 3 })), UNSUPPORTED_VERSION);
+        assert_eq!(code(m.apply(&Cmd::SetVersion { level: 0 })), UNSUPPORTED_VERSION, "never downgraded");
+    }
+
+    /// Reassignment onto a dead broker is accepted (it is registered) and waits; the dead
+    /// broker can't join the ISR; a node dying mid-reassignment, even the leader, keeps the
+    /// partition available from the ISR.
+    #[test]
+    fn reassignment_with_dead_nodes() {
+        let mut m = upgraded(4);
+        on_123(&mut m);
+        m.apply(&Cmd::Fence { node: 4 }).unwrap();
+        m.apply(&reassign_cmd("t", Some(vec![1, 2, 4]))).unwrap();
+        assert_eq!(code(set_isr(&mut m, "t", vec![1, 2, 3, 4])), INELIGIBLE_REPLICA);
+        // The leader dies mid-reassignment: 2 leads, the reassignment stays.
+        m.apply(&Cmd::Fence { node: 1 }).unwrap();
+        let p = part(&m, "t", 0);
+        assert_eq!((p.leader, p.isr.clone(), p.reassigning()), (2, vec![2, 3], true));
+        // 4 comes back and catches up: completes with the in-sync target replicas.
+        m.apply(&Cmd::BrokerUp { node: 4, host: "h".into(), port: 1 }).unwrap();
+        set_isr(&mut m, "t", vec![2, 3, 4]).unwrap();
+        let p = part(&m, "t", 0);
+        assert_eq!(
+            (p.replicas.clone(), p.isr.clone(), p.leader, p.reassigning()),
+            (vec![1, 2, 4], vec![2, 4], 2, false)
+        );
+    }
+
+    /// ReplicationControlManagerTest.testPreferredElectionDoesNotTriggerUncleanElection /
+    /// testElectUncleanLeaders and PartitionChangeBuilderTest.testElectLeader.
+    #[test]
+    fn preferred_and_unclean_elections() {
+        let mut m = upgraded(3);
+        on_123(&mut m);
+        assert_eq!(code(m.apply(&elect("t", Election::Preferred))), ELECTION_NOT_NEEDED);
+        m.apply(&Cmd::Fence { node: 1 }).unwrap();
+        assert_eq!(part(&m, "t", 0).leader, 2);
+        // 1 is back but not in the ISR yet: not available.
+        m.apply(&Cmd::BrokerUp { node: 1, host: "h".into(), port: 1 }).unwrap();
+        assert_eq!(code(m.apply(&elect("t", Election::Preferred))), PREFERRED_LEADER_NOT_AVAILABLE);
+        set_isr(&mut m, "t", vec![2, 3, 1]).unwrap();
+        let e = part(&m, "t", 0).leader_epoch;
+        m.apply(&elect("t", Election::Preferred)).unwrap();
+        assert_eq!((part(&m, "t", 0).leader, part(&m, "t", 0).leader_epoch), (1, e + 1));
+        // Unclean: only when there is no leader, and then any live replica, ISR = [it].
+        assert_eq!(code(m.apply(&elect("t", Election::Unclean))), ELECTION_NOT_NEEDED);
+        for n in [2, 3, 1] {
+            m.apply(&Cmd::Fence { node: n }).unwrap();
+        }
+        let p = part(&m, "t", 0);
+        assert_eq!((p.leader, p.isr.clone()), (NO_LEADER, vec![1]));
+        assert_eq!(code(m.apply(&elect("t", Election::Unclean))), ELIGIBLE_LEADERS_NOT_AVAILABLE);
+        m.apply(&Cmd::BrokerUp { node: 3, host: "h".into(), port: 1 }).unwrap();
+        assert_eq!(part(&m, "t", 0).leader, NO_LEADER, "3 is not in the ISR: no clean election");
+        assert_eq!(code(m.apply(&elect("t", Election::Preferred))), PREFERRED_LEADER_NOT_AVAILABLE);
+        m.apply(&elect("t", Election::Unclean)).unwrap();
+        let p = part(&m, "t", 0);
+        assert_eq!((p.leader, p.isr.clone()), (3, vec![3]));
+    }
+
+    /// Decommission: refused while the broker holds a replica (including one being added), then
+    /// its registration goes and its heartbeats can't bring it back until it is admitted again.
+    #[test]
+    fn remove_broker() {
+        let mut m = upgraded(4);
+        on_123(&mut m);
+        assert_eq!(code(m.apply(&Cmd::RemoveBroker { node: 3 })), INVALID_REQUEST);
+        m.apply(&reassign_cmd("t", Some(vec![1, 2, 4]))).unwrap();
+        assert_eq!(code(m.apply(&Cmd::RemoveBroker { node: 4 })), INVALID_REQUEST, "4 is being added");
+        set_isr(&mut m, "t", vec![1, 2, 3, 4]).unwrap();
+        m.apply(&Cmd::RemoveBroker { node: 3 }).unwrap();
+        m.apply(&Cmd::RemoveBroker { node: 3 }).unwrap(); // idempotent
+        assert!(!m.brokers.contains_key(&3) && m.removed.contains(&3));
+        assert_eq!(code(m.apply(&Cmd::BrokerUp { node: 3, host: "h".into(), port: 1 })), INVALID_REQUEST);
+        assert_eq!(code(m.apply(&reassign_cmd("t", Some(vec![1, 2, 3])))), INVALID_REPLICA_ASSIGNMENT);
+        create(&mut m, "u", 3, 3).unwrap();
+        assert!(m.topics["u"].parts.iter().all(|p| !p.replicas.contains(&3)), "nothing placed on it");
+        m.apply(&Cmd::AdmitBroker { node: 3 }).unwrap();
+        m.apply(&Cmd::BrokerUp { node: 3, host: "h".into(), port: 1 }).unwrap();
+        assert!(m.live().contains(&3));
+    }
+
+    /// Rolling upgrades: an untouched level-0 state serializes exactly as before (no new keys),
+    /// and an old snapshot loads with the new fields empty.
+    #[test]
+    fn new_fields_stay_invisible_until_used() {
+        let mut m = cluster(3);
+        create(&mut m, "t", 1, 3).unwrap();
+        let json = serde_json::to_string(&m).unwrap();
+        for key in ["version", "broker_configs", "removed", "adding", "removing"] {
+            assert!(!json.contains(key), "{key} in {json}");
+        }
+        let back: Meta = serde_json::from_str(&json).unwrap();
+        assert_eq!(back, m);
+        m.apply(&Cmd::SetVersion { level: 1 }).unwrap();
+        m.apply(&Cmd::SetBrokerConfigs { broker: -1, configs: [("a".into(), "1".into())].into() }).unwrap();
+        m.apply(&Cmd::SetBrokerConfigs { broker: 2, configs: [("a".into(), "2".into())].into() }).unwrap();
+        assert_eq!(
+            (m.broker_config(1, "a"), m.broker_config(2, "a"), m.broker_config(2, "b")),
+            (Some("1"), Some("2"), None)
+        );
+        m.apply(&Cmd::SetBrokerConfigs { broker: 2, configs: Default::default() }).unwrap();
+        assert_eq!(m.broker_config(2, "a"), Some("1"));
+        assert_eq!(serde_json::from_slice::<Meta>(&serde_json::to_vec(&m).unwrap()).unwrap(), m);
     }
 
     #[test]

@@ -53,6 +53,12 @@ const CAPS: &[(ApiKey, i16)] = &[
     (ApiKey::CreatePartitions, 3),
     (ApiKey::DescribeCluster, 1),
     (ApiKey::DescribeLogDirs, 4),
+    // `vayu cluster`: membership, reassignment.
+    (ApiKey::DescribeQuorum, 2),
+    (ApiKey::AddRaftVoter, 0),
+    (ApiKey::RemoveRaftVoter, 0),
+    (ApiKey::AlterPartitionReassignments, 0),
+    (ApiKey::ListPartitionReassignments, 0),
 ];
 
 /// Client-side security flags (global on every `vayu` client command). Kafka client.properties
@@ -120,6 +126,11 @@ pub fn security_from(a: &SecurityArgs) -> Result<Security> {
 pub fn set_security(a: &SecurityArgs) -> Result<()> {
     let _ = SECURITY.set(security_from(a)?);
     Ok(())
+}
+
+/// The process-wide settings from the global flags (default: plaintext, no SASL).
+pub fn security() -> Security {
+    SECURITY.get().cloned().unwrap_or_default()
 }
 
 type Rd = Box<dyn AsyncRead + Unpin + Send>;
@@ -647,7 +658,11 @@ pub fn check(code: i16, what: &str) -> Result<()> {
         36 => "TOPIC_ALREADY_EXISTS",
         37 => "INVALID_PARTITIONS",
         38 => "INVALID_REPLICATION_FACTOR",
+        39 => "INVALID_REPLICA_ASSIGNMENT",
         41 => "NOT_CONTROLLER",
+        42 => "INVALID_REQUEST",
+        126 => "DUPLICATE_VOTER",
+        56 => "KAFKA_STORAGE_ERROR",
         15 => "COORDINATOR_NOT_AVAILABLE",
         29 => "TOPIC_AUTHORIZATION_FAILED",
         30 => "GROUP_AUTHORIZATION_FAILED",

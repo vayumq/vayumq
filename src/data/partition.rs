@@ -30,8 +30,18 @@ pub(super) struct Log {
     pub(super) repl: Option<Repl>,
     /// Leader epoch cache: (epoch, first offset), oldest first (Kafka's LeaderEpochFileCache).
     pub(super) epochs: Vec<(i32, i64)>,
-    // Limit: producer state never expires (Kafka: producer.id.expiration.ms); expire idle ids if millions of producers churn
+    /// Idempotent and transactional producers, expired after producer.id.expiration.ms idle.
     pub(super) producers: HashMap<i64, Producer>,
+    /// Open transactions, and decided ones whose marker is not below the high watermark yet, by
+    /// first offset: (producer id, marker offset). The first of them bounds the last stable
+    /// offset (ProducerStateManager ongoingTxns + unreplicatedTxns).
+    pub(super) txns: BTreeMap<i64, (i64, Option<i64>)>,
+    /// Aborted transactions, oldest first (Kafka's transaction index), for read_committed fetches.
+    // Limit: kept in memory and in the checkpoint, pruned only by retention; a per-segment index file if a partition sees millions of aborts
+    pub(super) aborted: Vec<Aborted>,
+    /// Leader: producers whose transaction the coordinator is verifying (KIP-890 VerificationStateEntry):
+    /// pid -> (guard, epoch, last use in ms).
+    pub(super) verifying: HashMap<i64, (u64, i16, i64)>,
     /// The topic was deleted: refuse appends so nothing is written into a recreated dir.
     pub(super) deleted: bool,
     /// A log write failed (disk full, I/O error): refuse appends until restart, as Kafka takes
@@ -39,7 +49,35 @@ pub(super) struct Log {
     pub(super) offline: bool,
 }
 
+/// How far a read may go.
+#[derive(Clone, Copy, PartialEq)]
+pub(super) enum Upto {
+    /// The high watermark (read_uncommitted consumers).
+    Hw,
+    /// The last stable offset (read_committed consumers).
+    Lso,
+    /// The log end (followers, the coordinators loading their state).
+    End,
+}
+
 impl Log {
+    /// Appends may go here: the log is writable and, when replicated, this node leads (with
+    /// `acks_all`: an ISR of at least min.insync.replicas). Returns the leader epoch if replicated.
+    pub(super) fn leader_check(&self, acks_all: bool) -> Result<Option<i32>, i16> {
+        if self.deleted {
+            return Err(UNKNOWN_TOPIC_OR_PARTITION);
+        }
+        if self.offline {
+            return Err(KAFKA_STORAGE_ERROR);
+        }
+        match &self.repl {
+            None => Ok(None),
+            Some(r) if r.role != Role::Leader => Err(NOT_LEADER_OR_FOLLOWER),
+            Some(r) if acks_all && r.isr.len() < self.cfg.min_isr => Err(NOT_ENOUGH_REPLICAS),
+            Some(r) => Ok(Some(r.leader_epoch)),
+        }
+    }
+
     /// The segment appends go to.
     pub(super) fn active(&self) -> &Segment {
         self.segs.last().expect("invariant: a log always has an active segment")
@@ -55,17 +93,7 @@ impl Log {
             fatal("index write", e);
         }
         self.next = base + h.last_delta as i64 + 1;
-        if h.pid >= 0 {
-            let p = self.producers.entry(h.pid).or_insert(Producer { epoch: h.epoch, recent: VecDeque::new() });
-            if h.epoch != p.epoch {
-                p.epoch = h.epoch;
-                p.recent.clear();
-            }
-            if p.recent.len() == DEDUP_WINDOW {
-                p.recent.pop_front();
-            }
-            p.recent.push_back((h.seq, h.last_seq(), base));
-        }
+        self.track_producer(h, base);
     }
 
     /// Kafka's LogSegment.shouldRoll: segment full, too old (by first batch timestamp), or offsets
@@ -166,7 +194,7 @@ impl Partition {
             }
         }
         let ckpt_bytes = fs::read(dir.join(CHECKPOINT)).ok();
-        let ckpt = ckpt_bytes.as_deref().and_then(decode_checkpoint).filter(|c| {
+        let ckpt = ckpt_bytes.as_deref().and_then(|b| decode_checkpoint(b, now_ms())).filter(|c| {
             bases.contains(&c.base) && fs::metadata(seg_path(dir, c.base, "log")).is_ok_and(|m| m.len() >= c.pos)
         });
         if ckpt.is_none() && ckpt_bytes.is_some() {
@@ -185,6 +213,9 @@ impl Partition {
             repl: None,
             epochs: vec![],
             producers: HashMap::new(),
+            txns: BTreeMap::new(),
+            aborted: vec![],
+            verifying: HashMap::new(),
             deleted: false,
             offline: false,
         };
@@ -197,7 +228,7 @@ impl Partition {
         let ckpt_key = ckpt.as_ref().map(|c| (c.next, c.base));
         let resumed = ckpt.is_some();
         if let Some(c) = ckpt {
-            (log.next, log.producers) = (c.next, c.producers);
+            (log.next, log.producers, log.txns, log.aborted) = (c.next, c.producers, c.txns, c.aborted);
             let mut s = Segment::open(dir, c.base)?;
             s.resume_at(c.pos, c.next)?;
             (s.max_ts, s.max_ts_off) = (c.max_ts, c.max_ts_off);
@@ -289,6 +320,8 @@ impl Partition {
         }
         (log.hw, log.durable) = (log.next, log.next);
         log.epochs = load_epochs(dir, log.next)?;
+        // ProducerStateManager.loadFromSnapshot skips producers that expired meanwhile.
+        log.remove_expired(now_ms(), log.cfg.producer_expiration_ms);
         let p = Partition {
             dir: dir.to_path_buf(),
             log: Mutex::new(log),
@@ -367,7 +400,10 @@ impl Partition {
                     fatal("roll", e);
                 }
             }
-            log.segs.drain(..n).collect()
+            let doomed: Vec<Segment> = log.segs.drain(..n).collect();
+            let start = log.segs[0].base;
+            log.aborted.retain(|a| a.last >= start);
+            doomed
         };
         for s in &doomed {
             tracing::info!("{}: retention deleted segment {} ({} bytes)", self.dir.display(), s.base, s.size);
@@ -382,22 +418,24 @@ impl Partition {
     /// `append_as_leader` for a single node (tests, tools): (base offset, offset to make durable).
     #[cfg(test)]
     pub(super) fn append(&self, records: &[u8]) -> Result<(i64, i64), i16> {
-        self.append_as_leader(records, false).map(|(base, target, _)| (base, target))
+        self.append_as_leader(records, false, None).map(|(base, target, _)| (base, target))
     }
 
     /// Validate and append the one batch in `records` (Kafka's leader append: `validate`). Returns
     /// (base offset, offset that must become durable before acking, leader epoch if replicated).
     /// Nothing is visible to fetches until `make_durable`. `acks_all`: refuse when the ISR is
-    /// below min.insync.replicas (Partition.appendRecordsToLeader).
-    pub(super) fn append_as_leader(&self, records: &[u8], acks_all: bool) -> Result<(i64, i64, Option<i32>), i16> {
+    /// below min.insync.replicas (Partition.appendRecordsToLeader). `guard`: the verification
+    /// guard a transactional batch carries (`start_verification`).
+    pub(super) fn append_as_leader(
+        &self,
+        records: &[u8],
+        acks_all: bool,
+        guard: Option<u64>,
+    ) -> Result<(i64, i64, Option<i32>), i16> {
         let b = validate::request(i16::MAX, records)?;
         // Validate outside the log lock: decompressing a batch takes a while.
         let cfg = self.log.lock().unwrap().cfg.clone();
         let max_ts = validate::batch(b, &cfg, now_ms())?;
-        // Transactional (0x10) batches: transactions are out of scope.
-        if i16_at(b, 21) & 0x10 != 0 {
-            return Err(INVALID_REQUEST);
-        }
         let mut buf = b.to_vec();
         // LogValidator stores the topic's timestamp type and the real max timestamp
         // (DefaultRecordBatch.setMaxTimestamp, which rewrites the CRC only when they change).
@@ -411,32 +449,51 @@ impl Partition {
             buf[17..21].copy_from_slice(&crc.to_be_bytes());
         }
         let h = Header::read(&buf);
-
         let mut log = self.log.lock().unwrap();
-        if log.deleted {
-            return Err(UNKNOWN_TOPIC_OR_PARTITION);
+        let epoch = log.leader_check(acks_all)?;
+        if h.pid >= 0 {
+            if let Seq::Dup(off) = log.check_seq(&h)? {
+                return Ok((off, log.next, epoch));
+            }
+            log.check_txn(&h, guard)?;
         }
-        if log.offline {
-            return Err(KAFKA_STORAGE_ERROR);
+        self.write(&mut log, buf, &h, epoch).map(|base| (base, log.next, epoch))
+    }
+
+    /// Leader: writes a transaction marker (WriteTxnMarkers, UnifiedLog.appendAsLeader with
+    /// origin COORDINATOR). Returns (offset that must become durable, leader epoch if replicated).
+    pub(super) fn append_marker(
+        &self,
+        pid: i64,
+        epoch: i16,
+        coord_epoch: i32,
+        commit: bool,
+        tv2: bool,
+    ) -> Result<(i64, Option<i32>), i16> {
+        let mut log = self.log.lock().unwrap();
+        let leader_epoch = log.leader_check(true)?;
+        log.check_marker(pid, epoch, coord_epoch, tv2)?;
+        // The guard of a verification for the next transaction survives a TV2 marker of the same
+        // epoch (UnifiedLog: the marker of the previous transaction may land after it started).
+        if log.verifying.get(&pid).is_none_or(|v| !(tv2 && v.1 == epoch)) {
+            log.verifying.remove(&pid);
         }
-        let epoch = match &log.repl {
-            None => None,
-            Some(r) if r.role != Role::Leader => return Err(NOT_LEADER_OR_FOLLOWER),
-            Some(r) if acks_all && r.isr.len() < log.cfg.min_isr => return Err(NOT_ENOUGH_REPLICAS),
-            Some(r) => Some(r.leader_epoch),
-        };
-        if h.pid >= 0
-            && let Seq::Dup(off) = log.check_seq(&h)?
-        {
-            return Ok((off, log.next, epoch));
-        }
+        let buf = marker_batch(pid, epoch, coord_epoch, commit, now_ms());
+        let h = Header::read(&buf);
+        self.write(&mut log, buf, &h, leader_epoch)?;
+        Ok((log.next, leader_epoch))
+    }
+
+    /// Appends the batch at the log end: stamps offset and leader epoch, rolls if needed, writes,
+    /// tracks. Returns its base offset.
+    fn write(&self, log: &mut Log, mut buf: Vec<u8>, h: &Header, epoch: Option<i32>) -> Result<i64, i16> {
         let base = log.next;
         buf[..8].copy_from_slice(&base.to_be_bytes());
         if let Some(e) = epoch {
             buf[12..16].copy_from_slice(&e.to_be_bytes()); // partitionLeaderEpoch, outside the CRC
         }
         if log.should_roll(buf.len(), h.max_ts, base + h.last_delta as i64)
-            && let Err(e) = self.roll(&mut log)
+            && let Err(e) = self.roll(log)
         {
             fatal("segment roll", e);
         }
@@ -450,8 +507,8 @@ impl Partition {
             log.offline = true;
             return Err(KAFKA_STORAGE_ERROR);
         }
-        log.track(&h, base, start);
-        Ok((base, log.next, epoch))
+        log.track(h, base, start);
+        Ok(base)
     }
 
     /// Wait until every offset below `target` is fsynced, then expose it to consumers.
@@ -483,20 +540,47 @@ impl Partition {
         }
     }
 
-    /// `read_upto` for consumers: below the high watermark.
+    /// `read_upto` for read_uncommitted consumers: below the high watermark.
+    #[cfg(test)]
     pub(super) fn read(&self, offset: i64, limit: usize, at_least_one: bool) -> Result<(i64, Bytes), i16> {
-        self.read_upto(offset, limit, at_least_one, false)
+        self.read_upto(offset, limit, at_least_one, Upto::Hw)
+    }
+
+    /// A consumer fetch: below the last stable offset when `committed` (read_committed), with the
+    /// aborted transactions overlapping the data (UnifiedLog.read with FetchTxnCommitted).
+    /// Returns (high watermark, last stable offset, bytes, aborted (pid, first offset)).
+    pub(super) fn fetch(
+        &self,
+        offset: i64,
+        limit: usize,
+        at_least_one: bool,
+        committed: bool,
+    ) -> Result<(i64, i64, Bytes, Vec<(i64, i64)>), i16> {
+        let (hw, bytes) = self.read_upto(offset, limit, at_least_one, if committed { Upto::Lso } else { Upto::Hw })?;
+        let log = self.log.lock().unwrap();
+        let aborted = if committed {
+            // The offset after the last batch returned (fetchUpperBoundOffset).
+            let (mut end, mut at) = (offset, 0);
+            while at + HEADER <= bytes.len() {
+                end = i64_at(&bytes, at) + i32_at(&bytes, at + 23) as i64 + 1;
+                at += 12 + i32_at(&bytes, at + 8).max(0) as usize;
+            }
+            log.aborted_between(offset, end)
+        } else {
+            vec![]
+        };
+        Ok((hw, log.lso(), bytes, aborted))
     }
 
     /// Whole batches starting at the one containing `offset`, up to `limit` bytes (at least one
-    /// batch if `at_least_one`), from one segment, below the high watermark (consumers) or the
-    /// log end (`to_end`: a follower replicating). Returns (high watermark, bytes).
+    /// batch if `at_least_one`), from one segment, below `upto`: the high watermark or the last
+    /// stable offset (consumers) or the log end (a follower replicating). Returns (high watermark, bytes).
     pub(super) fn read_upto(
         &self,
         mut offset: i64,
         limit: usize,
         at_least_one: bool,
-        to_end: bool,
+        upto: Upto,
     ) -> Result<(i64, Bytes), i16> {
         let io_err = |e: io::Error| {
             tracing::error!("read failed: {e}");
@@ -510,7 +594,11 @@ impl Partition {
                 if offset < log.segs[0].base || offset > log.next {
                     return Err(OFFSET_OUT_OF_RANGE);
                 }
-                let upto = if to_end { log.next } else { log.hw };
+                let upto = match upto {
+                    Upto::Hw => log.hw,
+                    Upto::Lso => log.lso(),
+                    Upto::End => log.next,
+                };
                 if offset >= upto {
                     return Ok((log.hw, Bytes::new()));
                 }
@@ -542,24 +630,32 @@ impl Partition {
         Ok((hw, buf.into()))
     }
 
-    /// ListOffsets lookup: (timestamp, offset).
+    /// ListOffsets lookup (read_uncommitted): (timestamp, offset).
+    #[cfg(test)]
     pub(super) fn offset_for(&self, ts: i64) -> (i64, i64) {
+        self.offset_for_isolation(ts, false)
+    }
+
+    /// ListOffsets lookup: (timestamp, offset), below the last stable offset when `committed`
+    /// (Partition.fetchOffsetForTimestamp, lastFetchableOffset).
+    pub(super) fn offset_for_isolation(&self, ts: i64, committed: bool) -> (i64, i64) {
         let log = self.log.lock().unwrap();
+        let bound = if committed { log.lso() } else { log.hw };
         // Limit: batch granularity for max-timestamp and by-time lookups (Kafka resolves the exact record);
         // parse records if consumers need precision
         let found = match ts {
             -2 | -4 => return (-1, log.segs[0].base), // earliest / earliest-local
-            -1 => return (-1, log.hw),
+            -1 => return (-1, bound),
             // LATEST_TIERED / EARLIEST_PENDING_UPLOAD without remote storage (UnifiedLog.fetchOffsetByTimestamp).
             -5 | -6 => return (-1, -1),
             -3 => Ok(log
                 .segs
                 .iter()
                 .rev()
-                .filter(|s| s.max_ts >= 0 && s.max_ts_off < log.hw)
+                .filter(|s| s.max_ts >= 0 && s.max_ts_off < bound)
                 .max_by_key(|s| s.max_ts)
                 .map(|s| (s.max_ts, s.max_ts_off))),
-            ts => log.segs.iter().find(|s| s.max_ts >= ts).map_or(Ok(None), |s| s.offset_for_time(ts, log.hw)),
+            ts => log.segs.iter().find(|s| s.max_ts >= ts).map_or(Ok(None), |s| s.offset_for_time(ts, bound)),
         };
         found
             .unwrap_or_else(|e| {

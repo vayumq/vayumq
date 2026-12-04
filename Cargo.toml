@@ -1,6 +1,6 @@
 [package]
 name = "vayumq"
-version = "0.0.1"
+version = "0.1.0"
 edition = "2024"
 license = "AGPL-3.0-only"
 
@@ -47,6 +47,8 @@ rustls-pki-types = { version = "1", features = ["std"] }
 openraft = { version = "=0.10.1", default-features = false, features = ["tokio-rt", "serde", "type-alias"] }
 # Stream helpers for openraft's state-machine apply(); already in the tree via hyper/rmcp.
 futures-util = { version = "0.3", default-features = false }
+# statvfs for the disk-full guard (data/disk.rs); already in the tree via tokio.
+libc = "0.2"
 
 [profile.release]
 lto = "thin"

@@ -22,20 +22,20 @@ echo "3 nodes up (pids ${PID[1]} ${PID[2]} ${PID[3]}), work dir $WORK"
 
 # The cluster forms: a topic with replication factor 3 can be created once all 3 brokers registered.
 for _ in $(seq 100); do
-  "$VAYU" topic create "$TOPIC" --partitions 3 --replication-factor 3 -b localhost:29192 >/dev/null 2>&1 && break
+  "$VAYU" topic create "$TOPIC" --partitions 3 --replication-factor 3 -b localhost:$(client_port 1) >/dev/null 2>&1 && break
   sleep 0.2
 done
-"$VAYU" topic describe "$TOPIC" -b localhost:29292 > "$WORK/describe" || fail "describe $TOPIC"
+"$VAYU" topic describe "$TOPIC" -b localhost:$(client_port 2) > "$WORK/describe" || fail "describe $TOPIC"
 cat "$WORK/describe"
 grep -q "ReplicationFactor: 3" "$WORK/describe" || fail "topic is not RF=3"
 [ "$(grep -c "Isr: [0-9],[0-9],[0-9]" "$WORK/describe")" = 3 ] || fail "not every partition has a full ISR"
-"$VAYU" topic describe "$TOPIC" -b localhost:29392 | grep -q "min.insync.replicas=2" || fail "min.insync.replicas is not 2"
+"$VAYU" topic describe "$TOPIC" -b localhost:$(client_port 3) | grep -q "min.insync.replicas=2" || fail "min.insync.replicas is not 2"
 # Every node answers the same metadata, and too high a replication factor is refused.
 for i in 2 3; do
   "$VAYU" topic describe "$TOPIC" -b "localhost:$(client_port "$i")" | tail -n +2 | diff - <(tail -n +2 "$WORK/describe") >/dev/null ||
     fail "node $i disagrees about the topic"
 done
-out=$("$VAYU" topic create too-many --replication-factor 4 -b localhost:29192 2>&1) && fail "RF=4 accepted on 3 nodes"
+out=$("$VAYU" topic create too-many --replication-factor 4 -b localhost:$(client_port 1) 2>&1) && fail "RF=4 accepted on 3 nodes"
 echo "$out" | grep -q INVALID_REPLICATION_FACTOR || fail "RF=4 error: $out"
 echo "RF=4 refused: INVALID_REPLICATION_FACTOR"
 

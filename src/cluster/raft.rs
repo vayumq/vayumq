@@ -13,7 +13,10 @@
 //!   `Meta`, persisted to `raft/snapshot` so a restart starts from the snapshot.
 //! - `Net`: Raft RPCs as JSON over the internal `rpc` connection.
 //!
-//! Invariant: a vote or log entry is on disk before openraft is told it is.
+//! Invariant: a vote or log entry is on disk before openraft is told it is. Rolling upgrades: a
+//! checksummed log entry or snapshot this binary can't read, or metadata at a level above
+//! `meta::LEVEL`, stops the node (Kafka refuses to start below the finalized metadata.version);
+//! it is never truncated or half-applied.
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -37,7 +40,7 @@ use openraft::{BasicNode, EntryPayload, LogState, OptionalSend, RaftLogReader, R
 use serde::{Deserialize, Serialize};
 use tokio::sync::watch;
 
-use super::meta::{Cmd, Meta, Reply};
+use super::meta::{Cmd, LEVEL, Meta, Reply};
 use super::rpc;
 
 /// For logs. Security commands show names only: credentials (salted keys) never reach a log.
@@ -102,6 +105,25 @@ fn frame(e: &EntryOf<C>) -> io::Result<Vec<u8>> {
     Ok(b)
 }
 
+/// Metadata finalized at a level this binary doesn't know can't be applied correctly.
+fn check_level(m: &Meta) -> io::Result<()> {
+    if m.version > LEVEL {
+        return Err(io::Error::other(format!(
+            "cluster metadata is at level {} but this binary supports up to {LEVEL}: run a newer VayuMQ",
+            m.version
+        )));
+    }
+    Ok(())
+}
+
+/// Exits rather than apply metadata this binary would get wrong (the state machine is shared by
+/// every task; there is no partial way out).
+fn stop(e: &io::Error) -> ! {
+    tracing::error!("{e}");
+    eprintln!("vayu: {e}");
+    std::process::exit(1)
+}
+
 // ---------------------------------------------------------------------------
 // Log storage
 
@@ -137,7 +159,14 @@ impl LogStore {
             if crc32c::crc32c(json) != crc {
                 break;
             }
-            let Ok(e) = serde_json::from_slice::<EntryOf<C>>(json) else { break };
+            // A whole, checksummed entry this binary can't read was written by a newer version:
+            // never cut it off as a torn tail (that would drop committed metadata).
+            let e = serde_json::from_slice::<EntryOf<C>>(json).map_err(|e| {
+                io::Error::other(format!(
+                    "{}: entry at byte {at} was written by a newer VayuMQ version ({e}); run that version or newer",
+                    path.display()
+                ))
+            })?;
             if purged.as_ref().is_none_or(|p: &LogIdOf<C>| e.index() > p.index()) {
                 entries.insert(e.index(), e);
             }
@@ -276,6 +305,7 @@ impl StateMachine {
         let mut inner = SmInner::default();
         let mut meta = Meta::default();
         if let Some(s) = read_json::<SnapshotFile>(&dir.join("snapshot"))? {
+            check_level(&s.data)?;
             inner.applied = s.meta.last_log_id;
             inner.membership = s.meta.last_membership.clone();
             inner.snapshot = Some((s.meta, serde_json::to_vec(&s.data).map_err(io::Error::other)?));
@@ -330,6 +360,9 @@ impl RaftStateMachine<C> for StateMachine {
                 EntryPayload::Blank => Ok(()),
                 EntryPayload::Normal(cmd) => {
                     let r = self.meta.lock().unwrap().apply(cmd);
+                    if let Err(e) = check_level(&self.meta.lock().unwrap()) {
+                        stop(&e);
+                    }
                     if let Err((code, msg)) = &r {
                         tracing::debug!("metadata {cmd} refused: {code} {msg}");
                     }
@@ -354,6 +387,9 @@ impl RaftStateMachine<C> for StateMachine {
 
     async fn install_snapshot(&mut self, meta: &SnapshotMetaOf<C>, snapshot: Cursor<Vec<u8>>) -> io::Result<()> {
         let data: Meta = serde_json::from_slice(snapshot.get_ref()).map_err(io::Error::other)?;
+        if let Err(e) = check_level(&data) {
+            stop(&e);
+        }
         self.save_snapshot(meta, &data)?;
         let mut inner = self.inner.lock().await;
         inner.applied = meta.last_log_id;
@@ -470,5 +506,39 @@ impl RaftNetworkV2<C> for NetClient {
             closed = &mut cancel => Err(StreamingError::Closed(closed)),
             res = self.request(rpc::RAFT_SNAPSHOT, &req, option.hard_ttl().max(Duration::from_secs(30))) => Ok(res?),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn raw_frame(json: &[u8], crc: u32) -> Vec<u8> {
+        [&(json.len() as u32).to_be_bytes()[..], &crc.to_be_bytes(), json].concat()
+    }
+
+    /// A torn tail (bad checksum: a crash mid-append) is cut off, but a whole, checksummed entry
+    /// this binary can't parse (a newer version wrote it) stops the node and stays on disk.
+    #[test]
+    fn unreadable_entries_are_kept_torn_tails_are_cut() {
+        let dir = std::env::temp_dir().join(format!("vayu-raftlog-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let newer =
+            br#"{"log_id":{"leader_id":{"term":1,"node_id":1},"index":1},"payload":{"Normal":{"FutureCmd":{}}}}"#;
+        fs::write(dir.join("log"), raw_frame(newer, crc32c::crc32c(newer))).unwrap();
+        let err = LogStore::open(&dir).err().expect("must refuse").to_string();
+        assert!(err.contains("newer VayuMQ version"), "{err}");
+        assert_eq!(fs::metadata(dir.join("log")).unwrap().len(), 8 + newer.len() as u64, "nothing cut");
+
+        fs::write(dir.join("log"), raw_frame(newer, 7)).unwrap();
+        LogStore::open(&dir).unwrap();
+        assert_eq!(fs::metadata(dir.join("log")).unwrap().len(), 0, "torn tail dropped");
+
+        // A snapshot finalized above this binary's level is refused too.
+        let m = Meta { version: LEVEL + 1, ..Default::default() };
+        assert!(check_level(&m).is_err());
+        assert!(check_level(&Meta::default()).is_ok());
+        fs::remove_dir_all(&dir).unwrap();
     }
 }

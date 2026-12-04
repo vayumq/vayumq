@@ -70,13 +70,13 @@ Runnable clients for Python, Go, Node and Java are in [`examples/`](examples/).
 
 | | |
 |---|---|
-| **Kafka compatible** | Kafka 4.x wire protocol: produce/fetch, idempotent producers, consumer groups, admin and ACL APIs, compaction, retention. The Java client, Kafka CLI tools, librdkafka, franz-go and kafkajs pass the [compatibility suite](compat/). [Guide](https://vayumq.github.io/guides/kafka-compatibility/) |
+| **Kafka compatible** | Kafka 4.x wire protocol: produce/fetch, idempotent producers, transactions and exactly-once (KIP-890), consumer groups (classic and the KIP-848 protocol), share groups (queues, KIP-932), admin and ACL APIs, compaction, retention. The Java client, Kafka CLI tools, librdkafka, franz-go and kafkajs pass the [compatibility suite](compat/). [Guide](https://vayumq.github.io/guides/kafka-compatibility/) |
 | **Scheduled topics** | Deliver a record at a chosen time (retries with backoff, reminders, timeouts) from any Kafka client: produce to `vayu.schedule` with a `vayu-deliver-after` header. Survives crashes, never delivers twice. [Guide](https://vayumq.github.io/guides/scheduled-topics/) · [example](examples/scheduled/schedule.py) |
 | **Built-in Postgres CDC** | `vayu cdc add shop postgres://cdc@db/app --tables public.orders`: snapshot, then every committed change as Debezium-compatible JSON, exactly once across crashes. No Kafka Connect cluster. [Guide](docs/cdc.md) · [example](examples/cdc/run.sh) |
 | **Debezium and Kafka Connect** | Prefer the standard stack? Kafka Connect and Debezium 3.7 (Postgres and MySQL) run on VayuMQ unchanged, verified across broker `kill -9`s. [Guide](https://vayumq.github.io/guides/compaction-connect/) |
 | **Web console** | `vayu start --console` for this broker, or `vayu console -b kafka1:9092` as a **standalone console for Apache Kafka and Redpanda** too: live data flow, topics, message browser with live tail, consumer lag and offset reset with dry run, ACLs, data masking. [Guide](https://vayumq.github.io/guides/console/) |
-| **MCP for AI agents** | `vayu mcp` lets Claude, Cursor and other agents list topics, read messages and check lag. Read-only unless you allow writes. [Guide](https://vayumq.github.io/guides/mcp/) |
-| **Replication** | `vayu start --node-id N --peers ...`: a Raft metadata quorum with Kafka-style ISR, high watermark and leader epochs; acks=all survives losing a node. Users and ACLs are replicated too, and node-to-node traffic can be mutual TLS. [Guide](https://vayumq.github.io/guides/cluster/) |
+| **MCP for AI agents** | `vayu mcp` lets Claude, Cursor and other agents inspect any Kafka-compatible cluster: read and search messages, check cluster health, and diagnose lagging consumer groups in plain words. Read-only unless you allow writes; console masking rules apply; every call can go to an audit log. [Guide](https://vayumq.github.io/guides/mcp/) |
+| **Replication** | `vayu start --node-id N --peers ...`: a Raft metadata quorum with Kafka-style ISR, high watermark and leader epochs; acks=all survives losing a node. Users and ACLs are replicated too, and node-to-node traffic can be mutual TLS. Add and remove nodes (`vayu cluster add-node`), move partitions with `kafka-reassign-partitions.sh`, rebalance leaders. [Guide](https://vayumq.github.io/guides/cluster/) |
 | **Security** | TLS (rustls, optional mTLS), SASL PLAIN and SCRAM-SHA-256/512, Kafka-style ACLs managed with `vayu acl` or `kafka-acls.sh`, console login. [Guide](https://vayumq.github.io/guides/security/) |
 | **Built-in benchmark** | `vayu bench` load-tests any Kafka-compatible broker and reports throughput and latency percentiles the way `kafka-producer-perf-test` does. |
 
@@ -155,11 +155,17 @@ VayuMQ is early. What works is tested hard (see [Proof](#proof)); what is missin
   [design and limits](docs/replication.md)). Proven by `tests/cluster.sh` (replicas byte-identical) and
   `tests/failover.sh` (10 × `kill -9` of the leader under acks=all load: 0 acked records lost or
   duplicated; consumer groups resume at their committed offsets; with 2 of 3 nodes down no write is
-  acked). Users and ACLs are replicated, and node-to-node traffic can be mutual TLS. Not done
-  yet: adding/removing nodes, leader rebalancing, scheduled topics and CDC in cluster mode.
+  acked). Users and ACLs are replicated, and node-to-node traffic can be mutual TLS. Nodes can be
+  added and removed and partitions moved while writes continue (`tests/cluster-ops.sh`: kill -9
+  mid-move, 0 acked records lost). Not done yet: scheduled topics and CDC in cluster mode.
   Without `--peers` VayuMQ is a single node exactly as before.
-- **No transactions** (`transactional.id`, exactly-once across partitions) and no KIP-848 consumer
-  protocol yet; the classic consumer group protocol is used by every client today.
+- **Transactions and exactly-once** (`transactional.id`, read_committed, KIP-890 transactions V2)
+  work on a single node and in a cluster ([docs/transactions.md](docs/transactions.md)), proven by
+  `tests/transactions.sh` under `kill -9` of the transaction coordinator and partition leaders.
+- **Share groups (queues, KIP-932)** and the **KIP-848 consumer protocol** (`group.protocol=consumer`)
+  work on a single node and in a cluster ([docs/share-groups.md](docs/share-groups.md),
+  [docs/consumer-groups.md](docs/consumer-groups.md)), proven under `kill -9` of the coordinator and
+  partition leaders (`tests/share-groups.sh`, `tests/consumer-protocol.sh`).
 - **Not yet for critical production.** Fine for development, testing, CI and internal tools; run a
   3-node cluster for workloads that must survive losing a machine. Run it, break it, tell us.
 
@@ -167,7 +173,7 @@ VayuMQ is early. What works is tested hard (see [Proof](#proof)); what is missin
 
 | Now | Next | Then |
 |---|---|---|
-| Adding and removing nodes, partition reassignment, leader rebalancing, DeleteRecords and the other missing admin APIs, Helm chart, deterministic simulation testing | Transactions and exactly-once, KIP-848 consumer protocol, share groups (queues), MCP for any Kafka with agent identities and audit | Tiered storage on S3, Schema Registry (Confluent-compatible API), quotas, Iceberg topics, migration tool, Kubernetes operator, Jepsen |
+| DeleteRecords and the other missing admin APIs, Helm chart, deterministic simulation testing | Scheduled delivery for share groups, MCP over OAuth for remote agents, scheduled topics and CDC in cluster mode | Tiered storage on S3, Schema Registry (Confluent-compatible API), quotas, Iceberg topics, migration tool, Kubernetes operator, Jepsen |
 
 Full roadmap: [DESIGN.md](DESIGN.md#roadmap).
 

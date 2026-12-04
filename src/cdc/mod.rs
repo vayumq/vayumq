@@ -760,6 +760,7 @@ mod tests {
             Arc::new(Broker {
                 store: data::Store::open(&dir).unwrap(),
                 groups: crate::group::Coordinator::open(&dir).unwrap(),
+                txn: crate::txn::Coordinator::open(&dir).unwrap(),
                 node_id: 0,
                 host: "localhost".into(),
                 port: 0,

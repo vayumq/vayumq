@@ -42,6 +42,10 @@ pub(super) struct Header {
     pub(super) pid: i64,
     pub(super) epoch: i16,
     pub(super) seq: i32,
+    pub(super) attrs: i16,
+    /// A control batch's transaction marker: (commit, coordinator epoch). Only parsed when the
+    /// whole batch is at hand.
+    pub(super) marker: Option<(bool, i32)>,
 }
 
 impl Header {
@@ -72,11 +76,79 @@ impl Header {
             pid: i64_at(b, 43),
             epoch: i16_at(b, 51),
             seq: i32_at(b, 53),
+            attrs: i16_at(b, 21),
+            marker: marker(b),
         }
+    }
+    pub(super) fn transactional(&self) -> bool {
+        self.attrs & TRANSACTIONAL != 0
+    }
+    pub(super) fn control(&self) -> bool {
+        self.attrs & CONTROL != 0
     }
     pub(super) fn last_seq(&self) -> i32 {
         ((self.seq as i64 + self.last_delta as i64) % (i32::MAX as i64 + 1)) as i32
     }
+}
+
+pub(super) const TRANSACTIONAL: i16 = 0x10;
+pub(super) const CONTROL: i16 = 0x20;
+
+/// EndTransactionMarker of a control batch: the first record's key is `version i16, type i16`
+/// (ABORT 0, COMMIT 1), its value `version i16, coordinator epoch i32` (ControlRecordType,
+/// EndTransactionMarker). None for other batches, or when `b` holds only the header.
+fn marker(b: &[u8]) -> Option<(bool, i32)> {
+    let len = 12 + i32_at(b, 8).max(0) as usize;
+    if i16_at(b, 21) & (CONTROL | 7) != CONTROL || b.len() < len || len < HEADER {
+        return None;
+    }
+    let mut r = &b[HEADER..len];
+    let _size = validate::varint(&mut r).ok()?;
+    r = r.get(1..)?; // attributes
+    validate::varlong(&mut r).ok()?;
+    validate::varint(&mut r).ok()?;
+    if validate::varint(&mut r).ok()? < 4 {
+        return None;
+    }
+    let kind = i16_at(r.get(..4)?, 2);
+    r = &r[4..];
+    let vlen = validate::varint(&mut r).ok()?;
+    let coord_epoch = if vlen >= 6 { i32_at(r.get(..6)?, 2) } else { -1 };
+    match kind {
+        0 => Some((false, coord_epoch)),
+        1 => Some((true, coord_epoch)),
+        _ => None,
+    }
+}
+
+/// A control batch holding one transaction marker (MemoryRecords.withEndTransactionMarker):
+/// transactional and control, base sequence -1, one record with no timestamp/offset delta.
+pub(super) fn marker_batch(pid: i64, epoch: i16, coord_epoch: i32, commit: bool, ts: i64) -> Vec<u8> {
+    let mut rec = vec![0u8, 0, 0]; // attributes, timestamp delta 0, offset delta 0
+    rec.push(8); // key length 4 (zigzag)
+    rec.extend(0i16.to_be_bytes());
+    rec.extend((commit as i16).to_be_bytes());
+    rec.push(12); // value length 6
+    rec.extend(0i16.to_be_bytes());
+    rec.extend(coord_epoch.to_be_bytes());
+    rec.push(0); // no headers
+    let mut b = vec![0u8; HEADER];
+    b.push((rec.len() as u8) << 1);
+    b.extend(rec);
+    let len = (b.len() - 12) as i32;
+    b[8..12].copy_from_slice(&len.to_be_bytes());
+    b[16] = 2;
+    b[21..23].copy_from_slice(&(TRANSACTIONAL | CONTROL).to_be_bytes());
+    // last offset delta 0
+    b[27..35].copy_from_slice(&ts.to_be_bytes());
+    b[35..43].copy_from_slice(&ts.to_be_bytes());
+    b[43..51].copy_from_slice(&pid.to_be_bytes());
+    b[51..53].copy_from_slice(&epoch.to_be_bytes());
+    b[53..57].copy_from_slice(&(-1i32).to_be_bytes());
+    b[57..61].copy_from_slice(&1i32.to_be_bytes());
+    let crc = crc32c::crc32c(&b[21..]);
+    b[17..21].copy_from_slice(&crc.to_be_bytes());
+    b
 }
 
 // ---------------------------------------------------------------------------

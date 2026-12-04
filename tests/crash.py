@@ -2,6 +2,7 @@
 
   crash.py produce BOOTSTRAP TOPIC WORKDIR   produce numbered messages until WORKDIR/stop exists, record acks
   crash.py verify  BOOTSTRAP TOPIC WORKDIR   read the topic back and check it against WORKDIR/acked
+  crash.py consume BOOTSTRAP TOPIC WORKDIR   read in a group until WORKDIR/stop_consume, check every ack was read
 
 Modelled on Kafka's ducktape produce-consume-validate (tests/kafkatest/tests/produce_consume_validate.py
 and kafkatest/utils/util.py:validate_delivery): every acked message must be consumed, and with
@@ -216,6 +217,31 @@ def produce_n(bootstrap, topic, work):
     open(f"{work}/group_total", "w").write(str(n))
 
 
+def consume(bootstrap, topic, work):
+    """tests/cluster-ops.sh: a group member reads all along (auto-commit) until WORKDIR/stop_consume
+    exists, through node additions, moves and kills; then every acked message must have been read."""
+    c = Consumer({"bootstrap.servers": bootstrap, "group.id": "ops-consumer", "enable.auto.commit": True,
+                  "auto.offset.reset": "earliest", "log_level": 2})
+    c.subscribe([topic])
+    seen, n, last = set(), 0, 0
+    while not os.path.exists(f"{work}/stop_consume"):
+        m = c.poll(0.5)
+        if m is not None and not m.error():
+            seen.add(int(m.value()))
+            n += 1
+        if time.time() - last > 1:
+            last = time.time()
+            with open(f"{work}/consumed.tmp", "w") as f:
+                f.write(f"{n} {len(seen)}\n")
+            os.rename(f"{work}/consumed.tmp", f"{work}/consumed")
+    c.close()
+    acked = {int(line.split()[2]) for line in open(f"{work}/acked") if line.strip()}
+    missing = len(acked - seen)
+    print(f"{'PASS' if not missing else 'FAIL'}: consumer read {n} records ({len(seen)} distinct) while the "
+          f"cluster changed; acked but never read: {missing}", flush=True)
+    sys.exit(0 if not missing else 1)
+
+
 if __name__ == "__main__":
-    {"produce": produce, "verify": verify, "tryproduce": tryproduce, "create": create,
+    {"produce": produce, "verify": verify, "tryproduce": tryproduce, "create": create, "consume": consume,
      "produce_n": produce_n, "group_half": group_half, "group_rest": group_rest}[sys.argv[1]](*sys.argv[2:5])

@@ -33,9 +33,9 @@ rm -rf "$DATA"
 for i in $NODES; do node_start "$i"; done
 for i in $NODES; do wait_port "localhost:$(client_port "$i")" 100 || fail "node $i did not start"; done
 echo "Failover test: $ROUNDS rounds, seed $SEED, topic $TOPIC, work dir $WORK"
-for _ in $(seq 100); do "$VAYU" topic create "$TOPIC" --partitions 3 --replication-factor 3 -b localhost:29192 >/dev/null 2>&1 && break; sleep 0.2; done
+for _ in $(seq 100); do "$VAYU" topic create "$TOPIC" --partitions 3 --replication-factor 3 -b localhost:$(client_port 1) >/dev/null 2>&1 && break; sleep 0.2; done
 for _ in $(seq 100); do full_isr "$TOPIC" 1 && break; sleep 0.2; done
-full_isr "$TOPIC" 1 || { "$VAYU" topic describe "$TOPIC" -b localhost:29192; fail "topic $TOPIC not fully replicated at start"; }
+full_isr "$TOPIC" 1 || { "$VAYU" topic describe "$TOPIC" -b localhost:$(client_port 1); fail "topic $TOPIC not fully replicated at start"; }
 
 py_setup || exit 1
 py --name "$PRODUCER" "$PY_IMAGE" python /t/crash.py produce "$BOOTSTRAP" "$TOPIC" /work > "$WORK/producer.log" 2>&1 &

@@ -9,7 +9,7 @@ use std::sync::Arc;
 
 use anyhow::{Context, Result, bail};
 use bytes::{BufMut, Bytes, BytesMut};
-use kafka_protocol::messages::api_versions_response::ApiVersion;
+use kafka_protocol::messages::api_versions_response::{ApiVersion, FinalizedFeatureKey, SupportedFeatureKey};
 use kafka_protocol::messages::create_topics_response::CreatableTopicResult;
 use kafka_protocol::messages::metadata_response::{
     MetadataResponseBroker, MetadataResponsePartition, MetadataResponseTopic,
@@ -20,12 +20,13 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::net::TcpListener;
 
 use crate::auth::{self, acl, apis};
-use crate::{admin, cluster, data, group, metrics, schedule};
+use crate::{admin, cluster, data, group, metrics, schedule, share, txn};
 use std::sync::atomic::Ordering::Relaxed;
 
 pub struct Broker {
     pub store: data::Store,
     pub groups: group::Coordinator,
+    pub txn: txn::Coordinator,
     pub node_id: i32,
     pub host: String,
     pub port: i32,
@@ -41,7 +42,8 @@ const SUPPORTED: &[(ApiKey, i16, i16)] = &[
     (ApiKey::ApiVersions, 0, 4),
     (ApiKey::Metadata, 0, 12),
     (ApiKey::CreateTopics, 2, 7),
-    (ApiKey::Produce, 3, 11),
+    // v12: transactions V2 (KIP-890), the partition joins the transaction on produce.
+    (ApiKey::Produce, 3, 12),
     (ApiKey::Fetch, 4, 12),
     (ApiKey::ListOffsets, 1, 8),
     (ApiKey::InitProducerId, 0, 5),
@@ -58,7 +60,13 @@ const SUPPORTED: &[(ApiKey, i16, i16)] = &[
 ];
 
 fn supported() -> impl Iterator<Item = &'static (ApiKey, i16, i16)> {
-    SUPPORTED.iter().chain(group::SUPPORTED).chain(admin::SUPPORTED)
+    SUPPORTED
+        .iter()
+        .chain(group::SUPPORTED)
+        .chain(admin::SUPPORTED)
+        .chain(txn::SUPPORTED)
+        .chain(cluster::apis::SUPPORTED)
+        .chain(share::SUPPORTED)
 }
 
 const UNSUPPORTED_VERSION: i16 = 35;
@@ -223,6 +231,7 @@ where
     W: AsyncWrite + Unpin + Send + 'static,
 {
     let mut rd = BufReader::new(rd);
+    let conn = share::next_conn_id();
     let (tx, mut rx) = tokio::sync::mpsc::channel::<Reply>(MAX_IN_FLIGHT);
     let writer = tokio::spawn(async move {
         let mut wr = wr;
@@ -270,12 +279,13 @@ where
             if sess.expired() {
                 bail!("session expired (connections.max.reauth.ms) without re-authentication");
             }
-            if tx.send(handle(&broker, &sess, Bytes::from(frame))?).await.is_err() {
+            if tx.send(handle(&broker, &sess, conn, Bytes::from(frame)).await?).await.is_err() {
                 return Ok(()); // writer died; its error is reported below
             }
         }
     };
     let res = read.await;
+    share::disconnected(&broker, conn); // its share sessions end, their records are released
     drop(tx);
     writer.await??;
     res
@@ -312,7 +322,7 @@ async fn sasl(sess: &mut auth::Session, mut frame: Bytes) -> Result<(BytesMut, b
 
 /// Decode one request frame, do its ordered part now, and return the reply
 /// (the full response frame, length prefix included).
-fn handle(b: &Arc<Broker>, sess: &auth::Session, mut frame: Bytes) -> Result<Reply> {
+async fn handle(b: &Arc<Broker>, sess: &auth::Session, conn: u64, mut frame: Bytes) -> Result<Reply> {
     if frame.len() < 8 {
         bail!("short frame");
     }
@@ -325,7 +335,7 @@ fn handle(b: &Arc<Broker>, sess: &auth::Session, mut frame: Bytes) -> Result<Rep
     let supported = supported().find(|(k, ..)| *k == api);
     if api == ApiKey::ApiVersions && supported.is_some_and(|(_, _, max)| version > *max) {
         let correlation_id = i32::from_be_bytes([frame[4], frame[5], frame[6], frame[7]]);
-        let resp = ApiVersionsResponse::default().with_error_code(UNSUPPORTED_VERSION).with_api_keys(api_versions());
+        let resp = api_versions_response().with_error_code(UNSUPPORTED_VERSION);
         return Ok(ready(encode(correlation_id, 0, ResponseKind::ApiVersions(resp), 0)));
     }
     match supported {
@@ -348,6 +358,12 @@ fn handle(b: &Arc<Broker>, sess: &auth::Session, mut frame: Bytes) -> Result<Rep
             Box::pin(async move { done(ResponseKind::$kind($f(&b, $r, version).await)) })
         };
     }
+    // Transaction handler: `async fn(&Arc<Broker>, Request, version, &Authz) -> Response`.
+    macro_rules! txn_call {
+        ($kind:ident, $f:path, $r:expr) => {
+            Box::pin(async move { done(ResponseKind::$kind($f(&b, $r, version, &az).await)) })
+        };
+    }
     // An error-only response for a group API the client may not READ.
     macro_rules! group_denied {
         ($kind:ident, $resp:ty) => {
@@ -355,9 +371,7 @@ fn handle(b: &Arc<Broker>, sess: &auth::Session, mut frame: Bytes) -> Result<Rep
         };
     }
     Ok(match req {
-        RequestKind::ApiVersions(_) => {
-            ready(done(ResponseKind::ApiVersions(ApiVersionsResponse::default().with_api_keys(api_versions()))))
-        }
+        RequestKind::ApiVersions(_) => ready(done(ResponseKind::ApiVersions(api_versions_response()))),
         RequestKind::Metadata(r) => {
             Box::pin(async move { done(ResponseKind::Metadata(metadata(&b, r, &az, port).await)) })
         }
@@ -375,7 +389,14 @@ fn handle(b: &Arc<Broker>, sess: &auth::Session, mut frame: Bytes) -> Result<Rep
             let mut rejected = apis::produce(&az, &mut r);
             rejected.extend(schedule::reject_invalid(&b, &mut r)); // bad vayu.schedule requests
             let t0 = std::time::Instant::now();
-            let durable = data::produce(&b, r, version); // appends happen here, in request order
+            // A transactional produce is first verified with the transaction coordinator; the
+            // connection reads nothing else meanwhile, so appends keep request order (Kafka mutes
+            // the channel the same way).
+            let checks = match r.transactional_id {
+                Some(_) => Some(txn::verify_produce(&b, &r, version).await),
+                None => None,
+            };
+            let durable = data::produce_txn(&b, r, version, checks); // appends happen here, in request order
             Box::pin(async move {
                 let resp = schedule::add_rejected(durable.await, rejected);
                 metrics::PRODUCE_LATENCY.record(t0.elapsed());
@@ -398,6 +419,11 @@ fn handle(b: &Arc<Broker>, sess: &auth::Session, mut frame: Bytes) -> Result<Rep
                 resp.topics.extend(denied);
                 done(ResponseKind::ListOffsets(resp))
             })
+        }
+        RequestKind::InitProducerId(r) if r.transactional_id.is_some() => {
+            Box::pin(
+                async move { done(ResponseKind::InitProducerId(txn::init_producer_id(&b, r, version, &az).await)) },
+            )
         }
         RequestKind::InitProducerId(r) => match apis::init_producer_id(&az, &r) {
             Some(denied) => ready(done(ResponseKind::InitProducerId(denied))),
@@ -433,6 +459,30 @@ fn handle(b: &Arc<Broker>, sess: &auth::Session, mut frame: Bytes) -> Result<Rep
         }
         RequestKind::LeaveGroup(r) if apis::group_read_denied(&az, &r.group_id) => {
             group_denied!(LeaveGroup, LeaveGroupResponse)
+        }
+        RequestKind::ConsumerGroupHeartbeat(r) if apis::group_read_denied(&az, &r.group_id) => {
+            group_denied!(ConsumerGroupHeartbeat, ConsumerGroupHeartbeatResponse)
+        }
+        RequestKind::ConsumerGroupHeartbeat(r) => match apis::consumer_group_heartbeat(&az, &r) {
+            Some(denied) => ready(done(ResponseKind::ConsumerGroupHeartbeat(denied))),
+            None => {
+                let client_id = header.client_id.as_deref().unwrap_or("").to_string();
+                let client = (client_id, format!("/{}", az.host));
+                Box::pin(async move {
+                    let describable = |t: &str| az.topic(acl::DESCRIBE, t);
+                    let resp = group::consumer_group_heartbeat(&b, r, version, client, &describable).await;
+                    done(ResponseKind::ConsumerGroupHeartbeat(resp))
+                })
+            }
+        },
+        RequestKind::ConsumerGroupDescribe(mut r) => {
+            let denied = apis::consumer_group_describe(&az, &mut r);
+            Box::pin(async move {
+                let mut resp = group::consumer_group_describe(&b, r, version).await;
+                apis::consumer_group_describe_topics(&az, &mut resp);
+                resp.groups.extend(denied);
+                done(ResponseKind::ConsumerGroupDescribe(resp))
+            })
         }
         RequestKind::JoinGroup(r) => call!(JoinGroup, group::join_group, r),
         RequestKind::SyncGroup(r) => call!(SyncGroup, group::sync_group, r),
@@ -473,6 +523,20 @@ fn handle(b: &Arc<Broker>, sess: &auth::Session, mut frame: Bytes) -> Result<Rep
                 let mut resp = group::delete_groups(&b, r, version).await;
                 resp.results.extend(denied);
                 done(ResponseKind::DeleteGroups(resp))
+            })
+        }
+        RequestKind::AddPartitionsToTxn(r) => txn_call!(AddPartitionsToTxn, txn::add_partitions_to_txn, r),
+        RequestKind::AddOffsetsToTxn(r) => txn_call!(AddOffsetsToTxn, txn::add_offsets_to_txn, r),
+        RequestKind::EndTxn(r) => txn_call!(EndTxn, txn::end_txn, r),
+        RequestKind::DescribeTransactions(r) => txn_call!(DescribeTransactions, txn::describe_transactions, r),
+        RequestKind::ListTransactions(r) => txn_call!(ListTransactions, txn::list_transactions, r),
+        RequestKind::DescribeProducers(r) => txn_call!(DescribeProducers, txn::describe_producers, r),
+        RequestKind::TxnOffsetCommit(mut r) => {
+            let denied = apis::txn_offset_commit(&az, &mut r);
+            Box::pin(async move {
+                let mut resp = group::txn_offset_commit(&b, r, version).await;
+                resp.topics.extend(denied);
+                done(ResponseKind::TxnOffsetCommit(resp))
             })
         }
         RequestKind::DescribeConfigs(mut r) => {
@@ -537,6 +601,39 @@ fn handle(b: &Arc<Broker>, sess: &auth::Session, mut frame: Bytes) -> Result<Rep
             };
             ready(done(ResponseKind::DescribeClientQuotas(resp)))
         }
+        RequestKind::AlterPartitionReassignments(r) => Box::pin(async move {
+            done(ResponseKind::AlterPartitionReassignments(cluster::apis::alter_reassignments(&b, &az, r).await))
+        }),
+        RequestKind::ListPartitionReassignments(r) => {
+            ready(done(ResponseKind::ListPartitionReassignments(cluster::apis::list_reassignments(&b, &az, r))))
+        }
+        RequestKind::ElectLeaders(r) => Box::pin(async move {
+            done(ResponseKind::ElectLeaders(cluster::apis::elect_leaders(&b, &az, r, version).await))
+        }),
+        RequestKind::AddRaftVoter(r) => {
+            Box::pin(async move { done(ResponseKind::AddRaftVoter(cluster::apis::add_raft_voter(&b, &az, r).await)) })
+        }
+        RequestKind::RemoveRaftVoter(r) => {
+            Box::pin(
+                async move { done(ResponseKind::RemoveRaftVoter(cluster::apis::remove_raft_voter(&b, &az, r).await)) },
+            )
+        }
+        RequestKind::DescribeQuorum(_) => {
+            Box::pin(async move { done(ResponseKind::DescribeQuorum(cluster::apis::describe_quorum(&b, &az).await)) })
+        }
+        RequestKind::OffsetForLeaderEpoch(r) => {
+            ready(done(ResponseKind::OffsetForLeaderEpoch(cluster::apis::offset_for_leader_epoch(&b, &az, r))))
+        }
+        RequestKind::DescribeLogDirs(r) => {
+            ready(done(ResponseKind::DescribeLogDirs(cluster::apis::describe_log_dirs(&b, &az, r))))
+        }
+        RequestKind::DescribeTopicPartitions(r) => {
+            let resp = cluster::apis::describe_topic_partitions(&b, &az, r).unwrap_or_else(|(code, msg)| {
+                tracing::debug!("DescribeTopicPartitions: {code} {msg}");
+                DescribeTopicPartitionsResponse::default()
+            });
+            ready(done(ResponseKind::DescribeTopicPartitions(resp)))
+        }
         // Only reached on listeners without SASL (SASL listeners answer these in `sasl`), as Kafka.
         RequestKind::SaslHandshake(_) => ready(done(ResponseKind::SaslHandshake(
             SaslHandshakeResponse::default().with_error_code(auth::ILLEGAL_SASL_STATE),
@@ -546,6 +643,19 @@ fn handle(b: &Arc<Broker>, sess: &auth::Session, mut frame: Bytes) -> Result<Rep
                 .with_error_code(auth::ILLEGAL_SASL_STATE)
                 .with_error_message(Some(StrBytes::from_static_str("SASL is not enabled on this listener"))),
         ))),
+        r @ (RequestKind::ShareGroupHeartbeat(_)
+        | RequestKind::ShareGroupDescribe(_)
+        | RequestKind::ShareFetch(_)
+        | RequestKind::ShareAcknowledge(_)
+        | RequestKind::DescribeShareGroupOffsets(_)
+        | RequestKind::AlterShareGroupOffsets(_)
+        | RequestKind::DeleteShareGroupOffsets(_)) => {
+            let client = header.client_id.map(|c| c.to_string()).unwrap_or_default();
+            Box::pin(async move {
+                let resp = share::handle(&b, r, &az, conn, client).await.expect("invariant: a share API");
+                done(resp)
+            })
+        }
         _ => bail!("no handler for {api:?}"),
     })
 }
@@ -566,6 +676,31 @@ fn api_versions() -> Vec<ApiVersion> {
             ApiVersion::default().with_api_key(*k as i16).with_min_version(*min).with_max_version(*max)
         })
         .collect()
+}
+
+/// ApiVersions with the feature levels (v3+ tagged fields, KIP-584): `transaction.version`
+/// (KIP-890: supported 0-2, finalized at `txn::TRANSACTION_VERSION`; clients use transactions V2
+/// when it is 2), `group.version` 1, which says the consumer group protocol (KIP-848) is on,
+/// as a Kafka 4.x cluster with it enabled reports.
+fn api_versions_response() -> ApiVersionsResponse {
+    let (tv, gv) = (txn::TRANSACTION_VERSION.load(Relaxed), group::GROUP_VERSION);
+    let (txn_name, group_name) =
+        (StrBytes::from_static_str("transaction.version"), StrBytes::from_static_str("group.version"));
+    let (share_name, sv) = (StrBytes::from_static_str(share::FEATURE.0), share::FEATURE.1);
+    ApiVersionsResponse::default()
+        .with_api_keys(api_versions())
+        .with_supported_features(vec![
+            SupportedFeatureKey::default().with_name(txn_name.clone()).with_min_version(0).with_max_version(2),
+            SupportedFeatureKey::default().with_name(group_name.clone()).with_min_version(0).with_max_version(gv),
+            SupportedFeatureKey::default().with_name(share_name.clone()).with_min_version(0).with_max_version(sv),
+        ])
+        // Limit: features never change at runtime, so their epoch is fixed (Kafka: the metadata offset)
+        .with_finalized_features_epoch(1)
+        .with_finalized_features(vec![
+            FinalizedFeatureKey::default().with_name(txn_name).with_min_version_level(tv).with_max_version_level(tv),
+            FinalizedFeatureKey::default().with_name(group_name).with_min_version_level(gv).with_max_version_level(gv),
+            FinalizedFeatureKey::default().with_name(share_name).with_min_version_level(sv).with_max_version_level(sv),
+        ])
 }
 
 fn topic_metadata(b: &Broker, t: &data::TopicInfo, cm: Option<&cluster::Meta>) -> MetadataResponseTopic {
@@ -657,6 +792,9 @@ impl Broker {
     }
 }
 
+/// Kafka error UNKNOWN_TOPIC_ID.
+const UNKNOWN_TOPIC_ID: i16 = 100;
+
 async fn metadata(b: &Broker, req: MetadataRequest, az: &auth::Authz, port: i32) -> MetadataResponse {
     let denied = |name: String| {
         MetadataResponseTopic::default()
@@ -672,7 +810,25 @@ async fn metadata(b: &Broker, req: MetadataRequest, az: &auth::Authz, port: i32)
             }
         }
         Some(wanted) => {
-            for name in wanted.into_iter().filter_map(|t| t.name) {
+            // v12+: topics asked by id (KafkaApis.getTopicMetadata), e.g. by KIP-848 consumers
+            // resolving the topic ids of their assignment. Never auto-created.
+            let by_id = |t: &kafka_protocol::messages::metadata_request::MetadataRequestTopic| {
+                t.name.as_ref().is_none_or(|n| n.is_empty()) && !t.topic_id.is_nil()
+            };
+            let ids: Vec<_> = wanted.iter().filter(|t| by_id(t)).map(|t| t.topic_id).collect();
+            if !ids.is_empty() {
+                let (infos, cm) = (b.topic_infos(), b.cluster.as_ref().map(|c| c.meta()));
+                for id in ids {
+                    let error =
+                        |code| MetadataResponseTopic::default().with_name(None).with_topic_id(id).with_error_code(code);
+                    topics.push(match infos.iter().find(|t| t.id == id) {
+                        None => error(UNKNOWN_TOPIC_ID),
+                        Some(t) if !az.topic(acl::DESCRIBE, &t.name) => error(auth::TOPIC_AUTHORIZATION_FAILED),
+                        Some(t) => topic_metadata(b, t, cm.as_ref()),
+                    });
+                }
+            }
+            for name in wanted.into_iter().filter(|t| !by_id(t)).filter_map(|t| t.name) {
                 let name = name.0.to_string();
                 if !az.topic(acl::DESCRIBE, &name) {
                     topics.push(denied(name));
@@ -875,6 +1031,7 @@ mod tests {
         let b = Arc::new(Broker {
             store: data::Store::open(&dir).unwrap(),
             groups: group::Coordinator::open(&dir).unwrap(),
+            txn: crate::txn::Coordinator::open(&dir).unwrap(),
             node_id: 0,
             host: "localhost".into(),
             port: 0,
@@ -989,6 +1146,7 @@ mod tests {
         let b = Arc::new(Broker {
             store: data::Store::open(&dir).unwrap(),
             groups: group::Coordinator::open(&dir).unwrap(),
+            txn: crate::txn::Coordinator::open(&dir).unwrap(),
             node_id: 0,
             host: "localhost".into(),
             port: 0,
@@ -1072,6 +1230,13 @@ mod tests {
         let az =
             auth::Authz { sec: Arc::new(Security::disabled()), principal: "User:ANONYMOUS".into(), host: "h".into() };
         assert_eq!(metadata(&b, md, &az, 0).await.topics[0].error_code, INVALID_TOPIC_EXCEPTION);
+        // By topic id (v12+): known ids resolve, unknown ones are UNKNOWN_TOPIC_ID.
+        let by_id = |id| kafka_protocol::messages::metadata_request::MetadataRequestTopic::default().with_topic_id(id);
+        let known = b.store.topic("dflt").unwrap().id;
+        let md = MetadataRequest::default().with_topics(Some(vec![by_id(known), by_id(uuid::Uuid::from_u128(7))]));
+        let r = metadata(&b, md, &az, 0).await;
+        let got: Vec<_> = r.topics.iter().map(|t| (t.name.as_ref().map(|n| n.0.to_string()), t.error_code)).collect();
+        assert_eq!(got, vec![(Some("dflt".into()), 0), (None, UNKNOWN_TOPIC_ID)]);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

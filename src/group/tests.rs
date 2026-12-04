@@ -17,6 +17,7 @@ fn broker(dir: &Path) -> Arc<Broker> {
     Arc::new(Broker {
         store: Store::open(dir).unwrap(),
         groups: Coordinator::open(dir).unwrap(),
+        txn: crate::txn::Coordinator::open(dir).unwrap(),
         node_id: 0,
         host: "localhost".into(),
         port: 9092,
@@ -539,5 +540,69 @@ async fn deleted_topic_offsets_are_dropped() {
     }
     let b = broker(&dir);
     assert_eq!(fetch_all(&b).await, vec![("keep".into(), 0, 10)]);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+fn cg_hb(member: &str, epoch: i32, owned: Option<Vec<(Uuid, Vec<i32>)>>) -> ConsumerGroupHeartbeatRequest {
+    use kafka_protocol::messages::consumer_group_heartbeat_request::TopicPartitions as Tp;
+    let join = epoch == 0;
+    ConsumerGroupHeartbeatRequest::default()
+        .with_group_id(GroupId(s(G)))
+        .with_member_id(s(member))
+        .with_member_epoch(epoch)
+        .with_rebalance_timeout_ms(if join { 30_000 } else { -1 })
+        .with_subscribed_topic_names(join.then(|| vec![TopicName(s("t"))]))
+        .with_topic_partitions(
+            owned.map(|o| o.into_iter().map(|(t, ps)| Tp::default().with_topic_id(t).with_partitions(ps)).collect()),
+        )
+}
+
+async fn cg(b: &Arc<Broker>, r: ConsumerGroupHeartbeatRequest) -> ConsumerGroupHeartbeatResponse {
+    consumer_group_heartbeat(b, r, 1, ("c".into(), "/127.0.0.1".into()), &|_| true).await
+}
+
+/// The KIP-848 handlers end to end: join, epochs survive a coordinator restart (the snapshot in
+/// the group log), ListGroups types, DescribeGroups vs ConsumerGroupDescribe, OffsetCommit
+/// member-epoch checks, DeleteGroups.
+#[tokio::test]
+async fn consumer_protocol_group_survives_restart() {
+    let dir = tmpdir("cgproto");
+    let (id, epoch) = {
+        let b = broker(&dir);
+        b.store.create_topic("t", 3).unwrap();
+        let bad = cg(&b, cg_hb("", 0, Some(vec![])).with_subscribed_topic_names(None)).await;
+        assert_eq!(bad.error_code, INVALID_REQUEST);
+        let bad = cg(&b, cg_hb("m1", 0, Some(vec![])).with_server_assignor(Some(s("sticky")))).await;
+        assert_eq!(bad.error_code, consumer::UNSUPPORTED_ASSIGNOR);
+        let r = cg(&b, cg_hb("m1", 0, Some(vec![]))).await;
+        assert_eq!((r.error_code, r.member_epoch), (0, 1));
+        let a = r.assignment.unwrap();
+        assert_eq!(a.topic_partitions[0].partitions, vec![0, 1, 2]);
+        let c = commit("m1", 2, "t", 0, None);
+        assert_eq!(commit_code(&b, c, 9).await, consumer::STALE_MEMBER_EPOCH);
+        assert_eq!(commit_code(&b, commit("m1", 1, "t", 0, None), 9).await, 0);
+        ("m1".to_string(), r.member_epoch)
+    };
+    let b = broker(&dir);
+    let topic = b.topic_info("t").unwrap().id;
+    let r = cg(&b, cg_hb(&id, epoch, Some(vec![(topic, vec![0, 1, 2])]))).await;
+    assert_eq!((r.error_code, r.member_epoch), (0, epoch), "same epoch after the restart");
+    let l = list_groups(&b, ListGroupsRequest::default(), 5).await;
+    assert_eq!((l.groups[0].group_type.as_str(), l.groups[0].group_state.as_str()), ("consumer", "Stable"));
+    let typed = ListGroupsRequest::default().with_types_filter(vec![s("classic")]);
+    assert!(list_groups(&b, typed, 5).await.groups.is_empty());
+    let d = describe_groups(&b, DescribeGroupsRequest::default().with_groups(vec![GroupId(s(G))]), 6).await;
+    assert_eq!(d.groups[0].error_code, GROUP_ID_NOT_FOUND);
+    let req = ConsumerGroupDescribeRequest::default().with_group_ids(vec![GroupId(s(G))]);
+    let d = consumer_group_describe(&b, req, 0).await;
+    assert_eq!((d.groups[0].error_code, d.groups[0].group_state.as_str(), d.groups[0].members.len()), (0, "Stable", 1));
+    assert_eq!(fetch_all(&b).await, vec![("t".into(), 0, 10)]);
+    let del = DeleteGroupsRequest::default().with_groups_names(vec![GroupId(s(G))]);
+    assert_eq!(delete_groups(&b, del.clone(), 2).await.results[0].error_code, NON_EMPTY_GROUP);
+    assert_eq!(cg(&b, cg_hb(&id, consumer::LEAVE_EPOCH, None)).await.error_code, 0);
+    assert_eq!(delete_groups(&b, del, 2).await.results[0].error_code, 0);
+    drop(b);
+    let b = broker(&dir);
+    assert!(list_groups(&b, ListGroupsRequest::default(), 5).await.groups.is_empty());
     let _ = std::fs::remove_dir_all(&dir);
 }

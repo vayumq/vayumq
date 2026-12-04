@@ -40,6 +40,8 @@ pub const UNKNOWN_LEADER_EPOCH: i16 = 75;
 pub const REPLICA_LAG_MAX: Duration = Duration::from_secs(10);
 /// An ISR change proposed to the controller and not seen in metadata yet is retried after this.
 const ALTER_RETRY: Duration = Duration::from_secs(5);
+/// A follower joins the ISR only on a fetch at most this old (a live one long-polls every 0.5 s).
+const JOIN_FETCH_AGE: Duration = Duration::from_secs(2);
 const EPOCHS: &str = "leader-epoch-checkpoint";
 /// Last known high watermark of every replicated partition (Kafka's replication-offset-checkpoint).
 const HW_FILE: &str = "replication-offset-checkpoint";
@@ -70,6 +72,8 @@ pub(super) struct Repl {
     pub(super) leader_epoch: i32,
     partition_epoch: i32,
     pub(super) isr: Vec<i32>,
+    /// Every assigned replica (during a reassignment: target and removing ones).
+    replicas: Vec<i32>,
     /// Leader only: every other replica's fetch progress.
     pub(super) followers: HashMap<i32, Follower>,
     /// When the last ISR change was proposed; cleared once metadata shows a new partition epoch.
@@ -87,6 +91,7 @@ impl Repl {
             leader_epoch: -1,
             partition_epoch: -1,
             isr: vec![],
+            replicas: vec![],
             followers: HashMap::new(),
             alter_pending: None,
             assigned: false,
@@ -94,18 +99,21 @@ impl Repl {
     }
 }
 
-/// Kafka's ReplicaState: log end offset (-1 = unknown), lastCaughtUpTime, and the leader's log end
-/// at the previous fetch.
+/// Kafka's ReplicaState: log end offset (-1 = unknown), lastCaughtUpTime, the leader's log end at
+/// the previous fetch, and the leader's high watermark when the last fetch arrived.
 pub(super) struct Follower {
     leo: i64,
     pub(super) caught_up: Instant,
     last_fetch: Instant,
     leader_leo_then: i64,
+    hw_then: i64,
 }
 
 impl Follower {
+    /// Partition.makeLeader resets every replica's state with lastCaughtUpTime = now (ISR members
+    /// get the full lag time to send their first fetch before they can be shrunk out).
     fn new(now: Instant) -> Follower {
-        Follower { leo: -1, caught_up: now, last_fetch: now, leader_leo_then: -1 }
+        Follower { leo: -1, caught_up: now, last_fetch: now, leader_leo_then: -1, hw_then: i64::MAX }
     }
 }
 
@@ -254,10 +262,9 @@ impl Partition {
         let old = log.repl.as_ref().map(|r| (r.role, r.leader_epoch));
         let new_term = old != Some((st.role, st.leader_epoch));
         if !new_term
-            && log
-                .repl
-                .as_ref()
-                .is_some_and(|r| r.assigned && r.partition_epoch == st.partition_epoch && r.isr == st.isr)
+            && log.repl.as_ref().is_some_and(|r| {
+                r.assigned && r.partition_epoch == st.partition_epoch && r.isr == st.isr && r.replicas == st.replicas
+            })
         {
             return Ok(()); // nothing changed (reconcile calls this every second)
         }
@@ -270,12 +277,16 @@ impl Partition {
         repl.assigned = true;
         if new_term {
             repl.followers.clear();
-            if st.role == Role::Leader {
-                for &r in st.replicas.iter().filter(|r| **r != me) {
-                    repl.followers.insert(r, Follower::new(now));
-                }
+        }
+        if st.role == Role::Leader {
+            // Replicas a reassignment adds are tracked from now on, removed ones are forgotten
+            // (Partition.updateAssignmentAndIsr).
+            repl.followers.retain(|r, _| st.replicas.contains(r));
+            for &r in st.replicas.iter().filter(|r| **r != me) {
+                repl.followers.entry(r).or_insert_with(|| Follower::new(now));
             }
         }
+        repl.replicas = st.replicas.clone();
         if repl.partition_epoch != st.partition_epoch {
             repl.alter_pending = None;
         }
@@ -320,7 +331,7 @@ impl Partition {
     /// Err is the reply to send as is; Ok(true) if the high watermark moved.
     pub(super) fn note_fetch(&self, f: &ReplicaFetch) -> Result<bool, ReplicaFetched> {
         let mut log = self.log.lock().unwrap();
-        let (start, leo) = (log.segs[0].base, log.next);
+        let (start, leo, hw) = (log.segs[0].base, log.next, log.hw);
         let fail =
             |error, diverging| ReplicaFetched { error, hw: -1, log_start: start, leo, diverging, ..Default::default() };
         let Some(r) = log.repl.as_ref().filter(|r| r.role == Role::Leader) else {
@@ -346,13 +357,17 @@ impl Partition {
         }
         let now = Instant::now();
         let repl = log.repl.as_mut().expect("invariant: checked above");
-        let st = repl.followers.entry(f.replica).or_insert_with(|| Follower::new(now));
+        // ReplicaManager.updateFollowerFetchState: a broker that is not (or no longer) a replica
+        // gets nothing and moves nothing.
+        let Some(st) = repl.followers.get_mut(&f.replica) else {
+            return Err(fail(NOT_LEADER_OR_FOLLOWER, None));
+        };
         if f.offset >= leo {
             st.caught_up = now;
         } else if f.offset >= st.leader_leo_then {
             st.caught_up = st.last_fetch;
         }
-        (st.leo, st.last_fetch, st.leader_leo_then) = (f.offset, now, leo);
+        (st.leo, st.last_fetch, st.leader_leo_then, st.hw_then) = (f.offset, now, leo, hw);
         Ok(log.update_hw())
     }
 
@@ -362,22 +377,32 @@ impl Partition {
     /// Returns (leader epoch, partition epoch, new ISR).
     pub(super) fn isr_proposal(&self, now: Instant) -> Option<(i32, i32, Vec<i32>)> {
         let mut log = self.log.lock().unwrap();
-        let (leo, hw) = (log.next, log.hw);
+        let leo = log.next;
         let r = log.repl.as_ref().filter(|r| r.role == Role::Leader)?;
         if r.alter_pending.is_some_and(|t| now - t < ALTER_RETRY) {
             return None;
         }
         let epoch_start = log.epochs.iter().find(|e| e.0 == r.leader_epoch).map_or(leo, |e| e.1);
-        let in_sync = |id: &i32| {
-            r.followers.get(id).is_some_and(|f| f.leo >= 0 && (f.leo == leo || now - f.caught_up <= REPLICA_LAG_MAX))
-        };
+        // An ISR member that has not fetched yet keeps its place for the lag time (Replica.isCaughtUp
+        // with lastCaughtUpTime from makeLeader), instead of being shrunk out at the first tick.
+        let in_sync =
+            |id: &i32| r.followers.get(id).is_some_and(|f| f.leo == leo || now - f.caught_up <= REPLICA_LAG_MAX);
         let mut isr: Vec<i32> = r.isr.iter().copied().filter(|id| *id == r.me || in_sync(id)).collect();
         let mut joining: Vec<i32> = r
             .followers
             .iter()
             // Only replicas outside the current ISR: a lagging member being shrunk out would pass
             // (the high watermark waits for it), and must not be re-added in the same breath.
-            .filter(|(id, f)| !r.isr.contains(id) && f.leo >= 0 && f.leo >= hw && f.leo >= epoch_start)
+            // Caught up means at the high watermark *when its fetch arrived* (Kafka checks in
+            // updateFollowerFetchState): compared with the high watermark now, a follower of a
+            // partition taking writes would almost never be seen caught up on a tick.
+            .filter(|(id, f)| {
+                !r.isr.contains(id)
+                    && f.leo >= 0
+                    && f.leo >= f.hw_then
+                    && f.leo >= epoch_start
+                    && now - f.last_fetch <= JOIN_FETCH_AGE // still fetching: not a dead node's last word
+            })
             .map(|(id, _)| *id)
             .collect();
         joining.sort();
@@ -546,7 +571,7 @@ impl Store {
                 let log = part.log.lock().unwrap();
                 (log.segs[0].base, log.next)
             };
-            let (error, hw, records) = match part.read_upto(f.offset, f.max_bytes, true, true) {
+            let (error, hw, records) = match part.read_upto(f.offset, f.max_bytes, true, Upto::End) {
                 Ok((hw, r)) => (0, hw, r),
                 Err(code) => (code, -1, Bytes::new()),
             };
@@ -613,7 +638,10 @@ impl Store {
     /// the group coordinator). Returns the error code, 0 when replicated.
     pub async fn append_replicated(&self, topic: &str, p: i32, batch: &[u8], timeout: Duration) -> i16 {
         let Some(part) = self.partition(topic, p) else { return UNKNOWN_TOPIC_OR_PARTITION };
-        let (_, target, epoch) = match part.append_as_leader(batch, true) {
+        if super::disk::full() {
+            return KAFKA_STORAGE_ERROR;
+        }
+        let (_, target, epoch) = match part.append_as_leader(batch, true, None) {
             Ok(r) => r,
             Err(code) => return code,
         };
@@ -631,7 +659,7 @@ impl Store {
         let mut at = part.log_start();
         let mut out = vec![];
         loop {
-            let (_, bytes) = part.read_upto(at, 8 << 20, true, true)?;
+            let (_, bytes) = part.read_upto(at, 8 << 20, true, Upto::End)?;
             if bytes.is_empty() {
                 return Ok(out);
             }
@@ -642,6 +670,31 @@ impl Store {
             }
             out.push(bytes);
         }
+    }
+
+    /// This node is no longer a replica (a reassignment moved it away): drop the data, keeping
+    /// the log start (Kafka's StopReplica with delete). Returns true if there was data to drop.
+    pub fn drop_replica_data(&self, topic: &str, p: i32) -> io::Result<bool> {
+        let Some(part) = self.partition(topic, p) else { return Ok(false) };
+        let start = {
+            let log = part.log.lock().unwrap();
+            if log.next == log.segs[0].base && log.epochs.is_empty() {
+                return Ok(false);
+            }
+            log.segs[0].base
+        };
+        part.truncate_to(start)?;
+        Ok(true)
+    }
+
+    /// OffsetForLeaderEpoch (Partition.lastOffsetForLeaderEpoch, consumers: leader only): the
+    /// largest epoch <= `epoch` this log knows and the offset where it ends (the log end for the
+    /// current epoch), or (-1, -1) when unknown.
+    pub fn offset_for_leader_epoch(&self, topic: &str, p: i32, current: i32, epoch: i32) -> Result<(i32, i64), i16> {
+        let part = self.partition(topic, p).ok_or(UNKNOWN_TOPIC_OR_PARTITION)?;
+        part.check_leader(current)?;
+        let log = part.log.lock().unwrap();
+        Ok(log.end_offset_for(epoch))
     }
 
     /// Writes every replicated partition's high watermark (called periodically).

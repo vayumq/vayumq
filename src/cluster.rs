@@ -7,6 +7,14 @@
 //! - Metadata quorum: every node is a Raft voter (openraft, `cluster/raft.rs`) replicating
 //!   `cluster/meta.rs` (brokers, topics, partition replicas, leaders, leader epochs, ISRs). The
 //!   Raft leader is the controller (Kafka KRaft's active controller).
+//! - Membership (KIP-853's AddRaftVoter / RemoveRaftVoter): a node started with `--join` waits to
+//!   be added; the controller checks it, adds it as a learner, waits until it caught up, then
+//!   makes it a voter (`add_node`). Removing one (`remove_node`) needs it to hold no replica (drain
+//!   first: `vayu cluster remove-node` reassigns them) and a live majority to remain. One change
+//!   at a time; openraft does each as a joint-consensus change, so a controller failover in the
+//!   middle leaves either the old or the new membership.
+//! - Partition reassignment (`meta.rs` `Cmd::Reassign`), preferred-leader rebalancing
+//!   (`rebalance`) and the replication throttle (`Throttle`, Kafka's ReplicationQuotaManager).
 //! - Liveness: each broker heartbeats the controller every `HEARTBEAT_EVERY`; one silent for
 //!   `SESSION_TIMEOUT` is fenced, which moves its partition leaderships to other ISR members
 //!   (Kafka's BrokerHeartbeatManager + ReplicationControlManager.handleBrokerFenced).
@@ -17,11 +25,13 @@
 //!
 //! See docs/replication.md for the design, the guarantees and what is not done yet.
 
+pub mod apis;
+pub mod cli;
 pub mod meta;
 mod raft;
 pub mod rpc;
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::io;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -32,9 +42,9 @@ use openraft::async_runtime::WatchReceiver;
 use tokio::sync::watch;
 use uuid::Uuid;
 
-use crate::data::{ReplicaFetch, ReplicaFetched, ReplicaState, Role};
+use crate::data::{ReplicaFetch, ReplicaFetched, ReplicaState, Role, disk};
 use crate::server::Broker;
-pub use meta::{Cmd, Meta, NO_LEADER, Reply};
+pub use meta::{Cmd, Election, LEVEL, Meta, NO_LEADER, Reply};
 
 /// Brokers heartbeat the controller this often (Kafka broker.heartbeat.interval.ms = 2 s).
 const HEARTBEAT_EVERY: Duration = Duration::from_millis(500);
@@ -47,6 +57,45 @@ const FETCH_MAX_BYTES: usize = 8 << 20;
 /// How long a metadata change may wait for a controller.
 const PROPOSE_TIMEOUT: Duration = Duration::from_secs(15);
 const REQUEST_TIMED_OUT: i16 = 7;
+const UNSUPPORTED_VERSION: i16 = 35;
+const INVALID_REQUEST: i16 = 42;
+const DUPLICATE_VOTER: i16 = 126;
+/// How long a node being added may take to catch up with the metadata log.
+const CATCH_UP_TIMEOUT: Duration = Duration::from_secs(60);
+/// Dynamic broker configs (Kafka QuotaConfig): replication throttle rates, bytes/s.
+pub const LEADER_RATE: &str = "leader.replication.throttled.rate";
+pub const FOLLOWER_RATE: &str = "follower.replication.throttled.rate";
+/// Topic configs naming the throttled replicas: "*" or "partition:broker,...".
+pub const LEADER_REPLICAS: &str = "leader.replication.throttled.replicas";
+pub const FOLLOWER_REPLICAS: &str = "follower.replication.throttled.replicas";
+
+/// Preferred-leader rebalancing (Kafka auto.leader.rebalance.enable,
+/// leader.imbalance.check.interval.seconds and leader.imbalance.per.broker.percentage).
+#[derive(Clone, Copy, Debug)]
+pub struct Rebalance {
+    pub enable: bool,
+    pub interval: Duration,
+    /// A broker whose preferred partitions are led elsewhere above this share gets them back.
+    pub imbalance_pct: u32,
+}
+
+/// A membership change, run by the controller.
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+pub enum Change {
+    Add { node: i32, addr: String },
+    Remove { node: i32 },
+}
+
+/// The controller's view of the metadata quorum (DescribeQuorum).
+#[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
+pub struct Quorum {
+    pub leader: i32,
+    pub term: u64,
+    pub committed: i64,
+    /// (node, internal address, last log index the controller knows it has, -1 unknown).
+    pub voters: Vec<(i32, String, i64)>,
+    pub learners: Vec<(i32, String, i64)>,
+}
 
 /// The internal topic whose partition-0 leader coordinates consumer groups.
 pub const OFFSETS_TOPIC: &str = "__consumer_offsets";
@@ -64,6 +113,12 @@ pub struct Cluster {
     seen: Mutex<HashMap<i32, Instant>>,
     /// Brokers with a BrokerUp/Fence proposal in flight (so heartbeats don't pile them up).
     inflight: Mutex<HashSet<i32>>,
+    /// Controller only: the metadata level each node said it supports in its last heartbeat.
+    levels: Mutex<HashMap<i32, u32>>,
+    /// One membership change at a time through this controller.
+    changing: tokio::sync::Mutex<()>,
+    throttle: Mutex<Throttle>,
+    rebalance: Rebalance,
     /// This node has applied the metadata log up to what the cluster has committed, at least once
     /// since it started. Until then it neither heartbeats nor serves partitions: after a restart
     /// its metadata is stale and could still name it leader (Kafka: a broker catches up with the
@@ -95,6 +150,8 @@ impl Cluster {
         peers: BTreeMap<i32, String>,
         data_dir: &std::path::Path,
         default_rf: i32,
+        join: bool,
+        rebalance: Rebalance,
     ) -> Result<(Arc<Cluster>, tokio::net::TcpListener)> {
         let addr = peers.get(&me).with_context(|| format!("--node-id {me} is not in --peers"))?.clone();
         let listener = tokio::net::TcpListener::bind(&addr)
@@ -114,9 +171,18 @@ impl Cluster {
         let raft = raft::Raft::new(me as u64, Arc::new(config.validate()?), raft::Net, log, sm).await?;
         let members: BTreeMap<u64, BasicNode> =
             peers.iter().map(|(id, a)| (*id as u64, BasicNode { addr: a.clone() })).collect();
-        match raft.initialize(members).await {
-            Ok(()) => tracing::info!("cluster: initialized Raft membership {:?}", peers.keys().collect::<Vec<_>>()),
-            Err(e) => tracing::debug!("cluster: already initialized ({e})"),
+        let fresh = raft.metrics().borrow_watched().last_log_index.is_none();
+        if join {
+            // Never bootstrap a membership of our own next to a running cluster: two logs would
+            // share index 0 with different contents.
+            if fresh {
+                tracing::info!("cluster: --join: waiting to be added (`vayu cluster add-node {me} {addr}`)");
+            }
+        } else {
+            match raft.initialize(members).await {
+                Ok(()) => tracing::info!("cluster: initialized Raft membership {:?}", peers.keys().collect::<Vec<_>>()),
+                Err(e) => tracing::debug!("cluster: already initialized ({e})"),
+            }
         }
         let c = Arc::new(Cluster {
             me,
@@ -127,6 +193,10 @@ impl Cluster {
             changed,
             seen: Mutex::new(HashMap::new()),
             inflight: Mutex::new(HashSet::new()),
+            levels: Mutex::new(HashMap::new()),
+            changing: tokio::sync::Mutex::new(()),
+            throttle: Mutex::new(Throttle::default()),
+            rebalance,
             ready: std::sync::atomic::AtomicBool::new(false),
         });
         Ok((c, listener))
@@ -155,6 +225,21 @@ impl Cluster {
         self.meta.lock().unwrap().clone()
     }
 
+    /// Internal address of node `id`: from the Raft membership (so nodes added later are found),
+    /// else from --peers.
+    pub fn addr_of(&self, id: i32) -> Option<String> {
+        let m = self.raft.metrics().borrow_watched().membership_config.clone();
+        m.get_node(&(id as u64)).map(|n| n.addr.clone()).or_else(|| self.peers.get(&id).cloned())
+    }
+
+    /// (voters, learners) of the Raft membership this node knows.
+    pub fn members(&self) -> (BTreeSet<i32>, BTreeSet<i32>) {
+        let m = self.raft.metrics().borrow_watched().membership_config.clone();
+        let voters: BTreeSet<i32> = m.voter_ids().map(|v| v as i32).collect();
+        let learners = m.membership().non_write_voter_ids().map(|v| v as i32).collect();
+        (voters, learners)
+    }
+
     /// The controller (Raft leader), if one is known.
     pub fn controller(&self) -> Option<i32> {
         self.raft.metrics().borrow_watched().current_leader.map(|l| l as i32)
@@ -162,8 +247,13 @@ impl Cluster {
 
     /// The node coordinating consumer groups: the leader of `__consumer_offsets` partition 0.
     pub fn coordinator(&self) -> Option<(i32, String, i32)> {
+        self.leader_node(OFFSETS_TOPIC, 0)
+    }
+
+    /// The live leader of a partition: (node, client host, client port).
+    pub fn leader_node(&self, topic: &str, p: i32) -> Option<(i32, String, i32)> {
         let m = self.meta.lock().unwrap();
-        let leader = m.topics.get(OFFSETS_TOPIC)?.parts.first()?.leader;
+        let leader = m.topics.get(topic)?.parts.get(usize::try_from(p).ok()?)?.leader;
         let b = m.brokers.get(&leader).filter(|b| !b.fenced)?;
         Some((leader, b.host.clone(), b.port))
     }
@@ -171,6 +261,7 @@ impl Cluster {
     /// Commits a metadata change through the controller, forwarding to it when it is another
     /// node. Callers that read their own write use `wait_for`.
     pub async fn propose(&self, cmd: Cmd) -> Reply {
+        self.check_level(&cmd)?;
         let deadline = Instant::now() + PROPOSE_TIMEOUT;
         let mut conns: HashMap<i32, rpc::Conn> = HashMap::new();
         let body = serde_json::to_vec(&cmd).expect("invariant: Cmd serializes");
@@ -182,7 +273,11 @@ impl Cluster {
             let reply: Option<Reply> = match self.controller() {
                 Some(l) if l == self.me => self.raft.client_write(cmd.clone()).await.ok().map(|r| r.data),
                 Some(l) => {
-                    let conn = conns.entry(l).or_insert_with(|| rpc::Conn::new(self.peers[&l].clone()));
+                    let Some(addr) = self.addr_of(l) else {
+                        tokio::time::sleep(Duration::from_millis(100)).await;
+                        continue;
+                    };
+                    let conn = conns.entry(l).or_insert_with(|| rpc::Conn::new(addr));
                     match conn.call(rpc::PROPOSE, &body, Duration::from_secs(5)).await {
                         Ok(out) => serde_json::from_slice::<Result<Reply, String>>(&out).ok().and_then(Result::ok),
                         Err(_) => None,
@@ -195,6 +290,16 @@ impl Cluster {
                 None => tokio::time::sleep(Duration::from_millis(100)).await,
             }
         }
+    }
+
+    /// A command above the finalized metadata level never enters the log: nodes still on an
+    /// older binary could not read it.
+    fn check_level(&self, cmd: &Cmd) -> Reply {
+        let m = self.meta.lock().unwrap();
+        if cmd.level() > m.version {
+            return Err((UNSUPPORTED_VERSION, m.level_error(cmd)));
+        }
+        Ok(())
     }
 
     /// Creates a topic through the controller. `rf` -1 = the cluster default; RF >= 2 topics get
@@ -242,14 +347,24 @@ impl Cluster {
     }
 
     /// Controller side of a heartbeat: note the time; (re)register the broker if needed.
-    fn on_heartbeat(self: &Arc<Self>, node: i32, host: String, port: i32) -> bool {
+    fn on_heartbeat(self: &Arc<Self>, node: i32, host: String, port: i32, level: u32) -> bool {
         if self.controller() != Some(self.me) {
             return false;
         }
+        // Only members of the quorum are brokers; a removed node's heartbeats register nothing.
+        let (voters, learners) = self.members();
+        if !voters.contains(&node) && !learners.contains(&node) {
+            return false;
+        }
+        self.levels.lock().unwrap().insert(node, level);
         self.seen.lock().unwrap().insert(node, Instant::now());
-        let needs_up = match self.meta.lock().unwrap().brokers.get(&node) {
-            None => true,
-            Some(b) => b.fenced || b.host != host || b.port != port,
+        let needs_up = {
+            let m = self.meta.lock().unwrap();
+            match m.brokers.get(&node) {
+                _ if m.removed.contains(&node) => false,
+                None => true,
+                Some(b) => b.fenced || b.host != host || b.port != port,
+            }
         };
         if needs_up {
             self.spawn_broker_cmd(node, Cmd::BrokerUp { node, host, port });
@@ -295,6 +410,369 @@ impl Cluster {
             tracing::warn!("controller: broker {node} missed heartbeats for {SESSION_TIMEOUT:?}; fencing it");
             self.spawn_broker_cmd(node, Cmd::Fence { node });
         }
+        self.maybe_finalize();
+    }
+
+    /// Controller: raise the metadata level once every member and registered broker supports
+    /// it (Kafka finalizes metadata.version with kafka-features.sh; here it is automatic, and
+    /// only upward, so a rolling upgrade needs no extra step).
+    fn maybe_finalize(self: &Arc<Self>) {
+        let (voters, learners) = self.members();
+        let ok = {
+            let m = self.meta.lock().unwrap();
+            let levels = self.levels.lock().unwrap();
+            m.version < LEVEL
+                && voters
+                    .iter()
+                    .chain(&learners)
+                    .chain(m.brokers.keys())
+                    .all(|n| levels.get(n).is_some_and(|l| *l >= LEVEL))
+        };
+        if ok {
+            self.spawn_broker_cmd(i32::MIN, Cmd::SetVersion { level: LEVEL });
+        }
+    }
+
+    /// Adds or removes a node through the controller (forwarding to it when it is another node).
+    pub async fn change(self: &Arc<Self>, ch: Change) -> Reply {
+        let deadline = Instant::now() + CATCH_UP_TIMEOUT + PROPOSE_TIMEOUT;
+        let body = serde_json::to_vec(&ch).expect("invariant: Change serializes");
+        loop {
+            match self.controller() {
+                Some(l) if l == self.me => return self.run_change(ch).await,
+                Some(l) => {
+                    if let Some(addr) = self.addr_of(l) {
+                        let mut conn = rpc::Conn::new(addr);
+                        let left = deadline.saturating_duration_since(Instant::now());
+                        if let Ok(out) = conn.call(rpc::MEMBERSHIP, &body, left).await
+                            && let Ok(r) = serde_json::from_slice::<Result<Reply, String>>(&out)
+                        {
+                            match r {
+                                Ok(reply) => return reply,
+                                Err(e) => tracing::debug!("membership change via {l}: {e}"),
+                            }
+                        }
+                    }
+                }
+                None => {}
+            }
+            if Instant::now() > deadline {
+                return Err((REQUEST_TIMED_OUT, "no controller reachable".into()));
+            }
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+    }
+
+    async fn run_change(self: &Arc<Self>, ch: Change) -> Reply {
+        let _one = self.changing.lock().await;
+        tracing::info!("controller: membership change {ch:?}");
+        let r = match ch {
+            Change::Add { node, addr } => self.add_node(node, addr).await,
+            Change::Remove { node } => self.remove_node(node).await,
+        };
+        if let Err((code, msg)) = &r {
+            tracing::warn!("controller: membership change failed: {code} {msg}");
+        }
+        r
+    }
+
+    /// AddRaftVoter: check the node (reachable, the id it claims, no Raft state of another
+    /// cluster, a binary that reads the cluster's metadata level), add it as a learner, wait
+    /// until it has caught up, then make it a voter. Safe to repeat.
+    async fn add_node(self: &Arc<Self>, node: i32, addr: String) -> Reply {
+        let (voters, learners) = self.members();
+        if voters.contains(&node) {
+            return match self.addr_of(node) {
+                Some(a) if a == addr => Ok(()),
+                a => Err((DUPLICATE_VOTER, format!("node {node} is already a voter at {a:?}"))),
+            };
+        }
+        if !learners.contains(&node) {
+            let mut conn = rpc::Conn::new(addr.clone());
+            let out = conn.call(rpc::NODE_INFO, b"", Duration::from_secs(5)).await.map_err(|e| {
+                (INVALID_REQUEST, format!("node {node} at {addr} did not answer ({e}); is it running with --join (and this version or newer)?"))
+            })?;
+            let (id, level, fresh): (i32, u32, bool) =
+                serde_json::from_slice(&out).map_err(|e| (INVALID_REQUEST, format!("node at {addr}: {e}")))?;
+            if id != node {
+                return Err((INVALID_REQUEST, format!("{addr} is node {id}, not {node}")));
+            }
+            if !fresh {
+                return Err((
+                    INVALID_REQUEST,
+                    format!("node {node} already has Raft state: start it with an empty --data-dir and --join"),
+                ));
+            }
+            let version = self.meta.lock().unwrap().version;
+            if level < version {
+                return Err((
+                    UNSUPPORTED_VERSION,
+                    format!("node {node} supports metadata level {level}, the cluster is at {version}: upgrade it"),
+                ));
+            }
+        }
+        if self.meta.lock().unwrap().removed.contains(&node) {
+            self.propose(Cmd::AdmitBroker { node }).await?;
+        }
+        let learner = self.raft.add_learner(node as u64, BasicNode { addr: addr.clone() }, true);
+        match tokio::time::timeout(CATCH_UP_TIMEOUT, learner).await {
+            Ok(Ok(_)) => {}
+            Ok(Err(e)) => return Err((INVALID_REQUEST, format!("adding node {node} as a learner: {e}"))),
+            Err(_) => {
+                return Err((
+                    REQUEST_TIMED_OUT,
+                    format!(
+                        "node {node} did not catch up within {CATCH_UP_TIMEOUT:?}; it stays a learner, run add-node again"
+                    ),
+                ));
+            }
+        }
+        self.membership(openraft::ChangeMembers::AddVoterIds([node as u64].into())).await
+    }
+
+    /// RemoveRaftVoter + broker decommission: refused while the node holds any replica (the
+    /// registration goes first, so nothing is placed on it meanwhile) or when the voters left
+    /// would not have a live majority. Removing the controller itself works: openraft hands
+    /// leadership to the most up-to-date voter once the change commits. Safe to repeat.
+    async fn remove_node(self: &Arc<Self>, node: i32) -> Reply {
+        let (voters, learners) = self.members();
+        if voters.contains(&node) {
+            let rest: Vec<i32> = voters.iter().copied().filter(|v| *v != node).collect();
+            let now = Instant::now();
+            let seen = self.seen.lock().unwrap().clone();
+            let alive = rest
+                .iter()
+                .filter(|v| **v == self.me || seen.get(v).is_some_and(|t| now - *t < SESSION_TIMEOUT))
+                .count();
+            if rest.is_empty() {
+                return Err((INVALID_REQUEST, "cannot remove the last voter".into()));
+            }
+            if alive * 2 <= rest.len() {
+                return Err((
+                    INVALID_REQUEST,
+                    format!(
+                        "only {alive} of the {} voters that would remain are alive: removing node {node} would leave no majority",
+                        rest.len()
+                    ),
+                ));
+            }
+        }
+        let registered = {
+            let m = self.meta.lock().unwrap();
+            m.brokers.contains_key(&node) || !m.removed.contains(&node)
+        };
+        if registered {
+            self.propose(Cmd::RemoveBroker { node }).await?;
+        }
+        let id = BTreeSet::from([node as u64]);
+        if voters.contains(&node) {
+            self.membership(openraft::ChangeMembers::RemoveVoters(id)).await?;
+        } else if learners.contains(&node) {
+            self.membership(openraft::ChangeMembers::RemoveNodes(id)).await?;
+        }
+        self.levels.lock().unwrap().remove(&node);
+        Ok(())
+    }
+
+    /// One openraft membership change, retried while an earlier one is still committing.
+    async fn membership(&self, edit: openraft::ChangeMembers<u64, BasicNode>) -> Reply {
+        use openraft::errors::{ChangeMembershipError as E, ClientWriteError, RaftError};
+        let deadline = Instant::now() + PROPOSE_TIMEOUT;
+        loop {
+            match self.raft.change_membership(edit.clone(), false).await {
+                Ok(_) => return Ok(()),
+                Err(RaftError::APIError(ClientWriteError::ChangeMembershipError(
+                    E::InProgress(_) | E::UncommittedLeaderLog(_),
+                ))) if Instant::now() < deadline => tokio::time::sleep(Duration::from_millis(200)).await,
+                Err(e) => return Err((INVALID_REQUEST, format!("membership change: {e}"))),
+            }
+        }
+    }
+
+    /// DescribeQuorum as this node sees it; only the controller knows the voters' log ends.
+    pub fn quorum(&self) -> Quorum {
+        let m = self.raft.metrics().borrow_watched().clone();
+        let matched = |id: i32| -> i64 {
+            if id == self.me {
+                return m.last_log_index.map_or(-1, |i| i as i64);
+            }
+            m.replication.as_ref().and_then(|r| r.get(&(id as u64)).cloned().flatten()).map_or(-1, |l| l.index as i64)
+        };
+        let (voters, learners) = self.members();
+        let list = |ids: BTreeSet<i32>| -> Vec<(i32, String, i64)> {
+            ids.into_iter().map(|id| (id, self.addr_of(id).unwrap_or_default(), matched(id))).collect()
+        };
+        Quorum {
+            leader: m.current_leader.map_or(-1, |l| l as i32),
+            term: m.current_term,
+            committed: m.cluster_committed.map_or(-1, |c| c.index as i64),
+            voters: list(voters),
+            learners: list(learners),
+        }
+    }
+
+    /// The controller's quorum view (asked over the internal port when it is another node).
+    pub async fn controller_quorum(&self) -> Quorum {
+        if let Some(l) = self.controller().filter(|l| *l != self.me)
+            && let Some(addr) = self.addr_of(l)
+            && let Ok(out) = rpc::Conn::new(addr).call(rpc::QUORUM, b"", Duration::from_secs(5)).await
+            && let Ok(q) = serde_json::from_slice(&out)
+        {
+            return q;
+        }
+        self.quorum()
+    }
+
+    /// Controller duty: give partitions back to their preferred leader (Kafka's auto leader
+    /// rebalance). As the ZooKeeper-era controller, only for brokers whose share of preferred
+    /// partitions led elsewhere is above leader.imbalance.per.broker.percentage (KRaft dropped
+    /// the threshold and moves every one). Skips partitions being reassigned.
+    // Limit: counts partitions, not bytes or load; weigh by traffic if leaders of hot partitions pile up.
+    async fn rebalance_leaders(&self) {
+        let m = self.meta();
+        if m.version < 1 {
+            return;
+        }
+        let live: BTreeSet<i32> = m.live().into_iter().collect();
+        let mut per_broker: BTreeMap<i32, (usize, Vec<(String, i32)>)> = BTreeMap::new();
+        for (name, t) in &m.topics {
+            for (i, p) in t.parts.iter().enumerate() {
+                let pref = p.replicas[0];
+                let e = per_broker.entry(pref).or_default();
+                e.0 += 1;
+                if p.leader != pref && !p.reassigning() && p.isr.contains(&pref) && live.contains(&pref) {
+                    e.1.push((name.clone(), i as i32));
+                }
+            }
+        }
+        for (broker, (total, moves)) in per_broker {
+            if moves.is_empty() || moves.len() * 100 <= total * self.rebalance.imbalance_pct as usize {
+                continue;
+            }
+            tracing::info!(
+                "controller: broker {broker} leads {} of its {total} preferred partitions less; rebalancing",
+                moves.len()
+            );
+            for (topic, partition) in moves {
+                if let Err((code, msg)) =
+                    self.propose(Cmd::Elect { topic, partition, election: Election::Preferred }).await
+                {
+                    tracing::debug!("preferred leader election: {code} {msg}");
+                }
+            }
+        }
+    }
+}
+
+/// ReplicationQuotaManager as a token bucket: the rate in bytes/s, with up to one second of it
+/// spent ahead. Only replicas outside the ISR are throttled (`shouldLeaderThrottle` /
+/// `shouldFollowerThrottle`), so acks=all traffic never waits on it.
+#[derive(Default)]
+struct Throttle {
+    /// Partitions throttled on this node, from the topic configs: as leader, as follower.
+    leader: HashSet<(String, i32)>,
+    follower: HashSet<(String, i32)>,
+    leader_bucket: Bucket,
+    follower_bucket: Bucket,
+}
+
+#[derive(Default)]
+struct Bucket {
+    /// Bytes/s; 0 = unlimited.
+    rate: u64,
+    tokens: f64,
+    at: Option<Instant>,
+}
+
+impl Bucket {
+    /// How long to wait before the next fetch (0 when under the rate).
+    fn delay(&mut self, now: Instant) -> Duration {
+        if self.rate == 0 {
+            return Duration::ZERO;
+        }
+        let rate = self.rate as f64;
+        let elapsed = self.at.map_or(1.0, |t| (now - t).as_secs_f64());
+        self.tokens = (self.tokens + elapsed * rate).min(rate);
+        self.at = Some(now);
+        if self.tokens >= 0.0 { Duration::ZERO } else { Duration::from_secs_f64(-self.tokens / rate) }
+    }
+
+    fn record(&mut self, bytes: usize) {
+        if self.rate > 0 {
+            self.tokens -= bytes as f64;
+        }
+    }
+
+    fn set_rate(&mut self, rate: u64) {
+        if rate != self.rate {
+            *self = Bucket { rate, tokens: rate as f64, at: None };
+        }
+    }
+}
+
+/// Partitions of `topic` a throttled-replicas config names for broker `me`: "*" is all of them.
+fn throttled_parts(value: &str, me: i32, partitions: usize) -> Vec<i32> {
+    if value.trim() == "*" {
+        return (0..partitions as i32).collect();
+    }
+    value
+        .split(',')
+        .filter_map(|e| {
+            let (p, b) = e.trim().split_once(':')?;
+            (b.trim().parse::<i32>().ok()? == me).then_some(p.trim().parse().ok()?)
+        })
+        .collect()
+}
+
+impl Cluster {
+    /// Refreshes the throttle settings from metadata (`reconcile` calls it).
+    fn update_throttle(&self, m: &Meta) {
+        let rate = |k: &str| m.broker_config(self.me, k).and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(0);
+        let listed = |key: &str| -> HashSet<(String, i32)> {
+            let mut out = HashSet::new();
+            for (name, topic) in &m.topics {
+                if let Some(v) = topic.configs.get(key) {
+                    out.extend(throttled_parts(v, self.me, topic.parts.len()).into_iter().map(|p| (name.clone(), p)));
+                }
+            }
+            out
+        };
+        let (leader, follower) = (listed(LEADER_REPLICAS), listed(FOLLOWER_REPLICAS));
+        let mut t = self.throttle.lock().unwrap();
+        t.leader_bucket.set_rate(rate(LEADER_RATE));
+        t.follower_bucket.set_rate(rate(FOLLOWER_RATE));
+        (t.leader, t.follower) = (leader, follower);
+    }
+
+    fn in_isr(&self, topic: &str, p: i32, replica: i32) -> bool {
+        let m = self.meta.lock().unwrap();
+        m.topics.get(topic).and_then(|t| t.parts.get(p as usize)).is_some_and(|p| p.isr.contains(&replica))
+    }
+
+    /// Leader or follower side of a throttled fetch: (delay before it, byte cap), or None when
+    /// it is not throttled.
+    fn throttle(&self, leader_side: bool, topic: &str, p: i32, replica: i32) -> Option<(Duration, usize)> {
+        let mut t = self.throttle.lock().unwrap();
+        let key = (topic.to_string(), p);
+        let listed = if leader_side { t.leader.contains(&key) } else { t.follower.contains(&key) };
+        let bucket = if leader_side { &mut t.leader_bucket } else { &mut t.follower_bucket };
+        if !listed || bucket.rate == 0 {
+            return None;
+        }
+        let rate = bucket.rate;
+        drop(t);
+        if self.in_isr(topic, p, replica) {
+            return None;
+        }
+        let mut t = self.throttle.lock().unwrap();
+        let bucket = if leader_side { &mut t.leader_bucket } else { &mut t.follower_bucket };
+        // One fetch carries at most a second of the rate (at least 64 KiB, so progress is made).
+        Some((bucket.delay(Instant::now()), (rate as usize).clamp(64 << 10, FETCH_MAX_BYTES)))
+    }
+
+    fn throttled_bytes(&self, leader_side: bool, bytes: usize) {
+        let mut t = self.throttle.lock().unwrap();
+        if leader_side { t.leader_bucket.record(bytes) } else { t.follower_bucket.record(bytes) }
     }
 }
 
@@ -345,15 +823,21 @@ pub fn run(b: Arc<Broker>, listener: tokio::net::TcpListener, sec: Arc<crate::au
     let (host, port, c2) = (b.host.clone(), b.port, c.clone());
     tokio::spawn(async move {
         let mut conns: HashMap<i32, rpc::Conn> = HashMap::new();
-        let body = serde_json::to_vec(&(c2.me, &host, port)).expect("invariant: serializes");
+        let body = serde_json::to_vec(&(c2.me, &host, port, LEVEL)).expect("invariant: serializes");
+        let legacy = serde_json::to_vec(&(c2.me, &host, port)).expect("invariant: serializes");
         loop {
             match c2.controller().filter(|_| c2.caught_up()) {
                 Some(l) if l == c2.me => {
-                    c2.on_heartbeat(c2.me, host.clone(), port);
+                    c2.on_heartbeat(c2.me, host.clone(), port, LEVEL);
                 }
                 Some(l) => {
-                    let conn = conns.entry(l).or_insert_with(|| rpc::Conn::new(c2.peers[&l].clone()));
-                    let _ = conn.call(rpc::HEARTBEAT, &body, HEARTBEAT_EVERY * 2).await;
+                    if let Some(addr) = c2.addr_of(l) {
+                        let conn = conns.entry(l).or_insert_with(|| rpc::Conn::new(addr));
+                        // A controller still on an older binary doesn't know HEARTBEAT_LEVEL.
+                        if conn.call(rpc::HEARTBEAT_LEVEL, &body, HEARTBEAT_EVERY * 2).await.is_err() {
+                            let _ = conn.call(rpc::HEARTBEAT, &legacy, HEARTBEAT_EVERY * 2).await;
+                        }
+                    }
                 }
                 None => {}
             }
@@ -370,6 +854,19 @@ pub fn run(b: Arc<Broker>, listener: tokio::net::TcpListener, sec: Arc<crate::au
             tokio::time::sleep(Duration::from_millis(250)).await;
         }
     });
+
+    // Controller: preferred-leader rebalancing.
+    let c2 = c.clone();
+    if c.rebalance.enable {
+        tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(c2.rebalance.interval).await;
+                if c2.controller() == Some(c2.me) {
+                    c2.rebalance_leaders().await;
+                }
+            }
+        });
+    }
 
     // Metadata -> local partitions, and fetchers for followed partitions.
     let (b2, c2) = (b.clone(), c.clone());
@@ -466,7 +963,9 @@ async fn handle(b: &Arc<Broker>, c: &Arc<Cluster>, kind: u8, body: Vec<u8>) -> i
         }
         rpc::PROPOSE => {
             let cmd: Cmd = serde_json::from_slice(&body).map_err(io::Error::other)?;
-            let r: Result<Reply, String> = if c.controller() == Some(c.me) {
+            let r: Result<Reply, String> = if let Err(e) = c.check_level(&cmd) {
+                Ok(Err(e))
+            } else if c.controller() == Some(c.me) {
                 c.raft.client_write(cmd).await.map(|r| r.data).map_err(|e| e.to_string())
             } else {
                 Err("not the controller".into())
@@ -475,11 +974,39 @@ async fn handle(b: &Arc<Broker>, c: &Arc<Cluster>, kind: u8, body: Vec<u8>) -> i
         }
         rpc::HEARTBEAT => {
             let (node, host, port): (i32, String, i32) = serde_json::from_slice(&body).map_err(io::Error::other)?;
-            json(&c.on_heartbeat(node, host, port))
+            json(&c.on_heartbeat(node, host, port, 0))
         }
+        rpc::TXN => crate::txn::handle_rpc(b, &body).await?,
+        rpc::HEARTBEAT_LEVEL => {
+            let (node, host, port, level): (i32, String, i32, u32) =
+                serde_json::from_slice(&body).map_err(io::Error::other)?;
+            json(&c.on_heartbeat(node, host, port, level))
+        }
+        rpc::NODE_INFO => {
+            let m = c.raft.metrics().borrow_watched().clone();
+            json(&(c.me, LEVEL, m.last_log_index.is_none() && m.current_leader.is_none()))
+        }
+        rpc::MEMBERSHIP => {
+            let ch: Change = serde_json::from_slice(&body).map_err(io::Error::other)?;
+            let r: Result<Reply, String> = if c.controller() == Some(c.me) {
+                Ok(c.run_change(ch).await)
+            } else {
+                Err("not the controller".into())
+            };
+            json(&r)
+        }
+        rpc::QUORUM => json(&c.quorum()),
         rpc::FETCH => {
-            let f: ReplicaFetch = serde_json::from_slice(&body).map_err(io::Error::other)?;
+            let mut f: ReplicaFetch = serde_json::from_slice(&body).map_err(io::Error::other)?;
+            let throttled = c.throttle(true, &f.topic, f.partition, f.replica);
+            if let Some((delay, cap)) = throttled {
+                tokio::time::sleep(delay.min(FETCH_WAIT * 4)).await;
+                f.max_bytes = f.max_bytes.min(cap);
+            }
             let r = b.store.serve_replica_fetch(&f, FETCH_WAIT).await;
+            if throttled.is_some() {
+                c.throttled_bytes(true, r.records.len());
+            }
             let head = serde_json::to_vec(&r).map_err(io::Error::other)?;
             let mut out = Vec::with_capacity(4 + head.len() + r.records.len());
             out.extend((head.len() as u32).to_be_bytes());
@@ -487,6 +1014,7 @@ async fn handle(b: &Arc<Broker>, c: &Arc<Cluster>, kind: u8, body: Vec<u8>) -> i
             out.extend_from_slice(&r.records);
             out
         }
+        rpc::SHARE => crate::share::serve_rpc(b, &body).await?,
         k => return Err(io::Error::other(format!("unknown internal request kind {k}"))),
     })
 }
@@ -506,7 +1034,33 @@ fn reconcile(
         return Ok(());
     }
     let m = c.meta();
+    c.update_throttle(&m);
     for (name, t) in &m.topics {
+        // One topic failing (a disk error, a bad config) must not keep every topic after it
+        // from being followed: report it and go on (retried on the next pass).
+        if let Err(e) = reconcile_topic(b, c, &m, name, t, fetchers) {
+            tracing::error!("cluster: applying metadata for {name}: {e:#}");
+        }
+    }
+    for local in b.store.topics() {
+        if !m.topics.contains_key(&local.name) && m.deleted.contains(&local.id) {
+            tracing::info!("cluster: deleting local {} (deleted from the cluster)", local.name);
+            b.store.delete_topic(&local.name)?;
+        }
+    }
+    fetchers.retain(|_, h| !h.is_finished());
+    Ok(())
+}
+
+fn reconcile_topic(
+    b: &Arc<Broker>,
+    c: &Arc<Cluster>,
+    m: &Meta,
+    name: &String,
+    t: &meta::Topic,
+    fetchers: &mut HashMap<(String, i32), tokio::task::JoinHandle<()>>,
+) -> Result<()> {
+    {
         match b.store.topic(name) {
             Some(local) if local.id == t.id => {
                 if local.partitions < t.parts.len() as i32 {
@@ -523,10 +1077,10 @@ fn reconcile(
             Some(local) if m.deleted.contains(&local.id) => {
                 tracing::info!("cluster: replacing local {name} (deleted id {})", local.id);
                 b.store.delete_topic(name)?;
-                continue; // created on the next pass
+                return Ok(()); // created on the next pass
             }
             // A local topic the metadata does not know (yet): leave it alone, serve nothing.
-            Some(_) => continue,
+            Some(_) => return Ok(()),
             None => {
                 let configs: Vec<(String, String)> = t.configs.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
                 b.store.create_topic_with_id(name, t.id, t.parts.len() as i32, &configs)?;
@@ -548,19 +1102,17 @@ fn reconcile(
                 isr: p.isr.clone(),
             };
             b.store.set_replica_state(name, i as i32, c.me, &st)?;
+            // A reassignment moved this replica away: its data goes (Kafka's StopReplica with
+            // delete), so a later reassignment back starts clean.
+            if !p.replicas.contains(&c.me) && b.store.drop_replica_data(name, i as i32)? {
+                tracing::info!("cluster: {name}-{i}: no longer a replica here; local data removed");
+            }
             let key = (name.clone(), i as i32);
             if matches!(role, Role::Follower(_)) && fetchers.get(&key).is_none_or(|h| h.is_finished()) {
                 fetchers.insert(key.clone(), tokio::spawn(follow(b.clone(), c.clone(), key.0, key.1)));
             }
         }
     }
-    for local in b.store.topics() {
-        if !m.topics.contains_key(&local.name) && m.deleted.contains(&local.id) {
-            tracing::info!("cluster: deleting local {} (deleted from the cluster)", local.name);
-            b.store.delete_topic(&local.name)?;
-        }
-    }
-    fetchers.retain(|_, h| !h.is_finished());
     Ok(())
 }
 
@@ -573,7 +1125,15 @@ async fn follow(b: Arc<Broker>, c: Arc<Cluster>, topic: String, p: i32) {
     loop {
         let Some((Role::Follower(leader), leader_epoch)) = b.store.replica_role(&topic, p) else { return };
         let Some((offset, last_epoch, _)) = b.store.follower_position(&topic, p) else { return };
-        let Some(addr) = c.peers.get(&leader) else { return };
+        let Some(addr) = c.addr_of(leader) else { return };
+        if disk::full() {
+            pause().await; // never fill the disk mid-segment; fall behind instead
+            continue;
+        }
+        let throttled = c.throttle(false, &topic, p, c.me);
+        if let Some((delay, _)) = throttled {
+            tokio::time::sleep(delay).await;
+        }
         let req = ReplicaFetch {
             topic: topic.clone(),
             partition: p,
@@ -581,10 +1141,10 @@ async fn follow(b: Arc<Broker>, c: Arc<Cluster>, topic: String, p: i32) {
             leader_epoch,
             offset,
             last_epoch,
-            max_bytes: FETCH_MAX_BYTES,
+            max_bytes: throttled.map_or(FETCH_MAX_BYTES, |t| t.1),
         };
         let body = serde_json::to_vec(&req).expect("invariant: serializes");
-        let conn = conns.entry(leader).or_insert_with(|| rpc::Conn::new(addr.clone()));
+        let conn = conns.entry(leader).or_insert_with(|| rpc::Conn::new(addr));
         let out = match conn.call(rpc::FETCH, &body, FETCH_WAIT + Duration::from_secs(5)).await {
             Ok(o) => o,
             Err(_) => {
@@ -596,6 +1156,9 @@ async fn follow(b: Arc<Broker>, c: Arc<Cluster>, topic: String, p: i32) {
             pause().await;
             continue;
         };
+        if throttled.is_some() {
+            c.throttled_bytes(false, f.records.len());
+        }
         let res = match f.error {
             0 if f.diverging.is_some() => b.store.follower_truncate(&topic, p, &f).map(drop),
             0 => b.store.follower_append(&topic, p, &f).await,
@@ -639,6 +1202,36 @@ fn decode_fetched(out: &[u8]) -> Option<ReplicaFetched> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// QuotaConfigs.ThrottledReplicaListValidator values, as one broker reads them.
+    #[test]
+    fn throttled_replicas_config() {
+        assert_eq!(throttled_parts("*", 2, 3), [0, 1, 2]);
+        assert_eq!(throttled_parts("0:1, 1:2,2:2,5:3", 2, 6), [1, 2]);
+        assert!(throttled_parts("", 2, 3).is_empty());
+        assert!(throttled_parts("x:2,0:y", 2, 3).is_empty());
+    }
+
+    /// ReplicationQuotaManager semantics: a second of the rate up front, then fetches wait until
+    /// the bytes already sent are paid for; no rate means no throttle.
+    #[test]
+    fn token_bucket() {
+        let t0 = Instant::now();
+        let mut b = Bucket::default();
+        assert_eq!(b.delay(t0), Duration::ZERO);
+        b.set_rate(1000);
+        assert_eq!(b.delay(t0), Duration::ZERO);
+        b.record(3000); // 1000 of credit, 2000 owed
+        assert_eq!(b.delay(t0), Duration::from_secs(2));
+        assert_eq!(b.delay(t0 + Duration::from_secs(1)), Duration::from_secs(1));
+        assert_eq!(b.delay(t0 + Duration::from_secs(2)), Duration::ZERO);
+        // Idle time refills at most one second's worth.
+        assert_eq!(b.delay(t0 + Duration::from_secs(60)), Duration::ZERO);
+        b.record(1500);
+        assert_eq!(b.delay(t0 + Duration::from_secs(60)), Duration::from_millis(500));
+        b.set_rate(1000); // unchanged rate keeps the debt
+        assert_eq!(b.delay(t0 + Duration::from_secs(60)), Duration::from_millis(500));
+    }
 
     #[test]
     fn peers_flag() {

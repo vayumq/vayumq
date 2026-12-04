@@ -73,6 +73,6 @@ jobs:
       - name: smoke test the image
         run: |
           docker run -d --name vayu -p 9092:9092 vayumq:ci
-          for i in $(seq 30); do docker exec vayu vayu topic list && break; sleep 1; done
+          for _ in $(seq 30); do docker exec vayu vayu topic list && break; sleep 1; done
           echo hello | docker exec -i vayu vayu produce smoke
           docker exec vayu vayu consume smoke --from-beginning --max-messages 1 --timeout-ms 10000 | grep -x hello

@@ -60,12 +60,12 @@ refused() { # what log-pattern: the attempt must be refused and logged by node 1
   eventually grep -q "$2" "$WORK/n1.log" || fail "$1 was not refused (no '$2' in node 1's log)"
 }
 # Plain TCP: a frame of a valid shape, then read; a TLS server answers with an alert or closes.
-reply=$(exec 3<>/dev/tcp/127.0.0.1/29193; printf '\0\0\0\1\6' >&3; timeout 3 head -c 64 <&3 | od -An -c | tr -d ' \n')
+reply=$(exec 3<>/dev/tcp/127.0.0.1/$((PB + 101)); printf '\0\0\0\1\6' >&3; timeout 3 head -c 64 <&3 | od -An -c | tr -d ' \n')
 case "$reply" in *'{'*|*'"'*) fail "plain TCP got a JSON reply: $reply" ;; esac
 refused "plain TCP" "refused: received corrupt message"
 pass "plain TCP to the internal port gets no reply"
 
-probe() { timeout 5 openssl s_client -connect 127.0.0.1:29193 -servername localhost -CAfile "$C/cluster-ca.pem" \
+probe() { timeout 5 openssl s_client -connect 127.0.0.1:$((PB + 101)) -servername localhost -CAfile "$C/cluster-ca.pem" \
   -cert "$C/$1.pem" -key "$C/$1.key" -quiet < <(printf '\0\0\0\1\6'; sleep 1) 2>/dev/null | od -An -c | tr -d ' \n'; }
 [ -z "$(probe rogue)" ] || fail "a certificate from another CA got a reply"
 refused "rogue" "refused: invalid peer certificate: UnknownIssuer"

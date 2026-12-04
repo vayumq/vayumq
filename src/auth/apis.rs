@@ -10,6 +10,7 @@
 use std::collections::BTreeMap;
 
 use kafka_protocol::messages::alter_user_scram_credentials_response::AlterUserScramCredentialsResult;
+use kafka_protocol::messages::consumer_group_describe_response::DescribedGroup as ConsumerDescribedGroup;
 use kafka_protocol::messages::create_acls_response::AclCreationResult;
 use kafka_protocol::messages::create_partitions_response::CreatePartitionsTopicResult;
 use kafka_protocol::messages::create_topics_response::CreatableTopicResult;
@@ -27,6 +28,9 @@ use kafka_protocol::messages::incremental_alter_configs_response::AlterConfigsRe
 use kafka_protocol::messages::list_offsets_response::{ListOffsetsPartitionResponse, ListOffsetsTopicResponse};
 use kafka_protocol::messages::offset_commit_response::{OffsetCommitResponsePartition, OffsetCommitResponseTopic};
 use kafka_protocol::messages::produce_response::PartitionProduceResponse;
+use kafka_protocol::messages::txn_offset_commit_response::{
+    TxnOffsetCommitResponsePartition, TxnOffsetCommitResponseTopic,
+};
 use kafka_protocol::messages::*;
 
 use super::acl::{self, Acl, Filter};
@@ -311,6 +315,52 @@ pub fn group_read_denied(az: &Authz, group: &str) -> bool {
     !az.group(acl::READ, group)
 }
 
+/// ConsumerGroupHeartbeat (KafkaApis.handleConsumerGroupHeartbeat), after READ on the group:
+/// DESCRIBE on every subscribed topic name, else the whole heartbeat fails. Regex matches are
+/// filtered by DESCRIBE when the regex is resolved (group.rs gets a filter for that).
+pub fn consumer_group_heartbeat(
+    az: &Authz,
+    r: &ConsumerGroupHeartbeatRequest,
+) -> Option<ConsumerGroupHeartbeatResponse> {
+    let names = r.subscribed_topic_names.as_ref()?;
+    names
+        .iter()
+        .any(|t| !az.topic(acl::DESCRIBE, t))
+        .then(|| ConsumerGroupHeartbeatResponse::default().with_error_code(TOPIC_AUTHORIZATION_FAILED))
+}
+
+/// ConsumerGroupDescribe: DESCRIBE per group; the others are answered GROUP_AUTHORIZATION_FAILED.
+pub fn consumer_group_describe(az: &Authz, r: &mut ConsumerGroupDescribeRequest) -> Vec<ConsumerDescribedGroup> {
+    let mut out = vec![];
+    r.group_ids.retain(|g| {
+        let ok = az.group(acl::DESCRIBE, g);
+        if !ok {
+            out.push(
+                ConsumerDescribedGroup::default().with_group_id(g.clone()).with_error_code(GROUP_AUTHORIZATION_FAILED),
+            );
+        }
+        ok
+    });
+    out
+}
+
+/// ConsumerGroupDescribe: a group whose (target) assignments name a topic the client may not
+/// DESCRIBE is answered TOPIC_AUTHORIZATION_FAILED instead.
+pub fn consumer_group_describe_topics(az: &Authz, resp: &mut ConsumerGroupDescribeResponse) {
+    for g in &mut resp.groups {
+        let hidden = g
+            .members
+            .iter()
+            .flat_map(|m| m.assignment.topic_partitions.iter().chain(&m.target_assignment.topic_partitions))
+            .any(|tp| !az.topic(acl::DESCRIBE, &tp.topic_name));
+        if hidden {
+            *g = ConsumerDescribedGroup::default()
+                .with_group_id(g.group_id.clone())
+                .with_error_code(TOPIC_AUTHORIZATION_FAILED);
+        }
+    }
+}
+
 /// OffsetCommit: READ on the group (else every partition fails), READ per topic.
 pub fn offset_commit(az: &Authz, r: &mut OffsetCommitRequest) -> Vec<OffsetCommitResponseTopic> {
     let group_ok = az.group(acl::READ, &r.group_id);
@@ -336,6 +386,37 @@ pub fn offset_commit(az: &Authz, r: &mut OffsetCommitRequest) -> Vec<OffsetCommi
                 .with_topic_id(t.topic_id)
                 .with_partitions(parts),
         );
+        false
+    });
+    out
+}
+
+/// TxnOffsetCommit (KafkaApis.handleTxnOffsetCommitRequest): WRITE on the transactional id and
+/// READ on the group (else every partition fails), READ per topic.
+pub fn txn_offset_commit(az: &Authz, r: &mut TxnOffsetCommitRequest) -> Vec<TxnOffsetCommitResponseTopic> {
+    let txn_ok = az.ok(acl::WRITE, acl::TRANSACTIONAL_ID, &r.transactional_id);
+    let group_ok = az.group(acl::READ, &r.group_id);
+    let mut out = vec![];
+    r.topics.retain(|t| {
+        let code = if !txn_ok {
+            TRANSACTIONAL_ID_AUTHORIZATION_FAILED
+        } else if !group_ok {
+            GROUP_AUTHORIZATION_FAILED
+        } else if !az.topic(acl::READ, &t.name) {
+            TOPIC_AUTHORIZATION_FAILED
+        } else {
+            return true;
+        };
+        let parts = t
+            .partitions
+            .iter()
+            .map(|p| {
+                TxnOffsetCommitResponsePartition::default()
+                    .with_partition_index(p.partition_index)
+                    .with_error_code(code)
+            })
+            .collect();
+        out.push(TxnOffsetCommitResponseTopic::default().with_name(t.name.clone()).with_partitions(parts));
         false
     });
     out
@@ -913,6 +994,7 @@ mod tests {
         let b = Broker {
             store: crate::data::Store::open(&d).unwrap(),
             groups: crate::group::Coordinator::open(&d).unwrap(),
+            txn: crate::txn::Coordinator::open(&d).unwrap(),
             node_id: 0,
             host: "h".into(),
             port: 1,

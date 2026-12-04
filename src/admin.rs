@@ -15,6 +15,7 @@ use uuid::Uuid;
 
 use crate::data::{self, TOPIC_CONFIGS, config_note, validate_config};
 use crate::server::Broker;
+use crate::txn;
 
 /// APIs this module answers, with advertised version ranges. Add a row only once its handler is real.
 const POLICY_VIOLATION: i16 = 44;
@@ -40,10 +41,13 @@ const TOPIC: i8 = 2;
 const BROKER: i8 = 4;
 // DescribeConfigsResponse.ConfigSource
 const TOPIC_CONFIG: i8 = 1;
+const DYNAMIC_BROKER_CONFIG: i8 = 2;
+const DYNAMIC_DEFAULT_BROKER_CONFIG: i8 = 3;
 const STATIC_BROKER_CONFIG: i8 = 4;
 const DEFAULT_CONFIG: i8 = 5;
 // ConfigEntry.ConfigType
 const INT: i8 = 3;
+const SHORT: i8 = 4;
 const LONG: i8 = 5;
 const DOUBLE: i8 = 6;
 const LIST: i8 = 7;
@@ -60,13 +64,23 @@ fn s(v: impl Into<String>) -> StrBytes {
 
 fn config_type(name: &str) -> i8 {
     match name {
-        "cleanup.policy" | "log.cleanup.policy" => LIST,
+        "cleanup.policy"
+        | "log.cleanup.policy"
+        | "leader.replication.throttled.replicas"
+        | "follower.replication.throttled.replicas" => LIST,
         "min.cleanable.dirty.ratio" | "log.cleaner.min.cleanable.ratio" => DOUBLE,
         "segment.bytes" | "log.segment.bytes" | "broker.id" | "num.partitions" | "log.index.interval.bytes" => INT,
         "max.message.bytes" | "message.max.bytes" => INT,
+        "producer.id.expiration.ms" | "producer.id.expiration.check.interval.ms" => INT,
+        "transaction.max.timeout.ms" | "transactional.id.expiration.ms" => INT,
+        "transaction.version" => SHORT,
         "advertised.listeners" | "message.timestamp.type" | "log.message.timestamp.type" => STRING,
         _ => LONG,
     }
+}
+
+fn load(v: &std::sync::atomic::AtomicI64) -> String {
+    v.load(std::sync::atomic::Ordering::Relaxed).to_string()
 }
 
 /// Broker-level name of a topic config's default (its Kafka synonym).
@@ -93,8 +107,9 @@ fn entry(name: &str, value: &str, source: i8, read_only: bool, docs: bool) -> De
         .with_documentation(doc.filter(|_| docs).map(s))
 }
 
-pub async fn describe_configs(b: &Broker, r: DescribeConfigsRequest, _v: i16) -> DescribeConfigsResponse {
+pub async fn describe_configs(b: &Broker, mut r: DescribeConfigsRequest, _v: i16) -> DescribeConfigsResponse {
     let docs = r.include_documentation;
+    let groups = crate::share::take_group_configs(&mut r);
     let results = r
         .resources
         .into_iter()
@@ -133,8 +148,61 @@ pub async fn describe_configs(b: &Broker, r: DescribeConfigsRequest, _v: i16) ->
                             docs,
                         ),
                         entry("log.index.interval.bytes", "4096", DEFAULT_CONFIG, true, docs),
+                        entry(
+                            "producer.id.expiration.ms",
+                            &load(&data::PRODUCER_ID_EXPIRATION_MS),
+                            STATIC_BROKER_CONFIG,
+                            true,
+                            docs,
+                        ),
+                        entry(
+                            "producer.id.expiration.check.interval.ms",
+                            &load(&data::PRODUCER_ID_EXPIRATION_CHECK_MS),
+                            STATIC_BROKER_CONFIG,
+                            true,
+                            docs,
+                        ),
+                        entry(
+                            "transaction.max.timeout.ms",
+                            &txn::MAX_TIMEOUT_MS.to_string(),
+                            DEFAULT_CONFIG,
+                            true,
+                            docs,
+                        ),
+                        entry(
+                            "transactional.id.expiration.ms",
+                            &txn::ID_EXPIRATION_MS.to_string(),
+                            DEFAULT_CONFIG,
+                            true,
+                            docs,
+                        ),
+                        entry(
+                            "transaction.version",
+                            &txn::TRANSACTION_VERSION.load(std::sync::atomic::Ordering::Relaxed).to_string(),
+                            STATIC_BROKER_CONFIG,
+                            true,
+                            docs,
+                        ),
                     ];
-                    cs.extend(TOPIC_CONFIGS.iter().map(|(k, v)| entry(&broker_name(k), v, DEFAULT_CONFIG, true, docs)));
+                    cs.extend(
+                        TOPIC_CONFIGS
+                            .iter()
+                            .filter(|(k, _)| !k.ends_with(".replication.throttled.replicas")) // topic-only
+                            .map(|(k, v)| entry(&broker_name(k), v, DEFAULT_CONFIG, true, docs)),
+                    );
+                    // Dynamic configs (cluster): this broker's own, else the cluster-wide default.
+                    if let Some(c) = &b.cluster {
+                        let m = c.meta();
+                        for key in BROKER_DYNAMIC {
+                            let own = m.broker_configs.get(&b.node_id).and_then(|c| c.get(*key));
+                            let default = m.broker_configs.get(&-1).and_then(|c| c.get(*key));
+                            match (own, default) {
+                                (Some(v), _) => cs.push(entry(key, v, DYNAMIC_BROKER_CONFIG, false, docs)),
+                                (None, Some(v)) => cs.push(entry(key, v, DYNAMIC_DEFAULT_BROKER_CONFIG, false, docs)),
+                                _ => {}
+                            }
+                        }
+                    }
                     cs
                 }
                 t => {
@@ -145,7 +213,9 @@ pub async fn describe_configs(b: &Broker, r: DescribeConfigsRequest, _v: i16) ->
             };
             out.with_configs(configs.into_iter().filter(|c| wanted(&c.name)).collect())
         })
-        .collect();
+        .collect::<Vec<_>>();
+    let mut results = results;
+    results.extend(crate::share::describe_configs(b, groups, docs).await);
     DescribeConfigsResponse::default().with_results(results)
 }
 
@@ -154,15 +224,81 @@ pub async fn incremental_alter_configs(
     r: IncrementalAlterConfigsRequest,
     _v: i16,
 ) -> IncrementalAlterConfigsResponse {
-    let mut responses = vec![];
+    let mut r = r;
+    let groups = crate::share::take_group_alters(&mut r);
+    let mut responses = crate::share::alter_configs(b, groups, r.validate_only).await;
     for res in r.resources {
         let out = AlterConfigsResourceResponse::default()
             .with_resource_type(res.resource_type)
             .with_resource_name(res.resource_name.clone());
-        let (code, msg) = alter_topic(b, &res, r.validate_only).await;
+        let (code, msg) = if res.resource_type == BROKER && b.cluster.is_some() {
+            alter_broker(b, &res, r.validate_only).await
+        } else {
+            alter_topic(b, &res, r.validate_only).await
+        };
         responses.push(out.with_error_code(code).with_error_message(msg.map(s)));
     }
     IncrementalAlterConfigsResponse::default().with_responses(responses)
+}
+
+/// Broker configs that can change at runtime (cluster mode), Kafka's QuotaConfig. The log-dir
+/// throttle is accepted so kafka-reassign-partitions.sh can clear it, but VayuMQ has one log dir
+/// per broker and never moves replicas between dirs.
+const BROKER_DYNAMIC: &[&str] =
+    &[crate::cluster::LEADER_RATE, crate::cluster::FOLLOWER_RATE, "replica.alter.log.dirs.io.max.bytes.per.second"];
+
+/// IncrementalAlterConfigs on a BROKER resource ("" = every broker): the replication throttle
+/// rates, replicated through the cluster metadata.
+async fn alter_broker(
+    b: &Broker,
+    res: &incremental_alter_configs_request::AlterConfigsResource,
+    validate_only: bool,
+) -> (i16, Option<String>) {
+    let name = res.resource_name.to_string();
+    let Some(c) = &b.cluster else {
+        return (INVALID_REQUEST, Some("broker configs are fixed at startup on a single node".into()));
+    };
+    let broker = match name.as_str() {
+        "" => -1,
+        n => match n.parse::<i32>() {
+            Ok(id) if id >= 0 => id,
+            _ => return (INVALID_REQUEST, Some(format!("bad broker id {n:?}"))),
+        },
+    };
+    let mut configs = c.meta().broker_configs.get(&broker).cloned().unwrap_or_default();
+    for op in &res.configs {
+        let key = op.name.to_string();
+        if !BROKER_DYNAMIC.contains(&key.as_str()) {
+            return (INVALID_CONFIG, Some(format!("broker config {key} can't be changed at runtime")));
+        }
+        match (op.config_operation, op.value.as_deref()) {
+            (DELETE, _) => {
+                configs.remove(&key);
+            }
+            (SET, Some(v)) => match v.trim().parse::<i64>() {
+                Ok(n) if n >= 0 => {
+                    configs.insert(key, n.to_string());
+                }
+                _ => {
+                    return (
+                        INVALID_CONFIG,
+                        Some(format!("{key} must be a number of bytes per second >= 0, got {v:?}")),
+                    );
+                }
+            },
+            (o, _) => return (INVALID_CONFIG, Some(format!("operation {o} is not valid for {key}"))),
+        }
+    }
+    if validate_only {
+        return (0, None);
+    }
+    match c.propose(crate::cluster::Cmd::SetBrokerConfigs { broker, configs: configs.clone() }).await {
+        Ok(()) => {
+            c.wait_for(|m| m.broker_configs.get(&broker).cloned().unwrap_or_default() == configs).await;
+            (0, None)
+        }
+        Err((code, msg)) => (code, Some(msg)),
+    }
 }
 
 /// One IncrementalAlterConfigs resource, all-or-nothing. Returns (error code, message).
@@ -390,6 +526,7 @@ mod tests {
         let b = Arc::new(Broker {
             store: data::Store::open(&dir).unwrap(),
             groups: crate::group::Coordinator::open(&dir).unwrap(),
+            txn: crate::txn::Coordinator::open(&dir).unwrap(),
             node_id: 0,
             host: "h".into(),
             port: 9092,
@@ -481,7 +618,13 @@ mod tests {
         assert_eq!(out[1].error_code, UNKNOWN_TOPIC_OR_PARTITION);
         assert_eq!(out[2].error_code, INVALID_REQUEST); // another broker id
         assert!(out[3].configs.iter().all(|c| c.read_only) && !out[3].configs.is_empty());
-        assert_eq!(out[4].error_code, INVALID_REQUEST);
+        let broker_cfg =
+            |n: &str| out[3].configs.iter().find(|c| c.name.as_str() == n).map(|c| c.value.clone().unwrap());
+        assert!(broker_cfg("producer.id.expiration.ms").is_some());
+        assert!(broker_cfg("producer.id.expiration.check.interval.ms").is_some());
+        assert!(broker_cfg("transaction.version").is_some());
+        // GROUP (32): the share-group configs, defaults until set (share.rs).
+        assert_eq!((out[4].error_code, out[4].configs.len()), (0, 7));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

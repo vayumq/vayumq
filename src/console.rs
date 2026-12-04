@@ -31,9 +31,9 @@
 //! See docs/enterprise-console.md.
 
 mod local;
-mod ops;
-mod remote;
-mod settings;
+pub(crate) mod ops;
+pub(crate) mod remote;
+pub(crate) mod settings;
 
 use std::collections::HashMap;
 use std::convert::Infallible;

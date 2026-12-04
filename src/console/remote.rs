@@ -69,7 +69,7 @@ pub struct Meta {
 }
 
 impl Meta {
-    fn topic(&self, name: &str) -> Option<&TopicMeta> {
+    pub(crate) fn topic(&self, name: &str) -> Option<&TopicMeta> {
         self.topics.iter().find(|t| t.name == name)
     }
 }
@@ -95,8 +95,13 @@ pub struct Remote {
 impl Remote {
     pub fn new(cfg: ClusterCfg) -> Result<Arc<Remote>> {
         let sec = cfg.security()?;
+        Ok(Self::with_security(cfg, sec))
+    }
+
+    /// With connection security given directly (`vayu mcp` passes its own TLS/SASL settings).
+    pub fn with_security(cfg: ClusterCfg, sec: client::Security) -> Arc<Remote> {
         let (tx, _) = watch::channel(Arc::<str>::from("{}"));
-        Ok(Arc::new(Remote {
+        Arc::new(Remote {
             cfg,
             sec,
             slots: Mutex::default(),
@@ -108,7 +113,7 @@ impl Remote {
             tx,
             history: Mutex::default(),
             running: AtomicBool::new(false),
-        }))
+        })
     }
 
     // -----------------------------------------------------------------------
@@ -268,7 +273,9 @@ impl Remote {
     }
 
     /// Offsets of many partitions at once, one ListOffsets per leader. ts: -2 earliest, -1 latest.
-    async fn offsets(&self, m: &Meta, tps: &[(String, i32)], ts: i64) -> HashMap<(String, i32), i64> {
+    /// ListOffsets(`ts`: -2 earliest, -1 latest, else a timestamp) from each partition's leader;
+    /// partitions without a leader or with an error are missing from the result.
+    pub(crate) async fn offsets(&self, m: &Meta, tps: &[(String, i32)], ts: i64) -> HashMap<(String, i32), i64> {
         use list_offsets_request::{ListOffsetsPartition, ListOffsetsTopic};
         let mut by: HashMap<i32, BTreeMap<&str, Vec<i32>>> = HashMap::new();
         for (t, p) in tps {
@@ -450,6 +457,17 @@ impl Remote {
         Ok(x.configs.into_iter().map(ops::config_row).collect())
     }
 
+    /// All configs of a topic (DescribeConfigs rows: name, value, source, ...).
+    pub async fn topic_configs(&self, topic: &str) -> Result<Vec<Value>> {
+        self.describe_configs(2, topic, BOOTSTRAP).await
+    }
+
+    /// A topic's effective value of one config (None when not reported).
+    pub async fn topic_config(&self, topic: &str, key: &str) -> Result<Option<String>> {
+        let rows = self.topic_configs(topic).await?;
+        Ok(rows.into_iter().find(|r| r["name"] == key).and_then(|r| r["value"].as_str().map(str::to_string)))
+    }
+
     pub async fn topic(&self, name: &str) -> Result<Option<Value>> {
         let m = self.meta().await?;
         let Some(t) = m.topic(name) else { return Ok(None) };
@@ -481,7 +499,8 @@ impl Remote {
         })))
     }
 
-    async fn read(&self, m: &Meta, topic: &str, p: i32, at: i64) -> Result<Vec<Record>> {
+    /// Fetch one partition from its leader, starting at `at`.
+    pub(crate) async fn read(&self, m: &Meta, topic: &str, p: i32, at: i64) -> Result<Vec<Record>> {
         let leader = m
             .topic(topic)
             .and_then(|t| t.parts.iter().find(|x| x.p == p))
@@ -627,9 +646,11 @@ impl Remote {
     }
 
     pub async fn delete_topic(&self, name: &str) -> Result<Value> {
-        let mut g = self.conn(BOOTSTRAP).await?;
-        let r = tokio::time::timeout(CALL_TIMEOUT, g.as_mut().unwrap().delete_topic(name)).await;
-        Self::finish(&mut g, r)?;
+        {
+            let mut g = self.conn(BOOTSTRAP).await?;
+            let r = tokio::time::timeout(CALL_TIMEOUT, g.as_mut().unwrap().delete_topic(name)).await;
+            Self::finish(&mut g, r)?;
+        } // release the connection before meta_fresh() needs it again (it would wait on itself)
         self.meta_fresh().await.ok();
         Ok(json!({"deleted": name}))
     }

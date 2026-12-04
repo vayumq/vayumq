@@ -10,7 +10,9 @@
 //!     `maxCompactionDelay` (max.compaction.lag.ms), `calculateCleanableBytes`; `LogToClean.java`
 //!     (dirty ratio); the cleaner checkpoint (`cleaner-offset-checkpoint`, `doneCleaning`)
 //!   - `Cleaner.java` `doClean`, `buildOffsetMap`/`buildOffsetMapForSegment`, `groupSegmentsBySize`,
-//!     `cleanSegments`, `cleanInto` (batch retention for idempotent producers), `shouldRetainRecord`
+//!     `cleanSegments`, `cleanInto` (batch retention for idempotent producers), `shouldRetainRecord`;
+//!     `CleanedTransactionMetadata` (aborted transactional data is dropped and never maps a key;
+//!     control batches never map a key)
 //!   - `SkimpyOffsetMap.java` (fixed-memory key hash -> offset map), `CleanerConfig.java` (defaults)
 //!   - `clients/.../record/internal/MemoryRecords.java` `filterTo`, `buildRetainedRecordsInto`
 //!     (KIP-534 delete horizon in the batch, last offset preserved), `DefaultRecordBatch.writeEmptyHeader`
@@ -221,15 +223,28 @@ struct Pass<'a> {
     /// Base offsets of each producer's last batch: kept even if emptied, so producer state can be
     /// rebuilt from the log (cleanInto, lastRecordsOfActiveProducers).
     last_batches: &'a HashSet<i64>,
+    /// Aborted transactions of the partition: their data goes.
+    aborted: &'a [Aborted],
     hw: i64,
     now: i64,
     delete_retention_ms: i64,
 }
 
+/// A batch of a transaction that was aborted (CleanedTransactionMetadata.onBatchRead).
+fn aborted(h: &Header, base: i64, aborted: &[Aborted]) -> bool {
+    h.transactional() && !h.control() && aborted.iter().any(|a| a.pid == h.pid && a.first <= base && base <= a.last)
+}
+
 /// MemoryRecords.filterTo for one batch: the bytes to write instead (None: drop it).
+// Limit: transaction markers are kept forever (Kafka drops them after delete.retention.ms once
+// their transaction's data is gone); drop them when a compacted topic's marker count matters
 fn filter(b: &[u8], pass: &Pass) -> io::Result<Option<Vec<u8>>> {
     let h = Header::read(b);
     let (base, attrs, base_ts) = (i64_at(b, 0), i16_at(b, 21), i64_at(b, 27));
+    if h.control() {
+        return Ok(Some(b.to_vec()));
+    }
+    let dropped = aborted(&h, base, pass.aborted);
     let horizon = attrs & DELETE_HORIZON != 0;
     // Tombstones stay until the batch's delete horizon has passed.
     let retain_deletes = !horizon || pass.now < base_ts;
@@ -238,8 +253,9 @@ fn filter(b: &[u8], pass: &Pass) -> io::Result<Option<Vec<u8>>> {
         .iter()
         .filter(|r| {
             let off = base + r.offset_delta as i64;
-            off > pass.latest
-                || r.key.is_some_and(|(s, e)| off >= pass.map.get(&data[s..e]) && (r.has_value || retain_deletes))
+            !dropped
+                && (off > pass.latest
+                    || r.key.is_some_and(|(s, e)| off >= pass.map.get(&data[s..e]) && (r.has_value || retain_deletes)))
         })
         .collect();
     let tombstones = kept.iter().any(|r| !r.has_value);
@@ -323,18 +339,19 @@ pub(super) fn read_offset(dir: &Path) -> Option<i64> {
 fn clean(p: &Partition, now: i64) -> io::Result<bool> {
     // Never past the segment the recovery checkpoint names: it may be resumed mid-file after a crash.
     let ckpt_base = p.ckpt.lock().unwrap().1;
-    let (cfg, segs, hw, last_batches) = {
+    let (cfg, segs, hw, last_batches, aborted_txns) = {
         let log = p.log.lock().unwrap();
         if log.deleted || !log.cfg.compact {
             return Ok(false);
         }
         let last: HashSet<i64> = log.producers.values().filter_map(|p| p.recent.back().map(|r| r.2)).collect();
-        // Wholly below the high watermark, the checkpointed segment and the active one (cleanableOffsets).
-        let limit = log.hw.min(ckpt_base);
+        // Wholly below the last stable offset (so below the high watermark), the checkpointed
+        // segment and the active one (cleanableOffsets: firstUncleanableDirtyOffset).
+        let limit = log.lso().min(ckpt_base);
         let n = (0..log.segs.len() - 1).take_while(|&i| log.segs[i + 1].base <= limit).count();
         // Segments and their end offsets.
         let segs: Vec<(Segment, i64)> = (0..n).map(|i| (log.segs[i].clone(), log.segs[i + 1].base)).collect();
-        (log.cfg.clone(), segs, log.hw, last)
+        (log.cfg.clone(), segs, log.hw, last, log.aborted.clone())
     };
     let Some(start) = segs.first().map(|s| s.0.base) else { return Ok(false) };
     let first_dirty = read_offset(&p.dir).filter(|o| (start..=hw).contains(o)).unwrap_or(start);
@@ -366,6 +383,12 @@ fn clean(p: &Partition, now: i64) -> io::Result<bool> {
         each_batch(s, s.pos_for(first_dirty)?, |_, b| {
             let (base, last) = (i64_at(b, 0), i64_at(b, 0) + i32_at(b, 23) as i64);
             if last < first_dirty {
+                return Ok(true);
+            }
+            // Control batches and aborted data never supersede anything (buildOffsetMapForSegment).
+            let h = Header::read(b);
+            if h.control() || aborted(&h, base, &aborted_txns) {
+                end = last + 1;
                 return Ok(true);
             }
             let (data, recs) = decode(b)?;
@@ -416,6 +439,7 @@ fn clean(p: &Partition, now: i64) -> io::Result<bool> {
         map: &map,
         latest: end - 1,
         last_batches: &last_batches,
+        aborted: &aborted_txns,
         hw,
         now,
         delete_retention_ms: cfg.delete_retention_ms,
@@ -725,6 +749,52 @@ pub(super) mod tests {
         p.roll(&mut log).unwrap();
     }
 
+    /// CleanerTest.testAbortMarkerRemoval / testCommittedTransactionSpanningSegments-style: an
+    /// aborted transaction's records go (and never shadow a committed value of the same key),
+    /// committed ones are compacted like any other, markers stay.
+    #[tokio::test]
+    async fn aborted_transactions_are_cleaned() {
+        let dir = tmpdir("aborted");
+        let now = now_ms();
+        let p = Arc::new(Partition::open(&dir, cfg(&[])).unwrap());
+        let txn = |pid: i64, kvs: &[(&str, Option<&str>)]| {
+            let mut b = batch(pid, 0, 0, now, kvs);
+            b[22] |= 0x10;
+            let crc = crc32c::crc32c(&b[21..]);
+            b[17..21].copy_from_slice(&crc.to_be_bytes());
+            b
+        };
+        let put_txn = |pid: i64, b: Vec<u8>| {
+            let p = p.clone();
+            async move {
+                let guard = p.log.lock().unwrap().start_verification(pid, 0, now).unwrap();
+                let (_, target, _) = p.append_as_leader(&b, false, guard).unwrap();
+                p.clone().make_durable(target).await;
+            }
+        };
+        let end = |pid: i64, commit: bool| {
+            let (target, _) = p.append_marker(pid, 0, 0, commit, false).unwrap();
+            p.clone().make_durable(target)
+        };
+        put(&p, &batch(-1, -1, 0, now, &[("a", Some("1"))])).await;
+        put_txn(10, txn(10, &[("a", Some("2")), ("b", Some("2"))])).await;
+        end(10, true).await;
+        put_txn(9, txn(9, &[("a", Some("aborted")), ("d", Some("aborted"))])).await;
+        end(9, false).await;
+        put(&p, &batch(-1, -1, 0, now, &[("c", Some("1"))])).await;
+        seal_all(&p, now).await;
+        let markers_before = read_all(&p).iter().filter(|r| r.1.starts_with('\0')).count();
+        assert!(clean(&p, now).unwrap());
+        let all = read_all(&p);
+        let data: Vec<(String, Option<String>)> =
+            all.iter().filter(|r| !r.1.starts_with('\0')).map(|r| (r.1.clone(), r.2.clone())).collect();
+        let s = |k: &str, v: &str| (k.to_string(), Some(v.to_string()));
+        assert_eq!(data, vec![s("a", "2"), s("b", "2"), s("c", "1"), s("roll", "x")]);
+        assert_eq!(all.iter().filter(|r| r.1.starts_with('\0')).count(), markers_before);
+        assert_eq!(markers_before, 2);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
     #[tokio::test]
     async fn keeps_latest_per_key_and_offsets() {
         let dir = tmpdir("latest");
@@ -881,6 +951,7 @@ pub(super) mod tests {
                     map: &map,
                     latest: -1,
                     last_batches: &HashSet::new(),
+                    aborted: &[],
                     hw: end.1,
                     now,
                     delete_retention_ms: 0,

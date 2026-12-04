@@ -41,6 +41,16 @@ Each client uses its own topic `compat-<client>-<timestamp>`.
 
 kafkajs has no assign API, so its `d-consume` uses a group consumer too.
 
+## Transactions
+
+The scenarios above cover idempotent producers only. Transactions and exactly-once are checked
+by `tests/transactions.sh` (docs/transactions.md): kafka-clients 4.3.1 (transactions V2, Produce
+v12) runs a consume-transform-produce loop with commits and deliberate aborts on 3 nodes under
+`kill -9` and on a single node, checks `read_committed` / `read_uncommitted` results, and runs
+`kafka-transactions.sh list`, `describe` and `describe-producers` from `apache/kafka:4.3.1`.
+Clients on transactions V1 (librdkafka, older Java) are served too; start the broker with
+`--transaction-version 0` to make Java 4.x use V1 as well.
+
 ## Expected failures
 
 `XFAIL` near the top of `run.sh` lists `client/scenario` globs that are "not yet" required

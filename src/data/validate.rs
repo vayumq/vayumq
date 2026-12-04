@@ -16,6 +16,7 @@
 
 use std::io::{self, BufRead, BufReader, Read};
 
+use super::segment::{CONTROL, TRANSACTIONAL};
 use super::{CORRUPT_MESSAGE, HEADER, INVALID_RECORD, LogConfig, i16_at, i32_at, i64_at};
 
 /// Kafka's answer to a non-API exception (`ReplicaManager.appendToLocalLog` `case t: Throwable`):
@@ -30,7 +31,6 @@ const UNSUPPORTED_COMPRESSION_TYPE: i16 = 76;
 const MAX_RECORD_ERRORS: u32 = 3;
 const ZSTD: i16 = 4;
 pub(super) const LOG_APPEND_TIME: i16 = 0x08;
-const CONTROL: i16 = 0x20;
 
 /// ByteBufferLogInputStream.nextBatchSize: size of the next batch, or None when the bytes left
 /// hold no complete batch (Kafka's batch iterator just ends there).
@@ -100,6 +100,9 @@ pub(super) fn batch(b: &[u8], cfg: &LogConfig, now: i64) -> Result<i64, i16> {
     }
     if i64_at(b, 43) >= 0 && i32_at(b, 53) < 0 {
         return Err(INVALID_RECORD); // producer id without a base sequence
+    }
+    if attrs & TRANSACTIONAL != 0 && i64_at(b, 43) < 0 {
+        return Err(INVALID_RECORD); // a transaction needs a producer id
     }
 
     // Every record, compressed or not, through the codec's streaming reader (Kafka's

@@ -1,13 +1,14 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Copyright (c) 2026 VayuMQ authors
 
-//! Storage and the data-path APIs (Produce, Fetch, ListOffsets, InitProducerId).
+//! Storage and the data-path APIs (Produce, Fetch, ListOffsets, InitProducerId for idempotent
+//! producers, DescribeProducers) and the partition side of transactions (markers, verification).
 //! This file holds the topic registry (`Store`, Kafka's `LogManager` role), background
 //! maintenance and the API handlers (Kafka's `KafkaApis` / `ReplicaManager` data path); the log
 //! itself lives in submodules:
 //!   `partition.rs`       one partition: append, fsync + high watermark, read, retention, recovery (`UnifiedLog`, `LogLoader`)
 //!   `segment.rs`         segment files, sparse indexes, the batch header (`LogSegment`, `OffsetIndex`, `TimeIndex`)
-//!   `producer_state.rs`  idempotent producers and the recovery checkpoint (`ProducerStateManager`)
+//!   `producer_state.rs`  producers, open/aborted transactions, the recovery checkpoint (`ProducerStateManager`)
 //!   `config.rs`          topic configs and names (`LogConfig`, `Topic`)
 //!   `validate.rs`        produce validation (`LogValidator`)
 //!   `compact.rs`         log compaction (`LogCleaner`)
@@ -44,7 +45,8 @@ use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use bytes::Bytes;
-use kafka_protocol::messages::fetch_response::{FetchableTopicResponse, PartitionData};
+use kafka_protocol::messages::describe_producers_response::{PartitionResponse, ProducerState, TopicResponse};
+use kafka_protocol::messages::fetch_response::{AbortedTransaction, FetchableTopicResponse, PartitionData};
 use kafka_protocol::messages::list_offsets_response::{ListOffsetsPartitionResponse, ListOffsetsTopicResponse};
 use kafka_protocol::messages::produce_response::{PartitionProduceResponse, TopicProduceResponse};
 use kafka_protocol::messages::*;
@@ -55,6 +57,7 @@ use crate::server::Broker;
 
 mod compact;
 mod config;
+pub mod disk;
 mod partition;
 mod producer_state;
 mod replica;
@@ -67,7 +70,12 @@ use producer_state::*;
 use replica::*;
 use segment::*;
 
+pub use producer_state::{PRODUCER_ID_EXPIRATION_CHECK_MS, PRODUCER_ID_EXPIRATION_MS};
 pub use replica::{ReplicaFetch, ReplicaFetched, ReplicaState, Role};
+
+/// Per partition of a transactional produce: the verification guard to append with, or the
+/// error to answer (see `Store::start_verification`).
+pub type TxnChecks = HashMap<(String, i32), Result<Option<u64>, i16>>;
 
 /// Kafka's Topic.hasCollision over any list of names (cluster metadata, here: CreateTopics).
 pub fn colliding_name<'a>(existing: impl Iterator<Item = &'a String>, name: &str) -> Option<String> {
@@ -82,7 +90,6 @@ const OFFSET_OUT_OF_RANGE: i16 = 1;
 const CORRUPT_MESSAGE: i16 = 2;
 const UNKNOWN_TOPIC_OR_PARTITION: i16 = 3;
 const INVALID_REQUIRED_ACKS: i16 = 21;
-const INVALID_REQUEST: i16 = 42;
 const UNSUPPORTED_FOR_MESSAGE_FORMAT: i16 = 43;
 const OUT_OF_ORDER_SEQUENCE_NUMBER: i16 = 45;
 const INVALID_PRODUCER_EPOCH: i16 = 47;
@@ -166,6 +173,7 @@ impl Store {
         let topics = Arc::new(RwLock::new(topics));
         if let Ok(rt) = tokio::runtime::Handle::try_current() {
             rt.spawn(maintenance(Arc::downgrade(&topics)));
+            rt.spawn(expire_producers(Arc::downgrade(&topics)));
             rt.spawn(compact::cleaner(Arc::downgrade(&topics)));
         }
         Ok(Store {
@@ -393,7 +401,7 @@ impl Store {
         Ok(())
     }
 
-    fn alloc_producer_id(&self) -> io::Result<i64> {
+    pub fn alloc_producer_id(&self) -> io::Result<i64> {
         let mut next = self.next_pid.lock().unwrap();
         let id = *next;
         write_atomic(&self.dir, "producer_id", (id + 1).to_string().as_bytes())?;
@@ -422,6 +430,29 @@ async fn maintenance(topics: std::sync::Weak<Topics>) {
             }
         })
         .await;
+    }
+}
+
+/// Background task: forget idle producers every producer.id.expiration.check.interval.ms
+/// (UnifiedLog's PeriodicProducerExpirationCheck), until the store is dropped.
+async fn expire_producers(topics: std::sync::Weak<Topics>) {
+    use std::sync::atomic::Ordering::Relaxed;
+    loop {
+        let every = PRODUCER_ID_EXPIRATION_CHECK_MS.load(Relaxed).max(1) as u64;
+        tokio::time::sleep(Duration::from_millis(every)).await;
+        let Some(topics) = topics.upgrade() else { return };
+        let parts: Vec<_> = topics.read().unwrap().values().flat_map(|t| t.parts.clone()).collect();
+        drop(topics);
+        let now = now_ms();
+        for p in parts {
+            let mut log = p.log.lock().unwrap();
+            let ms = log.cfg.producer_expiration_ms;
+            let n = log.remove_expired(now, ms);
+            drop(log);
+            if n > 0 {
+                tracing::debug!("{}: expired {n} idle producer ids", p.dir.display());
+            }
+        }
     }
 }
 
@@ -456,6 +487,17 @@ pub fn produce(
     req: ProduceRequest,
     version: i16,
 ) -> impl Future<Output = ProduceResponse> + Send + 'static {
+    produce_txn(b, req, version, None)
+}
+
+/// `produce`; `txn`: for a transactional produce, the outcome of verifying each partition with
+/// the transaction coordinator (`crate::txn::verify_produce`).
+pub fn produce_txn(
+    b: &Arc<Broker>,
+    req: ProduceRequest,
+    version: i16,
+    txn: Option<TxnChecks>,
+) -> impl Future<Output = ProduceResponse> + Send + 'static {
     // Detached tasks, not a JoinSet: if the client goes away the reply is dropped, but the fsync
     // must still run and advance the high watermark (Kafka's append doesn't depend on the connection).
     // Each yields the partition's error code: 0, or a replication error under acks=all.
@@ -467,17 +509,25 @@ pub fn produce(
         let mut parts = vec![];
         for p in t.partition_data {
             let r = PartitionProduceResponse::default().with_index(p.index);
-            let result = if req.transactional_id.is_some() {
-                Err(INVALID_REQUEST)
-            } else if !matches!(req.acks, -1..=1) {
+            let guard = match txn.as_ref().and_then(|c| c.get(&(t.name.to_string(), p.index))) {
+                Some(Err(code)) => Err(*code),
+                Some(Ok(g)) => Ok(*g),
+                None => Ok(None),
+            };
+            let result = if !matches!(req.acks, -1..=1) {
                 Err(INVALID_REQUIRED_ACKS)
+            } else if let Err(code) = guard {
+                Err(code)
+            } else if disk::full() {
+                Err(KAFKA_STORAGE_ERROR) // retriable: the client backs off until space frees
             } else {
                 match b.store.partition(&t.name, p.index) {
                     None => Err(UNKNOWN_TOPIC_OR_PARTITION),
                     Some(part) => {
                         let records = p.records.as_deref().unwrap_or_default();
-                        validate::request(version, records).and_then(|_| part.append_as_leader(records, acks_all)).map(
-                            |(base, target, epoch)| {
+                        validate::request(version, records)
+                            .and_then(|_| part.append_as_leader(records, acks_all, guard.ok().flatten()))
+                            .map(|(base, target, epoch)| {
                                 let start = part.log_start();
                                 // One validated batch: its record count is at offset 57 (an idempotent retry counts again).
                                 let n = i32_at(records, 57).max(0) as u64;
@@ -496,8 +546,7 @@ pub fn produce(
                                     }),
                                 ));
                                 (base, start)
-                            },
-                        )
+                            })
                     }
                 }
             };
@@ -556,19 +605,30 @@ fn fetch_once(b: &Broker, req: &FetchRequest) -> (FetchResponse, usize, bool) {
             let r = PartitionData::default().with_partition_index(p.partition);
             let remaining = (req.max_bytes.max(0) as usize).saturating_sub(total);
             let limit = remaining.min(p.partition_max_bytes.max(0) as usize);
+            let committed = req.isolation_level == 1;
             let result = match b.store.partition(&t.topic, p.partition) {
                 None => Err(UNKNOWN_TOPIC_OR_PARTITION),
                 Some(part) => part
                     .check_leader(p.current_leader_epoch)
-                    .and_then(|_| part.read(p.fetch_offset, limit, total == 0))
-                    .map(|(hw, rec)| (hw, part.log_start(), rec)),
+                    .and_then(|_| part.fetch(p.fetch_offset, limit, total == 0, committed))
+                    .map(|r| (r, part.log_start())),
             };
             parts.push(match result {
-                Ok((hw, start, records)) => {
+                Ok(((hw, lso, records, aborted), start)) => {
                     total += records.len();
+                    // read_committed gets a list (maybe empty), read_uncommitted none (KafkaApis).
+                    let aborted = committed.then(|| {
+                        aborted
+                            .into_iter()
+                            .map(|(pid, first)| {
+                                AbortedTransaction::default().with_producer_id(pid.into()).with_first_offset(first)
+                            })
+                            .collect()
+                    });
                     r.with_high_watermark(hw)
-                        .with_last_stable_offset(hw)
+                        .with_last_stable_offset(lso)
                         .with_log_start_offset(start)
+                        .with_aborted_transactions(aborted)
                         .with_records(Some(records))
                 }
                 Err(code) => {
@@ -586,6 +646,7 @@ fn fetch_once(b: &Broker, req: &FetchRequest) -> (FetchResponse, usize, bool) {
 /// ListOffsets: by timestamp, or the special values -1 latest, -2 earliest, -3 max timestamp,
 /// -4 earliest local, -5/-6 tiered storage (none here).
 pub async fn list_offsets(b: &Broker, req: ListOffsetsRequest, _version: i16) -> ListOffsetsResponse {
+    let committed = req.isolation_level == 1;
     let topics = req
         .topics
         .into_iter()
@@ -600,7 +661,8 @@ pub async fn list_offsets(b: &Broker, req: ListOffsetsRequest, _version: i16) ->
                         None => r.with_error_code(UNKNOWN_TOPIC_OR_PARTITION).with_timestamp(-1).with_offset(-1),
                         Some(Err(code)) => r.with_error_code(code).with_timestamp(-1).with_offset(-1),
                         Some(Ok(_)) => {
-                            let (ts, off) = part.expect("invariant: matched Some").offset_for(p.timestamp);
+                            let part = part.expect("invariant: matched Some");
+                            let (ts, off) = part.offset_for_isolation(p.timestamp, committed);
                             r.with_timestamp(ts).with_offset(off)
                         }
                     }
@@ -613,11 +675,9 @@ pub async fn list_offsets(b: &Broker, req: ListOffsetsRequest, _version: i16) ->
 }
 
 /// InitProducerId for idempotent producers: a fresh, durably allocated producer id, epoch 0.
-pub async fn init_producer_id(b: &Broker, req: InitProducerIdRequest, _version: i16) -> InitProducerIdResponse {
+/// Transactional producers go to the transaction coordinator (`crate::txn`).
+pub async fn init_producer_id(b: &Broker, _req: InitProducerIdRequest, _version: i16) -> InitProducerIdResponse {
     let resp = InitProducerIdResponse::default().with_producer_id((-1).into()).with_producer_epoch(-1);
-    if req.transactional_id.is_some() {
-        return resp.with_error_code(INVALID_REQUEST); // transactions are out of scope
-    }
     // Idempotent-only producers get a fresh id even when re-initializing with an old one, as in Kafka.
     match b.store.alloc_producer_id() {
         Ok(id) => resp.with_producer_id(id.into()).with_producer_epoch(0),
@@ -625,6 +685,92 @@ pub async fn init_producer_id(b: &Broker, req: InitProducerIdRequest, _version: 
             tracing::error!("persist producer id: {e}");
             resp.with_error_code(KAFKA_STORAGE_ERROR)
         }
+    }
+}
+
+/// DescribeProducers: the active producers of each partition this node leads.
+pub async fn describe_producers(b: &Broker, req: DescribeProducersRequest, _version: i16) -> DescribeProducersResponse {
+    let topics = req
+        .topics
+        .into_iter()
+        .map(|t| {
+            let parts = t
+                .partition_indexes
+                .iter()
+                .map(|&i| {
+                    let r = PartitionResponse::default().with_partition_index(i);
+                    match b.store.active_producers(&t.name, i) {
+                        Ok(ps) => r.with_active_producers(ps),
+                        Err(code) => r.with_error_code(code),
+                    }
+                })
+                .collect();
+            TopicResponse::default().with_name(t.name).with_partitions(parts)
+        })
+        .collect();
+    DescribeProducersResponse::default().with_topics(topics)
+}
+
+impl Store {
+    /// Leader, before a transactional append: `Ok(None)` when the producer's transaction is
+    /// already open here (nothing to verify), else the guard to append with once the
+    /// coordinator confirmed the partition is in the transaction.
+    pub fn start_verification(&self, topic: &str, p: i32, pid: i64, epoch: i16) -> Result<Option<u64>, i16> {
+        let part = self.partition(topic, p).ok_or(UNKNOWN_TOPIC_OR_PARTITION)?;
+        let mut log = part.log.lock().unwrap();
+        log.leader_check(false)?;
+        log.start_verification(pid, epoch, now_ms())
+    }
+
+    /// Leader: writes a transaction marker and waits until it is durable and, when replicated,
+    /// on the ISR (Kafka's WriteTxnMarkers append with acks=all). Returns the error code.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn write_marker(
+        &self,
+        topic: &str,
+        p: i32,
+        pid: i64,
+        epoch: i16,
+        coord_epoch: i32,
+        commit: bool,
+        tv2: bool,
+        timeout: Duration,
+    ) -> i16 {
+        let Some(part) = self.partition(topic, p) else { return UNKNOWN_TOPIC_OR_PARTITION };
+        let (target, leader_epoch) = match part.append_marker(pid, epoch, coord_epoch, commit, tv2) {
+            Ok(r) => r,
+            Err(code) => return code,
+        };
+        self.appended.notify_waiters();
+        part.clone().make_durable(target).await;
+        let code = match leader_epoch {
+            Some(e) => part.wait_replicated(target, e, timeout).await,
+            None => 0,
+        };
+        self.appended.notify_waiters(); // the last stable offset may have moved
+        code
+    }
+
+    /// DescribeProducers for one partition (Partition.activeProducerState).
+    pub fn active_producers(&self, topic: &str, p: i32) -> Result<Vec<ProducerState>, i16> {
+        let part = self.partition(topic, p).ok_or(UNKNOWN_TOPIC_OR_PARTITION)?;
+        let log = part.log.lock().unwrap();
+        log.leader_check(false)?;
+        let mut out: Vec<ProducerState> = log
+            .producers
+            .iter()
+            .map(|(pid, pr)| {
+                ProducerState::default()
+                    .with_producer_id((*pid).into())
+                    .with_producer_epoch(pr.epoch as i32)
+                    .with_last_sequence(pr.recent.back().map_or(-1, |r| r.1))
+                    .with_last_timestamp(pr.last_ts)
+                    .with_coordinator_epoch(pr.coordinator_epoch)
+                    .with_current_txn_start_offset(pr.txn_first.unwrap_or(-1))
+            })
+            .collect();
+        out.sort_by_key(|p| p.producer_id.0);
+        Ok(out)
     }
 }
 
@@ -734,3 +880,42 @@ impl Store {
 
 #[cfg(test)]
 mod tests;
+
+/// Reads for share groups (share.rs), which acquire records on the partition leader.
+impl Store {
+    /// This node's leader epoch for the partition (0 on a single node), or the error a client gets.
+    pub fn share_leader(&self, topic: &str, p: i32) -> Result<i32, i16> {
+        let part = self.partition(topic, p).ok_or(UNKNOWN_TOPIC_OR_PARTITION)?;
+        part.check_leader(-1)?;
+        Ok(self.replica_role(topic, p).map_or(0, |(_, e)| e))
+    }
+
+    /// Whole batches from `offset`, at least one: up to the high watermark, or with `committed`
+    /// (read_committed) up to the last stable offset, with the aborted transactions overlapping
+    /// the data as (producer id, first offset), as a consumer fetch gets them.
+    pub fn share_read(
+        &self,
+        topic: &str,
+        p: i32,
+        offset: i64,
+        limit: usize,
+        committed: bool,
+    ) -> Result<(Bytes, Vec<(i64, i64)>), i16> {
+        let part = self.partition(topic, p).ok_or(UNKNOWN_TOPIC_OR_PARTITION)?;
+        part.fetch(offset, limit, true, committed).map(|(_, _, b, aborted)| (b, aborted))
+    }
+
+    pub fn share_log_start(&self, topic: &str, p: i32) -> Option<i64> {
+        Some(self.partition(topic, p)?.log_start())
+    }
+
+    /// ListOffsets' lookup (-1 latest, -2 earliest, else a timestamp); None if nothing is that late.
+    pub fn share_offset_for(&self, topic: &str, p: i32, ts: i64) -> Option<i64> {
+        Some(self.partition(topic, p)?.offset_for_isolation(ts, false).1).filter(|o| *o >= 0)
+    }
+
+    /// Woken after any append becomes readable.
+    pub fn appended(&self) -> &Notify {
+        &self.appended
+    }
+}

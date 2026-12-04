@@ -78,27 +78,159 @@ async fn idempotent_producer() {
     let store = Store::open(&dir).unwrap();
     store.create_topic("t", 1).unwrap();
     let p = store.partition("t", 0).unwrap();
+    let ts = now_ms();
     assert_eq!(store.alloc_producer_id().unwrap(), 0);
-    assert_eq!(append(&p, &batch(7, 0, 0, 2, 1)).await, Ok(0));
-    assert_eq!(append(&p, &batch(7, 0, 2, 3, 1)).await, Ok(2));
-    assert_eq!(append(&p, &batch(7, 0, 2, 3, 1)).await, Ok(2)); // dup of last
-    assert_eq!(append(&p, &batch(7, 0, 0, 2, 1)).await, Ok(0)); // dup within window
-    assert_eq!(p.append(&batch(7, 0, 9, 1, 1)), Err(OUT_OF_ORDER_SEQUENCE_NUMBER));
-    assert_eq!(append(&p, &batch(7, 1, 0, 1, 1)).await, Ok(5)); // epoch bump
-    assert_eq!(p.append(&batch(7, 0, 5, 1, 1)), Err(INVALID_PRODUCER_EPOCH));
-    let mut txn = batch(9, 0, 0, 1, 1);
-    txn[22] |= 0x10;
-    let crc = crc32c::crc32c(&txn[21..]);
-    txn[17..21].copy_from_slice(&crc.to_be_bytes());
-    assert_eq!(p.append(&txn), Err(INVALID_REQUEST));
+    assert_eq!(append(&p, &batch(7, 0, 0, 2, ts)).await, Ok(0));
+    assert_eq!(append(&p, &batch(7, 0, 2, 3, ts)).await, Ok(2));
+    assert_eq!(append(&p, &batch(7, 0, 2, 3, ts)).await, Ok(2)); // dup of last
+    assert_eq!(append(&p, &batch(7, 0, 0, 2, ts)).await, Ok(0)); // dup within window
+    assert_eq!(p.append(&batch(7, 0, 9, 1, ts)), Err(OUT_OF_ORDER_SEQUENCE_NUMBER));
+    assert_eq!(append(&p, &batch(7, 1, 0, 1, ts)).await, Ok(5)); // epoch bump
+    assert_eq!(p.append(&batch(7, 0, 5, 1, ts)), Err(INVALID_PRODUCER_EPOCH));
+    // A transactional batch needs a verified transaction (KIP-890).
+    assert_eq!(p.append(&txn_batch(9, 0, 0, 1, ts)), Err(INVALID_TXN_STATE));
     drop((p, store));
 
     // Producer state and id counter survive restart.
     let store = Store::open(&dir).unwrap();
     let p = store.partition("t", 0).unwrap();
-    assert_eq!(append(&p, &batch(7, 1, 0, 1, 1)).await, Ok(5));
-    assert_eq!(append(&p, &batch(7, 1, 1, 1, 1)).await, Ok(6));
+    assert_eq!(append(&p, &batch(7, 1, 0, 1, ts)).await, Ok(5));
+    assert_eq!(append(&p, &batch(7, 1, 1, 1, ts)).await, Ok(6));
     assert_eq!(store.alloc_producer_id().unwrap(), 8); // > max pid seen in log
+    fs::remove_dir_all(&dir).unwrap();
+}
+
+const INVALID_TXN_STATE: i16 = 48;
+
+/// `batch` with the transactional attribute.
+fn txn_batch(pid: i64, epoch: i16, seq: i32, n: i32, ts: i64) -> Vec<u8> {
+    let mut b = batch(pid, epoch, seq, n, ts);
+    b[22] |= 0x10;
+    let crc = crc32c::crc32c(&b[21..]);
+    b[17..21].copy_from_slice(&crc.to_be_bytes());
+    b
+}
+
+/// A transactional append as the produce path does it: verify, then append with the guard.
+async fn txn_append(p: &Arc<Partition>, b: &[u8]) -> Result<i64, i16> {
+    let h = Header::read(b);
+    let guard = p.log.lock().unwrap().start_verification(h.pid, h.epoch, now_ms())?;
+    let (base, target, _) = p.append_as_leader(b, false, guard)?;
+    p.clone().make_durable(target).await;
+    Ok(base)
+}
+
+async fn marker(p: &Arc<Partition>, pid: i64, epoch: i16, commit: bool, tv2: bool) -> Result<i64, i16> {
+    let (target, _) = p.append_marker(pid, epoch, 0, commit, tv2)?;
+    p.clone().make_durable(target).await;
+    Ok(target - 1)
+}
+
+/// ProducerStateManagerTest.testProducerExpiration / testSkipSnapshotIfOffsetUnchanged-style:
+/// an idle producer expires, one with an open transaction never does, and expiry applies to
+/// what a checkpoint restores after a restart.
+#[tokio::test]
+async fn producer_id_expiry() {
+    let dir = tmpdir("expiry");
+    let p = Arc::new(Partition::open(&dir, cfg(1 << 20)).unwrap());
+    let now = now_ms();
+    append(&p, &batch(1, 0, 0, 1, now - 10_000)).await.unwrap(); // idle 10 s
+    append(&p, &batch(2, 0, 0, 1, now)).await.unwrap();
+    txn_append(&p, &txn_batch(3, 0, 0, 1, now - 10_000)).await.unwrap(); // open transaction
+    {
+        let mut log = p.log.lock().unwrap();
+        assert_eq!(log.remove_expired(now, 5_000), 1);
+        let mut left: Vec<i64> = log.producers.keys().copied().collect();
+        left.sort();
+        assert_eq!(left, vec![2, 3], "the open transaction keeps producer 3");
+    }
+    // Producer 1 is gone: it may start over at any sequence (no state), not a duplicate.
+    assert_eq!(append(&p, &batch(1, 0, 0, 1, now)).await, Ok(3));
+    p.checkpoint().unwrap();
+    drop(p);
+    // A restart restores producers from the checkpoint, then drops those expired meanwhile.
+    std::thread::sleep(Duration::from_millis(5_100));
+    let p = Arc::new(Partition::open(&dir, LogConfig { producer_expiration_ms: 5_000, ..cfg(1 << 20) }).unwrap());
+    let log = p.log.lock().unwrap();
+    assert_eq!(log.producers.keys().copied().collect::<Vec<_>>(), vec![3]);
+    assert_eq!(log.producers[&3].txn_first, Some(2));
+    drop(log);
+    fs::remove_dir_all(&dir).unwrap();
+}
+
+/// LSO and the aborted transaction index (ProducerStateManagerTest.testLastStableOffset*,
+/// UnifiedLogTest.testFirstUnstableOffset*, testAbortedTransactionSpanningMultipleSegments-style):
+/// read_committed stops at the first open transaction, aborted ones are listed, and everything
+/// survives a restart (from the checkpoint, and from a full rescan).
+#[tokio::test]
+async fn last_stable_offset_and_aborted_index() {
+    let dir = tmpdir("lso");
+    let p = Arc::new(Partition::open(&dir, cfg(1 << 20)).unwrap());
+    let ts = now_ms();
+    append(&p, &batch(-1, -1, -1, 2, ts)).await.unwrap(); // 0-1
+    txn_append(&p, &txn_batch(5, 0, 0, 2, ts)).await.unwrap(); // 2-3: producer 5
+    txn_append(&p, &txn_batch(6, 0, 0, 1, ts)).await.unwrap(); // 4: producer 6
+    append(&p, &batch(-1, -1, -1, 1, ts)).await.unwrap(); // 5
+    let lso = |p: &Partition| p.log.lock().unwrap().lso();
+    assert_eq!(lso(&p), 2);
+    let (hw, l, data, aborted) = p.fetch(0, 1 << 20, true, true).unwrap();
+    assert_eq!((hw, l, aborted), (6, 2, vec![]));
+    assert_eq!(i64_at(&data, 0), 0);
+    assert_eq!(data.len(), batch(-1, -1, -1, 2, ts).len(), "read_committed stops at the LSO");
+    assert!(p.fetch(0, 1 << 20, true, false).unwrap().2.len() > data.len());
+    assert_eq!(p.offset_for_isolation(-1, true), (-1, 2));
+    assert_eq!(p.offset_for_isolation(-1, false), (-1, 6));
+    // A plain batch from a producer with an open transaction is refused.
+    assert_eq!(p.append(&batch(5, 0, 2, 1, ts)), Err(INVALID_TXN_STATE));
+    assert_eq!(marker(&p, 5, 0, false, false).await, Ok(6)); // abort 5
+    assert_eq!(lso(&p), 4);
+    assert_eq!(marker(&p, 6, 0, true, false).await, Ok(7)); // commit 6
+    assert_eq!(lso(&p), 8);
+    let (_, l, _, aborted) = p.fetch(0, 1 << 20, true, true).unwrap();
+    assert_eq!((l, aborted), (8, vec![(5, 2)]));
+    assert_eq!(p.fetch(7, 1 << 20, true, true).unwrap().3, vec![], "aborted txn ends before 7");
+    let snapshot = |p: &Partition| {
+        let log = p.log.lock().unwrap();
+        (log.lso(), log.aborted.clone(), log.producers[&5].clone())
+    };
+    let before = snapshot(&p);
+    p.checkpoint().unwrap();
+    drop(p);
+    let p = Arc::new(Partition::open(&dir, cfg(1 << 20)).unwrap());
+    assert_eq!(snapshot(&p), before, "from the checkpoint");
+    drop(p);
+    fs::remove_file(dir.join(CHECKPOINT)).unwrap();
+    let p = Arc::new(Partition::open(&dir, cfg(1 << 20)).unwrap());
+    assert_eq!(snapshot(&p), before, "from a full rescan");
+    fs::remove_dir_all(&dir).unwrap();
+}
+
+/// ProducerStateManagerTest.testTransactionVersion2* / testCoordinatorFencing and the KIP-890
+/// verification guard: a TV2 marker needs a newer epoch (a retry of the same marker is fine), a
+/// marker from an older coordinator is refused, and a marker clears a pending verification so a
+/// late produce of the ended transaction can't reopen it.
+#[tokio::test]
+async fn markers_and_verification() {
+    let dir = tmpdir("markers");
+    let p = Arc::new(Partition::open(&dir, cfg(1 << 20)).unwrap());
+    let ts = now_ms();
+    txn_append(&p, &txn_batch(5, 0, 0, 1, ts)).await.unwrap();
+    assert_eq!(marker(&p, 5, 0, true, true).await, Err(INVALID_PRODUCER_EPOCH), "TV2 needs a bump");
+    assert_eq!(marker(&p, 5, 1, true, true).await, Ok(1));
+    assert_eq!(marker(&p, 5, 1, true, true).await, Ok(2), "an idempotent retry");
+    assert_eq!(p.append_marker(5, 2, -1, false, true).map(|_| ()), Err(52), "older coordinator epoch");
+    // Verify for the next transaction, then its marker arrives (the transaction was aborted): the
+    // guard is gone and the stale produce can't open a transaction.
+    let guard = p.log.lock().unwrap().start_verification(5, 1, ts).unwrap();
+    assert!(guard.is_some());
+    marker(&p, 5, 1, false, false).await.unwrap(); // TV1-style marker clears it
+    assert_eq!(p.append_as_leader(&txn_batch(5, 1, 0, 1, ts), false, guard).map(|_| ()), Err(INVALID_TXN_STATE));
+    // Under TV2 a marker of the same epoch keeps the next transaction's guard.
+    let guard = p.log.lock().unwrap().start_verification(5, 3, ts).unwrap();
+    marker(&p, 5, 3, true, true).await.unwrap();
+    assert!(p.append_as_leader(&txn_batch(5, 3, 0, 1, ts), false, guard).is_ok());
+    assert_eq!(p.log.lock().unwrap().start_verification(5, 3, ts), Ok(None), "open: nothing to verify");
+    assert_eq!(p.log.lock().unwrap().start_verification(5, 2, ts), Err(INVALID_PRODUCER_EPOCH));
     fs::remove_dir_all(&dir).unwrap();
 }
 
@@ -108,6 +240,7 @@ fn cfg(segment_bytes: u64) -> LogConfig {
         segment_ms: i64::MAX,
         retention_ms: -1,
         retention_bytes: -1,
+        producer_expiration_ms: i64::MAX, // test batches carry made-up timestamps
         ..LogConfig::new(&BTreeMap::new())
     }
 }
@@ -529,7 +662,7 @@ async fn checkpoint_past_log_end_is_ignored() {
     let p = Arc::new(Partition::open(&dir, cfg(1 << 20)).unwrap());
     let other = encode_checkpoint(&p.log.lock().unwrap());
     drop(p);
-    let mut c = decode_checkpoint(&other).unwrap();
+    let mut c = decode_checkpoint(&other, 0).unwrap();
     c.base = 5;
     let mut ghost = vec![1u8];
     for v in [c.next, c.base, c.pos as i64, c.max_ts, c.max_ts_off] {
@@ -786,6 +919,7 @@ fn broker(dir: &Path) -> Arc<Broker> {
     Arc::new(Broker {
         store: Store::open(dir).unwrap(),
         groups: crate::group::Coordinator::open(dir).unwrap(),
+        txn: crate::txn::Coordinator::open(dir).unwrap(),
         node_id: 0,
         host: "localhost".into(),
         port: 9092,
@@ -1118,7 +1252,8 @@ mod replication {
     use std::time::Instant;
 
     fn part(name: &str, min_isr: &str) -> Arc<Partition> {
-        let cfg = LogConfig::new(&[("min.insync.replicas".to_string(), min_isr.to_string())].into());
+        let mut cfg = LogConfig::new(&[("min.insync.replicas".to_string(), min_isr.to_string())].into());
+        cfg.producer_expiration_ms = i64::MAX;
         Arc::new(Partition::open(&tmpdir(name), cfg).unwrap())
     }
 
@@ -1134,7 +1269,7 @@ mod replication {
     async fn lead(p: &Arc<Partition>, n: usize) -> i64 {
         let mut target = 0;
         for _ in 0..n {
-            let (_, t, _) = p.append_as_leader(&batch(-1, -1, -1, 1, 100), false).unwrap();
+            let (_, t, _) = p.append_as_leader(&batch(-1, -1, -1, 1, 100), false, None).unwrap();
             p.clone().make_durable(t).await;
             target = t;
         }
@@ -1143,7 +1278,7 @@ mod replication {
 
     /// Copies the leader's log from `from` into the follower, as a fetch would.
     async fn replicate(leader: &Arc<Partition>, follower: &Arc<Partition>, from: i64) {
-        let (_, bytes) = leader.read_upto(from, 1 << 20, true, true).unwrap();
+        let (_, bytes) = leader.read_upto(from, 1 << 20, true, Upto::End).unwrap();
         let next = follower.append_replica(&bytes).unwrap();
         follower.clone().make_durable(next).await;
     }
@@ -1189,11 +1324,11 @@ mod replication {
     async fn min_isr_and_leadership_change_fail_acks_all() {
         let l = part("repl-minisr", "2");
         l.set_state(1, &st(Role::Leader, 0, 1, &[1]), None).unwrap();
-        assert_eq!(l.append_as_leader(&batch(-1, -1, -1, 1, 100), true).unwrap_err(), NOT_ENOUGH_REPLICAS);
+        assert_eq!(l.append_as_leader(&batch(-1, -1, -1, 1, 100), true, None).unwrap_err(), NOT_ENOUGH_REPLICAS);
         lead(&l, 1).await; // acks=1 is still accepted...
         assert_eq!(hw(&l), 0, "...but not visible under min ISR");
         l.set_state(1, &st(Role::Leader, 0, 2, &[1, 2]), None).unwrap();
-        let (_, t, e) = l.append_as_leader(&batch(-1, -1, -1, 1, 100), true).unwrap();
+        let (_, t, e) = l.append_as_leader(&batch(-1, -1, -1, 1, 100), true, None).unwrap();
         l.clone().make_durable(t).await;
         let waiting = tokio::spawn({
             let l = l.clone();
@@ -1202,7 +1337,7 @@ mod replication {
         tokio::time::sleep(Duration::from_millis(20)).await;
         l.set_state(1, &st(Role::Follower(2), 1, 3, &[2, 3]), None).unwrap();
         assert_eq!(waiting.await.unwrap(), NOT_LEADER_OR_FOLLOWER);
-        assert_eq!(l.append_as_leader(&batch(-1, -1, -1, 1, 100), false).unwrap_err(), NOT_LEADER_OR_FOLLOWER);
+        assert_eq!(l.append_as_leader(&batch(-1, -1, -1, 1, 100), false, None).unwrap_err(), NOT_LEADER_OR_FOLLOWER);
         assert_eq!(l.check_leader(-1), Err(NOT_LEADER_OR_FOLLOWER));
     }
 
@@ -1227,6 +1362,46 @@ mod replication {
         assert_eq!(l.isr_proposal(Instant::now()), None, "3 is below the high watermark");
         l.note_fetch(&fetch(3, 0, 5, 0)).unwrap();
         assert_eq!(l.isr_proposal(Instant::now()), Some((0, 1, vec![1, 2, 3])));
+    }
+
+    /// Partition.makeLeader gives every ISR member lastCaughtUpTime = now: on a new partition
+    /// (or a new leader) members that have not sent their first fetch yet stay in the ISR for
+    /// replica.lag.time.max.ms. Before, they were shrunk out at the first tick.
+    #[tokio::test]
+    async fn new_leader_keeps_isr_members_that_have_not_fetched_yet() {
+        let l = part("repl-isr-new", "1");
+        l.set_state(1, &st(Role::Leader, 0, 0, &[1, 2, 3]), None).unwrap();
+        assert_eq!(l.isr_proposal(Instant::now()), None);
+        lead(&l, 3).await;
+        l.note_fetch(&fetch(2, 0, 3, 0)).unwrap();
+        assert_eq!(l.isr_proposal(Instant::now() + Duration::from_secs(1)), None, "3 is slow to start, not lagging");
+        // Still nothing from 3 after the lag time: now it goes.
+        let later = Instant::now() + REPLICA_LAG_MAX + Duration::from_secs(1);
+        assert_eq!(l.isr_proposal(later), Some((0, 0, vec![1, 2])));
+    }
+
+    /// Partition.maybeExpandIsr runs as the fetch arrives: a follower outside the ISR that
+    /// fetches at the high watermark is caught up, even if the leader appends again before the
+    /// ISR check runs. Before, the check compared with the high watermark at check time, so on a
+    /// partition taking writes the follower could stay out indefinitely.
+    #[tokio::test]
+    async fn follower_rejoins_while_the_partition_takes_writes() {
+        let l = part("repl-isr-busy", "1");
+        l.set_state(1, &st(Role::Leader, 0, 1, &[1, 2]), None).unwrap();
+        lead(&l, 5).await;
+        l.note_fetch(&fetch(2, 0, 5, 0)).unwrap();
+        assert_eq!(hw(&l), 5);
+        l.note_fetch(&fetch(3, 0, 5, 0)).unwrap(); // caught up as it fetched...
+        lead(&l, 2).await; // ...and the producer moved on
+        l.note_fetch(&fetch(2, 0, 7, 0)).unwrap();
+        assert_eq!(hw(&l), 7);
+        assert_eq!(l.isr_proposal(Instant::now()), Some((0, 1, vec![1, 2, 3])));
+        // A follower whose last fetch was long ago (a node that died) does not join.
+        let l = part("repl-isr-stale", "1");
+        l.set_state(1, &st(Role::Leader, 0, 1, &[1]), None).unwrap();
+        lead(&l, 2).await;
+        l.note_fetch(&fetch(3, 0, 2, 0)).unwrap();
+        assert_eq!(l.isr_proposal(Instant::now() + Duration::from_secs(5)), None);
     }
 
     /// LeaderEpochFileCacheTest.shouldReturnLogEndOffsetIfLatestEpochRequested,
@@ -1273,17 +1448,17 @@ mod replication {
         b.set_state(2, &st(Role::Follower(1), 0, 0, &[1, 2]), None).unwrap();
         // Idempotent producer 7: seq 0..1 replicated, seq 2..3 only on A.
         for seq in 0..4 {
-            let (_, t, _) = a.append_as_leader(&batch(7, 0, seq, 1, 100), false).unwrap();
+            let (_, t, _) = a.append_as_leader(&batch(7, 0, seq, 1, 100), false, None).unwrap();
             a.clone().make_durable(t).await;
         }
-        let (_, two) = a.read_upto(0, 1 << 20, true, true).unwrap();
+        let (_, two) = a.read_upto(0, 1 << 20, true, Upto::End).unwrap();
         let first_two: usize = (0..2).fold(0, |at, _| at + 12 + i32_at(&two, at + 8) as usize);
         let next = b.append_replica(&two[..first_two]).unwrap();
         b.clone().make_durable(next).await;
         assert_eq!(b.log.lock().unwrap().next, 2);
         // A dies; B leads epoch 1 from offset 2 and takes new writes (producer 7 retries seq 2).
         b.set_state(2, &st(Role::Leader, 1, 1, &[2]), None).unwrap();
-        let (_, t, _) = b.append_as_leader(&batch(7, 0, 2, 1, 100), false).unwrap();
+        let (_, t, _) = b.append_as_leader(&batch(7, 0, 2, 1, 100), false, None).unwrap();
         b.clone().make_durable(t).await;
         lead(&b, 2).await;
         // A comes back as follower of B and fetches from its log end (4) with last epoch 0.
@@ -1304,7 +1479,7 @@ mod replication {
         assert_eq!(a.log.lock().unwrap().producers[&7].recent.back().map(|r| r.1), Some(1));
         b.note_fetch(&fetch(1, 1, 2, 0)).unwrap();
         replicate(&b, &a, 2).await;
-        let all = |p: &Partition| p.read_upto(0, 1 << 20, true, true).unwrap().1;
+        let all = |p: &Partition| p.read_upto(0, 1 << 20, true, Upto::End).unwrap().1;
         assert_eq!(all(&a), all(&b), "byte-identical after truncation");
         assert_eq!(a.log.lock().unwrap().epochs, [(0, 0), (1, 2)]);
         // A reopened (crash) keeps the truncated log and its epochs.
@@ -1352,8 +1527,8 @@ mod replication {
         assert_eq!((log.segs.len(), log.segs[0].base, log.next, log.epochs.len()), (1, 100, 100, 0));
         assert!(log.producers.is_empty());
         drop(log);
-        assert_eq!(f.read_upto(100, 1 << 20, true, true).unwrap().1.len(), 0);
-        assert_eq!(f.read_upto(99, 1, true, true), Err(OFFSET_OUT_OF_RANGE));
+        assert_eq!(f.read_upto(100, 1 << 20, true, Upto::End).unwrap().1.len(), 0);
+        assert_eq!(f.read_upto(99, 1, true, Upto::End), Err(OFFSET_OUT_OF_RANGE));
     }
 
     /// A cluster partition serves nothing until metadata gives it a role.
@@ -1366,7 +1541,10 @@ mod replication {
         store.create_topic("u", 1).unwrap();
         for t in ["t", "u"] {
             let p = store.partition(t, 0).unwrap();
-            assert_eq!(p.append_as_leader(&batch(-1, -1, -1, 1, 100), false).unwrap_err(), NOT_LEADER_OR_FOLLOWER);
+            assert_eq!(
+                p.append_as_leader(&batch(-1, -1, -1, 1, 100), false, None).unwrap_err(),
+                NOT_LEADER_OR_FOLLOWER
+            );
             assert_eq!(p.check_leader(-1), Err(NOT_LEADER_OR_FOLLOWER));
         }
         assert_eq!(store.alloc_producer_id().unwrap(), 1 << 40, "node 1's producer ids");

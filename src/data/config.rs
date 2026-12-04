@@ -14,6 +14,9 @@ use super::*;
 pub const TOPIC_CONFIGS: &[(&str, &str)] = &[
     ("cleanup.policy", "delete"),
     ("delete.retention.ms", "86400000"),
+    // Replication throttle (cluster): which replicas the broker throttle rates apply to.
+    ("follower.replication.throttled.replicas", ""),
+    ("leader.replication.throttled.replicas", ""),
     ("max.compaction.lag.ms", "9223372036854775807"),
     ("max.message.bytes", "1048588"),
     ("message.timestamp.after.max.ms", "3600000"),
@@ -63,6 +66,21 @@ pub fn validate_config(name: &str, value: &str) -> Result<(), String> {
             v => Err(format!("message.timestamp.type must be CreateTime or LogAppendTime, got {v:?}")),
         },
         "retention.bytes" => num().map(drop),
+        // ThrottledReplicaListValidator: "*", or "partition:broker" entries.
+        "leader.replication.throttled.replicas" | "follower.replication.throttled.replicas" => {
+            let entry_ok = |e: &str| {
+                e.split_once(':')
+                    .is_some_and(|(p, b)| p.trim().parse::<u32>().is_ok() && b.trim().parse::<u32>().is_ok())
+            };
+            let v = value.trim();
+            if v.is_empty() || v == "*" || v.split(',').all(entry_ok) {
+                Ok(())
+            } else {
+                Err(format!(
+                    "{name} must be the list [partitionId]:[brokerId],[partitionId]:[brokerId],... or the wildcard '*', got {value:?}"
+                ))
+            }
+        }
         "retention.ms" => at_least(-1),
         "segment.ms" => at_least(1),
         "segment.bytes" => match num()? {
@@ -138,6 +156,9 @@ pub(super) struct LogConfig {
     pub(super) ts_after_ms: i64,
     /// min.insync.replicas: acks=all and the high watermark need an ISR at least this big.
     pub(super) min_isr: usize,
+    /// producer.id.expiration.ms, a broker setting (`PRODUCER_ID_EXPIRATION_MS`) read when the
+    /// config is built.
+    pub(super) producer_expiration_ms: i64,
 }
 
 impl LogConfig {
@@ -165,6 +186,7 @@ impl LogConfig {
             ts_before_ms: num("message.timestamp.before.max.ms"),
             ts_after_ms: num("message.timestamp.after.max.ms"),
             min_isr: num("min.insync.replicas").clamp(1, 1 << 16) as usize,
+            producer_expiration_ms: PRODUCER_ID_EXPIRATION_MS.load(std::sync::atomic::Ordering::Relaxed),
         }
     }
 

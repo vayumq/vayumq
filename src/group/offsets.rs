@@ -13,6 +13,16 @@
 //!   `3 | group | generation i32 | protocol_type | protocol? | leader? | n u32 | n x member`
 //!      member = `id | instance_id? | session_ms i32 | rebalance_ms i32 | subscription | assignment`
 //!      (Kafka's GroupMetadataValue; the latest generation wins on replay)
+//!   `4 | producer_id i64 | group | topic | partition i32 | offset i64 | leader_epoch i32 | metadata`
+//!      (a transactional commit, pending until its transaction ends: TxnOffsetCommit)
+//!   `5 | producer_id i64 | committed u8`  (the transaction ended: its pending commits apply or go,
+//!      OffsetMetadataManager.replayEndTransactionMarker)
+//!   `10 | share record`      share groups and share-partition state (`share/state.rs`)
+//!   `6 | group | snapshot`  a consumer-protocol (KIP-848) group, whole: epochs, members, target and
+//!      current assignments (`consumer.rs`, JSON; Kafka's ConsumerGroup*Value records in one)
+//! A group is classic or consumer: a record of one type replaces a stored group of the other type
+//! (online upgrade). Metadata records are written in the order their snapshots were taken
+//! (`store_with` snapshots under the log lock), so the last one of a group wins.
 //! Strings are `u16 len | utf8` (so at most 65535 bytes; longer ones are refused, never truncated),
 //! `x?` is `u8 present | x`, subscription and assignment are `u32 len | bytes`.
 //! A torn or corrupt tail is truncated on open, like data.rs.
@@ -34,6 +44,22 @@ pub struct Committed {
 }
 
 type GroupOffsets = BTreeMap<(String, i32), Committed>;
+
+/// A group's stored metadata, as `groups()` returns it.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Stored {
+    /// Only committed offsets.
+    None,
+    Classic(GroupMeta),
+    /// A consumer-protocol group snapshot (`consumer::Group`, JSON).
+    Consumer(bytes::Bytes),
+}
+
+/// A group metadata record to write.
+pub enum Meta {
+    Classic(GroupMeta),
+    Consumer(bytes::Bytes),
+}
 
 /// A classic group as of its last completed rebalance (or emptying), as Kafka's GroupMetadataValue.
 #[derive(Clone, Debug, PartialEq, Default)]
@@ -78,6 +104,10 @@ pub struct Offsets {
 struct Mem {
     offsets: HashMap<String, GroupOffsets>,
     groups: HashMap<String, GroupMeta>,
+    /// Transactional commits by producer id, until their transaction ends.
+    pending: HashMap<i64, Vec<(String, String, i32, Committed)>>,
+    share: crate::share::state::Store,
+    consumer: HashMap<String, bytes::Bytes>,
 }
 
 enum Rec {
@@ -85,6 +115,10 @@ enum Rec {
     Delete(String),
     DeleteTopic(String),
     Group(String, GroupMeta),
+    TxnCommit(i64, String, String, i32, Committed),
+    TxnEnd(i64, bool),
+    Share(crate::share::state::Rec),
+    Consumer(String, bytes::Bytes),
 }
 
 fn put_str(b: &mut Vec<u8>, s: &str) {
@@ -140,6 +174,30 @@ fn frame(out: &mut Vec<u8>, rec: &Rec) {
                 put_bytes(&mut p, &mm.subscription);
                 put_bytes(&mut p, &mm.assignment);
             }
+        }
+        Rec::TxnCommit(pid, g, t, part, c) => {
+            p.push(4);
+            p.extend_from_slice(&pid.to_be_bytes());
+            put_str(&mut p, g);
+            put_str(&mut p, t);
+            p.extend_from_slice(&part.to_be_bytes());
+            p.extend_from_slice(&c.offset.to_be_bytes());
+            p.extend_from_slice(&c.leader_epoch.to_be_bytes());
+            put_str(&mut p, &c.metadata);
+        }
+        Rec::TxnEnd(pid, commit) => {
+            p.push(5);
+            p.extend_from_slice(&pid.to_be_bytes());
+            p.push(*commit as u8);
+        }
+        Rec::Share(r) => {
+            p.push(10);
+            r.encode(&mut p);
+        }
+        Rec::Consumer(g, snapshot) => {
+            p.push(6);
+            put_str(&mut p, g);
+            put_bytes(&mut p, snapshot);
         }
     }
     out.extend_from_slice(&(p.len() as u32).to_be_bytes());
@@ -204,6 +262,14 @@ fn parse(p: &[u8]) -> Option<Rec> {
             }
             Some(Rec::Group(g, GroupMeta { generation, protocol_type, protocol, leader, members }))
         }
+        4 => {
+            let (pid, g, t, part) = (r.i64()?, r.str()?, r.str()?, r.i32()?);
+            let c = Committed { offset: r.i64()?, leader_epoch: r.i32()?, metadata: r.str()? };
+            Some(Rec::TxnCommit(pid, g, t, part, c))
+        }
+        5 => Some(Rec::TxnEnd(r.i64()?, r.take(1)?[0] != 0)),
+        10 => crate::share::state::Rec::decode(r.0).map(Rec::Share),
+        6 => Some(Rec::Consumer(r.str()?, r.bytes()?)),
         _ => None,
     }
 }
@@ -216,18 +282,33 @@ fn apply(map: &mut Mem, rec: Rec) {
         Rec::Delete(g) => {
             map.offsets.remove(&g);
             map.groups.remove(&g);
+            map.share.delete_group(&g);
+            map.consumer.remove(&g);
         }
         Rec::DeleteTopic(t) => {
             for offsets in map.offsets.values_mut() {
                 offsets.retain(|(topic, _), _| *topic != t);
             }
         }
-        // Records of one group may be written by concurrent tasks; generations only grow
-        // (a deleted group starts again from 0 after its Delete record).
+        // Generations only grow (a deleted group starts again from 0 after its Delete record).
         Rec::Group(g, m) => {
+            map.consumer.remove(&g);
             if map.groups.get(&g).is_none_or(|old| old.generation <= m.generation) {
                 map.groups.insert(g, m);
             }
+        }
+        Rec::TxnCommit(pid, g, t, p, c) => map.pending.entry(pid).or_default().push((g, t, p, c)),
+        Rec::TxnEnd(pid, commit) => {
+            for (g, t, p, c) in map.pending.remove(&pid).unwrap_or_default() {
+                if commit {
+                    map.offsets.entry(g).or_default().insert((t, p), c);
+                }
+            }
+        }
+        Rec::Share(r) => map.share.apply(r),
+        Rec::Consumer(g, snapshot) => {
+            map.groups.remove(&g);
+            map.consumer.insert(g, snapshot);
         }
     }
 }
@@ -237,8 +318,12 @@ const MAX_STR: usize = u16::MAX as usize;
 
 fn too_long(rec: &Rec) -> bool {
     match rec {
-        Rec::Commit(g, t, _, c) => [g, t, &c.metadata].iter().any(|s| s.len() > MAX_STR),
+        Rec::Commit(g, t, _, c) | Rec::TxnCommit(_, g, t, _, c) => {
+            [g, t, &c.metadata].iter().any(|s| s.len() > MAX_STR)
+        }
+        Rec::TxnEnd(..) => false,
         Rec::Delete(s) | Rec::DeleteTopic(s) => s.len() > MAX_STR,
+        Rec::Share(r) => r.too_long(),
         Rec::Group(g, m) => {
             let strs = [g, &m.protocol_type].into_iter().chain(m.protocol.iter()).chain(m.leader.iter());
             let member_strs = m.members.iter().flat_map(|mm| std::iter::once(&mm.id).chain(mm.instance_id.iter()));
@@ -247,6 +332,7 @@ fn too_long(rec: &Rec) -> bool {
                     .iter()
                     .any(|mm| mm.subscription.len() > u32::MAX as usize || mm.assignment.len() > u32::MAX as usize)
         }
+        Rec::Consumer(g, snapshot) => g.len() > MAX_STR || snapshot.len() > u32::MAX as usize,
     }
 }
 
@@ -291,8 +377,9 @@ impl Offsets {
         // Compact on open: rewrite only live offsets when the log holds anything else.
         // Limit: compaction only at startup; compact in the background when the log grows large
         let live: usize = map.offsets.values().map(|g: &GroupOffsets| g.len()).sum();
+        let pending: usize = map.pending.values().map(Vec::len).sum();
         let mut size = at as u64;
-        if records != live + map.groups.len() || at < data.len() {
+        if records != live + map.groups.len() + map.consumer.len() + pending + map.share.len() || at < data.len() {
             let mut buf = vec![];
             for (g, offs) in &map.offsets {
                 for ((t, p), c) in offs {
@@ -301,6 +388,17 @@ impl Offsets {
             }
             for (g, m) in &map.groups {
                 frame(&mut buf, &Rec::Group(g.clone(), m.clone()));
+            }
+            for (pid, commits) in &map.pending {
+                for (g, t, p, c) in commits {
+                    frame(&mut buf, &Rec::TxnCommit(*pid, g.clone(), t.clone(), *p, c.clone()));
+                }
+            }
+            for r in map.share.records() {
+                frame(&mut buf, &Rec::Share(r));
+            }
+            for (g, snapshot) in &map.consumer {
+                frame(&mut buf, &Rec::Consumer(g.clone(), snapshot.clone()));
             }
             write_atomic(dir, FILE, &buf)?;
             size = buf.len() as u64;
@@ -312,7 +410,7 @@ impl Offsets {
         tracing::info!(
             "loaded {live} committed offsets for {} groups, {} group memberships",
             map.offsets.len(),
-            map.groups.len()
+            map.groups.len() + map.consumer.len()
         );
         Ok(Offsets {
             log: tokio::sync::Mutex::new(Log { file: Arc::new(file), size }),
@@ -344,11 +442,17 @@ impl Offsets {
         *self.map.lock().unwrap() = map;
     }
 
-    /// Every group with committed offsets or stored metadata, with its metadata if any.
-    pub fn groups(&self) -> Vec<(String, Option<GroupMeta>)> {
+    /// Every group with committed offsets or stored metadata, with its metadata.
+    pub fn groups(&self) -> Vec<(String, Stored)> {
         let map = self.map.lock().unwrap();
-        let ids: std::collections::BTreeSet<&String> = map.offsets.keys().chain(map.groups.keys()).collect();
-        ids.into_iter().map(|g| (g.clone(), map.groups.get(g).cloned())).collect()
+        let ids: std::collections::BTreeSet<&String> =
+            map.offsets.keys().chain(map.groups.keys()).chain(map.consumer.keys()).collect();
+        let stored = |g: &String| match (map.groups.get(g), map.consumer.get(g)) {
+            (Some(m), _) => Stored::Classic(m.clone()),
+            (_, Some(c)) => Stored::Consumer(c.clone()),
+            _ => Stored::None,
+        };
+        ids.into_iter().map(|g| (g.clone(), stored(g))).collect()
     }
 
     pub fn get(&self, group: &str, topic: &str, partition: i32) -> Option<Committed> {
@@ -367,9 +471,44 @@ impl Offsets {
         self.append(recs).await
     }
 
-    /// Durably records the group's membership (Kafka: the GroupMetadata record).
-    pub async fn store_group(&self, group: &str, meta: GroupMeta) -> io::Result<()> {
-        self.append(vec![Rec::Group(group.to_string(), meta)]).await
+    /// Durably records a group's metadata snapshot, taken by `snapshot` once this writer holds the
+    /// log: snapshots are written in the order they are taken, so a later one never loses to an
+    /// earlier one. Returns whether there was anything to write.
+    pub async fn store_with(&self, snapshot: impl FnOnce() -> Option<(String, Meta)>) -> io::Result<bool> {
+        let mut wrote = false;
+        self.append_with(|| {
+            let rec = snapshot().map(|(g, m)| match m {
+                Meta::Classic(m) => Rec::Group(g, m),
+                Meta::Consumer(c) => Rec::Consumer(g, c),
+            });
+            wrote = rec.is_some();
+            rec.into_iter().collect()
+        })
+        .await?;
+        Ok(wrote)
+    }
+
+    /// Durably records transactional commits of producer `pid`; they apply when its
+    /// transaction commits (`end_txn`).
+    pub async fn txn_commit(&self, pid: i64, group: &str, entries: Vec<(String, i32, Committed)>) -> io::Result<()> {
+        let recs = entries.into_iter().map(|(t, p, c)| Rec::TxnCommit(pid, group.to_string(), t, p, c)).collect();
+        self.append(recs).await
+    }
+
+    /// The transaction of `pid` ended (its marker for the offsets partition): its pending
+    /// commits apply (`commit`) or are dropped.
+    pub async fn end_txn(&self, pid: i64, commit: bool) -> io::Result<()> {
+        if !self.map.lock().unwrap().pending.contains_key(&pid) {
+            return Ok(());
+        }
+        self.append(vec![Rec::TxnEnd(pid, commit)]).await
+    }
+
+    /// A transaction has an offset of this group and partition pending (OffsetFetch with
+    /// require_stable answers UNSTABLE_OFFSET_COMMIT then).
+    pub fn pending(&self, group: &str, topic: &str, partition: i32) -> bool {
+        let map = self.map.lock().unwrap();
+        map.pending.values().flatten().any(|(g, t, p, _)| g == group && t == topic && *p == partition)
     }
 
     pub async fn delete_group(&self, group: &str) -> io::Result<()> {
@@ -386,7 +525,27 @@ impl Offsets {
         self.append(vec![Rec::DeleteTopic(topic.to_string())]).await
     }
 
+    /// Reads the share-group state (share.rs).
+    pub fn share<T>(&self, f: impl FnOnce(&crate::share::state::Store) -> T) -> T {
+        f(&self.map.lock().unwrap().share)
+    }
+
+    /// Durably records share-group records (share.rs).
+    pub async fn append_share(&self, recs: Vec<crate::share::state::Rec>) -> io::Result<()> {
+        self.append(recs.into_iter().map(Rec::Share).collect()).await
+    }
+
     async fn append(&self, recs: Vec<Rec>) -> io::Result<()> {
+        self.append_with(|| recs).await
+    }
+
+    /// Appends the records `recs` returns once the log is held (none: nothing to do).
+    async fn append_with(&self, recs: impl FnOnce() -> Vec<Rec>) -> io::Result<()> {
+        let mut log = self.log.lock().await;
+        let recs = recs();
+        if recs.is_empty() {
+            return Ok(());
+        }
         if recs.iter().any(too_long) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -397,7 +556,6 @@ impl Offsets {
         for r in &recs {
             frame(&mut buf, r);
         }
-        let mut log = self.log.lock().await;
         if let Some(sink) = self.sink.get() {
             sink(buf).await?;
             let mut map = self.map.lock().unwrap();
@@ -440,6 +598,39 @@ mod tests {
 
     fn c(offset: i64) -> Committed {
         Committed { offset, leader_epoch: -1, metadata: String::new() }
+    }
+
+    async fn store(o: &Offsets, g: &str, m: GroupMeta) {
+        assert!(o.store_with(|| Some((g.into(), Meta::Classic(m)))).await.unwrap());
+    }
+
+    async fn store_consumer(o: &Offsets, g: &str, snapshot: &'static [u8]) {
+        let snapshot = bytes::Bytes::from_static(snapshot);
+        assert!(o.store_with(|| Some((g.into(), Meta::Consumer(snapshot)))).await.unwrap());
+    }
+
+    /// Online upgrade/downgrade: a group's record of one type replaces its stored group of the
+    /// other type; the latest record wins, across compaction; nothing to store writes nothing.
+    #[tokio::test]
+    async fn group_type_changes_replay() {
+        let dir = tmpdir("types");
+        let classic = GroupMeta { generation: 4, protocol_type: "consumer".into(), ..Default::default() };
+        let o = Offsets::open(&dir).unwrap();
+        store(&o, "up", classic.clone()).await;
+        store_consumer(&o, "up", b"{\"v\":1}").await;
+        store_consumer(&o, "down", b"{}").await;
+        store(&o, "down", GroupMeta { generation: 1, ..classic.clone() }).await;
+        assert!(!o.store_with(|| None).await.unwrap());
+        drop(o);
+        for _ in 0..2 {
+            let o = Offsets::open(&dir).unwrap();
+            let want = vec![
+                ("down".to_string(), Stored::Classic(GroupMeta { generation: 1, ..classic.clone() })),
+                ("up".to_string(), Stored::Consumer(bytes::Bytes::from_static(b"{\"v\":1}"))),
+            ];
+            assert_eq!(o.groups(), want);
+        }
+        fs::remove_dir_all(&dir).unwrap();
     }
 
     /// OffsetMetadataManagerTest.testReplay / testReplayWithTombstone: commits, group deletes and
@@ -486,18 +677,44 @@ mod tests {
             members,
         };
         let o = Offsets::open(&dir).unwrap();
-        o.store_group("g", meta(3, vec![member("m1"), member("m2")])).await.unwrap();
-        o.store_group("g", meta(2, vec![])).await.unwrap();
-        o.store_group("gone", meta(1, vec![member("x")])).await.unwrap();
+        store(&o, "g", meta(3, vec![member("m1"), member("m2")])).await;
+        store(&o, "g", meta(2, vec![])).await;
+        store(&o, "gone", meta(1, vec![member("x")])).await;
         o.delete_group("gone").await.unwrap();
         o.commit("g", vec![("t".into(), 0, c(9))]).await.unwrap();
         drop(o);
         for _ in 0..2 {
             // the second open reads the log the first one compacted
             let o = Offsets::open(&dir).unwrap();
-            assert_eq!(o.groups(), vec![("g".into(), Some(meta(3, vec![member("m1"), member("m2")])))]);
+            assert_eq!(o.groups(), vec![("g".into(), Stored::Classic(meta(3, vec![member("m1"), member("m2")])))]);
             assert_eq!(o.get("g", "t", 0), Some(c(9)));
         }
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// OffsetMetadataManagerTest.testReplayTransactionEndMarkerWithCommit / WithAbort:
+    /// transactional commits stay pending until their transaction ends, then apply or vanish;
+    /// pending ones survive a reopen (and its compaction).
+    #[tokio::test]
+    async fn transactional_commits() {
+        let dir = tmpdir("txn");
+        let o = Offsets::open(&dir).unwrap();
+        o.txn_commit(7, "g", vec![("t".into(), 0, c(5))]).await.unwrap();
+        o.txn_commit(8, "g", vec![("t".into(), 1, c(6))]).await.unwrap();
+        o.txn_commit(9, "g", vec![("t".into(), 2, c(7))]).await.unwrap();
+        assert_eq!(o.get("g", "t", 0), None);
+        assert!(o.pending("g", "t", 0));
+        o.end_txn(7, true).await.unwrap();
+        o.end_txn(8, false).await.unwrap();
+        assert_eq!(o.get("g", "t", 0), Some(c(5)));
+        assert_eq!(o.get("g", "t", 1), None);
+        assert!(!o.pending("g", "t", 0) && !o.pending("g", "t", 1));
+        drop(o);
+        let o = Offsets::open(&dir).unwrap();
+        assert_eq!(o.get("g", "t", 0), Some(c(5)));
+        assert!(o.pending("g", "t", 2));
+        o.end_txn(9, true).await.unwrap();
+        assert_eq!(o.get("g", "t", 2), Some(c(7)));
         fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -545,6 +762,41 @@ mod tests {
         fs::write(dir.join(FILE), &bytes).unwrap();
         let o = Offsets::open(&dir).unwrap();
         assert_eq!(o.all("g").len(), 1);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Share-group state survives a restart (and the compaction on open): the last snapshot of a
+    /// share partition wins, a group delete drops the group's share state with its offsets, and
+    /// a share partition loaded from it redelivers what was in flight, never what was acknowledged.
+    #[tokio::test]
+    async fn share_state_recovery() {
+        use crate::share::partition::{Limits, SharePartition};
+        use crate::share::state::{GroupRec, Rec as S};
+        let dir = tmpdir("share");
+        let t = uuid::Uuid::new_v4();
+        let lim = Limits { lock: std::time::Duration::from_secs(30), delivery_limit: 5, max_locks: 2000 };
+        let o = Offsets::open(&dir).unwrap();
+        let mut sp = SharePartition::new(0, 1, 0);
+        let member: std::sync::Arc<str> = "m".into();
+        sp.acquire(&member, &[(0, 9)], 500, &lim, std::time::Instant::now());
+        let acks = [crate::share::partition::Ack { first: 0, last: 4, types: vec![1] }];
+        sp.acknowledge("m", &acks, &lim).unwrap();
+        o.append_share(vec![S::Group("sg".into(), GroupRec { epoch: 1, configs: Default::default() })]).await.unwrap();
+        o.append_share(vec![S::State("sg".into(), t, 0, SharePartition::new(0, 1, 0).snapshot())]).await.unwrap();
+        o.append_share(vec![S::State("sg".into(), t, 0, sp.snapshot())]).await.unwrap();
+        o.append_share(vec![S::Group("gone".into(), GroupRec::default())]).await.unwrap();
+        o.append_share(vec![S::State("gone".into(), t, 0, sp.snapshot())]).await.unwrap();
+        o.delete_group("gone").await.unwrap();
+        drop(o);
+        for _ in 0..2 {
+            let o = Offsets::open(&dir).unwrap(); // the second open reads the compacted file
+            let (parts, groups) = o.share(|s| (s.partitions("sg"), s.groups.len()));
+            assert_eq!((parts.len(), groups), (1, 1));
+            assert!(o.share(|s| s.partitions("gone").is_empty()));
+            let mut back = SharePartition::load(&parts[0].2, 1);
+            assert_eq!((back.start(), back.end()), (5, 10));
+            assert_eq!(back.acquire(&member, &[(0, 9)], 500, &lim, std::time::Instant::now()), vec![(5, 9, 2)]);
+        }
         fs::remove_dir_all(&dir).unwrap();
     }
 }
