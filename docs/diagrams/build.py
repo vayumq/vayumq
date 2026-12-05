@@ -221,9 +221,9 @@ def rich(s, t, accent):
 
 # =================================================================================================
 def overview():
-    d = D("01-system-overview", "VayuMQ at a glance", "One process: Kafka wire protocol in, durable segments on disk. Side services share the same engines.", 900,
-          "src/main.rs · server.rs · data.rs · group.rs · admin.rs · schedule.rs · data/compact.rs · auth/ · console.rs · mcp.rs")
-    top, hh = 130, 560
+    d = D("01-system-overview", "VayuMQ at a glance", "One process: Kafka wire protocol in, durable segments on disk. Side services share the same engines.", 960,
+          "src/main.rs · server.rs · data.rs · group.rs · share.rs · txn.rs · admin.rs · schedule.rs · cluster.rs · auth/ · console.rs · mcp.rs")
+    top, hh = 130, 620
     # clients
     d.panel(40, top, 190, hh, "slate", "Clients", "users")
     for i, (n, c) in enumerate([("Java / Kafka CLI", "blue"), ("Python", "green"), ("Go (franz-go)", "teal"), ("Node.js (kafkajs)", "amber"),
@@ -242,17 +242,18 @@ def overview():
     d.panel(490, top, 228, hh, "purple", "Per connection", "cpu")
     d.box(506, top + 50, 196, 150, "purple", "Pipelined handler", ["reader decodes frames in", "order, does appends at once;", "writer sends replies in order", "≤ 64 requests in flight"], icon="swap")
     d.box(506, top + 216, 196, 128, "purple", "Auth gate", ["SASL listeners: only", "ApiVersions + SASL until", "login (30 s, 512 KiB cap)"], icon="lock")
-    d.box(506, top + 360, 196, 140, "purple", "Dispatch + ACLs", ["30 Kafka APIs, versions in", "the `SUPPORTED` tables;", "denied parts answered with", "*_AUTHORIZATION_FAILED"], icon="shield")
+    d.box(506, top + 360, 196, 140, "purple", "Dispatch + ACLs", ["55 Kafka APIs, versions in", "the `SUPPORTED` tables;", "denied parts answered with", "*_AUTHORIZATION_FAILED"], icon="shield")
     # engines
     d.panel(750, top, 222, hh, "green", "Engines", "gear")
-    eng = [("Storage engine", "produce · fetch · offsets", "bolt"), ("Group coordinator", "join/sync · commits", "users"),
+    eng = [("Storage engine", "produce · fetch · offsets", "bolt"), ("Consumer groups", "classic + KIP-848 · commits", "users"),
+           ("Share groups", "queues · per-record acks", "inbox"), ("Transactions", "exactly-once · LSO", "check"),
            ("Admin", "configs · topics · partitions", "list"), ("Scheduler", "vayu.schedule → topics", "clock"), ("Compaction", "cleaner keeps latest per key", "filter")]
     for i, (n, s, ic) in enumerate(eng):
-        d.box(766, top + 50 + i * 98, 190, 84, "green", n, [s], icon=ic, title_size=14)
+        d.box(766, top + 46 + i * 80, 190, 74, "green", n, [s], icon=ic, title_size=14)
     # disk
     d.panel(1004, top, 156, hh, "amber", "Disk", "disk")
     for i, (n, s) in enumerate([("<topic>-<p>/", "segments"), (".log", "batches as sent"), (".index", "sparse offsets"), (".timeindex", "time lookups"),
-                                ("checkpoint", "recovery point"), ("consumer_", "offsets.log"), ("users.json", "acls.json")]):
+                                ("checkpoint", "recovery point"), ("consumer_", "offsets.log"), ("transaction_", "state.log")]):
         d.box(1016, top + 48 + i * 72, 132, 60, "amber", n, [s], mono_title=True, title_size=12.5)
     # flow arrows
     mid = top + 250
@@ -578,15 +579,15 @@ def security():
 
 
 def testing():
-    d = D("09-how-we-prove-it", "How we prove it", "Every claim maps to a test anyone can rerun. Numbers from the run on 2026-11-28 (laptop).", 820,
-          "cargo test · tests/fuzz.rs · compat/run.sh · tests/crash.sh · docs/proof/connect.sh · vayu bench")
+    d = D("09-how-we-prove-it", "How we prove it", "Every claim maps to a test anyone can rerun. Numbers from runs on a laptop, 2026-11-28 to 2026-12-04.", 820,
+          "cargo test · tests/fuzz.rs · compat/run.sh · tests/crash.sh · tests/failover.sh · vayu bench")
     layers = [  # top to bottom
         ("Benchmarks", "vayu bench · bench/scoreboard.sh", "preliminary: shared laptop, rerun before quoting", "slate", "chart"),
-        ("Kafka Connect end to end", "docs/proof/connect.sh", "FileStream source → topic → sink, worker restart: 600/600", "purple", "plug"),
+        ("Cluster failover", "tests/failover.sh · cluster-ops.sh", "10 × kill -9 of leaders: 699,796 acked, 0 lost or duplicated", "purple", "server"),
         ("Crash test", "KILLS=5 tests/crash.sh", "kill -9 under load: 340,216 acked, 0 lost, 0 duplicated", "red", "skull"),
         ("Client compatibility", "compat/run.sh", "Java · Kafka CLI · librdkafka · franz-go · kafkajs: 26/26 PASS", "blue", "users"),
         ("Protocol fuzzing", "cargo test --release --test fuzz", "20,000 TCP + 5,000 SASL cases, broker never died", "amber", "bug"),
-        ("Unit + integration tests", "cargo test --release", "57/57 passed: storage, recovery, groups, auth, schedule, fuzz", "green", "check"),
+        ("Unit + integration tests", "cargo test --release", "232 passed: storage, replication, groups, transactions, queues", "green", "check"),
     ]
     cx, top, lh, gap = 350, 140, 92, 12
     n = len(layers)
@@ -604,7 +605,50 @@ def testing():
     return d
 
 
-ALL = [overview, write_path, read_path, storage, groups, schedule, compaction, security, testing]
+def cluster():
+    d = D("10-cluster", "A 3-node cluster", "Every partition has a leader and followers; Raft keeps one view of topics, leaders and ISRs.", 690,
+          "src/cluster.rs · cluster/meta.rs · cluster/raft.rs · cluster/apis.rs · data/replica.rs")
+    top, ph, pw = 130, 330, 280
+    xs = [260, 560, 860]
+    roles = [("controller", "Raft leader · places partitions"), ("voter", "follows the Raft log"), ("voter", "follows the Raft log")]
+    for i, x in enumerate(xs):
+        d.panel(x, top, pw, ph, "slate", f"Node {i + 1}", "server")
+        d.box(x + 16, top + 46, pw - 32, 62, "purple", f"Raft · {roles[i][0]}", [roles[i][1]], title_size=13.5)
+        if i == 0:
+            d.box(x + 16, top + 206, pw - 32, 104, "green", "orders-0 · **leader**", ["appends, fsyncs, tracks followers", "high watermark = what the", "whole ISR has"], icon="bolt", title_size=14)
+        else:
+            d.box(x + 16, top + 206, pw - 32, 104, "teal", "orders-0 · follower", ["fetches from the leader,", "same bytes, same offsets;", "in the ISR while caught up"], icon="layers", title_size=14)
+        others = [("orders-1 · leader", "green"), ("orders-2 · follower", "teal")] if i == 1 else \
+                 [("orders-1 · follower", "teal"), ("orders-2 · leader", "green")] if i == 2 else \
+                 [("orders-1 · follower", "teal"), ("orders-2 · follower", "teal")]
+        for j, (n, c) in enumerate(others):
+            d.chip(x + 16, top + 124 + j * 38, pw - 32, n, c, mono=True)
+    # producer and consumers
+    d.chip(40, top + 232, 180, "producer · acks=all", "blue")
+    d.chip(40, top + 278, 180, "consumers", "blue")
+    d.arrow([(220, top + 247), (276, top + 247)], color="blue")
+    d.arrow([(276, top + 293), (220, top + 293)], color="blue")
+    # replication: followers fetch from the leader
+    d.arrow([(576, top + 258), (524, top + 258)], color="teal", dashed=True)
+    d.arrow([(1000, top + 310), (1000, top + 352), (400, top + 352), (400, top + 314)], color="teal", dashed=True)
+    d.raw(lambda dark: pill(700, top + 352, "followers fetch from the leader (Kafka's replica fetcher)", THEME[dark]))
+    # Raft log between nodes
+    d.arrow([(524, top + 77), (576, top + 77)], color="purple", both=True)
+    d.arrow([(824, top + 77), (876, top + 77)], color="purple", both=True)
+    d.text(700, top - 10, "Raft log: topics, leaders, ISRs, users, ACLs, node membership", 12.5, 600, "purple", "middle")
+    d.text(130, top + 180, "ack only when every", 12, 400, "muted", "middle")
+    d.text(130, top + 198, "ISR member has it", 12, 400, "muted", "middle")
+    # operations
+    y2 = top + 386
+    ops = [("A node dies", "pulse", "red", ["no heartbeat for 5 s: fenced", "a new leader comes from the ISR", "clients get NOT_LEADER and retry", "`tests/failover.sh`: 0 acked lost"]),
+           ("Grow and shrink", "server", "saffron", ["`vayu cluster add-node`: learner,", "then voter once caught up", "`remove-node` moves replicas off", "first; never breaks the quorum"]),
+           ("Move and balance", "swap", "blue", ["`kafka-reassign-partitions.sh`", "throttle slows only replicas", "outside the ISR, never acks=all", "preferred leaders rebalanced"])]
+    for i, (t, ic, c, lines) in enumerate(ops):
+        d.box(40 + i * 380, y2, 360, 134, c, t, lines, icon=ic, title_size=15)
+    return d
+
+
+ALL = [overview, write_path, read_path, storage, groups, schedule, compaction, security, testing, cluster]
 
 
 def chrome():

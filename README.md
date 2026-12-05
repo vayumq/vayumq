@@ -8,12 +8,14 @@
 <h3 align="center">All your event data in one open binary.</h3>
 
 <p align="center">
-  Kafka-compatible streaming, scheduled messages, built-in Postgres CDC and a web console.<br>
+  Kafka-compatible streaming, queues, exactly-once transactions, scheduled messages,<br>
+  built-in Postgres CDC and a web console.<br>
   One Rust binary, <code>vayu</code>. Existing Kafka clients work unchanged.
 </p>
 
 <p align="center">
   <a href="https://github.com/vayumq/vayumq/actions/workflows/ci.yml"><img src="https://github.com/vayumq/vayumq/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
+  <a href="https://github.com/vayumq/vayumq/releases/latest"><img src="https://img.shields.io/github/v/release/vayumq/vayumq" alt="Latest release"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-AGPL--3.0-blue" alt="License: AGPL-3.0"></a>
   <img src="https://img.shields.io/badge/status-early%20%C2%B7%20replication%20new-orange" alt="Status: early, replication is new">
 </p>
@@ -35,7 +37,7 @@
 ## Why VayuMQ
 
 Teams often run three or four systems for event data: Kafka for streams, Kafka Connect + Debezium
-for database changes, Redis/RabbitMQ/SQS for delayed jobs, plus a UI. VayuMQ puts them in one
+for database changes, RabbitMQ/SQS for job queues and delayed jobs, plus a UI. VayuMQ puts them in one
 binary that speaks the Kafka protocol:
 
 - **Simple:** one ~20 MB binary, or a small distroless Docker image. No JVM, no ZooKeeper, no tuning.
@@ -72,6 +74,7 @@ Runnable clients for Python, Go, Node and Java are in [`examples/`](examples/).
 |---|---|
 | **Kafka compatible** | Kafka 4.x wire protocol: produce/fetch, idempotent producers, transactions and exactly-once (KIP-890), consumer groups (classic and the KIP-848 protocol), share groups (queues, KIP-932), admin and ACL APIs, compaction, retention. The Java client, Kafka CLI tools, librdkafka, franz-go and kafkajs pass the [compatibility suite](compat/). [Guide](https://vayumq.github.io/guides/kafka-compatibility/) |
 | **Scheduled topics** | Deliver a record at a chosen time (retries with backoff, reminders, timeouts) from any Kafka client: produce to `vayu.schedule` with a `vayu-deliver-after` header. Survives crashes, never delivers twice. [Guide](https://vayumq.github.io/guides/scheduled-topics/) · [example](examples/scheduled/schedule.py) |
+| **Queues (share groups)** | Kafka share groups (KIP-932): consumers share partitions, each record goes to one consumer at a time and is acknowledged one by one (accept, release, reject), with redelivery and a delivery limit for poison records. Works with `KafkaShareConsumer` and `kafka-share-groups.sh`. [Docs](docs/share-groups.md) |
 | **Built-in Postgres CDC** | `vayu cdc add shop postgres://cdc@db/app --tables public.orders`: snapshot, then every committed change as Debezium-compatible JSON, exactly once across crashes. No Kafka Connect cluster. [Guide](docs/cdc.md) · [example](examples/cdc/run.sh) |
 | **Debezium and Kafka Connect** | Prefer the standard stack? Kafka Connect and Debezium 3.7 (Postgres and MySQL) run on VayuMQ unchanged, verified across broker `kill -9`s. [Guide](https://vayumq.github.io/guides/compaction-connect/) |
 | **Web console** | `vayu start --console` for this broker, or `vayu console -b kafka1:9092` as a **standalone console for Apache Kafka and Redpanda** too: live data flow, topics, message browser with live tail, consumer lag and offset reset with dry run, ACLs, data masking. [Guide](https://vayumq.github.io/guides/console/) |
@@ -95,6 +98,10 @@ Every number here comes from a run you can repeat; the screenshots and raw outpu
 | Client compatibility | **25/25** scenarios pass across Java, Kafka CLI tools, librdkafka (Python), franz-go, kafkajs, plus `kafka-producer-perf-test` | `compat/run.sh` |
 | Crash safety | 5 × `kill -9` during writes: **340,216 acked, 0 lost, 0 duplicated**, all in order | `tests/crash.sh` |
 | 3-node failover | 10 × `kill -9` of the partition leader under acks=all load: **799,358 acked, 0 lost, 0 duplicated**; consumer group resumed with 0 reprocessed; with 2 of 3 nodes down, 0 writes acked (2026-12-04) | `tests/failover.sh` |
+| Transactions | 3 nodes, 4 rounds of `kill -9` of the transaction coordinator and partition leaders: read_committed sees **6,000/6,000 exactly once, 0 aborted** (2026-12-04) | `tests/transactions.sh` |
+| Cluster operations | add a node, move partitions to it with a `kill -9` mid-move, remove a node, all under acks=all load: **107,800 acked, 0 lost, 0 duplicated**, replicas byte-identical (2026-12-04) | `tests/cluster-ops.sh` |
+| Queues (share groups) | 3,000 records, 4 × `kill -9` of the coordinator and leaders: nothing delivered again after an acknowledgement; read_committed **100/100 committed, 0 aborted** (2026-12-04) | `tests/share-groups.sh` |
+| KIP-848 consumer protocol | coordinator and leader `kill -9`s: **54,611 acked, 54,611 consumed, 0 lost**, no partition owned twice (2026-12-04) | `tests/consumer-protocol.sh` |
 | Cluster security | users and ACLs changed through any node apply on every node; a deleted user stays deleted after restarts; node-to-node mutual TLS refuses plain TCP, other CAs and unauthorized certificates | `tests/cluster-security.sh`, `tests/cluster-tls.sh` |
 | Protocol fuzzing | 20,000 malformed and mutated frames + 5,000 SASL cases: **no crash, no hang** | `cargo test --release --test fuzz` |
 | Kafka Connect | worker restart resumes from compacted topics: **600 lines in, 600 out, none duplicated** | `docs/proof/connect.sh` |
@@ -119,15 +126,24 @@ More: [unit tests](docs/proof/cargo-test.png) · [fuzzer](docs/proof/fuzz.png) �
   </picture>
 </p>
 
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/diagrams/10-cluster-dark.png">
+    <img src="docs/diagrams/10-cluster.png" alt="A 3-node VayuMQ cluster: Raft metadata quorum, partition leaders and followers, failover, adding and removing nodes" width="900">
+  </picture>
+</p>
+
 One process: Kafka listeners (plain/TLS/SASL) → request pipeline → per-partition append-only
-segment logs with group-commit fsync → fetch, consumer groups, scheduler, CDC connectors, console
-and MCP on top. The wire format comes from [`crates/vayumq-protocol`](crates/vayumq-protocol/), our maintained copy of
+segment logs with group-commit fsync → fetch, consumer and share groups, transactions, scheduler, CDC
+connectors, console and MCP on top. In a cluster, a Raft quorum holds the metadata and every
+partition is replicated Kafka-style (leader, followers, ISR). The wire format comes from [`crates/vayumq-protocol`](crates/vayumq-protocol/), our maintained copy of
 [`kafka-protocol-rs`](https://github.com/tychedelia/kafka-protocol-rs) (MIT/Apache); server, storage, groups and everything else are VayuMQ's own code, written against Kafka's
 behaviour and tests. More: [DESIGN.md](DESIGN.md) and the diagrams of the
 [write path](docs/diagrams/02-write-path.png), [read path](docs/diagrams/03-read-path.png),
 [storage layout](docs/diagrams/04-storage-layout.png), [consumer groups](docs/diagrams/05-consumer-groups.png),
 [scheduled topics](docs/diagrams/06-scheduled-topics.png), [compaction](docs/diagrams/07-compaction-swap.png),
-[security](docs/diagrams/08-security-handshake.png) and [testing](docs/diagrams/09-how-we-prove-it.png).
+[security](docs/diagrams/08-security-handshake.png), [testing](docs/diagrams/09-how-we-prove-it.png) and the
+[cluster](docs/diagrams/10-cluster.png).
 
 ## Commands
 
@@ -138,6 +154,7 @@ behaviour and tests. More: [DESIGN.md](DESIGN.md) and the diagrams of the
 | `vayu produce <topic>` | One record per stdin line; `--parse-key --key-separator ':'`, `--partition`, `--acks`, `--deliver-after 5s` |
 | `vayu consume <topic>` | `--from-beginning`, `--partition`, `--offset`, `--max-messages`, `--timeout-ms`, `--print-key`, `--print-offset` |
 | `vayu cdc add\|list\|remove` | Built-in Postgres change data capture |
+| `vayu cluster status\|add-node\|remove-node` | Grow, shrink and inspect a cluster (`remove-node` moves the node's replicas off first) |
 | `vayu user`, `vayu acl` | SCRAM users and ACLs |
 | `vayu console` | Standalone web console for any Kafka-compatible cluster (`-b name=host:port`, several times) |
 | `vayu mcp` | MCP server on stdio for AI agents |

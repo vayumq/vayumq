@@ -4,7 +4,9 @@ All notable changes to VayuMQ are listed here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html) (pre-1.0: a minor version may break things).
 
-## [Unreleased] - 0.1.0
+## [Unreleased]
+
+## [0.1.0] - 2026-12-04
 
 First public release.
 
@@ -69,4 +71,5 @@ First public release.
   directory per broker; rebalancing counts partitions, not load. Do not run critical production workloads on it yet.
 - Share groups have no scheduled (delayed) delivery yet.
 
-[Unreleased]: https://github.com/vayumq/vayumq/commits/main
+[Unreleased]: https://github.com/vayumq/vayumq/compare/v0.1.0...HEAD
+[0.1.0]: https://github.com/vayumq/vayumq/releases/tag/v0.1.0
