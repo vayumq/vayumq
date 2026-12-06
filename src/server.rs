@@ -655,6 +655,9 @@ pub(crate) async fn handle(b: &Arc<Broker>, sess: &auth::Session, conn: u64, mut
         RequestKind::OffsetForLeaderEpoch(r) => {
             ready(done(ResponseKind::OffsetForLeaderEpoch(cluster::apis::offset_for_leader_epoch(&b, &az, r))))
         }
+        RequestKind::AlterReplicaLogDirs(r) => {
+            ready(done(ResponseKind::AlterReplicaLogDirs(cluster::apis::alter_replica_log_dirs(&b, &az, r))))
+        }
         RequestKind::DescribeLogDirs(r) => {
             ready(done(ResponseKind::DescribeLogDirs(cluster::apis::describe_log_dirs(&b, &az, r))))
         }

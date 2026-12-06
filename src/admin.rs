@@ -755,6 +755,39 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
+    /// AlterReplicaLogDirs with one log dir per broker: the broker's own dir is a no-op success,
+    /// another path is KAFKA_STORAGE_ERROR, a partition without a replica here NOT_LEADER_OR_FOLLOWER.
+    #[tokio::test]
+    async fn alter_replica_log_dirs_with_one_dir() {
+        use kafka_protocol::messages::alter_replica_log_dirs_request::{AlterReplicaLogDir, AlterReplicaLogDirTopic};
+        let (b, dir) = broker("logdirs");
+        let az = crate::auth::Authz {
+            sec: Arc::new(crate::auth::Security::disabled()),
+            principal: "User:ANONYMOUS".into(),
+            host: "h".into(),
+        };
+        let req = |path: &std::path::Path, parts: Vec<i32>| {
+            AlterReplicaLogDirsRequest::default().with_dirs(vec![
+                AlterReplicaLogDir::default().with_path(s(path.to_string_lossy())).with_topics(vec![
+                    AlterReplicaLogDirTopic::default().with_name(TopicName(s("t"))).with_partitions(parts),
+                ]),
+            ])
+        };
+        let codes = |r| {
+            crate::cluster::apis::alter_replica_log_dirs(&b, &az, r).results[0]
+                .partitions
+                .iter()
+                .map(|p| (p.partition_index, p.error_code))
+                .collect::<Vec<_>>()
+        };
+        let have: Vec<i32> = (0..2).filter(|p| dir.join(format!("t-{p}")).is_dir()).collect();
+        assert!(!have.is_empty(), "the topic has partition dirs");
+        assert_eq!(codes(req(&dir, have.clone())), have.iter().map(|&p| (p, 0)).collect::<Vec<_>>());
+        assert_eq!(codes(req(&dir, vec![7])), vec![(7, 6)]);
+        assert_eq!(codes(req(std::path::Path::new("/nonexistent"), vec![0])), vec![(0, 56)]);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     #[tokio::test]
     async fn incremental_alter_configs_edges() {
         let (b, dir) = broker("alter");
