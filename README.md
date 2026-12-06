@@ -32,8 +32,8 @@
 
 > [!WARNING]
 > **Early release.** Every acknowledged write is fsynced to disk and survives `kill -9`. Replication
-> across 3+ nodes is new: proven by kill -9 failover tests on one machine, not yet by network-partition
-> or Jepsen-style testing.
+> across 3+ nodes is new: proven by kill -9 failover and network-partition tests on one machine, not
+> yet by an independent Jepsen analysis.
 > Don't run critical production workloads on it yet. See [Status and limits](#status-and-limits).
 
 ## Why VayuMQ
@@ -94,13 +94,14 @@ Runnable clients for Python, Go, Node and Java are in [`examples/`](examples/).
 Every number here comes from a run you can repeat; the screenshots and raw output are in
 [`docs/proof/`](docs/proof/). Measured on a laptop (Intel Core i3-1215U, 8 threads, 15 GiB RAM,
 NVMe SSD) that was running other jobs at the same time, so treat throughput as a floor. Single-node
-rows are from 2026-11-28, cluster rows from 2026-12-04.
+rows are from 2026-11-28, cluster rows from 2026-12-04, the partition row from 2026-12-07.
 
 | What | Result | Rerun |
 |---|---|---|
 | Client compatibility | **25/25** scenarios pass across Java, Kafka CLI tools, librdkafka (Python), franz-go, kafkajs, plus `kafka-producer-perf-test` | `compat/run.sh` |
 | Crash safety | 5 × `kill -9` during writes: **340,216 acked, 0 lost, 0 duplicated**, all in order | `tests/crash.sh` |
 | 3-node failover | 10 × `kill -9` of the partition leader under acks=all load: **799,358 acked, 0 lost, 0 duplicated**; consumer group resumed with 0 reprocessed; with 2 of 3 nodes down, 0 writes acked | `tests/failover.sh` |
+| Network partitions | 82 rounds through a proxy between the nodes: leader or controller cut off, one-way cuts, split followers, flapping and slow links, leader paused with SIGSTOP, all under acks=all load: **6,536,860 acked, 0 lost, 0 duplicated**, replicas byte-identical | `tests/partition.sh` |
 | Transactions | 3 nodes, 4 rounds of `kill -9` of the transaction coordinator and partition leaders: read_committed sees **6,000/6,000 exactly once, 0 aborted** | `tests/transactions.sh` |
 | Cluster operations | add a node, move partitions to it with a `kill -9` mid-move, remove a node, all under acks=all load: **107,800 acked, 0 lost, 0 duplicated**, replicas byte-identical | `tests/cluster-ops.sh` |
 | Queues (share groups) | 3,000 records, 4 × `kill -9` of the coordinator and leaders: nothing delivered again after an acknowledgement; read_committed **100/100 committed, 0 aborted** | `tests/share-groups.sh` |
@@ -173,12 +174,12 @@ Documentation: **[vayumq.github.io](https://vayumq.github.io)** (source in [vayu
 
 VayuMQ is early. What works is tested hard (see [Proof](#proof)); what is missing is listed here.
 
-- **Replication is new.** It is proven by `kill -9` tests on one machine, not yet by network-partition
-  or Jepsen-style testing. See the [cluster guide](https://vayumq.github.io/guides/cluster/) and
+- **Replication is new.** It is proven by `kill -9` and network-partition tests on one machine, not
+  yet by an independent Jepsen analysis. See the [cluster guide](https://vayumq.github.io/guides/cluster/) and
   [design and limits](docs/replication.md). Without `--peers`, VayuMQ is a single node.
 - **Single node only for now:** scheduled topics and Postgres CDC.
-- **Kafka APIs not supported yet:** client quotas, delegation tokens, Kafka Streams groups
-  (KIP-1071). Every supported API
+- **Kafka APIs not supported yet:** delegation tokens, Kafka Streams groups (KIP-1071);
+  client quotas cover byte rates only (no `request_percentage` or IP connection rates). Every supported API
   and version is in the [compatibility guide](https://vayumq.github.io/guides/kafka-compatibility/).
 - **Not yet for critical production.** Fine for development, testing, CI and internal tools; run a
   3-node cluster for workloads that must survive losing a machine. Run it, break it, tell us.
@@ -187,7 +188,7 @@ VayuMQ is early. What works is tested hard (see [Proof](#proof)); what is missin
 
 | Now | Next | Then |
 |---|---|---|
-| Client quotas, Helm chart, deterministic simulation testing | Scheduled delivery for share groups, MCP over OAuth for remote agents, scheduled topics and CDC in cluster mode | Tiered storage on S3, Schema Registry (Confluent-compatible API), Iceberg topics, migration tool, Kubernetes operator, Jepsen |
+| Helm chart, deterministic simulation testing | Scheduled delivery for share groups, MCP over OAuth for remote agents, scheduled topics and CDC in cluster mode | Tiered storage on S3, Schema Registry (Confluent-compatible API), Iceberg topics, migration tool, Kubernetes operator, Jepsen |
 
 Full roadmap: [DESIGN.md](DESIGN.md#roadmap).
 

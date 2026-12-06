@@ -162,8 +162,8 @@ empty (no ELR).
 Kafka refuses to let an old broker join a cluster whose `metadata.version` it doesn't support,
 and new record types are only written once the version is finalized. Here:
 
-- `meta::LEVEL` is the newest metadata level a binary reads and writes (1 in this release:
-  reassignment fields, the commands above, dynamic broker configs). `Meta::version` is the
+- `meta::LEVEL` is the newest metadata level a binary reads and writes (2: level 1 brought
+  reassignment fields, the commands above and dynamic broker configs; level 2 client quotas). `Meta::version` is the
   cluster's finalized level, 0 for clusters made before levels existed.
 - A command above the finalized level is refused before it reaches the log (`Cluster::propose`
   and the controller both check, `UNSUPPORTED_VERSION`), so a node still on the old binary never
@@ -351,6 +351,19 @@ same way Raft and metadata proposals do: with cluster certificates only brokers 
   duplicated 0`). A consumer group commits, its coordinator is killed, and a new member resumes
   exactly at the committed offsets (0 reprocessed, 0 missing). With 2 of 3 nodes down, 100
   acks=all writes all fail and none is acked.
+- `tests/partition.sh` (Jepsen-style): every node advertises a proxy port in `--peers` and binds
+  its real one with `--cluster-listen`, so all node-to-node traffic passes through
+  `tests/nemesis.py`, which can stall any direction of any link (bytes are held, never dropped
+  mid-stream, as with a firewall dropping packets that TCP retransmits later) or slow every link.
+  Clients still reach every node, so the producer keeps talking to a leader that is cut off.
+  Each round, under continuous idempotent acks=all load, one fault for 4-25 s: the leader of
+  partition 0 or the Raft controller cut off from both other nodes, the leader able to receive
+  but not send, two followers unable to reach each other while the leader sees both, the leader
+  cut and healed every half second, 300 ms on every link, or the leader's process paused with
+  SIGSTOP (a frozen VM or long GC pause) and resumed still believing it leads; then heal and wait for every ISR to
+  be full. Result: **every acked record is found exactly once, in order and at its acked offset,
+  and the replicas are byte-identical**. 2026-12-07: 82 rounds (40 mixed with 4-10 s faults, 30
+  with 10-25 s faults, 12 pauses of 6-20 s), 6,536,860 acked, 0 lost, 0 duplicated.
 - `tests/transactions.sh`: a Java exactly-once consume-transform-produce loop runs while the
   transaction coordinator and partition leaders are killed with `kill -9` in turns; a
   `read_committed` consumer then sees **every input exactly once and no aborted record**, a
@@ -405,8 +418,9 @@ same way Raft and metadata proposals do: with cluster certificates only brokers 
 - Followers don't serve consumers (no KIP-392 rack-aware fetching), no fetch sessions.
 - Fixed timings: heartbeat 500 ms, session timeout 5 s, replica lag 10 s, Raft election
   1-2 s. A leader failover takes about 5-9 s in the tests (fencing), Kafka's default is ~9 s.
-- Deterministic simulation and Jepsen testing of the cluster are not done; the proof today is the
-  kill -9 tests above and the unit tests.
+- Deterministic simulation and an independent Jepsen analysis are not done; the proof today is the
+  kill -9 and partition tests above (one machine, loopback, three nodes) and the unit tests.
+  Clock skew and disk faults (fsync errors, torn writes beyond the tail) are not injected.
 
 ## Dependencies added
 

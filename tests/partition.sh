@@ -9,9 +9,12 @@
 #   bridge   two followers cannot reach each other; the third node sees both
 #   flap     the leader is cut and healed every half second
 #   slow     every link waits 300 ms per chunk
+#   pause    the leader's process is stopped (SIGSTOP, like a long GC pause or a frozen VM) and
+#            resumed: it wakes up still believing it leads, with clients connected to it
 # Then every acked message must be there exactly once, in order and at its acked offset
 # (tests/crash.py verify), and the replicas must be byte-identical.
 #   tests/partition.sh        Env: ROUNDS (default 12), SEED, FAULT_MIN/FAULT_MAX seconds (4-10),
+#                             KINDS (space-separated subset of the faults above, default all),
 #                             PORT_BASE, DATA (default /var/tmp/vayu-part, wiped), RATE msgs/s
 set -u
 DATA=${DATA:-/var/tmp/vayu-part}
@@ -26,7 +29,7 @@ CONTROL=$WORK/nemesis
 proxy_port() { echo $((PB + 100 * $1 + 2)); }
 PEERS=1@127.0.0.1:$(proxy_port 1),2@127.0.0.1:$(proxy_port 2),3@127.0.0.1:$(proxy_port 3)
 CLUSTER_LISTEN=1
-trap 'nodes_kill_all; [ -n "${NEMESIS:-}" ] && kill "$NEMESIS" 2>/dev/null; docker rm -f $PRODUCER >/dev/null 2>&1' EXIT
+trap 'for i in $NODES; do [ -n "${PID[$i]:-}" ] && kill -CONT "${PID[$i]}" 2>/dev/null; done; nodes_kill_all; [ -n "${NEMESIS:-}" ] && kill "$NEMESIS" 2>/dev/null; docker rm -f $PRODUCER >/dev/null 2>&1' EXIT
 trap 'exit 130' INT TERM
 fail() { echo "FAIL: $*"; echo "seed $SEED, logs kept in $WORK"; exit 1; }
 
@@ -65,7 +68,7 @@ PRODUCER_JOB=$!
 progress() { cat "$WORK/progress" 2>/dev/null || echo "0 0"; }
 for _ in $(seq 300); do [ "$(progress | cut -d' ' -f2)" -gt 0 ] && break; sleep 0.2; done
 
-KINDS=(isolate-leader isolate-controller oneway bridge flap slow)
+read -r -a KINDS <<< "${KINDS:-isolate-leader isolate-controller oneway bridge flap slow pause}"
 for r in $(seq "$ROUNDS"); do
   sleep "$((1 + RANDOM % 3)).$((RANDOM % 10))"
   kind=${KINDS[$((RANDOM % ${#KINDS[@]}))]}
@@ -85,6 +88,7 @@ for r in $(seq "$ROUNDS"); do
       apply "$(printf 'cut %s %s\ncut %s %s\n' "${f[0]}" "${f[1]}" "${f[1]}" "${f[0]}")" ;;
     flap) what="node $leader cut and healed every 0.5 s" ;;
     slow) what="300 ms on every link"; apply "delay 300" ;;
+    pause) what="node $leader (leader) paused (SIGSTOP)"; kill -STOP "${PID[$leader]}" ;;
   esac
   printf 'round %2d/%d: %-18s %s for %s s  sent=%s acked=%s\n' "$r" "$ROUNDS" "$kind" "$what" "$hold" "$sent" "$acked"
   if [ "$kind" = flap ]; then
@@ -93,6 +97,7 @@ for r in $(seq "$ROUNDS"); do
   else
     sleep "$hold"
   fi
+  [ "$kind" = pause ] && kill -CONT "${PID[$leader]}"
   heal
   t0=$SECONDS
   until full_isr "$TOPIC" 1 && full_isr "$TOPIC" 2 && full_isr "$TOPIC" 3; do
