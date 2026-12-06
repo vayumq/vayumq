@@ -36,8 +36,9 @@ use crate::auth::scram::{Credential, Mechanism};
 
 pub const NO_LEADER: i32 = -1;
 /// The newest metadata level this binary reads and writes. Level 1: partition reassignment,
-/// leader elections, broker removal, dynamic broker configs (replication throttles).
-pub const LEVEL: u32 = 1;
+/// leader elections, broker removal, dynamic broker configs (replication throttles). Level 2:
+/// client quotas.
+pub const LEVEL: u32 = 2;
 
 const UNKNOWN_TOPIC_OR_PARTITION: i16 = 3;
 const NOT_LEADER_OR_FOLLOWER: i16 = 6;
@@ -82,6 +83,9 @@ pub struct Meta {
     /// with that id is added again.
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub removed: BTreeSet<i32>,
+    /// Client quotas (Kafka's ClientQuotaRecord), the same on every node.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub quotas: Vec<crate::quota::Quota>,
 }
 
 fn is_zero(v: &u32) -> bool {
@@ -237,6 +241,10 @@ pub enum Cmd {
         broker: i32,
         configs: BTreeMap<String, String>,
     },
+    /// Level 2: set or remove client quotas (AlterClientQuotas).
+    AlterQuotas {
+        ops: Vec<crate::quota::Op>,
+    },
 }
 
 impl Cmd {
@@ -249,6 +257,7 @@ impl Cmd {
             | Cmd::RemoveBroker { .. }
             | Cmd::AdmitBroker { .. }
             | Cmd::SetBrokerConfigs { .. } => 1,
+            Cmd::AlterQuotas { .. } => 2,
             // Proposed only once every node supports `level`.
             Cmd::SetVersion { .. } => 0,
             _ => 0,
@@ -487,6 +496,10 @@ impl Meta {
                 } else {
                     self.broker_configs.insert(*broker, configs.clone());
                 }
+                Ok(())
+            }
+            Cmd::AlterQuotas { ops } => {
+                crate::quota::apply(&mut self.quotas, ops);
                 Ok(())
             }
         }
@@ -1151,12 +1164,17 @@ mod tests {
         let mut m = cluster(3);
         create(&mut m, "t", 1, 3).unwrap();
         let json = serde_json::to_string(&m).unwrap();
-        for key in ["version", "broker_configs", "removed", "adding", "removing"] {
+        for key in ["version", "broker_configs", "removed", "adding", "removing", "quotas"] {
             assert!(!json.contains(key), "{key} in {json}");
         }
         let back: Meta = serde_json::from_str(&json).unwrap();
         assert_eq!(back, m);
-        m.apply(&Cmd::SetVersion { level: 1 }).unwrap();
+        let q =
+            Cmd::AlterQuotas { ops: vec![([("user".into(), None)].into(), "producer_byte_rate".into(), Some(1e6))] };
+        assert_eq!(m.apply(&q).unwrap_err().0, UNSUPPORTED_VERSION, "client quotas need level 2");
+        m.apply(&Cmd::SetVersion { level: 2 }).unwrap();
+        m.apply(&q).unwrap();
+        assert_eq!(m.quotas.len(), 1);
         m.apply(&Cmd::SetBrokerConfigs { broker: -1, configs: [("a".into(), "1".into())].into() }).unwrap();
         m.apply(&Cmd::SetBrokerConfigs { broker: 2, configs: [("a".into(), "2".into())].into() }).unwrap();
         assert_eq!(

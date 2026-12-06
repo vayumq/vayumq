@@ -20,7 +20,7 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::net::TcpListener;
 
 use crate::auth::{self, acl, apis};
-use crate::{admin, cluster, data, group, metrics, schedule, share, txn};
+use crate::{admin, cluster, data, group, metrics, quota, schedule, share, txn};
 use std::sync::atomic::Ordering::Relaxed;
 
 pub struct Broker {
@@ -57,6 +57,7 @@ const SUPPORTED: &[(ApiKey, i16, i16)] = &[
     (ApiKey::AlterUserScramCredentials, 0, 0),
     // Answered with no quotas (none exist); kafka-configs.sh --describe --entity-type users needs it.
     (ApiKey::DescribeClientQuotas, 0, 1),
+    (ApiKey::AlterClientQuotas, 0, 1),
 ];
 
 fn supported() -> impl Iterator<Item = &'static (ApiKey, i16, i16)> {
@@ -70,6 +71,7 @@ fn supported() -> impl Iterator<Item = &'static (ApiKey, i16, i16)> {
 }
 
 const UNSUPPORTED_VERSION: i16 = 35;
+const UNKNOWN_SERVER_ERROR: i16 = -1;
 const UNKNOWN_TOPIC_OR_PARTITION: i16 = 3;
 const INVALID_TOPIC_EXCEPTION: i16 = 17;
 const TOPIC_ALREADY_EXISTS: i16 = 36;
@@ -279,6 +281,7 @@ where
             if sess.expired() {
                 bail!("session expired (connections.max.reauth.ms) without re-authentication");
             }
+            quota::unmuted(conn).await; // a throttled client's next request waits (KIP-219)
             if tx.send(handle(&broker, &sess, conn, Bytes::from(frame)).await?).await.is_err() {
                 return Ok(()); // writer died; its error is reported below
             }
@@ -286,9 +289,20 @@ where
     };
     let res = read.await;
     share::disconnected(&broker, conn); // its share sessions end, their records are released
+    quota::disconnected(conn);
     drop(tx);
     writer.await??;
     res
+}
+
+/// A throttled response: clients that throttle themselves (KIP-219) get it at once and the
+/// connection is muted; older request versions get it late, as Kafka did before KIP-219.
+async fn throttle(conn: u64, t: std::time::Duration, client_throttles: bool) {
+    if client_throttles {
+        quota::mute(conn, t);
+    } else if !t.is_zero() {
+        tokio::time::sleep(t).await;
+    }
 }
 
 fn ready(r: Result<BytesMut>) -> Reply {
@@ -343,6 +357,7 @@ pub(crate) async fn handle(b: &Arc<Broker>, sess: &auth::Session, conn: u64, mut
         _ => bail!("unsupported {api:?} v{version}"),
     }
 
+    let size = frame.len();
     let header = RequestHeader::decode(&mut frame, api.request_header_version(version)).context("request header")?;
     let req = RequestKind::decode(api, &mut frame, version).context("request body")?;
 
@@ -397,18 +412,45 @@ pub(crate) async fn handle(b: &Arc<Broker>, sess: &auth::Session, conn: u64, mut
                 None => None,
             };
             let durable = data::produce_txn(&b, r, version, checks); // appends happen here, in request order
+            let client = header.client_id.as_deref().unwrap_or("").to_string();
             Box::pin(async move {
-                let resp = schedule::add_rejected(durable.await, rejected);
+                let mut resp = schedule::add_rejected(durable.await, rejected);
                 metrics::PRODUCE_LATENCY.record(t0.elapsed());
+                // ClientQuotaManager: the request's bytes count against producer_byte_rate.
+                let user = quota::user_of(&az.principal);
+                let t = az.sec.with_quotas(|q| quota::record(q, quota::PRODUCER_BYTE_RATE, user, &client, size));
+                resp.throttle_time_ms = t.as_millis().min(i32::MAX as u128) as i32;
+                throttle(conn, t, version >= 6).await;
                 if acks0 { Ok(BytesMut::new()) } else { done(ResponseKind::Produce(resp)) }
             })
         }
         RequestKind::Fetch(mut r) => {
             let denied = apis::fetch(&az, &mut r);
+            let client = header.client_id.as_deref().unwrap_or("").to_string();
+            // Under a consumer_byte_rate quota a fetch returns at most one second of it (Kafka caps
+            // fetch.max.bytes at the bytes its quota window allows), so no single answer outgrows it.
+            let user = quota::user_of(&az.principal).to_string();
+            if let Some((rate, _)) =
+                az.sec.with_quotas(|q| quota::resolve(q, &user, &client, quota::CONSUMER_BYTE_RATE))
+            {
+                r.max_bytes = r.max_bytes.min(rate.min(i32::MAX as f64) as i32);
+                r.min_bytes = r.min_bytes.min(r.max_bytes);
+            }
             Box::pin(async move {
                 let mut resp = data::fetch(&b, r, version).await;
-                b.store.count_fetch(&resp);
                 resp.responses.extend(denied);
+                // ClientQuotaManager: the response's bytes count against consumer_byte_rate.
+                let bytes: usize = resp
+                    .responses
+                    .iter()
+                    .flat_map(|t| &t.partitions)
+                    .filter_map(|p| p.records.as_ref())
+                    .map(|r| r.len())
+                    .sum();
+                let t = az.sec.with_quotas(|q| quota::record(q, quota::CONSUMER_BYTE_RATE, &user, &client, bytes));
+                resp.throttle_time_ms = t.as_millis().min(i32::MAX as u128) as i32;
+                b.store.count_fetch(&resp);
+                throttle(conn, t, version >= 8).await;
                 done(ResponseKind::Fetch(resp))
             })
         }
@@ -622,16 +664,36 @@ pub(crate) async fn handle(b: &Arc<Broker>, sess: &auth::Session, conn: u64, mut
         RequestKind::DescribeUserScramCredentials(r) => {
             ready(done(ResponseKind::DescribeUserScramCredentials(apis::describe_scram(&az, r))))
         }
-        RequestKind::DescribeClientQuotas(_) => {
+        RequestKind::DescribeClientQuotas(r) => {
             // KafkaApis.handleDescribeClientQuotasRequest: DESCRIBE_CONFIGS on the cluster.
-            let resp = DescribeClientQuotasResponse::default().with_error_message(None);
             let resp = if az.cluster(acl::DESCRIBE_CONFIGS) {
-                resp.with_entries(Some(vec![]))
+                az.sec.with_quotas(|q| quota::describe(q, &r))
             } else {
-                resp.with_error_code(auth::CLUSTER_AUTHORIZATION_FAILED)
+                DescribeClientQuotasResponse::default()
+                    .with_error_message(None)
+                    .with_error_code(auth::CLUSTER_AUTHORIZATION_FAILED)
             };
             ready(done(ResponseKind::DescribeClientQuotas(resp)))
         }
+        RequestKind::AlterClientQuotas(r) => Box::pin(async move {
+            // KafkaApis.handleAlterClientQuotasRequest: ALTER_CONFIGS on the cluster.
+            let (mut entries, ops) = quota::alter(&r);
+            let fail = |entries: &mut Vec<_>, code: i16, msg: String| {
+                for e in entries.iter_mut().filter(|e: &&mut alter_client_quotas_response::EntryData| e.error_code == 0)
+                {
+                    e.error_code = code;
+                    e.error_message = Some(StrBytes::from_string(msg.clone()));
+                }
+            };
+            if !az.cluster(acl::ALTER_CONFIGS) {
+                fail(&mut entries, auth::CLUSTER_AUTHORIZATION_FAILED, "Cluster authorization failed.".into());
+            } else if !r.validate_only
+                && let Err(e) = az.sec.alter_quotas(ops).await
+            {
+                fail(&mut entries, UNKNOWN_SERVER_ERROR, e.to_string());
+            }
+            done(ResponseKind::AlterClientQuotas(AlterClientQuotasResponse::default().with_entries(entries)))
+        }),
         RequestKind::AlterPartitionReassignments(r) => Box::pin(async move {
             done(ResponseKind::AlterPartitionReassignments(cluster::apis::alter_reassignments(&b, &az, r).await))
         }),

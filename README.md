@@ -177,8 +177,8 @@ VayuMQ is early. What works is tested hard (see [Proof](#proof)); what is missin
   or Jepsen-style testing. See the [cluster guide](https://vayumq.github.io/guides/cluster/) and
   [design and limits](docs/replication.md). Without `--peers`, VayuMQ is a single node.
 - **Single node only for now:** scheduled topics and Postgres CDC.
-- **Kafka APIs not supported yet:** the old `AlterConfigs` (`IncrementalAlterConfigs` works), client
-  quotas, delegation tokens, Kafka Streams groups (KIP-1071). Every supported API
+- **Kafka APIs not supported yet:** client quotas, delegation tokens, Kafka Streams groups
+  (KIP-1071). Every supported API
   and version is in the [compatibility guide](https://vayumq.github.io/guides/kafka-compatibility/).
 - **Not yet for critical production.** Fine for development, testing, CI and internal tools; run a
   3-node cluster for workloads that must survive losing a machine. Run it, break it, tell us.
@@ -187,7 +187,7 @@ VayuMQ is early. What works is tested hard (see [Proof](#proof)); what is missin
 
 | Now | Next | Then |
 |---|---|---|
-| The remaining admin APIs (AlterConfigs, client quotas), Helm chart, deterministic simulation testing | Scheduled delivery for share groups, MCP over OAuth for remote agents, scheduled topics and CDC in cluster mode | Tiered storage on S3, Schema Registry (Confluent-compatible API), Iceberg topics, migration tool, Kubernetes operator, Jepsen |
+| Client quotas, Helm chart, deterministic simulation testing | Scheduled delivery for share groups, MCP over OAuth for remote agents, scheduled topics and CDC in cluster mode | Tiered storage on S3, Schema Registry (Confluent-compatible API), Iceberg topics, migration tool, Kubernetes operator, Jepsen |
 
 Full roadmap: [DESIGN.md](DESIGN.md#roadmap).
 

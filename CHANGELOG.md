@@ -11,6 +11,19 @@ All notable changes to VayuMQ are listed here. The format follows
 - AlterConfigs (the old, non-incremental API that librdkafka's `alter_configs`, Redpanda Console
   and older tools send): replaces a topic's, broker's or share group's whole set of overrides, as
   in Kafka; unlisted overrides go back to their defaults (`tests/alter-configs.sh`).
+- Client quotas: AlterClientQuotas and DescribeClientQuotas for `producer_byte_rate` and
+  `consumer_byte_rate` per user, client id or both, with defaults and Kafka's precedence
+  (`kafka-configs.sh --entity-type users|clients`). Produce and Fetch are throttled to them: the
+  response carries `throttle_time_ms` and the connection is muted meanwhile (KIP-219); a throttled
+  fetch answers empty. Replicated through Raft in a cluster (metadata level 2: a cluster raises it
+  once every node runs this version). Not yet: `request_percentage`, `controller_mutation_rate`,
+  IP connection-rate quotas (`tests/quotas.sh`).
+- Network partition test (`tests/partition.sh`): a TCP proxy between the nodes isolates leaders
+  and the controller, cuts one direction only, splits two followers, flaps links and slows them,
+  while a producer writes with acks=all; every acked message must survive, exactly once and in
+  order, and the replicas must end byte-identical.
+- `--cluster-listen`: bind cluster traffic to another address than this node's `--peers` entry
+  (behind NAT or a proxy).
 - AlterReplicaLogDirs: a broker has one log dir, so moving a replica to it succeeds and changes
   nothing; any other path is refused as an offline log dir, as in Kafka.
 - **DeleteRecords** (`kafka-delete-records.sh`, Kafka Streams repartition purging): moves a

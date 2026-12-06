@@ -30,7 +30,7 @@ node), simplified.
 | High watermark, ISR, epochs, truncation | `src/data/replica.rs` | `core/.../cluster/Partition.scala`, `storage/.../epoch/LeaderEpochFileCache.java` |
 | Internal transport | `src/cluster/rpc.rs` | the controller and inter-broker listeners |
 | Membership changes, rebalancing, replication throttle | `src/cluster.rs` (`add_node`, `remove_node`, `rebalance_leaders`, `Throttle`) | `KafkaRaftClient` AddVoterHandler/RemoveVoterHandler (KIP-853), `QuorumController` leader balancing, `ReplicationQuotaManager` |
-| Cluster-ops Kafka APIs | `src/cluster/apis.rs` | `ControllerApis` / `KafkaApis` (AlterPartitionReassignments, ListPartitionReassignments, ElectLeaders, AddRaftVoter, RemoveRaftVoter, DescribeQuorum, OffsetForLeaderEpoch, DescribeTopicPartitions) |
+| Cluster-ops Kafka APIs | `src/cluster/apis.rs` | `ControllerApis` / `KafkaApis` (AlterPartitionReassignments, ListPartitionReassignments, ElectLeaders, AddRaftVoter, RemoveRaftVoter, DescribeQuorum, OffsetForLeaderEpoch, DescribeTopicPartitions, DescribeLogDirs, AlterReplicaLogDirs) |
 | `vayu cluster status/add-node/remove-node` | `src/cluster/cli.rs` | `kafka-metadata-quorum.sh`, `kafka-reassign-partitions.sh` |
 | Disk-full guard | `src/data/disk.rs` | none (Kafka takes the log dir offline) |
 
@@ -389,8 +389,8 @@ same way Raft and metadata proposals do: with cluster certificates only brokers 
   added.
 - A node that lost its disk must be removed and added back (`remove-node`, wipe, `--join`,
   `add-node`); restarting it with an empty dir under the same id is not supported.
-- Reassignment moves whole partitions between brokers; there is one log dir per broker (no
-  AlterReplicaLogDirs). No ELR (KIP-966 eligible leader replicas); unclean election only on
+- Reassignment moves whole partitions between brokers; there is one log dir per broker
+  (AlterReplicaLogDirs accepts only that dir). No ELR (KIP-966 eligible leader replicas); unclean election only on
   request.
 - The rebalancer's imbalance percentage counts partitions, not load.
 - **Scheduled topics (`vayu.schedule`) and built-in CDC are disabled in cluster mode** (warning at

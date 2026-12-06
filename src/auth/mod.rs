@@ -36,6 +36,7 @@ use scram::{Credential, Mechanism};
 
 pub const USERS_FILE: &str = "users.json";
 pub const ACLS_FILE: &str = "acls.json";
+pub const QUOTAS_FILE: &str = "quotas.json";
 
 pub const TOPIC_AUTHORIZATION_FAILED: i16 = 29;
 pub const GROUP_AUTHORIZATION_FAILED: i16 = 30;
@@ -82,6 +83,7 @@ pub struct Security {
     dir: PathBuf,
     users: RwLock<Users>,
     acls: RwLock<Vec<Acl>>,
+    quotas: RwLock<Vec<crate::quota::Quota>>,
     pub cfg: Config,
     failures: Mutex<HashMap<IpAddr, (u32, Instant)>>,
     /// Set in cluster mode: users and ACLs live in the replicated metadata.
@@ -122,6 +124,11 @@ fn save_acls(dir: &Path, a: &[Acl]) -> Result<()> {
     Ok(write_atomic(dir, ACLS_FILE, &serde_json::to_vec_pretty(a)?)?)
 }
 
+fn save_quotas(dir: &Path, q: &[crate::quota::Quota]) -> Result<()> {
+    std::fs::create_dir_all(dir)?;
+    Ok(write_atomic(dir, QUOTAS_FILE, &serde_json::to_vec_pretty(q)?)?)
+}
+
 /// The credential changes that turn `cur` into `next`: Some = add or replace, None = remove.
 fn users_diff(cur: &Users, next: &Users) -> Vec<(String, Mechanism, Option<Credential>)> {
     let mut ops = Vec::new();
@@ -146,10 +153,12 @@ impl Security {
     pub fn open(dir: &Path, cfg: Config) -> Result<Security> {
         let users = load_users(dir)?;
         let acls: Vec<Acl> = load(dir, ACLS_FILE)?;
+        let quotas = load(dir, QUOTAS_FILE)?;
         Ok(Security {
             dir: dir.to_path_buf(),
             users: RwLock::new(users),
             acls: RwLock::new(acls),
+            quotas: RwLock::new(quotas),
             cfg,
             failures: Mutex::default(),
             cluster: OnceLock::new(),
@@ -163,6 +172,7 @@ impl Security {
             dir: PathBuf::new(),
             users: RwLock::default(),
             acls: RwLock::default(),
+            quotas: RwLock::default(),
             cfg: Config::default(),
             failures: Mutex::default(),
             cluster: OnceLock::new(),
@@ -218,6 +228,41 @@ impl Security {
         c.propose(Cmd::AlterUsers { ops: ops.clone() }).await.map_err(|(code, msg)| anyhow!("{msg} (error {code})"))?;
         c.wait_for(|m| ops.iter().all(|(n, mech, cred)| m.users.get(n).and_then(|x| x.get(mech)) == cred.as_ref()))
             .await;
+        self.sync(c.me, &c.meta())
+    }
+
+    /// Run `f` on the client quotas (read lock held: keep it short).
+    pub fn with_quotas<R>(&self, f: impl FnOnce(&[crate::quota::Quota]) -> R) -> R {
+        f(&self.quotas.read().unwrap())
+    }
+
+    /// Set or remove client quotas and persist; in a cluster, through Raft.
+    pub async fn alter_quotas(&self, ops: Vec<crate::quota::Op>) -> Result<()> {
+        if ops.is_empty() {
+            return Ok(());
+        }
+        let Some(c) = self.cluster.get() else {
+            let mut g = self.quotas.write().unwrap();
+            let mut next = g.clone();
+            crate::quota::apply(&mut next, &ops);
+            save_quotas(&self.dir, &next)?;
+            *g = next;
+            return Ok(());
+        };
+        let mut want = c.meta().quotas;
+        crate::quota::apply(&mut want, &ops);
+        c.propose(Cmd::AlterQuotas { ops: ops.clone() })
+            .await
+            .map_err(|(code, msg)| anyhow!("{msg} (error {code})"))?;
+        c.wait_for(|m| {
+            ops.iter().all(|(e, k, _)| {
+                let get = |q: &[crate::quota::Quota]| {
+                    q.iter().find(|x| &x.entity == e).and_then(|x| x.values.get(k).copied())
+                };
+                get(&m.quotas) == get(&want)
+            })
+        })
+        .await;
         self.sync(c.me, &c.meta())
     }
 
@@ -288,6 +333,10 @@ impl Security {
         if *self.acls.read().unwrap() != m.acls {
             save_acls(&self.dir, &m.acls)?;
             *self.acls.write().unwrap() = m.acls.clone();
+        }
+        if *self.quotas.read().unwrap() != m.quotas {
+            save_quotas(&self.dir, &m.quotas)?;
+            *self.quotas.write().unwrap() = m.quotas.clone();
         }
         Ok(())
     }
