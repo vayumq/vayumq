@@ -23,10 +23,12 @@ node_start() { # node
   local i=$1 peers=$PEERS join=
   mkdir -p "$DATA/n$i"
   case ",$PEERS," in *",$i@"*) ;; *) peers="$PEERS,$i@127.0.0.1:$(internal_port "$i")" join=--join ;; esac
-  # LISTEN_PROTO (e.g. SASL_PLAINTEXT) and START_ARGS (extra flags) for tests that need them.
+  # LISTEN_PROTO (e.g. SASL_PLAINTEXT) and START_ARGS (extra flags) for tests that need them;
+  # CLUSTER_LISTEN=1 binds the internal port while --peers names a proxy (tests/partition.sh).
   # shellcheck disable=SC2086
   RUST_LOG=${RUST_LOG:-info} "$VAYU" start --listen "${LISTEN_PROTO:+$LISTEN_PROTO://}0.0.0.0:$(client_port "$i")" \
-    --advertised-host localhost --data-dir "$DATA/n$i" --node-id "$i" --peers "$peers" $join ${START_ARGS:-} >> "$WORK/n$i.log" 2>&1 &
+    --advertised-host localhost --data-dir "$DATA/n$i" --node-id "$i" --peers "$peers" $join ${START_ARGS:-} \
+    ${CLUSTER_LISTEN:+--cluster-listen 127.0.0.1:$(internal_port "$i")} >> "$WORK/n$i.log" 2>&1 &
   PID[$i]=$!
 }
 

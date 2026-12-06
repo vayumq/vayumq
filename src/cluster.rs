@@ -148,15 +148,17 @@ impl Cluster {
     pub async fn open(
         me: i32,
         peers: BTreeMap<i32, String>,
+        listen: Option<String>,
         data_dir: &std::path::Path,
         default_rf: i32,
         join: bool,
         rebalance: Rebalance,
     ) -> Result<(Arc<Cluster>, tokio::net::TcpListener)> {
         let addr = peers.get(&me).with_context(|| format!("--node-id {me} is not in --peers"))?.clone();
-        let listener = tokio::net::TcpListener::bind(&addr)
+        let bind = listen.unwrap_or_else(|| addr.clone());
+        let listener = tokio::net::TcpListener::bind(&bind)
             .await
-            .with_context(|| format!("cannot listen on {addr} for cluster traffic (node {me} in --peers)"))?;
+            .with_context(|| format!("cannot listen on {bind} for cluster traffic (node {me})"))?;
         let dir = data_dir.join("raft");
         let log = raft::LogStore::open(&dir)?;
         let (sm, changed) = raft::StateMachine::open(&dir)?;

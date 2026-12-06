@@ -20,6 +20,7 @@ mod data;
 mod group;
 mod mcp;
 mod metrics;
+mod quota;
 mod schedule;
 mod server;
 mod share;
@@ -137,6 +138,11 @@ struct Start {
     /// e.g. 1@host1:9193,2@host2:9193,3@host3:9193. Without it the broker runs as a single node
     #[arg(long, env = "VAYUMQ_PEERS", requires = "node_id")]
     peers: Option<String>,
+    /// Address to bind for cluster traffic when it differs from this node's --peers entry (that
+    /// entry is what the other nodes dial), e.g. 0.0.0.0:9193 behind NAT or a proxy (Kafka:
+    /// listeners vs advertised.listeners for the controller)
+    #[arg(long, env = "VAYUMQ_CLUSTER_LISTEN", requires = "peers")]
+    cluster_listen: Option<String>,
     /// Certificate (PEM) this node shows the other nodes. With --cluster-ssl-key and
     /// --cluster-ssl-ca, node-to-node traffic is mutual TLS (default: --ssl-cert/--ssl-key/--ssl-ca
     /// when all three are given). Each node's certificate needs its --peers host name or IP
@@ -428,7 +434,9 @@ async fn start(s: Start) -> anyhow::Result<()> {
                 interval: std::time::Duration::from_secs(s.leader_imbalance_check_interval_seconds.max(1)),
                 imbalance_pct: s.leader_imbalance_per_broker_percentage,
             };
-            let (c, l) = cluster::Cluster::open(me, peers, s.data_dir.as_ref(), rf, s.join, rebalance).await?;
+            let (c, l) =
+                cluster::Cluster::open(me, peers, s.cluster_listen.clone(), s.data_dir.as_ref(), rf, s.join, rebalance)
+                    .await?;
             (Some(c), Some(l))
         }
         _ => (None, None),
