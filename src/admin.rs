@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Copyright (c) 2026 VayuMQ authors
 
-//! Admin APIs: DescribeConfigs, IncrementalAlterConfigs, DeleteTopics,
+//! Admin APIs: DescribeConfigs, IncrementalAlterConfigs, AlterConfigs, DeleteTopics,
 //! CreatePartitions, DescribeCluster, DeleteRecords. Storage-side work lives in `data.rs`.
 
 use kafka_protocol::messages::create_partitions_response::CreatePartitionsTopicResult;
@@ -24,6 +24,7 @@ const POLICY_VIOLATION: i16 = 44;
 pub const SUPPORTED: &[(ApiKey, i16, i16)] = &[
     (ApiKey::DescribeConfigs, 1, 4),
     (ApiKey::IncrementalAlterConfigs, 0, 1),
+    (ApiKey::AlterConfigs, 0, 2),
     (ApiKey::DeleteTopics, 1, 6),
     (ApiKey::CreatePartitions, 0, 3),
     (ApiKey::DescribeCluster, 0, 2),
@@ -36,11 +37,15 @@ const INVALID_PARTITIONS: i16 = 37;
 const INVALID_REPLICA_ASSIGNMENT: i16 = 39;
 const INVALID_CONFIG: i16 = 40;
 const INVALID_REQUEST: i16 = 42;
+const UNSUPPORTED_VERSION: i16 = 35;
 const UNKNOWN_TOPIC_ID: i16 = 100;
 
 // ConfigResource.Type
 const TOPIC: i8 = 2;
 const BROKER: i8 = 4;
+const BROKER_LOGGER: i8 = 8;
+const CLIENT_METRICS: i8 = 16;
+const GROUP: i8 = 32;
 // DescribeConfigsResponse.ConfigSource
 const TOPIC_CONFIG: i8 = 1;
 const DYNAMIC_BROKER_CONFIG: i8 = 2;
@@ -241,6 +246,99 @@ pub async fn incremental_alter_configs(
         responses.push(out.with_error_code(code).with_error_message(msg.map(s)));
     }
     IncrementalAlterConfigsResponse::default().with_responses(responses)
+}
+
+/// AlterConfigs, the old non-incremental API: the request is a resource's whole set of overrides,
+/// so every override it does not list goes back to its default (Kafka's
+/// ConfigurationControlManager.legacyAlterConfigResource). Translated to IncrementalAlterConfigs:
+/// listed keys SET (a null value DELETE), every other override DELETE. Returns the incremental
+/// request and the answers for resources refused up front (unknown type, listed twice).
+pub fn legacy_alter_configs(
+    b: &Broker,
+    r: AlterConfigsRequest,
+) -> (IncrementalAlterConfigsRequest, Vec<alter_configs_response::AlterConfigsResourceResponse>) {
+    use incremental_alter_configs_request::{AlterConfigsResource, AlterableConfig};
+    let refuse = |res: &alter_configs_request::AlterConfigsResource, code: i16, msg: String| {
+        alter_configs_response::AlterConfigsResourceResponse::default()
+            .with_resource_type(res.resource_type)
+            .with_resource_name(res.resource_name.clone())
+            .with_error_code(code)
+            .with_error_message(Some(s(msg)))
+    };
+    let key = |res: &alter_configs_request::AlterConfigsResource| (res.resource_type, res.resource_name.to_string());
+    let mut refused = vec![];
+    let mut seen = std::collections::HashMap::new();
+    for res in &r.resources {
+        *seen.entry(key(res)).or_insert(0) += 1;
+    }
+    let mut reported = std::collections::HashSet::new();
+    let mut resources = vec![];
+    for res in &r.resources {
+        if ![TOPIC, BROKER, BROKER_LOGGER, CLIENT_METRICS, GROUP].contains(&res.resource_type) {
+            refused.push(refuse(res, UNSUPPORTED_VERSION, format!("Unknown resource type {}.", res.resource_type)));
+            continue;
+        }
+        if seen[&key(res)] > 1 {
+            // One answer per duplicated resource, none of its copies applied.
+            if reported.insert(key(res)) {
+                refused.push(refuse(res, INVALID_REQUEST, "Duplicate resource.".into()));
+            }
+            continue;
+        }
+        let listed: Vec<String> = res.configs.iter().map(|c| c.name.to_string()).collect();
+        let mut ops: Vec<AlterableConfig> = res
+            .configs
+            .iter()
+            .map(|c| {
+                let op = if c.value.is_some() { SET } else { DELETE };
+                AlterableConfig::default()
+                    .with_name(c.name.clone())
+                    .with_config_operation(op)
+                    .with_value(c.value.clone())
+            })
+            .collect();
+        let name = res.resource_name.to_string();
+        let overridden: Vec<String> = match res.resource_type {
+            TOPIC => b
+                .store
+                .topic_configs(&name)
+                .map(|cs| cs.into_iter().filter(|c| !c.2).map(|c| c.0).collect())
+                .unwrap_or_default(),
+            BROKER => BROKER_DYNAMIC.iter().map(|k| k.to_string()).collect(),
+            GROUP => crate::share::group_config_names().map(str::to_string).collect(),
+            _ => vec![],
+        };
+        for k in overridden.into_iter().filter(|k| !listed.contains(k)) {
+            ops.push(AlterableConfig::default().with_name(s(k)).with_config_operation(DELETE));
+        }
+        resources.push(
+            AlterConfigsResource::default()
+                .with_resource_type(res.resource_type)
+                .with_resource_name(res.resource_name.clone())
+                .with_configs(ops),
+        );
+    }
+    let inc = IncrementalAlterConfigsRequest::default().with_resources(resources).with_validate_only(r.validate_only);
+    (inc, refused)
+}
+
+/// The incremental answers in AlterConfigs' response shape.
+pub fn legacy_alter_configs_response(
+    inc: Vec<AlterConfigsResourceResponse>,
+    refused: Vec<alter_configs_response::AlterConfigsResourceResponse>,
+) -> AlterConfigsResponse {
+    let mut out: Vec<_> = inc
+        .into_iter()
+        .map(|x| {
+            alter_configs_response::AlterConfigsResourceResponse::default()
+                .with_resource_type(x.resource_type)
+                .with_resource_name(x.resource_name)
+                .with_error_code(x.error_code)
+                .with_error_message(x.error_message)
+        })
+        .collect();
+    out.extend(refused);
+    AlterConfigsResponse::default().with_responses(out)
 }
 
 /// Broker configs that can change at runtime (cluster mode), Kafka's QuotaConfig. The log-dir
@@ -579,6 +677,82 @@ mod tests {
 
     fn config(b: &Broker, k: &str) -> String {
         b.store.topic_configs("t").unwrap().into_iter().find(|c| c.0 == k).unwrap().1
+    }
+
+    fn legacy(resources: &[(i8, &str, &[(&str, Option<&str>)])], validate_only: bool) -> AlterConfigsRequest {
+        use alter_configs_request::{AlterConfigsResource, AlterableConfig};
+        AlterConfigsRequest::default().with_validate_only(validate_only).with_resources(
+            resources
+                .iter()
+                .map(|(t, n, cs)| {
+                    AlterConfigsResource::default().with_resource_type(*t).with_resource_name(s(*n)).with_configs(
+                        cs.iter()
+                            .map(|(k, v)| AlterableConfig::default().with_name(s(*k)).with_value(v.map(s)))
+                            .collect(),
+                    )
+                })
+                .collect(),
+        )
+    }
+
+    async fn legacy_codes(b: &Broker, r: AlterConfigsRequest) -> Vec<(String, i16)> {
+        let (inc, refused) = legacy_alter_configs(b, r);
+        let resp = legacy_alter_configs_response(incremental_alter_configs(b, inc, 1).await.responses, refused);
+        resp.responses.iter().map(|x| (x.resource_name.to_string(), x.error_code)).collect()
+    }
+
+    /// AlterConfigs replaces the whole set of overrides (ConfigurationControlManagerTest
+    /// testLegacyAlterConfigs): unlisted overrides go back to their defaults.
+    #[tokio::test]
+    async fn legacy_alter_configs_replaces_the_override_set() {
+        let (b, dir) = broker("legacy");
+        let default_retention = config(&b, "retention.ms");
+        let set = alter("t", &[("retention.ms", SET, Some("60000")), ("cleanup.policy", SET, Some("compact"))], false);
+        assert_eq!(alter_code(&b, set).await, 0);
+
+        // validate_only checks but changes nothing
+        let r = legacy(&[(TOPIC, "t", &[("segment.bytes", Some("1048576"))])], true);
+        assert_eq!(legacy_codes(&b, r).await, vec![("t".into(), 0)]);
+        assert_eq!(config(&b, "retention.ms"), "60000");
+
+        // the listed key is set, the two unlisted overrides are reset
+        let r = legacy(&[(TOPIC, "t", &[("segment.bytes", Some("1048576"))])], false);
+        assert_eq!(legacy_codes(&b, r).await, vec![("t".into(), 0)]);
+        assert_eq!(config(&b, "segment.bytes"), "1048576");
+        assert_eq!(config(&b, "retention.ms"), default_retention);
+        assert_eq!(config(&b, "cleanup.policy"), "delete");
+        let overrides = |b: &Broker| b.store.topic_configs("t").unwrap().into_iter().filter(|c| !c.2).count();
+        assert_eq!(overrides(&b), 1);
+
+        // a null value removes the override; an empty list removes them all
+        let r = legacy(&[(TOPIC, "t", &[("segment.bytes", None)])], false);
+        assert_eq!(legacy_codes(&b, r).await, vec![("t".into(), 0)]);
+        assert_eq!(overrides(&b), 0);
+
+        // an invalid value fails the resource and changes nothing
+        let set = alter("t", &[("retention.ms", SET, Some("60000"))], false);
+        assert_eq!(alter_code(&b, set).await, 0);
+        let r = legacy(&[(TOPIC, "t", &[("segment.bytes", Some("nope"))])], false);
+        assert_eq!(legacy_codes(&b, r).await, vec![("t".into(), INVALID_CONFIG)]);
+        assert_eq!(config(&b, "retention.ms"), "60000");
+
+        // unknown topic, unknown resource type, and a resource listed twice (refused once, not applied)
+        let r = legacy(
+            &[(TOPIC, "nope", &[]), (99, "x", &[]), (TOPIC, "t", &[("retention.ms", Some("1000"))]), (TOPIC, "t", &[])],
+            false,
+        );
+        let mut codes = legacy_codes(&b, r).await;
+        codes.sort();
+        assert_eq!(
+            codes,
+            vec![
+                ("nope".into(), UNKNOWN_TOPIC_OR_PARTITION),
+                ("t".into(), INVALID_REQUEST),
+                ("x".into(), UNSUPPORTED_VERSION)
+            ]
+        );
+        assert_eq!(config(&b, "retention.ms"), "60000");
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[tokio::test]

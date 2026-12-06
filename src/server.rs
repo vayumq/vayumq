@@ -555,6 +555,15 @@ pub(crate) async fn handle(b: &Arc<Broker>, sess: &auth::Session, conn: u64, mut
                 done(ResponseKind::IncrementalAlterConfigs(resp))
             })
         }
+        RequestKind::AlterConfigs(r) => {
+            let (mut inc, refused) = admin::legacy_alter_configs(&b, r);
+            let denied = apis::incremental_alter_configs(&az, &mut inc);
+            Box::pin(async move {
+                let mut resp = admin::incremental_alter_configs(&b, inc, version).await;
+                resp.responses.extend(denied);
+                done(ResponseKind::AlterConfigs(admin::legacy_alter_configs_response(resp.responses, refused)))
+            })
+        }
         RequestKind::DeleteTopics(mut r) => {
             let denied = apis::delete_topics(&b, &az, &mut r);
             Box::pin(async move {

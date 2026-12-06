@@ -96,6 +96,11 @@ const GROUP_CONFIGS: &[(&str, &str, i64, i64)] = &[
     ("vayu.share.retry.backoff.max.ms", "600000", 0, 86_400_000),
 ];
 
+/// Names of the group configs (AlterConfigs resets every one it does not list).
+pub fn group_config_names() -> impl Iterator<Item = &'static str> {
+    GROUP_CONFIGS.iter().map(|c| c.0)
+}
+
 /// Ticker for lock expiry and member sessions.
 const TICK: Duration = Duration::from_millis(100);
 /// Bytes read from one partition per fetch (at least one batch).

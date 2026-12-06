@@ -8,6 +8,9 @@ All notable changes to VayuMQ are listed here. The format follows
 
 ### Added
 
+- AlterConfigs (the old, non-incremental API that librdkafka's `alter_configs`, Redpanda Console
+  and older tools send): replaces a topic's, broker's or share group's whole set of overrides, as
+  in Kafka; unlisted overrides go back to their defaults (`tests/alter-configs.sh`).
 - **DeleteRecords** (`kafka-delete-records.sh`, Kafka Streams repartition purging): moves a
   partition's log start inside a segment; replicas follow it and the request waits for them.
 - **OffsetDelete** (`kafka-consumer-groups.sh --delete-offsets`), with Kafka's rules for subscribed
