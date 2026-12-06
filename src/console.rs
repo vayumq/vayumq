@@ -646,7 +646,13 @@ impl Console {
         }
         let cid = cluster.id().to_string();
         let resp = match cluster {
-            Cluster::Local(l) => self.local_route(l, req, method, &segs, &query, who.as_ref(), &may).await,
+            // Prometheus and the scheduler are per node; everything else needs the whole cluster.
+            Cluster::Local(l) => match l.cluster_view(&l.az(who.as_ref())) {
+                Some(r) if !matches!(segs.as_slice(), ["metrics"] | ["api", "schedule"]) => {
+                    self.remote_route(r, req, method, &segs, &query).await
+                }
+                _ => self.local_route(l, req, method, &segs, &query, who.as_ref(), &may).await,
+            },
             Cluster::Remote(r) => self.remote_route(r, req, method, &segs, &query).await,
         };
         if let Some(a) = action {
@@ -668,7 +674,10 @@ impl Console {
         let forbidden = || err(StatusCode::FORBIDDEN, "not authorized (ACL)");
         let cluster_ok = may(acl::DESCRIBE, acl::CLUSTER, acl::CLUSTER_NAME);
         match segs {
-            ["api", "overview" | "events" | "schedule" | "security" | "brokers", ..] | ["metrics"] if !cluster_ok => {
+            ["api", "overview" | "events" | "schedule" | "security" | "brokers" | "bundle" | "reassignments", ..]
+            | ["metrics"]
+                if !cluster_ok =>
+            {
                 return forbidden();
             }
             ["api", "topics", t, ..] if !may(acl::DESCRIBE, acl::TOPIC, t) => return forbidden(),
@@ -703,6 +712,8 @@ impl Console {
             (Method::GET, ["api", "schedule"]) => ok(l.schedule()),
             (Method::GET, ["api", "security"]) => ok(l.security(who, self.login_required())),
             (Method::GET, ["api", "brokers"]) => ok(l.brokers()),
+            (Method::GET, ["api", "reassignments"]) => res(l.reassignments(&az())),
+            (Method::GET, ["api", "bundle"]) => ok(bundle_local(&l, who, self.login_required(), may).await),
             (Method::GET, ["api", "brokers", id, "configs"]) => res(match id.parse() {
                 Ok(id) => l.broker_configs(id).await,
                 Err(_) => Err(anyhow::anyhow!("broker id must be a number")),
@@ -736,6 +747,9 @@ impl Console {
                     }
                     ["api", "groups", g, "reset", "preview"] => res(l.reset(g, &v, false, &az()).await),
                     ["api", "groups", g, "reset"] => res(l.reset(g, &v, true, &az()).await),
+                    ["api", "topics", t, "delete-records"] => res(l.delete_records(t, &v, &az()).await),
+                    ["api", "topics", t, "reassign"] => res(l.reassign(t, &v, &az()).await),
+                    ["api", "groups", g, "offsets", "delete"] => res(l.delete_offsets(g, &v, &az()).await),
                     ["api", "acls"] => res(l.create_acl(&v, &az()).await),
                     ["api", "acls", "delete"] => res(l.delete_acl(&v, &az()).await),
                     _ => err(StatusCode::NOT_FOUND, "not found"),
@@ -770,6 +784,8 @@ impl Console {
             (Method::GET, ["api", "groups", g]) => opt(r.group(g).await, &format!("group {g}")),
             (Method::GET, ["api", "security"]) => res(r.security().await),
             (Method::GET, ["api", "brokers"]) => res(r.brokers().await).map_status_gateway(),
+            (Method::GET, ["api", "bundle"]) => ok(bundle_remote(&r).await),
+            (Method::GET, ["api", "reassignments"]) => res(r.reassignments().await),
             (Method::GET, ["api", "brokers", id, "configs"]) => res(match id.parse() {
                 Ok(id) => r.broker_configs(id).await,
                 Err(_) => Err(anyhow::anyhow!("broker id must be a number")),
@@ -801,6 +817,9 @@ impl Console {
                     }
                     ["api", "groups", g, "reset", "preview"] => res(r.reset(g, &v, false).await),
                     ["api", "groups", g, "reset"] => res(r.reset(g, &v, true).await),
+                    ["api", "topics", t, "delete-records"] => res(r.delete_records(t, &v).await),
+                    ["api", "topics", t, "reassign"] => res(r.reassign(t, &v).await),
+                    ["api", "groups", g, "offsets", "delete"] => res(r.delete_offsets(g, &v).await),
                     ["api", "acls"] => res(r.create_acl(&v).await),
                     ["api", "acls", "delete"] => res(r.delete_acl(&v).await),
                     _ => err(StatusCode::NOT_FOUND, "not found"),
@@ -985,12 +1004,120 @@ fn action_name(method: &Method, segs: &[&str]) -> Option<&'static str> {
         (&Method::POST, ["api", "topics", _, "produce"]) => "topic.produce",
         (&Method::POST, ["api", "topics", _, "configs"]) => "topic.configs",
         (&Method::POST, ["api", "topics", _, "partitions"]) => "topic.partitions",
+        (&Method::POST, ["api", "topics", _, "delete-records"]) => "topic.delete_records",
+        (&Method::POST, ["api", "topics", _, "reassign"]) => "topic.reassign",
+        (&Method::POST, ["api", "groups", _, "offsets", "delete"]) => "group.offsets_delete",
         (&Method::POST, ["api", "groups", _, "reset"]) => "group.reset",
         (&Method::DELETE, ["api", "groups", _]) => "group.delete",
         (&Method::POST, ["api", "acls"]) => "acl.create",
         (&Method::POST, ["api", "acls", "delete"]) => "acl.delete",
         _ => return None,
     })
+}
+
+/// Topics and groups described in a diagnostics bundle (the lists themselves are complete up to
+/// the usual listing cap).
+const BUNDLE_DETAIL: usize = 200;
+
+fn names(v: &Value, list: &str, key: &str) -> Vec<String> {
+    let all = v[list].as_array().into_iter().flatten();
+    all.filter_map(|x| x[key].as_str().map(str::to_string)).take(BUNDLE_DETAIL).collect()
+}
+
+fn bundle_doc(cluster: &str, parts: Vec<(&str, Value)>) -> Value {
+    let mut doc = json!({
+        "bundle": "vayumq-console-diagnostics/1",
+        "console_version": env!("CARGO_PKG_VERSION"),
+        "cluster": cluster,
+        "generated_ms": crate::client::now_ms(),
+        "note": "Cluster metadata, configs and offsets only: no message data, no passwords.",
+    });
+    for (k, v) in parts {
+        doc[k] = v;
+    }
+    doc
+}
+
+/// A diagnostics bundle (Redpanda calls it a debug bundle): one JSON document with the overview,
+/// brokers and their configs, topics with partitions and configs, consumer groups with lag and
+/// ACLs, for attaching to a bug report or support ticket. Every part is a read the user could do
+/// in the console anyway (the same ACL filtering applies on the built-in cluster).
+async fn bundle_local(
+    l: &Local,
+    who: Option<&Authz>,
+    login_required: bool,
+    may: &(dyn Fn(i8, i8, &str) -> bool + Sync),
+) -> Value {
+    let topics = l.topics(may);
+    let mut topic_detail = serde_json::Map::new();
+    for t in names(&topics, "topics", "name") {
+        if let Some(v) = l.topic(&t).await {
+            topic_detail.insert(t, v);
+        }
+    }
+    let groups = l.groups(&|g: &str| may(acl::DESCRIBE, acl::GROUP, g)).await;
+    let mut group_detail = serde_json::Map::new();
+    for g in names(&groups, "groups", "group") {
+        if let Some(v) = l.group(&g).await {
+            group_detail.insert(g, v);
+        }
+    }
+    let brokers = l.brokers();
+    let mut broker_configs = serde_json::Map::new();
+    for id in brokers["brokers"].as_array().into_iter().flatten().filter_map(|b| b["id"].as_i64()) {
+        let v = l.broker_configs(id as i32).await.unwrap_or_else(|e| json!({"error": format!("{e:#}")}));
+        broker_configs.insert(id.to_string(), v);
+    }
+    bundle_doc(
+        "local",
+        vec![
+            ("overview", l.overview()),
+            ("brokers", brokers),
+            ("broker_configs", Value::Object(broker_configs)),
+            ("topics", topics),
+            ("topic_detail", Value::Object(topic_detail)),
+            ("groups", groups),
+            ("group_detail", Value::Object(group_detail)),
+            ("security", l.security(who, login_required)),
+            ("schedule", l.schedule()),
+        ],
+    )
+}
+
+async fn bundle_remote(r: &Remote) -> Value {
+    let or_err = |x: Result<Value>| x.unwrap_or_else(|e| json!({"error": format!("{e:#}")}));
+    let topics = or_err(r.topics().await);
+    let mut topic_detail = serde_json::Map::new();
+    for t in names(&topics, "topics", "name") {
+        if let Ok(Some(v)) = r.topic(&t).await {
+            topic_detail.insert(t, v);
+        }
+    }
+    let groups = or_err(r.groups().await);
+    let mut group_detail = serde_json::Map::new();
+    for g in names(&groups, "groups", "group") {
+        if let Ok(Some(v)) = r.group(&g).await {
+            group_detail.insert(g, v);
+        }
+    }
+    let brokers = or_err(r.brokers().await);
+    let mut broker_configs = serde_json::Map::new();
+    for id in brokers["brokers"].as_array().into_iter().flatten().filter_map(|b| b["id"].as_i64()) {
+        broker_configs.insert(id.to_string(), or_err(r.broker_configs(id as i32).await));
+    }
+    bundle_doc(
+        &r.cfg.id,
+        vec![
+            ("overview", or_err(r.overview().await)),
+            ("brokers", brokers),
+            ("broker_configs", Value::Object(broker_configs)),
+            ("topics", topics),
+            ("topic_detail", Value::Object(topic_detail)),
+            ("groups", groups),
+            ("group_detail", Value::Object(group_detail)),
+            ("security", or_err(r.security().await)),
+        ],
+    )
 }
 
 fn mask_rules(v: &Value) -> Result<Vec<MaskRule>> {

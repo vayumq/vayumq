@@ -6,6 +6,49 @@ All notable changes to VayuMQ are listed here. The format follows
 
 ## [Unreleased]
 
+### Added
+
+- **DeleteRecords** (`kafka-delete-records.sh`, Kafka Streams repartition purging): moves a
+  partition's log start inside a segment; replicas follow it and the request waits for them.
+- **OffsetDelete** (`kafka-consumer-groups.sh --delete-offsets`), with Kafka's rules for subscribed
+  topics and non-empty groups.
+- **Retry backoff for share groups**: `vayu.share.retry.backoff.ms` and
+  `vayu.share.retry.backoff.max.ms` make released or timed-out jobs wait, doubling per attempt,
+  before redelivery.
+- **Console**: delete records (one partition or all, below an offset or everything so far), delete
+  a group's offsets for one topic, move a partition's replicas between brokers (with a list of
+  moves in progress and cancel), and a diagnostics bundle (one JSON file with brokers, configs,
+  topics, groups, lag and ACLs; no messages, no passwords) for bug reports and support tickets.
+  Works in the built-in console and in `vayu console` (also against Apache Kafka).
+- Tests: Kafka Streams exactly_once_v2 under kill -9 (`tests/streams-eos.sh`), rolling upgrade
+  from the previous release under load (`tests/upgrade.sh`), DeleteRecords/OffsetDelete with
+  Kafka's tools on 3 nodes (`tests/delete-records.sh`), share-group backoff
+  (`tests/share-backoff.sh`).
+
+### Changed
+
+- New logo (the vortex mark) in the README, console and favicon.
+- The `vayu start` banner shows the new logo, without animation (`VAYU_NO_ANIMATION` is no longer needed).
+
+### Fixed
+
+- **Share groups: a record could be delivered once more than `share.delivery.count.limit`** when
+  the partition leader crashed during its last delivery after a snapshot had recorded that
+  count. Such a record is now archived instead of delivered again (found by
+  `tests/share-groups.sh`; unit test `delivery_limit_holds_across_a_reload`).
+- **Replication: a reassignment that removed a partition's leader could wipe its followers.**
+  A follower's fetch waiting on the leader was answered from the leader's log after the leader
+  had dropped it ("out of range, log end 0"), and the follower truncated its own copy to 0; if
+  it then became leader, acked records were gone. A waiting fetch now re-checks leadership and
+  the leader epoch before answering, as Kafka's DelayedFetch does (found by
+  `tests/cluster-ops.sh`; unit test `removed_leader_does_not_answer_a_waiting_fetch_from_its_dropped_log`).
+- The built-in console on a cluster (`vayu start --peers ... --console`) only saw the data on its
+  own node: messages, produce, groups and offset resets failed for partitions led and groups
+  coordinated elsewhere. It now reaches every node over the internal port, as the logged-in user
+  (so the brokers apply that user's ACLs), like Kafka's request forwarding (KIP-590).
+- `vayu console` could not delete records or group offsets (the client did not offer
+  DeleteRecords and OffsetDelete).
+
 ## [0.1.0] - 2026-12-04
 
 First public release.

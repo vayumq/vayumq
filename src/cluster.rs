@@ -783,7 +783,7 @@ pub fn run(b: Arc<Broker>, listener: tokio::net::TcpListener, sec: Arc<crate::au
 
     // Users and ACLs: merge this node's pre-cluster files once, then follow the metadata.
     sec.attach(c.clone());
-    let c2 = c.clone();
+    let (c2, sec_fwd) = (c.clone(), sec.clone());
     tokio::spawn(async move {
         let mut rx = c2.changed.clone();
         loop {
@@ -807,11 +807,16 @@ pub fn run(b: Arc<Broker>, listener: tokio::net::TcpListener, sec: Arc<crate::au
             }
         }
     });
-    let (b2, c2) = (b.clone(), c.clone());
+    let (b2, c2, sec2) = (b.clone(), c.clone(), sec_fwd);
     tokio::spawn(async move {
         let res = rpc::serve(listener, move |kind, body| {
-            let (b, c) = (b2.clone(), c2.clone());
-            async move { handle(&b, &c, kind, body).await }
+            let (b, c, sec) = (b2.clone(), c2.clone(), sec2.clone());
+            async move {
+                match kind {
+                    rpc::FORWARD => forwarded(&b, sec, body).await,
+                    _ => handle(&b, &c, kind, body).await,
+                }
+            }
         })
         .await;
         if let Err(e) = res {
@@ -1019,6 +1024,55 @@ async fn handle(b: &Arc<Broker>, c: &Arc<Cluster>, kind: u8, body: Vec<u8>) -> i
     })
 }
 
+#[derive(serde::Serialize, serde::Deserialize)]
+pub struct ForwardHeader {
+    pub principal: String,
+}
+
+/// rpc::FORWARD: run one Kafka request as `principal`, as the client listener would.
+async fn forwarded(b: &Arc<Broker>, sec: Arc<crate::auth::Security>, body: Vec<u8>) -> io::Result<Vec<u8>> {
+    let n = body.get(..4).map_or(usize::MAX, |h| u32::from_be_bytes([h[0], h[1], h[2], h[3]]) as usize);
+    let head = body.get(4..4usize.saturating_add(n)).ok_or_else(|| io::Error::other("short forward header"))?;
+    let h: ForwardHeader = serde_json::from_slice(head).map_err(io::Error::other)?;
+    let frame = bytes::Bytes::from(body).slice(4 + n..);
+    let sess = crate::auth::Session::new(sec, h.principal, std::net::Ipv4Addr::LOCALHOST.into(), b.port, false);
+    let reply = crate::server::handle(b, &sess, crate::share::next_conn_id(), frame).await.map_err(io::Error::other)?;
+    Ok(reply.await.map_err(io::Error::other)?.to_vec())
+}
+
+/// A Kafka-protocol connection to node `id` that runs every request there as `principal`, over
+/// the internal port (rpc::FORWARD): what `client::Conn` speaks, without a client listener or
+/// credentials. One request at a time, like the console's use of a connection.
+pub async fn forward_conn(c: &Cluster, id: i32, principal: &str) -> anyhow::Result<crate::client::Conn> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let addr = c.addr_of(id).ok_or_else(|| anyhow::anyhow!("no internal address for node {id}"))?;
+    let head = serde_json::to_vec(&ForwardHeader { principal: principal.to_string() })?;
+    let (ours, theirs) = tokio::io::duplex(1 << 16);
+    let (mut rd, mut wr) = tokio::io::split(ours);
+    tokio::spawn(async move {
+        let mut conn = rpc::Conn::new(addr);
+        loop {
+            let Ok(len) = rd.read_u32().await else { return }; // the client side was dropped
+            let mut body = Vec::with_capacity(4 + head.len() + len as usize);
+            body.extend((head.len() as u32).to_be_bytes());
+            body.extend(&head);
+            body.resize(body.len() + len as usize, 0);
+            let at = body.len() - len as usize;
+            if rd.read_exact(&mut body[at..]).await.is_err() {
+                return;
+            }
+            // An error ends the stream: the client sees EOF, drops the connection and reconnects.
+            let Ok(reply) = conn.call(rpc::FORWARD, &body, Duration::from_secs(40)).await else { return };
+            if wr.write_all(&reply).await.is_err() || wr.flush().await.is_err() {
+                return;
+            }
+        }
+    });
+    let (crd, cwr) = tokio::io::split(theirs);
+    crate::client::Conn::over(Box::new(crd), Box::new(cwr), &crate::client::Security::default(), &format!("node {id}"))
+        .await
+}
+
 fn json<T: serde::Serialize>(v: &T) -> Vec<u8> {
     serde_json::to_vec(v).expect("invariant: replies serialize")
 }
@@ -1124,7 +1178,7 @@ async fn follow(b: Arc<Broker>, c: Arc<Cluster>, topic: String, p: i32) {
     let pause = || tokio::time::sleep(Duration::from_millis(200));
     loop {
         let Some((Role::Follower(leader), leader_epoch)) = b.store.replica_role(&topic, p) else { return };
-        let Some((offset, last_epoch, _)) = b.store.follower_position(&topic, p) else { return };
+        let Some((offset, last_epoch, log_start)) = b.store.follower_position(&topic, p) else { return };
         let Some(addr) = c.addr_of(leader) else { return };
         if disk::full() {
             pause().await; // never fill the disk mid-segment; fall behind instead
@@ -1142,6 +1196,7 @@ async fn follow(b: Arc<Broker>, c: Arc<Cluster>, topic: String, p: i32) {
             offset,
             last_epoch,
             max_bytes: throttled.map_or(FETCH_MAX_BYTES, |t| t.1),
+            log_start,
         };
         let body = serde_json::to_vec(&req).expect("invariant: serializes");
         let conn = conns.entry(leader).or_insert_with(|| rpc::Conn::new(addr));

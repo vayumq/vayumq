@@ -276,6 +276,16 @@ fn parse(p: &[u8]) -> Option<Rec> {
 
 fn apply(map: &mut Mem, rec: Rec) {
     match rec {
+        // Offset -1 is OffsetDelete's tombstone (Kafka writes a null value); 0.1 read it as "no
+        // committed offset", the same answer, so it stays readable after a downgrade.
+        Rec::Commit(g, t, p, c) if c.offset < 0 => {
+            if let Some(offsets) = map.offsets.get_mut(&g) {
+                offsets.remove(&(t.clone(), p));
+            }
+            for pending in map.pending.values_mut() {
+                pending.retain(|(pg, pt, pp, _)| !(*pg == g && *pt == t && *pp == p));
+            }
+        }
         Rec::Commit(g, t, p, c) => {
             map.offsets.entry(g).or_default().insert((t, p), c);
         }
@@ -513,6 +523,30 @@ impl Offsets {
 
     pub async fn delete_group(&self, group: &str) -> io::Result<()> {
         self.append(vec![Rec::Delete(group.to_string())]).await
+    }
+
+    /// OffsetDelete: forgets the committed and pending offsets of these partitions; writes only
+    /// for those that have one.
+    pub async fn delete_offsets(&self, group: &str, parts: Vec<(String, i32)>) -> io::Result<()> {
+        let recs = {
+            let map = self.map.lock().unwrap();
+            let has = |t: &String, p: i32| {
+                map.offsets.get(group).is_some_and(|o| o.contains_key(&(t.clone(), p)))
+                    || map.pending.values().flatten().any(|(g, pt, pp, _)| g == group && pt == t && *pp == p)
+            };
+            parts
+                .into_iter()
+                .filter(|(t, p)| has(t, *p))
+                .map(|(t, p)| {
+                    let tombstone = Committed { offset: -1, leader_epoch: -1, metadata: String::new() };
+                    Rec::Commit(group.to_string(), t, p, tombstone)
+                })
+                .collect::<Vec<_>>()
+        };
+        if recs.is_empty() {
+            return Ok(());
+        }
+        self.append(recs).await
     }
 
     /// Forgets every group's offsets for a deleted topic, so a topic later created with the same
@@ -774,13 +808,19 @@ mod tests {
         use crate::share::state::{GroupRec, Rec as S};
         let dir = tmpdir("share");
         let t = uuid::Uuid::new_v4();
-        let lim = Limits { lock: std::time::Duration::from_secs(30), delivery_limit: 5, max_locks: 2000 };
+        let lim = Limits {
+            lock: std::time::Duration::from_secs(30),
+            delivery_limit: 5,
+            max_locks: 2000,
+            backoff: std::time::Duration::ZERO,
+            backoff_max: std::time::Duration::ZERO,
+        };
         let o = Offsets::open(&dir).unwrap();
         let mut sp = SharePartition::new(0, 1, 0);
         let member: std::sync::Arc<str> = "m".into();
         sp.acquire(&member, &[(0, 9)], 500, &lim, std::time::Instant::now());
         let acks = [crate::share::partition::Ack { first: 0, last: 4, types: vec![1] }];
-        sp.acknowledge("m", &acks, &lim).unwrap();
+        sp.acknowledge("m", &acks, &lim, std::time::Instant::now()).unwrap();
         o.append_share(vec![S::Group("sg".into(), GroupRec { epoch: 1, configs: Default::default() })]).await.unwrap();
         o.append_share(vec![S::State("sg".into(), t, 0, SharePartition::new(0, 1, 0).snapshot())]).await.unwrap();
         o.append_share(vec![S::State("sg".into(), t, 0, sp.snapshot())]).await.unwrap();

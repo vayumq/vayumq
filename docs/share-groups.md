@@ -67,6 +67,8 @@ defaults and limits:
 | `share.session.timeout.ms` | 45000 | 45000 to 60000 |
 | `share.heartbeat.interval.ms` | 5000 | 5000 to 15000 |
 | `share.isolation.level` | `read_uncommitted` | `read_committed`, `read_uncommitted` |
+| `vayu.share.retry.backoff.ms` (VayuMQ) | 0 (off) | 0 to 3600000 |
+| `vayu.share.retry.backoff.max.ms` (VayuMQ) | 600000 | 0 to 86400000 |
 
 With `share.isolation.level=read_committed` consumers get only committed transactional records:
 reads stop at the last stable offset and records of aborted transactions are archived, never
@@ -83,10 +85,22 @@ Kafka clients:
 1. Produce the job to `vayu.schedule` with the headers `vayu-target: jobs` and
    `vayu-deliver-after: <ms>` (or `vayu-deliver-at`). VayuMQ appends it to `jobs` when it is due.
 2. Workers read `jobs` in one share group. A worker `ACCEPT`s a job that succeeded, `RELEASE`s a
-   job to retry it now, and `REJECT`s a job that can never succeed. A crashed worker's jobs are
+   job to retry it, and `REJECT`s a job that can never succeed. A crashed worker's jobs are
    retried after the lock timeout.
-3. `share.delivery.count.limit` caps the attempts. To retry later rather than now, the worker
-   accepts the job and schedules it again through `vayu.schedule` with a delay.
+3. Set `vayu.share.retry.backoff.ms` on the group to retry later rather than at once: a released
+   or timed-out job waits `backoff × 2^(attempt − 1)`, at most `vayu.share.retry.backoff.max.ms`,
+   before any worker gets it again. Other jobs are not held up behind it.
+   `share.delivery.count.limit` caps the attempts, after which the job is archived.
+
+```sh
+kafka-configs.sh --bootstrap-server localhost:9092 --entity-type groups --entity-name workers \
+  --alter --add-config vayu.share.retry.backoff.ms=1000,vayu.share.retry.backoff.max.ms=60000
+```
+
+With 1 s and the default 5 deliveries, a failing job runs at 0 s, 1 s, 3 s, 7 s and 15 s, then
+is archived ([tests/share-backoff.sh](../tests/share-backoff.sh) checks this with Kafka's
+`KafkaShareConsumer`). A new partition leader after a failover redelivers waiting jobs at once
+(the wait is not persisted; delivery counts are).
 
 See [`examples/share-jobs/`](../examples/share-jobs/). Scheduled topics work on a single node
 only for now (see [replication.md](replication.md)); share groups work on both.

@@ -832,6 +832,138 @@ pub fn delete_group_result(r: &DeleteGroupsResponse) -> Result<Value> {
     Ok(json!({"ok": true}))
 }
 
+/// Delete records body: `{"partition": 0, "offset": 600}`. No partition = every partition of the
+/// topic (`parts`); no offset or -1 = up to the high watermark (everything written so far).
+pub fn delete_records_spec(v: &Value, parts: &[i32]) -> Result<Vec<(i32, i64)>> {
+    let offset = match &v["offset"] {
+        Value::Null => -1,
+        o => o
+            .as_i64()
+            .filter(|o| *o >= -1)
+            .ok_or_else(|| anyhow::anyhow!("offset must be a number >= 0, or -1 for all"))?,
+    };
+    match &v["partition"] {
+        Value::Null => Ok(parts.iter().map(|p| (*p, offset)).collect()),
+        p => {
+            let p = p.as_i64().and_then(|p| i32::try_from(p).ok()).filter(|p| parts.contains(p));
+            Ok(vec![(p.ok_or_else(|| anyhow::anyhow!("no such partition"))?, offset)])
+        }
+    }
+}
+
+pub fn delete_records_request(topic: &str, spec: &[(i32, i64)]) -> DeleteRecordsRequest {
+    use delete_records_request::{DeleteRecordsPartition, DeleteRecordsTopic};
+    let parts = spec.iter().map(|(p, o)| DeleteRecordsPartition::default().with_partition_index(*p).with_offset(*o));
+    DeleteRecordsRequest::default().with_timeout_ms(10_000).with_topics(vec![
+        DeleteRecordsTopic::default().with_name(crate::client::topic_name(topic)).with_partitions(parts.collect()),
+    ])
+}
+
+/// `{"partitions": [{"partition": 0, "low_watermark": 600}]}`, or the first error.
+pub fn delete_records_result(r: &DeleteRecordsResponse) -> Result<Value> {
+    let mut out = vec![];
+    for p in r.topics.iter().flat_map(|t| &t.partitions) {
+        match p.error_code {
+            0 => out.push(json!({"partition": p.partition_index, "low_watermark": p.low_watermark})),
+            44 => bail!("this topic is compacted only: records can be deleted when cleanup.policy includes delete"),
+            1 => bail!("partition {}: the offset is past the end of the partition", p.partition_index),
+            c => bail!("partition {}: {}", p.partition_index, err_name(c)),
+        }
+    }
+    out.sort_by_key(|x| x["partition"].as_i64());
+    Ok(json!({ "partitions": out }))
+}
+
+pub fn offset_delete_request(group: &str, topic: &str, parts: &[i32]) -> OffsetDeleteRequest {
+    use offset_delete_request::{OffsetDeleteRequestPartition, OffsetDeleteRequestTopic};
+    let ps = parts.iter().map(|p| OffsetDeleteRequestPartition::default().with_partition_index(*p));
+    OffsetDeleteRequest::default().with_group_id(GroupId(sb(group))).with_topics(vec![
+        OffsetDeleteRequestTopic::default().with_name(crate::client::topic_name(topic)).with_partitions(ps.collect()),
+    ])
+}
+
+pub fn offset_delete_result(r: &OffsetDeleteResponse, topic: &str) -> Result<Value> {
+    let why = |c: i16| match c {
+        68 => "the group has members that are not on the consumer protocol: stop its consumers first (NON_EMPTY_GROUP)"
+            .to_string(),
+        86 => format!(
+            "members of the group still read {topic}: stop them or unsubscribe first (GROUP_SUBSCRIBED_TO_TOPIC)"
+        ),
+        c => err_name(c),
+    };
+    if r.error_code != 0 {
+        bail!("{}", why(r.error_code));
+    }
+    let mut n = 0;
+    for p in r.topics.iter().flat_map(|t| &t.partitions) {
+        if p.error_code != 0 {
+            bail!("partition {}: {}", p.partition_index, why(p.error_code));
+        }
+        n += 1;
+    }
+    Ok(json!({ "deleted": n }))
+}
+
+/// Move a partition's replicas: `{"partition": 0, "replicas": [2, 3, 1]}` (the first broker is the
+/// preferred leader; the replica count may not change), or `"replicas": null` to cancel a move in
+/// progress. Kafka AlterPartitionReassignments, like `kafka-reassign-partitions.sh --execute`.
+pub fn reassign_request(topic: &str, v: &Value) -> Result<AlterPartitionReassignmentsRequest> {
+    use alter_partition_reassignments_request::{ReassignablePartition, ReassignableTopic};
+    let p = v["partition"].as_i64().and_then(|p| i32::try_from(p).ok()).filter(|p| *p >= 0);
+    let p = p.ok_or_else(|| anyhow::anyhow!("send the partition"))?;
+    let replicas = match &v["replicas"] {
+        Value::Null => None,
+        Value::Array(a) => {
+            let ids: Vec<i32> = a.iter().filter_map(|x| x.as_i64().and_then(|x| i32::try_from(x).ok())).collect();
+            let mut uniq = ids.clone();
+            uniq.sort_unstable();
+            uniq.dedup();
+            if ids.is_empty() || ids.len() != a.len() || uniq.len() != ids.len() {
+                bail!("replicas must be distinct broker ids");
+            }
+            Some(ids.into_iter().map(BrokerId).collect())
+        }
+        _ => bail!("replicas must be a list of broker ids, or null to cancel"),
+    };
+    Ok(AlterPartitionReassignmentsRequest::default().with_timeout_ms(10_000).with_topics(vec![
+        ReassignableTopic::default()
+            .with_name(crate::client::topic_name(topic))
+            .with_partitions(vec![ReassignablePartition::default().with_partition_index(p).with_replicas(replicas)]),
+    ]))
+}
+
+pub fn reassign_result(r: &AlterPartitionReassignmentsResponse) -> Result<Value> {
+    let msg = |c: i16, m: &Option<StrBytes>| m.as_deref().map(str::to_string).unwrap_or_else(|| err_name(c));
+    if r.error_code != 0 {
+        bail!("{}", msg(r.error_code, &r.error_message));
+    }
+    for p in r.responses.iter().flat_map(|t| &t.partitions) {
+        if p.error_code != 0 {
+            bail!("{}", msg(p.error_code, &p.error_message));
+        }
+    }
+    Ok(json!({"ok": true}))
+}
+
+/// Moves in progress: `{"moves": [{"topic", "partition", "replicas", "adding", "removing"}]}`.
+pub fn reassignments(r: &ListPartitionReassignmentsResponse) -> Result<Value> {
+    if r.error_code != 0 {
+        bail!("{}", r.error_message.as_deref().map(str::to_string).unwrap_or_else(|| err_name(r.error_code)));
+    }
+    let ids = |v: &[BrokerId]| v.iter().map(|b| b.0).collect::<Vec<_>>();
+    let moves: Vec<Value> = r
+        .topics
+        .iter()
+        .flat_map(|t| {
+            t.partitions.iter().map(move |p| {
+                json!({"topic": t.name.as_str(), "partition": p.partition_index, "replicas": ids(&p.replicas),
+                       "adding": ids(&p.adding_replicas), "removing": ids(&p.removing_replicas)})
+            })
+        })
+        .collect();
+    Ok(json!({ "moves": moves }))
+}
+
 pub fn config_row(c: describe_configs_response::DescribeConfigsResourceResult) -> Value {
     // ConfigSource: 1 topic override, 2 dynamic broker, 3 dynamic default broker, 4 static broker,
     // 5 default, 6 dynamic broker logger, 7 client metrics, 8 group.
@@ -882,6 +1014,8 @@ pub fn err_name(code: i16) -> String {
         42 => "INVALID_REQUEST",
         54 => "SECURITY_DISABLED: the cluster has no authorizer, so ACLs are not enforced",
         69 => "GROUP_ID_NOT_FOUND",
+        44 => "POLICY_VIOLATION",
+        86 => "GROUP_SUBSCRIBED_TO_TOPIC: members of the group still read this topic",
         _ => "",
     };
     if s.is_empty() { format!("broker error {code}") } else { s.to_string() }
@@ -937,6 +1071,34 @@ mod tests {
         assert!(!m(&[("until", "1000")]));
         assert!(Filter::from_query(&q(&[("in", "nope")])).is_err());
         assert!(!Filter::from_query(&q(&[])).unwrap().active());
+    }
+
+    #[test]
+    fn delete_records_and_reassign_bodies() {
+        let parts = [0, 1, 2];
+        assert_eq!(delete_records_spec(&json!({}), &parts).unwrap(), vec![(0, -1), (1, -1), (2, -1)]);
+        assert_eq!(delete_records_spec(&json!({"partition": 1, "offset": 600}), &parts).unwrap(), vec![(1, 600)]);
+        assert_eq!(delete_records_spec(&json!({"offset": 5}), &parts).unwrap().len(), 3);
+        for bad in [json!({"partition": 9}), json!({"offset": -2}), json!({"offset": "5"}), json!({"partition": "x"})] {
+            assert!(delete_records_spec(&bad, &parts).is_err(), "{bad}");
+        }
+        let r = reassign_request("t", &json!({"partition": 0, "replicas": [2, 3]})).unwrap();
+        let p = &r.topics[0].partitions[0];
+        assert_eq!(p.replicas.as_ref().unwrap().iter().map(|b| b.0).collect::<Vec<_>>(), vec![2, 3]);
+        assert!(
+            reassign_request("t", &json!({"partition": 0, "replicas": null})).unwrap().topics[0].partitions[0]
+                .replicas
+                .is_none()
+        );
+        for bad in [
+            json!({"replicas": [1]}),
+            json!({"partition": 0, "replicas": [1, 1]}),
+            json!({"partition": 0, "replicas": []}),
+            json!({"partition": 0, "replicas": ["a"]}),
+            json!({"partition": 0, "replicas": 3}),
+        ] {
+            assert!(reassign_request("t", &bad).is_err(), "{bad}");
+        }
     }
 
     #[tokio::test]

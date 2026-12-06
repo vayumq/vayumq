@@ -17,6 +17,10 @@
 //!   end). Going back to Available with `count >= delivery limit` archives instead (Kafka's
 //!   tryUpdateState): a poison record stops after `share.delivery.count.limit` deliveries.
 //! - SPSO moves past every leading Acknowledged/Archived record.
+//! - VayuMQ addition, retry backoff (`vayu.share.retry.backoff.ms`, 0 = off, Kafka's behaviour):
+//!   a record going back to Available waits `backoff * 2^(count - 1)` (at most
+//!   `vayu.share.retry.backoff.max.ms`) before it can be acquired again, so a failing job is
+//!   retried later instead of at once. Records waiting so are still in flight.
 //! - A record already delivered at least `ceil(limit / 2)` times is delivered on its own
 //!   (Kafka's throttleRecordsDeliveryLimit), so one poison record cannot take a whole batch with
 //!   it into the archive.
@@ -48,7 +52,8 @@ enum St {
 struct Rec {
     st: St,
     count: u16,
-    /// Acquired only: the member holding the lock and when it runs out.
+    /// Acquired: the member holding the lock and when it runs out. Available: not before `until`
+    /// (retry backoff), None = now.
     owner: Option<Arc<str>>,
     until: Option<Instant>,
 }
@@ -56,6 +61,11 @@ struct Rec {
 impl Rec {
     fn terminal(&self) -> bool {
         matches!(self.st, St::Acked | St::Archived)
+    }
+
+    /// Available and not waiting out a retry backoff.
+    fn ready(&self) -> bool {
+        self.st == St::Available && self.until.is_none()
     }
 }
 
@@ -65,6 +75,17 @@ pub struct Limits {
     pub lock: Duration,
     pub delivery_limit: u16,
     pub max_locks: usize,
+    /// Retry backoff: first delay and cap (zero first delay = none).
+    pub backoff: Duration,
+    pub backoff_max: Duration,
+}
+
+impl Limits {
+    /// The wait before a record delivered `count` times may be acquired again.
+    fn backoff_for(&self, count: u16) -> Duration {
+        let doublings = count.saturating_sub(1).min(31) as u32;
+        self.backoff.saturating_mul(1 << doublings).min(self.backoff_max)
+    }
 }
 
 /// One acknowledgement batch of a ShareFetch/ShareAcknowledge request.
@@ -138,12 +159,12 @@ impl SharePartition {
 
     /// Where the next read of the log starts: the first available record, else the window end.
     pub fn fetch_offset(&self) -> i64 {
-        self.recs.iter().position(|r| r.st == St::Available).map_or(self.end(), |i| self.start + i as i64)
+        self.recs.iter().position(Rec::ready).map_or(self.end(), |i| self.start + i as i64)
     }
 
     /// Something to deliver without new data: an available record inside the window.
     pub fn has_available(&self) -> bool {
-        self.recs.iter().any(|r| r.st == St::Available)
+        self.recs.iter().any(Rec::ready)
     }
 
     /// The log no longer has offsets below `log_start` (retention): archive what was in flight
@@ -173,6 +194,7 @@ impl SharePartition {
         let throttle = lim.delivery_limit.div_ceil(2).max(2);
         let mut out: Vec<(i64, i64, i16)> = vec![];
         let mut taken = 0usize;
+        let mut archived = false;
         let add = |out: &mut Vec<(i64, i64, i16)>, o: i64, count: u16| match out.last_mut() {
             Some((_, last, c)) if *last + 1 == o && *c == count as i16 => *last = o,
             _ => out.push((o, o, count as i16)),
@@ -194,8 +216,17 @@ impl SharePartition {
             while o <= last {
                 let i = (o - self.start) as usize;
                 if i < self.recs.len() {
+                    // Already delivered `delivery_limit` times: a snapshot kept that count but
+                    // not the final release (the leader crashed in between). Archive it, never
+                    // deliver it once more (Kafka's limit check on the way back to AVAILABLE).
+                    if self.recs[i].ready() && self.recs[i].count >= lim.delivery_limit {
+                        self.set(i, St::Archived);
+                        archived = true;
+                        o += 1;
+                        continue;
+                    }
                     let r = &mut self.recs[i];
-                    if r.st == St::Available {
+                    if r.ready() {
                         if r.count >= throttle {
                             if taken > 0 {
                                 break 'batches;
@@ -221,6 +252,9 @@ impl SharePartition {
                 }
                 o += 1;
             }
+        }
+        if archived {
+            self.advance();
         }
         out
     }
@@ -267,7 +301,7 @@ impl SharePartition {
 
     /// Applies one partition's acknowledgements from `member`, all or nothing (Kafka validates
     /// the batches in KafkaApis.validateAcknowledgementBatches, then SharePartition.acknowledge).
-    pub fn acknowledge(&mut self, member: &str, acks: &[Ack], lim: &Limits) -> Result<(), i16> {
+    pub fn acknowledge(&mut self, member: &str, acks: &[Ack], lim: &Limits, now: Instant) -> Result<(), i16> {
         let mut prev_end = -1;
         for a in acks {
             let n = a.last.saturating_sub(a.first).saturating_add(1);
@@ -296,7 +330,7 @@ impl SharePartition {
                 let i = (o - self.start) as usize;
                 match t {
                     ACCEPT => self.set(i, St::Acked),
-                    RELEASE => self.make_available(i, lim),
+                    RELEASE => self.make_available(i, lim, now),
                     _ => self.set(i, St::Archived), // REJECT, GAP
                 }
             }
@@ -306,25 +340,35 @@ impl SharePartition {
     }
 
     /// Releases every record `member` holds (its share session ended). Returns whether any was.
-    pub fn release(&mut self, member: &str, lim: &Limits) -> bool {
-        self.release_where(lim, |r| r.owner.as_deref() == Some(member))
+    pub fn release(&mut self, member: &str, lim: &Limits, now: Instant) -> bool {
+        self.release_where(lim, now, |r| r.owner.as_deref() == Some(member))
     }
 
     /// Releases records whose acquisition lock ran out. Returns whether any did.
     pub fn expire(&mut self, now: Instant, lim: &Limits) -> bool {
-        self.release_where(lim, |r| r.until.is_some_and(|t| t <= now))
+        self.release_where(lim, now, |r| r.until.is_some_and(|t| t <= now))
     }
 
-    /// The earliest lock deadline, if anything is acquired.
+    /// Records whose retry backoff ran out become acquirable. Returns whether any did.
+    pub fn wake_due(&mut self, now: Instant) -> bool {
+        let mut any = false;
+        for r in self.recs.iter_mut().filter(|r| r.st == St::Available && r.until.is_some_and(|t| t <= now)) {
+            r.until = None;
+            any = true;
+        }
+        any
+    }
+
+    /// The earliest lock deadline or backoff end, if any.
     pub fn next_expiry(&self) -> Option<Instant> {
         self.recs.iter().filter_map(|r| r.until).min()
     }
 
-    fn release_where(&mut self, lim: &Limits, f: impl Fn(&Rec) -> bool) -> bool {
+    fn release_where(&mut self, lim: &Limits, now: Instant, f: impl Fn(&Rec) -> bool) -> bool {
         let hit: Vec<usize> =
             (0..self.recs.len()).filter(|&i| self.recs[i].st == St::Acquired && f(&self.recs[i])).collect();
         for &i in &hit {
-            self.make_available(i, lim);
+            self.make_available(i, lim, now);
         }
         self.advance();
         !hit.is_empty()
@@ -335,10 +379,16 @@ impl SharePartition {
         (r.st, r.owner, r.until) = (st, None, None);
     }
 
-    /// Back to available, or archived once delivered `delivery_limit` times.
-    fn make_available(&mut self, i: usize, lim: &Limits) {
-        let st = if self.recs[i].count >= lim.delivery_limit { St::Archived } else { St::Available };
+    /// Back to available (after the retry backoff), or archived once delivered `delivery_limit` times.
+    // Limit: the backoff is not persisted, a new partition leader redelivers at once (counts are kept)
+    fn make_available(&mut self, i: usize, lim: &Limits, now: Instant) {
+        let count = self.recs[i].count;
+        let st = if count >= lim.delivery_limit { St::Archived } else { St::Available };
         self.set(i, st);
+        let wait = lim.backoff_for(count);
+        if st == St::Available && !wait.is_zero() {
+            self.recs[i].until = Some(now + wait);
+        }
     }
 
     /// Moves SPSO past leading acknowledged/archived records.
@@ -361,7 +411,13 @@ mod tests {
     use super::*;
 
     fn lim() -> Limits {
-        Limits { lock: Duration::from_secs(30), delivery_limit: 5, max_locks: 2000 }
+        Limits {
+            lock: Duration::from_secs(30),
+            delivery_limit: 5,
+            max_locks: 2000,
+            backoff: Duration::ZERO,
+            backoff_max: Duration::ZERO,
+        }
     }
 
     fn ack(first: i64, last: i64, t: i8) -> Ack {
@@ -380,14 +436,22 @@ mod tests {
         let mut sp = SharePartition::new(0, 0, 0);
         assert_eq!(sp.acquire(&m("a"), &[(0, 4)], 500, &lim(), now), vec![(0, 4, 1)]);
         assert_eq!((sp.start(), sp.end(), sp.fetch_offset()), (0, 5, 5));
-        assert_eq!(sp.acknowledge("b", &[ack(0, 1, ACCEPT)], &lim()), Err(INVALID_RECORD_STATE));
-        assert_eq!(sp.acknowledge("a", &[ack(4, 5, ACCEPT)], &lim()), Err(INVALID_RECORD_STATE), "5 never acquired");
-        sp.acknowledge("a", &[ack(0, 1, ACCEPT)], &lim()).unwrap();
+        assert_eq!(sp.acknowledge("b", &[ack(0, 1, ACCEPT)], &lim(), Instant::now()), Err(INVALID_RECORD_STATE));
+        assert_eq!(
+            sp.acknowledge("a", &[ack(4, 5, ACCEPT)], &lim(), Instant::now()),
+            Err(INVALID_RECORD_STATE),
+            "5 never acquired"
+        );
+        sp.acknowledge("a", &[ack(0, 1, ACCEPT)], &lim(), Instant::now()).unwrap();
         assert_eq!(sp.start(), 2);
-        assert_eq!(sp.acknowledge("a", &[ack(0, 1, ACCEPT)], &lim()), Ok(()), "below SPSO: already done");
-        sp.acknowledge("a", &[ack(3, 4, ACCEPT)], &lim()).unwrap();
+        assert_eq!(
+            sp.acknowledge("a", &[ack(0, 1, ACCEPT)], &lim(), Instant::now()),
+            Ok(()),
+            "below SPSO: already done"
+        );
+        sp.acknowledge("a", &[ack(3, 4, ACCEPT)], &lim(), Instant::now()).unwrap();
         assert_eq!(sp.start(), 2, "2 still acquired");
-        sp.acknowledge("a", &[ack(2, 2, ACCEPT)], &lim()).unwrap();
+        sp.acknowledge("a", &[ack(2, 2, ACCEPT)], &lim(), Instant::now()).unwrap();
         assert_eq!((sp.start(), sp.end()), (5, 5));
     }
 
@@ -404,10 +468,13 @@ mod tests {
             vec![ack(0, 0, 4)], // RENEW needs v2
             vec![ack(4, 6, ACCEPT), ack(0, 1, ACCEPT)],
         ] {
-            assert_eq!(sp.acknowledge("a", &bad, &lim()), Err(INVALID_REQUEST));
+            assert_eq!(sp.acknowledge("a", &bad, &lim(), Instant::now()), Err(INVALID_REQUEST));
         }
         // One bad batch fails the partition: the good one before it is not applied.
-        assert_eq!(sp.acknowledge("a", &[ack(0, 0, ACCEPT), ack(5, 12, ACCEPT)], &lim()), Err(INVALID_RECORD_STATE));
+        assert_eq!(
+            sp.acknowledge("a", &[ack(0, 0, ACCEPT), ack(5, 12, ACCEPT)], &lim(), Instant::now()),
+            Err(INVALID_RECORD_STATE)
+        );
         assert_eq!(sp.start(), 0);
     }
 
@@ -418,11 +485,17 @@ mod tests {
         let now = Instant::now();
         let mut sp = SharePartition::new(10, 0, 0);
         sp.acquire(&m("a"), &[(10, 13)], 500, &lim(), now);
-        sp.acknowledge("a", &[Ack { first: 10, last: 13, types: vec![ACCEPT, RELEASE, REJECT, GAP] }], &lim()).unwrap();
+        sp.acknowledge(
+            "a",
+            &[Ack { first: 10, last: 13, types: vec![ACCEPT, RELEASE, REJECT, GAP] }],
+            &lim(),
+            Instant::now(),
+        )
+        .unwrap();
         assert_eq!((sp.start(), sp.end(), sp.fetch_offset()), (11, 14, 11));
         assert!(sp.has_available());
         assert_eq!(sp.acquire(&m("b"), &[(10, 13)], 500, &lim(), now), vec![(11, 11, 2)]);
-        sp.acknowledge("b", &[ack(11, 11, ACCEPT)], &lim()).unwrap();
+        sp.acknowledge("b", &[ack(11, 11, ACCEPT)], &lim(), Instant::now()).unwrap();
         assert_eq!((sp.start(), sp.end()), (14, 14));
     }
 
@@ -436,12 +509,43 @@ mod tests {
         assert_eq!(sp.next_expiry(), Some(t0 + lim().lock));
         assert!(!sp.expire(t0 + Duration::from_secs(29), &lim()));
         assert!(sp.expire(t0 + Duration::from_secs(30), &lim()));
-        assert_eq!(sp.acknowledge("a", &[ack(0, 2, ACCEPT)], &lim()), Err(INVALID_RECORD_STATE));
+        assert_eq!(sp.acknowledge("a", &[ack(0, 2, ACCEPT)], &lim(), Instant::now()), Err(INVALID_RECORD_STATE));
         assert_eq!(sp.acquire(&m("b"), &[(0, 2)], 500, &lim(), t0), vec![(0, 2, 2)]);
         // A member whose session ends releases what it holds.
-        assert!(sp.release("b", &lim()));
-        assert!(!sp.release("b", &lim()));
+        assert!(sp.release("b", &lim(), Instant::now()));
+        assert!(!sp.release("b", &lim(), Instant::now()));
         assert_eq!(sp.fetch_offset(), 0);
+    }
+
+    /// Retry backoff (VayuMQ): a released or timed-out record waits backoff * 2^(count-1), capped,
+    /// before it can be acquired again; records behind it are not held up; the delivery limit
+    /// still archives.
+    #[test]
+    fn retry_backoff_delays_redelivery() {
+        let slow = Limits { backoff: Duration::from_secs(1), backoff_max: Duration::from_secs(3), ..lim() };
+        let t0 = Instant::now();
+        let s = |n: u64| t0 + Duration::from_millis(n);
+        let mut sp = SharePartition::new(0, 0, 0);
+        assert_eq!(sp.acquire(&m("a"), &[(0, 1)], 10, &slow, s(0)), vec![(0, 1, 1)]);
+        sp.acknowledge("a", &[ack(0, 0, RELEASE)], &slow, s(0)).unwrap(); // 1st failure: 1 s
+        assert!(!sp.has_available());
+        assert_eq!(sp.fetch_offset(), 2);
+        assert_eq!(sp.next_expiry(), Some(s(1000))); // offset 0's backoff, before offset 1's lock
+        assert!(!sp.wake_due(s(999)));
+        assert!(sp.wake_due(s(1000)));
+        assert_eq!(sp.fetch_offset(), 0);
+        assert_eq!(sp.acquire(&m("a"), &[(0, 0)], 10, &slow, s(1000)), vec![(0, 0, 2)]);
+        // 2nd failure, a lock expiry this time: 2 s; the 3rd would be 4 s, capped at 3.
+        assert!(sp.expire(s(1000) + slow.lock, &slow));
+        assert_eq!(slow.backoff_for(2), Duration::from_secs(2));
+        assert_eq!(slow.backoff_for(3), Duration::from_secs(3));
+        assert_eq!(slow.backoff_for(40), Duration::from_secs(3));
+        assert!(!sp.has_available());
+        // No backoff configured: Kafka's behaviour, available at once.
+        let mut sp = SharePartition::new(0, 0, 0);
+        sp.acquire(&m("a"), &[(0, 0)], 10, &lim(), s(0));
+        sp.acknowledge("a", &[ack(0, 0, RELEASE)], &lim(), s(0)).unwrap();
+        assert!(sp.has_available());
     }
 
     /// SharePartitionTest.testAcquisitionLockTimeoutForBatchesPastDeliveryCount /
@@ -455,7 +559,7 @@ mod tests {
         let mut sp = SharePartition::new(0, 0, 0);
         for n in 1..=5 {
             assert_eq!(sp.acquire(&m("a"), &[(0, 0)], 500, &lim(), t), vec![(0, 0, n)], "delivery {n}");
-            sp.acknowledge("a", &[ack(0, 0, RELEASE)], &lim()).unwrap();
+            sp.acknowledge("a", &[ack(0, 0, RELEASE)], &lim(), Instant::now()).unwrap();
         }
         assert_eq!((sp.start(), sp.end()), (1, 1), "archived after 5 deliveries");
         assert!(sp.acquire(&m("a"), &[(0, 0)], 500, &lim(), t).is_empty());
@@ -470,10 +574,28 @@ mod tests {
         let mut sp = SharePartition::new(0, 0, 0);
         for _ in 0..3 {
             sp.acquire(&m("a"), &[(0, 1)], 500, &lim(), t);
-            sp.acknowledge("a", &[ack(0, 1, RELEASE)], &lim()).unwrap();
+            sp.acknowledge("a", &[ack(0, 1, RELEASE)], &lim(), Instant::now()).unwrap();
         }
         assert_eq!(sp.acquire(&m("a"), &[(0, 1)], 500, &lim(), t), vec![(0, 0, 4)]);
         assert_eq!(sp.acquire(&m("b"), &[(0, 1)], 500, &lim(), t), vec![(1, 1, 4)]);
+    }
+
+    /// The leader crashes during the 5th delivery after a snapshot (taken for another record's
+    /// ack) recorded count 5: the next leader must archive the record, not deliver it a 6th time.
+    #[test]
+    fn delivery_limit_holds_across_a_reload() {
+        let t = Instant::now();
+        let mut sp = SharePartition::new(0, 0, 0);
+        for _ in 1..=4 {
+            sp.acquire(&m("a"), &[(0, 1)], 1, &lim(), t);
+            sp.acknowledge("a", &[ack(0, 0, RELEASE)], &lim(), t).unwrap();
+        }
+        assert_eq!(sp.acquire(&m("a"), &[(0, 0)], 500, &lim(), t), vec![(0, 0, 5)]);
+        let reloaded = SharePartition::load(&sp.snapshot(), 1);
+        let mut sp = reloaded;
+        let got = sp.acquire(&m("b"), &[(0, 1)], 500, &lim(), t);
+        assert!(got.iter().all(|&(first, _, _)| first > 0), "record 0 delivered again: {got:?}");
+        assert_eq!(sp.start(), 1, "record 0 archived");
     }
 
     /// Max in-flight records (share.partition.max.record.locks): no new batch once the window is
@@ -486,10 +608,10 @@ mod tests {
         let mut sp = SharePartition::new(0, 0, 0);
         assert_eq!(sp.acquire(&m("a"), &[(0, 7), (8, 15), (16, 20)], 500, &lim, t), vec![(0, 15, 1)]);
         assert!(sp.acquire(&m("b"), &[(16, 20)], 500, &lim, t).is_empty());
-        sp.acknowledge("a", &[ack(3, 3, RELEASE)], &lim).unwrap();
+        sp.acknowledge("a", &[ack(3, 3, RELEASE)], &lim, Instant::now()).unwrap();
         assert_eq!(sp.acquire(&m("b"), &[(0, 7), (8, 15), (16, 20)], 500, &lim, t), vec![(3, 3, 2)]);
-        sp.acknowledge("a", &[ack(0, 2, ACCEPT), ack(4, 15, ACCEPT)], &lim).unwrap();
-        sp.acknowledge("b", &[ack(3, 3, ACCEPT)], &lim).unwrap();
+        sp.acknowledge("a", &[ack(0, 2, ACCEPT), ack(4, 15, ACCEPT)], &lim, Instant::now()).unwrap();
+        sp.acknowledge("b", &[ack(3, 3, ACCEPT)], &lim, Instant::now()).unwrap();
         assert_eq!(sp.acquire(&m("b"), &[(16, 20)], 500, &lim, t), vec![(16, 20, 1)]);
         // max_records is a soft limit at batch boundaries.
         let mut sp = SharePartition::new(0, 0, 0);
@@ -503,7 +625,8 @@ mod tests {
         let t = Instant::now();
         let mut sp = SharePartition::new(0, 3, 1);
         sp.acquire(&m("a"), &[(0, 9)], 500, &lim(), t);
-        sp.acknowledge("a", &[ack(0, 1, ACCEPT), ack(3, 3, REJECT), ack(5, 6, RELEASE)], &lim()).unwrap();
+        sp.acknowledge("a", &[ack(0, 1, ACCEPT), ack(3, 3, REJECT), ack(5, 6, RELEASE)], &lim(), Instant::now())
+            .unwrap();
         let s = sp.snapshot();
         assert_eq!(s.start, 2);
         assert_eq!(
@@ -516,7 +639,7 @@ mod tests {
         );
         let mut back = SharePartition::load(&s, 2);
         assert_eq!((back.start(), back.end(), back.state_epoch, back.leader_epoch), (2, 10, 3, 2));
-        assert_eq!(back.acknowledge("a", &[ack(2, 2, ACCEPT)], &lim()), Err(INVALID_RECORD_STATE));
+        assert_eq!(back.acknowledge("a", &[ack(2, 2, ACCEPT)], &lim(), Instant::now()), Err(INVALID_RECORD_STATE));
         assert_eq!(back.acquire(&m("b"), &[(0, 9)], 500, &lim(), t), vec![(2, 2, 2), (4, 9, 2)]);
         let bad = Snapshot { start: 0, batches: vec![Batch { first: 1, last: 2, state: AVAILABLE, count: 1 }], ..s };
         assert_eq!(SharePartition::load(&bad, 0).end(), 0);
@@ -543,9 +666,9 @@ mod tests {
         assert_eq!(got, vec![(0, 9, 1)]);
         let got = sp.archive_aborted("a", got, &[(3, 5), (7, 9)]);
         assert_eq!(got, vec![(0, 2, 1), (6, 6, 1)]);
-        sp.acknowledge("a", &[ack(0, 2, ACCEPT), ack(6, 6, ACCEPT)], &lim()).unwrap();
+        sp.acknowledge("a", &[ack(0, 2, ACCEPT), ack(6, 6, ACCEPT)], &lim(), Instant::now()).unwrap();
         assert_eq!((sp.start(), sp.end()), (10, 10), "archived records count as done");
-        assert_eq!(sp.acknowledge("a", &[ack(3, 3, ACCEPT)], &lim()), Ok(()), "below SPSO");
+        assert_eq!(sp.acknowledge("a", &[ack(3, 3, ACCEPT)], &lim(), Instant::now()), Ok(()), "below SPSO");
         // Only this member's fresh acquisitions are touched.
         let mut sp = SharePartition::new(0, 0, 0);
         let got = sp.acquire(&m("a"), &[(0, 1)], 500, &lim(), Instant::now());

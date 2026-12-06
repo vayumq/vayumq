@@ -2,9 +2,10 @@
 // Copyright (c) 2026 VayuMQ authors
 
 //! Admin APIs: DescribeConfigs, IncrementalAlterConfigs, DeleteTopics,
-//! CreatePartitions, DescribeCluster. Storage-side work lives in `data.rs`.
+//! CreatePartitions, DescribeCluster, DeleteRecords. Storage-side work lives in `data.rs`.
 
 use kafka_protocol::messages::create_partitions_response::CreatePartitionsTopicResult;
+use kafka_protocol::messages::delete_records_response::{DeleteRecordsPartitionResult, DeleteRecordsTopicResult};
 use kafka_protocol::messages::delete_topics_response::DeletableTopicResult;
 use kafka_protocol::messages::describe_cluster_response::DescribeClusterBroker;
 use kafka_protocol::messages::describe_configs_response::{DescribeConfigsResourceResult, DescribeConfigsResult};
@@ -26,6 +27,7 @@ pub const SUPPORTED: &[(ApiKey, i16, i16)] = &[
     (ApiKey::DeleteTopics, 1, 6),
     (ApiKey::CreatePartitions, 0, 3),
     (ApiKey::DescribeCluster, 0, 2),
+    (ApiKey::DeleteRecords, 0, 2),
 ];
 
 const UNKNOWN_SERVER_ERROR: i16 = -1;
@@ -426,6 +428,28 @@ pub async fn delete_topics(b: &Broker, r: DeleteTopicsRequest, _v: i16) -> Delet
     DeleteTopicsResponse::default().with_responses(responses)
 }
 
+/// DeleteRecords (ReplicaManager.deleteRecords): every partition at once, each waiting up to
+/// `timeout_ms` for its replicas.
+pub async fn delete_records(b: &Broker, r: DeleteRecordsRequest, _v: i16) -> DeleteRecordsResponse {
+    let timeout = std::time::Duration::from_millis(r.timeout_ms.max(0) as u64);
+    let calls = r.topics.iter().map(|t| {
+        futures_util::future::join_all(
+            t.partitions.iter().map(|p| b.store.delete_records(&t.name, p.partition_index, p.offset, timeout)),
+        )
+    });
+    let done = futures_util::future::join_all(calls).await;
+    let topics = r.topics.iter().zip(done).map(|(t, done)| {
+        let parts = t.partitions.iter().zip(done).map(|(p, (low, code))| {
+            DeleteRecordsPartitionResult::default()
+                .with_partition_index(p.partition_index)
+                .with_low_watermark(low)
+                .with_error_code(code)
+        });
+        DeleteRecordsTopicResult::default().with_name(t.name.clone()).with_partitions(parts.collect())
+    });
+    DeleteRecordsResponse::default().with_topics(topics.collect())
+}
+
 pub async fn create_partitions(b: &Broker, r: CreatePartitionsRequest, _v: i16) -> CreatePartitionsResponse {
     let results = r
         .topics
@@ -624,7 +648,7 @@ mod tests {
         assert!(broker_cfg("producer.id.expiration.check.interval.ms").is_some());
         assert!(broker_cfg("transaction.version").is_some());
         // GROUP (32): the share-group configs, defaults until set (share.rs).
-        assert_eq!((out[4].error_code, out[4].configs.len()), (0, 7));
+        assert_eq!((out[4].error_code, out[4].configs.len()), (0, 9));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

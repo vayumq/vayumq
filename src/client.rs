@@ -53,6 +53,8 @@ const CAPS: &[(ApiKey, i16)] = &[
     (ApiKey::CreatePartitions, 3),
     (ApiKey::DescribeCluster, 1),
     (ApiKey::DescribeLogDirs, 4),
+    (ApiKey::DeleteRecords, 2),
+    (ApiKey::OffsetDelete, 0),
     // `vayu cluster`: membership, reassignment.
     (ApiKey::DescribeQuorum, 2),
     (ApiKey::AddRaftVoter, 0),
@@ -133,8 +135,8 @@ pub fn security() -> Security {
     SECURITY.get().cloned().unwrap_or_default()
 }
 
-type Rd = Box<dyn AsyncRead + Unpin + Send>;
-type Wr = Box<dyn AsyncWrite + Unpin + Send>;
+pub type Rd = Box<dyn AsyncRead + Unpin + Send>;
+pub type Wr = Box<dyn AsyncWrite + Unpin + Send>;
 
 pub struct Writer {
     wr: BufWriter<Wr>,
@@ -183,6 +185,11 @@ impl Conn {
                 (Box::new(rd), Box::new(wr))
             }
         };
+        Self::over(rd, wr, sec, addr).await
+    }
+
+    /// The Kafka handshake (ApiVersions, then SASL if configured) on an open stream.
+    pub async fn over(rd: Rd, wr: Wr, sec: &Security, addr: &str) -> Result<Conn> {
         let mut c = Conn {
             wr: Writer { wr: BufWriter::new(wr), next_id: 0, versions: HashMap::new() },
             rd: Reader { rd: BufReader::new(rd) },

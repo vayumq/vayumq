@@ -43,6 +43,11 @@ pub const MEMBERSHIP: u8 = 11;
 pub const QUORUM: u8 = 12;
 /// A partition leader reading/writing share-group state at the group coordinator (share.rs).
 pub const SHARE: u8 = 13;
+/// One Kafka request on behalf of a principal, answered by this node as if it came in on its own
+/// listener (Kafka's EnvelopeRequest, KIP-590): body `u32 header_len | {"principal": ..} | request`,
+/// reply the response frame. The built-in console uses it to reach partition leaders and group
+/// coordinators as the logged-in user. It trusts the internal port as Raft and PROPOSE already do.
+pub const FORWARD: u8 = 14;
 
 /// Snapshots and fetch replies fit well below this.
 const MAX_FRAME: usize = 256 << 20;

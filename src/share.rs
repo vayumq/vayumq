@@ -91,6 +91,9 @@ const GROUP_CONFIGS: &[(&str, &str, i64, i64)] = &[
     ("share.partition.max.record.locks", "2000", 100, 4_000),
     ("share.record.lock.duration.ms", "30000", 15_000, 60_000),
     ("share.session.timeout.ms", "45000", 45_000, 60_000),
+    // VayuMQ: retry backoff for released and timed-out records (share/partition.rs), 0 = off.
+    ("vayu.share.retry.backoff.ms", "0", 0, 3_600_000),
+    ("vayu.share.retry.backoff.max.ms", "600000", 0, 86_400_000),
 ];
 
 /// Ticker for lock expiry and member sessions.
@@ -125,6 +128,8 @@ impl Cfg {
             lock: self.ms("share.record.lock.duration.ms"),
             delivery_limit: self.int("share.delivery.count.limit") as u16,
             max_locks: self.int("share.partition.max.record.locks") as usize,
+            backoff: self.ms("vayu.share.retry.backoff.ms"),
+            backoff_max: self.ms("vayu.share.retry.backoff.max.ms"),
         }
     }
 }
@@ -263,11 +268,15 @@ async fn tick(b: &Arc<Broker>) {
             let b = b.clone();
             tokio::spawn(async move {
                 let lim = s.cfg.limits();
-                if s.sp.as_mut().is_some_and(|sp| sp.expire(now, &lim)) {
+                let Some(sp) = s.sp.as_mut() else { return };
+                let (expired, due) = (sp.expire(now, &lim), sp.wake_due(now));
+                if expired {
                     // Kafka goes ahead with the transition even when the write fails.
                     if let Err(code) = persist(&b, &key, &mut s).await {
                         tracing::debug!("share {key:?}: persisting lock expiry: error {code}");
                     }
+                }
+                if expired || due {
                     shares(&b).changed.notify_waiters();
                 }
             });
@@ -655,7 +664,7 @@ async fn acknowledge(b: &Broker, key: &Key, topic_id: Uuid, member: &str, acks: 
     let sp = s.sp.as_mut().expect("invariant: loaded above");
     let before = sp.clone();
     let had_available = sp.has_available();
-    if let Err(code) = sp.acknowledge(member, &acks, &lim) {
+    if let Err(code) = sp.acknowledge(member, &acks, &lim, Instant::now()) {
         return code;
     }
     let released = !had_available && sp.has_available();
@@ -681,7 +690,7 @@ async fn release(b: &Broker, group: &str, member: &str, parts: Vec<session::Part
         let Some(slot) = shares(b).slots.lock().unwrap().get(&key).cloned() else { continue };
         let mut s = slot.lock().await;
         let lim = s.cfg.limits();
-        if s.sp.as_mut().is_some_and(|sp| sp.release(member, &lim)) {
+        if s.sp.as_mut().is_some_and(|sp| sp.release(member, &lim, Instant::now())) {
             if let Err(code) = persist(b, &key, &mut s).await {
                 tracing::debug!("share {key:?}: persisting release: error {code}");
             }
@@ -1538,7 +1547,14 @@ mod tests {
         assert!(validate_config("share.auto.offset.reset", "earliest").is_ok());
         assert!(validate_config("share.unknown", "1").is_err());
         let cfg = Cfg([("share.delivery.count.limit".to_string(), "3".to_string())].into());
-        assert_eq!(cfg.limits(), Limits { lock: Duration::from_secs(30), delivery_limit: 3, max_locks: 2000 });
+        let want = Limits {
+            lock: Duration::from_secs(30),
+            delivery_limit: 3,
+            max_locks: 2000,
+            backoff: Duration::ZERO,
+            backoff_max: Duration::from_secs(600),
+        };
+        assert_eq!(cfg.limits(), want);
     }
 
     /// read_committed: which batches belong to aborted transactions (Kafka's

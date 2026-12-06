@@ -79,6 +79,9 @@ type Slot = Arc<tokio::sync::Mutex<Option<Conn>>>;
 pub struct Remote {
     pub cfg: ClusterCfg,
     sec: client::Security,
+    /// The built-in console on a cluster node: reach each node over the internal port as this
+    /// principal (cluster::forward_conn) instead of over client listeners.
+    via: Option<(Arc<crate::cluster::Cluster>, String)>,
     slots: Mutex<HashMap<i32, Slot>>,
     addrs: Mutex<HashMap<i32, String>>,
     meta: Mutex<Option<(Instant, Arc<Meta>)>>,
@@ -100,10 +103,24 @@ impl Remote {
 
     /// With connection security given directly (`vayu mcp` passes its own TLS/SASL settings).
     pub fn with_security(cfg: ClusterCfg, sec: client::Security) -> Arc<Remote> {
+        Self::build(cfg, sec, None)
+    }
+
+    /// The cluster this node belongs to, every request run as `principal` (see `via`).
+    pub fn forwarded(cfg: ClusterCfg, c: Arc<crate::cluster::Cluster>, principal: String) -> Arc<Remote> {
+        Self::build(cfg, client::Security::default(), Some((c, principal)))
+    }
+
+    fn build(
+        cfg: ClusterCfg,
+        sec: client::Security,
+        via: Option<(Arc<crate::cluster::Cluster>, String)>,
+    ) -> Arc<Remote> {
         let (tx, _) = watch::channel(Arc::<str>::from("{}"));
         Arc::new(Remote {
             cfg,
             sec,
+            via,
             slots: Mutex::default(),
             addrs: Mutex::default(),
             meta: Mutex::default(),
@@ -124,6 +141,16 @@ impl Remote {
     }
 
     async fn connect(&self, node: i32) -> Result<Conn> {
+        if let Some((c, principal)) = &self.via {
+            let id = if node == BOOTSTRAP { c.me } else { node };
+            let conn = tokio::time::timeout(CONNECT_TIMEOUT, crate::cluster::forward_conn(c, id, principal))
+                .await
+                .map_err(|_| anyhow!("node {id}: no answer within {} s", CONNECT_TIMEOUT.as_secs()))??;
+            if node == BOOTSTRAP {
+                *self.apis.lock().unwrap() = conn.api_keys();
+            }
+            return Ok(conn);
+        }
         let targets: Vec<String> = match node {
             BOOTSTRAP => {
                 self.cfg.bootstrap.split(',').map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect()
@@ -866,6 +893,56 @@ impl Remote {
             .await?;
         self.coords.lock().unwrap().remove(g);
         ops::delete_group_result(&r)
+    }
+
+    pub async fn delete_offsets(&self, g: &str, v: &Value) -> Result<Value> {
+        let topic = v["topic"].as_str().context("send the topic")?;
+        let parts: Vec<i32> = self.committed(g).await?.into_iter().filter(|x| x.0 == topic).map(|x| x.1).collect();
+        if parts.is_empty() {
+            bail!("group {g} has no committed offsets on {topic}");
+        }
+        let r = self.group_call(g, ops::offset_delete_request(g, topic, &parts)).await?;
+        let out = ops::offset_delete_result(&r, topic)?;
+        tracing::info!("console: deleted offsets of group {g} on {topic} on {}", self.cfg.name);
+        Ok(out)
+    }
+
+    /// DeleteRecords goes to each partition's leader.
+    pub async fn delete_records(&self, topic: &str, v: &Value) -> Result<Value> {
+        let m = self.meta_fresh().await?;
+        let t = m.topic(topic).with_context(|| format!("no topic {topic}"))?;
+        let spec = ops::delete_records_spec(v, &t.parts.iter().map(|p| p.p).collect::<Vec<_>>())?;
+        let mut by_leader: BTreeMap<i32, Vec<(i32, i64)>> = BTreeMap::new();
+        for (p, o) in spec {
+            let leader = t.parts.iter().find(|x| x.p == p).map_or(-1, |x| x.leader);
+            if leader < 0 {
+                bail!("partition {p} has no leader");
+            }
+            by_leader.entry(leader).or_default().push((p, o));
+        }
+        let mut all = DeleteRecordsResponse::default();
+        for (leader, spec) in by_leader {
+            let r = self.call(leader, ops::delete_records_request(topic, &spec)).await?;
+            all.topics.extend(r.topics);
+        }
+        let out = ops::delete_records_result(&all)?;
+        tracing::info!("console: deleted records of {topic} on {}", self.cfg.name);
+        Ok(out)
+    }
+
+    /// Any broker forwards reassignments to the controller (KRaft).
+    pub async fn reassign(&self, topic: &str, v: &Value) -> Result<Value> {
+        let r = self.call(BOOTSTRAP, ops::reassign_request(topic, v)?).await?;
+        let out = ops::reassign_result(&r)?;
+        tracing::info!("console: reassigned {topic}-{} to {} on {}", v["partition"], v["replicas"], self.cfg.name);
+        Ok(out)
+    }
+
+    pub async fn reassignments(&self) -> Result<Value> {
+        if !self.supports(ApiKey::ListPartitionReassignments) {
+            return Ok(json!({"moves": [], "unsupported": true}));
+        }
+        ops::reassignments(&self.call(BOOTSTRAP, ListPartitionReassignmentsRequest::default().with_topics(None)).await?)
     }
 
     // -----------------------------------------------------------------------

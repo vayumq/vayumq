@@ -18,12 +18,17 @@
   <a href="https://github.com/vayumq/vayumq/releases/latest"><img src="https://img.shields.io/github/v/release/vayumq/vayumq" alt="Latest release"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-AGPL--3.0-blue" alt="License: AGPL-3.0"></a>
   <img src="https://img.shields.io/badge/status-early%20%C2%B7%20replication%20new-orange" alt="Status: early, replication is new">
+  <br>
+  <a href="https://discord.gg/brnpkXtCba"><img src="https://img.shields.io/badge/Discord-join-5865F2?logo=discord&logoColor=white" alt="Join us on Discord"></a>
+  <a href="https://join.slack.com/t/vayumqworkspace/shared_invite/zt-4jw9li3o0-tWbfVRhmNfl6SwMQkuZ8jw"><img src="https://img.shields.io/badge/Slack-join-4A154B?logo=slack&logoColor=white" alt="Join us on Slack"></a>
+  <a href="https://ko-fi.com/vayumq"><img src="https://img.shields.io/badge/Ko--fi-support-FF5E5B?logo=ko-fi&logoColor=white" alt="Support us on Ko-fi"></a>
 </p>
 
 <p align="center">
   <a href="https://vayumq.github.io/demo/"><b>▶ Try the live console demo</b></a> ·
   <a href="https://vayumq.github.io/quickstart/">Quickstart</a> ·
-  <a href="https://vayumq.github.io">Docs</a>
+  <a href="https://vayumq.github.io">Docs</a> ·
+  <a href="https://vayumq.com">Website</a>
 </p>
 
 <p align="center"><img src="docs/demo/hero.webp" alt="VayuMQ: one binary between your producers and consumer groups (animated)" width="900"></p>
@@ -40,7 +45,7 @@ Teams often run three or four systems for event data: Kafka for streams, Kafka C
 for database changes, RabbitMQ/SQS for job queues and delayed jobs, plus a UI. VayuMQ puts them in one
 binary that speaks the Kafka protocol:
 
-- **Simple:** one ~20 MB binary, or a small distroless Docker image. No JVM, no ZooKeeper, no tuning.
+- **Simple:** one binary, or a small distroless Docker image. No JVM, no ZooKeeper, no tuning.
 - **Safe by default:** nothing is acknowledged before it is fsynced to disk.
 - **Proven:** every claim below links to a test you can rerun.
 
@@ -77,7 +82,7 @@ Runnable clients for Python, Go, Node and Java are in [`examples/`](examples/).
 | **Queues (share groups)** | Kafka share groups (KIP-932): consumers share partitions, each record goes to one consumer at a time and is acknowledged one by one (accept, release, reject), with redelivery and a delivery limit for poison records. Works with `KafkaShareConsumer` and `kafka-share-groups.sh`. [Docs](docs/share-groups.md) |
 | **Built-in Postgres CDC** | `vayu cdc add shop postgres://cdc@db/app --tables public.orders`: snapshot, then every committed change as Debezium-compatible JSON, exactly once across crashes. No Kafka Connect cluster. [Guide](docs/cdc.md) · [example](examples/cdc/run.sh) |
 | **Debezium and Kafka Connect** | Prefer the standard stack? Kafka Connect and Debezium 3.7 (Postgres and MySQL) run on VayuMQ unchanged, verified across broker `kill -9`s. [Guide](https://vayumq.github.io/guides/compaction-connect/) |
-| **Web console** | `vayu start --console` for this broker, or `vayu console -b kafka1:9092` as a **standalone console for Apache Kafka and Redpanda** too: live data flow, topics, message browser with live tail, consumer lag and offset reset with dry run, ACLs, data masking. [Guide](https://vayumq.github.io/guides/console/) |
+| **Web console** | `vayu start --console` for this broker, or `vayu console -b kafka1:9092` as a **standalone console for Apache Kafka and Redpanda** too: live data flow, topics, message browser with live tail, consumer lag and offset reset with dry run, delete records, partition moves, ACLs, data masking, diagnostics bundle. [Guide](https://vayumq.github.io/guides/console/) |
 | **MCP for AI agents** | `vayu mcp` lets Claude, Cursor and other agents inspect any Kafka-compatible cluster: read and search messages, check cluster health, and diagnose lagging consumer groups in plain words. Read-only unless you allow writes; console masking rules apply; every call can go to an audit log. [Guide](https://vayumq.github.io/guides/mcp/) |
 | **Replication** | `vayu start --node-id N --peers ...`: a Raft metadata quorum with Kafka-style ISR, high watermark and leader epochs; acks=all survives losing a node. Users and ACLs are replicated too, and node-to-node traffic can be mutual TLS. Add and remove nodes (`vayu cluster add-node`), move partitions with `kafka-reassign-partitions.sh`, rebalance leaders. [Guide](https://vayumq.github.io/guides/cluster/) |
 | **Security** | TLS (rustls, optional mTLS), SASL PLAIN and SCRAM-SHA-256/512, Kafka-style ACLs managed with `vayu acl` or `kafka-acls.sh`, console login. [Guide](https://vayumq.github.io/guides/security/) |
@@ -190,7 +195,7 @@ VayuMQ is early. What works is tested hard (see [Proof](#proof)); what is missin
 
 | Now | Next | Then |
 |---|---|---|
-| DeleteRecords and the other missing admin APIs, Helm chart, deterministic simulation testing | Scheduled delivery for share groups, MCP over OAuth for remote agents, scheduled topics and CDC in cluster mode | Tiered storage on S3, Schema Registry (Confluent-compatible API), quotas, Iceberg topics, migration tool, Kubernetes operator, Jepsen |
+| The remaining admin APIs (AlterConfigs, client quotas), Helm chart, deterministic simulation testing | Scheduled delivery for share groups, MCP over OAuth for remote agents, scheduled topics and CDC in cluster mode | Tiered storage on S3, Schema Registry (Confluent-compatible API), quotas, Iceberg topics, migration tool, Kubernetes operator, Jepsen |
 
 Full roadmap: [DESIGN.md](DESIGN.md#roadmap).
 
@@ -216,6 +221,8 @@ described in [SECURITY.md](SECURITY.md).
 
 - Questions and ideas: [GitHub Discussions](https://github.com/vayumq/vayumq/discussions)
 - Bugs and feature requests: [GitHub Issues](https://github.com/vayumq/vayumq/issues)
+- Chat with the team and other users: [Discord](https://discord.gg/brnpkXtCba) or [Slack](https://join.slack.com/t/vayumqworkspace/shared_invite/zt-4jw9li3o0-tWbfVRhmNfl6SwMQkuZ8jw)
+- Like VayuMQ? Star the repo, or support the work on [Ko-fi](https://ko-fi.com/vayumq)
 
 ## License
 
@@ -231,3 +238,10 @@ something of you if you **modify VayuMQ itself** and let others use that modifie
 network: then you share those changes to VayuMQ. Running VayuMQ unmodified, internally or in
 production, needs nothing more. If you redistribute the `vayu` binary itself (for example inside a
 product you ship), include its license and point to this source code.
+
+## Trademarks
+
+VayuMQ is developed by Cubiconix Technologies Private Limited. Apache®, Apache Kafka®, Kafka® and Apache
+Pulsar® are trademarks of the Apache Software Foundation. PostgreSQL® is a trademark of the PostgreSQL
+Community Association of Canada. Other product names are trademarks of their owners and are used here
+only to describe compatibility. VayuMQ is not affiliated with or endorsed by any of them.

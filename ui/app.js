@@ -657,7 +657,7 @@ function Flow({ groups, topics, info }) {
         ${node(X.p, py, "Producers", inAll > 0 ? `${compact(inAll)} msg/s` : "idle", null, "prod", pw)}
         <g class="broker">
           <circle class="core" cx=${X.b} cy=${mid} r=${R} />
-          ${info && info.kind !== "vayumq" ? html`<text class="kind-mark" x=${X.b} y=${mid + 5}>${info.kind === "redpanda" ? "RP" : "K"}</text>` : html`<image href="/logo.svg" x=${X.b - R * 0.72} y=${mid - R * 0.6} width=${R * 1.44} height=${R * 1.17} />`}
+          ${info && info.kind !== "vayumq" ? html`<text class="kind-mark" x=${X.b} y=${mid + 5}>${info.kind === "redpanda" ? "RP" : "K"}</text>` : html`<image href="/logo.svg" x=${X.b - R * 0.65} y=${mid - R * 0.6} width=${R * 1.3} height=${R * 1.2} />`}
           <text x=${X.b} y=${mid + R + 18}>${narrow && kind.length > 8 ? kind.split(" ").pop() : kind}</text>
           ${internals ? (narrow ? html`<text class="sub" x=${X.b} y=${mid + R + 32}>saved to disk</text><text class="sub" x=${X.b} y=${mid + R + 45}>before ack</text>`
             : html`<text class="sub" x=${X.b} y=${mid + R + 32}>saved to disk before ack</text>`) : info.brokers != null && html`<text class="sub" x=${X.b} y=${mid + R + 32}>${plural(info.brokers, "broker")}</text>`}
@@ -1137,6 +1137,8 @@ function Topic({ name, info, query }) {
   const [producing, setProducing] = useState(false);
   const [deleting, setDeleting] = useState(false);
   const [growing, setGrowing] = useState(false);
+  const [trimming, setTrimming] = useState(false);
+  const [moving, setMoving] = useState(null);
   const [groups] = useApi("/api/groups", 5000);
   const prev = useRef(null);
   const prates = useRef([]);
@@ -1161,6 +1163,7 @@ function Topic({ name, info, query }) {
   const offline = t.partition_list.filter((p) => p.leader < 0).length, under = t.partition_list.filter((p) => p.isr && p.isr.length < p.replicas.length).length;
   const cfg = Object.fromEntries(t.configs.map((c) => [c.name, c]));
   const overrides = t.configs.filter((c) => !c.default).length;
+  const movable = info && info.writes && info.brokers > 1;
   return html`
     <div class="subhead">
       <div class="badges">
@@ -1192,7 +1195,7 @@ function Topic({ name, info, query }) {
       <${PartitionLogs} t=${t} readers=${Object.values(details)} internals=${internals} />
       <${Panel} title="Partitions" flush actions=${html`<span class="muted">${internals ? `Single node: node ${info ? info.node_id ?? 0 : 0} leads every partition` : "The leader handles a partition's reads and writes"}</span>`}>
         <div class="table-wrap"><table>
-          <thead><tr><th>Partition</th><th class="hide-sm">Leader</th><th class="hide-sm">Replicas<${Info} k="isr" /></th><th class="num">First offset<${Info} k="offset" /></th><th class="num">Next offset</th><th class="num">Messages</th><th class="num">Size</th><th class="hide-sm bar-col"><span class="sr">Share</span></th>${internals && html`<th class="num hide-sm">Segments<${Info} k="segment" /></th><th class="num">In/s</th>`}</tr></thead>
+          <thead><tr><th>Partition</th><th class="hide-sm">Leader</th><th class="hide-sm">Replicas<${Info} k="isr" /></th><th class="num">First offset<${Info} k="offset" /></th><th class="num">Next offset</th><th class="num">Messages</th><th class="num">Size</th><th class="hide-sm bar-col"><span class="sr">Share</span></th>${internals && html`<th class="num hide-sm">Segments<${Info} k="segment" /></th><th class="num">In/s</th>`}${movable && html`<th><span class="sr">Move</span></th>`}</tr></thead>
           <tbody>${t.partition_list.map((p, i) => html`<tr key=${p.partition} class="link" onClick=${() => go(`/topics/${enc(name)}?tab=messages&partition=${p.partition}`)}>
             <td><a class="name" href=${`#/topics/${enc(name)}?tab=messages&partition=${p.partition}`} aria-label=${`Messages in partition ${p.partition}`}><span class="pnum">${p.partition}</span></a></td>
             <td class="hide-sm">${p.leader < 0 ? html`<span class="pill bad"><i></i>none</span>` : html`<a class="name" href="#/brokers" onClick=${(e) => e.stopPropagation()}>node ${p.leader}</a>`}</td>
@@ -1201,17 +1204,21 @@ function Topic({ name, info, query }) {
             <td class="num">${int(p.end - p.start)}</td><td class="num">${bytes(p.bytes)}</td>
             <td class="hide-sm bar-col"><${Meter} value=${p.bytes || 0} max=${maxP} tone="ink" /></td>
             ${internals && html`<td class="num hide-sm">${p.segments}</td>
-            <td class=${`num ${prates.current[i] ? "rate-in" : "zero"}`}>${compact(prates.current[i] || 0)}</td>`}</tr>`)}</tbody>
+            <td class=${`num ${prates.current[i] ? "rate-in" : "zero"}`}>${compact(prates.current[i] || 0)}</td>`}
+            ${movable && html`<td class="num"><button class="btn sm" onClick=${(e) => { e.stopPropagation(); setMoving(p); }}>Move</button></td>`}</tr>`)}</tbody>
         </table></div>
       <//>
       <div class="note">Topic ID <code>${t.id}</code></div>`}
     ${tab === "messages" && html`<${Messages} query=${{ ...query, topic: name }} info=${info} fixed />`}
     ${tab === "consumers" && html`<${TopicConsumers} name=${name} groups=${consumers} />`}
     ${tab === "config" && html`<${ConfigTab} t=${t} info=${info} reload=${reload} />
+      ${info && info.writes && !t.internal && !(t.cleanup_policy || "delete").split(",").every((x) => x.trim() === "compact") && html`<${DangerRow} label="Delete old records" help="Removes messages below an offset, in one partition or all of them, and keeps the topic. Consumers that were behind skip ahead to the new first offset." action="Delete records" onClick=${() => setTrimming(true)} />`}
       ${info && info.writes && !t.internal && html`<${DangerRow} label="Delete this topic" help=${`Removes ${name} and every message in it from disk. This can't be undone.`} action="Delete topic" onClick=${() => setDeleting(true)} />`}`}
     </div>
     ${producing && html`<${Produce} topic=${name} partitions=${t.partitions} info=${info} onClose=${(ok) => { setProducing(false); ok && reload(); }} />`}
     ${growing && html`<${AddPartitions} t=${t} onClose=${(ok) => { setGrowing(false); ok && reload(); }} />`}
+    ${moving && html`<${MoveReplicas} topic=${name} p=${moving} onClose=${(ok) => { setMoving(null); ok && reload(); }} />`}
+    ${trimming && html`<${DeleteRecords} t=${t} onClose=${(ok) => { setTrimming(false); ok && reload(); }} />`}
     ${deleting && html`<${DeleteTopic} topic=${name} onClose=${(ok) => { setDeleting(false); ok && go("/topics"); }} />`}`;
 }
 
@@ -1532,6 +1539,7 @@ function Groups() {
 function Group({ id, info }) {
   const [g, error, reload] = useApi(`/api/groups/${enc(id)}`, 2000);
   const [resetting, setResetting] = useState(false);
+  const [forgetting, setForgetting] = useState(false);
   const [deleting, setDeleting] = useState(false);
   const lagHist = useRef([]);
   const snaps = useRef([]);
@@ -1555,6 +1563,7 @@ function Group({ id, info }) {
       </div>
     </div>
     ${resetting && html`<${ResetOffsets} g=${g} info=${info} onClose=${(ok) => { setResetting(false); ok && reload(); }} />`}
+    ${forgetting && html`<${DeleteOffsets} g=${g} onClose=${(ok) => { setForgetting(false); ok && reload(); }} />`}
     ${deleting && html`<${DeleteGroup} id=${g.group} onClose=${(ok) => { setDeleting(false); ok && go("/groups"); }} />`}
     <${Kpis} label="Group now" items=${[
       { label: "Total lag", n: g.lag, fmt: int, unit: "msgs", dot: g.lag ? "sun" : "ok", info: "lag" },
@@ -1580,12 +1589,14 @@ function Group({ id, info }) {
           <td>${m.assigned.length ? m.assigned.map((a) => html`<span class="chip">${a.topic} <b>${a.partitions.join(", ")}</b></span>`) : html`<span class="muted">rebalancing or none</span>`}</td></tr>`)}</tbody>
       </table></div>` : html`<${Empty} title="No members">The group keeps its committed offsets until they expire.<//>`}
     <//>
+    ${info && info.writes && parts > 0 && html`<${DangerRow} label="Forget a topic" help="Removes the group's committed offsets for one topic and keeps the rest, like kafka-consumer-groups.sh --delete-offsets. Members must not be reading that topic." action="Delete offsets" onClick=${() => setForgetting(true)} />`}
     ${info && info.writes && g.members.length === 0 && html`<${DangerRow} label="Delete this group" help="Removes its committed offsets. If its consumers start again, they begin from their auto.offset.reset setting." action="Delete group" onClick=${() => setDeleting(true)} />`}`;
 }
 
 // ---- scheduled ------------------------------------------------------------------
 function Schedule({ info }) {
-  if (!(info ? info.internals : builtinNow())) return html`<${VayuFeature} k="schedule" info=${info} big />`;
+  // The built-in console of a cluster node shows that node's scheduler.
+  if (!(builtinNow() || (info && info.internals))) return html`<${VayuFeature} k="schedule" info=${info} big />`;
   return html`<${ScheduleLive} info=${info} />`;
 }
 function ScheduleLive({ info }) {
@@ -1697,6 +1708,72 @@ function DeleteTopic({ topic, onClose }) {
     <div class="actions end"><button class="btn" type="button" onClick=${() => onClose(false)}>Cancel</button><button class="btn danger solid" disabled=${typed !== topic}>Delete topic</button></div>
   </form><//>`;
 }
+// Kafka AlterPartitionReassignments for one partition (kafka-reassign-partitions.sh without the JSON).
+function MoveReplicas({ topic, p, onClose }) {
+  const [d] = useApi("/api/brokers");
+  const [order, setOrder] = useState(p.replicas);
+  const [err, setErr] = useState(null);
+  const [busy, setBusy] = useState(false);
+  const ids = d ? d.brokers.map((b) => b.id) : [];
+  const toggle = (id) => setOrder(order.includes(id) ? order.filter((x) => x !== id) : [...order, id]);
+  const lead = (id) => setOrder([id, ...order.filter((x) => x !== id)]);
+  const same = order.join() === p.replicas.join();
+  const submit = async (e) => {
+    e.preventDefault(); setBusy(true);
+    try { await api(`/api/topics/${enc(topic)}/reassign`, { method: "POST", body: JSON.stringify({ partition: p.partition, replicas: order }) }); toast(`Moving ${topic}-${p.partition} to nodes ${order.join(", ")}`); onClose(true); } catch (x) { setErr(x.message); setBusy(false); }
+  };
+  return html`<${Modal} onClose=${onClose}><form class="form" onSubmit=${submit}>
+    <h2>Move partition ${p.partition} of ${topic}</h2>
+    <p class="muted">Pick the brokers that should hold its ${p.replicas.length} ${p.replicas.length === 1 ? "copy" : "copies"}. New copies catch up first, then the old ones are removed; producers and consumers keep working. The first broker is the preferred leader.</p>
+    <fieldset class="choices"><legend>Now on nodes ${p.replicas.join(", ")}</legend>
+      ${ids.map((id) => html`<label class=${`choice${order.includes(id) ? " on" : ""}`}><input type="checkbox" checked=${order.includes(id)} onChange=${() => toggle(id)} /><span><b>Node ${id}${order[0] === id ? " (leader)" : ""}</b><small>${p.replicas.includes(id) ? "has a copy now" : "no copy yet"}</small></span></label>`)}
+    </fieldset>
+    ${order.length > 1 && html`<label class="field"><span>Preferred leader</span><select value=${order[0]} onChange=${(e) => lead(Number(e.target.value))}>${order.map((id) => html`<option value=${id}>Node ${id}</option>`)}</select></label>`}
+    ${order.length !== p.replicas.length && html`<p class="muted">Pick exactly ${p.replicas.length} ${p.replicas.length === 1 ? "broker" : "brokers"}: the replication factor stays the same.</p>`}
+    ${err && html`<${ErrorNote} error=${err} />`}
+    <div class="actions end"><button class="btn" type="button" onClick=${() => onClose(false)}>Cancel</button><button class="btn primary" disabled=${busy || same || order.length !== p.replicas.length}>Move partition</button></div>
+  </form><//>`;
+}
+// Kafka DeleteRecords: everything below an offset goes; the topic and later messages stay.
+function DeleteRecords({ t, onClose }) {
+  const [part, setPart] = useState("all");
+  const [mode, setMode] = useState("all");
+  const [at, setAt] = useState("");
+  const [typed, setTyped] = useState("");
+  const [err, setErr] = useState(null);
+  const [busy, setBusy] = useState(false);
+  const one = part === "all" ? null : t.partition_list.find((p) => p.partition === Number(part));
+  const scope = one ? [one] : t.partition_list;
+  const off = mode === "all" ? -1 : Number(at);
+  const bad = mode === "offset" && (!/^\d+$/.test(at) || (one && off > one.end));
+  // Messages removed, from the offsets the console last saw (the server has the final word).
+  const gone = bad ? 0 : scope.reduce((a, p) => a + Math.max(0, Math.min(off < 0 ? p.end : off, p.end) - p.start), 0);
+  const submit = async (e) => {
+    e.preventDefault(); setBusy(true);
+    try {
+      const r = await api(`/api/topics/${enc(t.name)}/delete-records`, { method: "POST", body: JSON.stringify({ partition: one ? one.partition : null, offset: off }) });
+      toast(r.partitions.length === 1 ? `Partition ${r.partitions[0].partition} now starts at offset ${int(r.partitions[0].low_watermark)}` : `${plural(r.partitions.length, "partition")} trimmed`);
+      onClose(true);
+    } catch (x) { setErr(x.message); setBusy(false); }
+  };
+  return html`<${Modal} onClose=${onClose}><form class="form" onSubmit=${submit}>
+    <h2>Delete records from ${t.name}</h2>
+    <p class="muted">Messages below the offset are removed for good. The topic, its settings and newer messages stay; consumer groups that were behind continue from the new first offset.</p>
+    <label class="field"><span>Partition</span><select value=${part} onChange=${(e) => { setPart(e.target.value); if (e.target.value === "all") setMode("all"); }}>
+      <option value="all">All ${t.partitions} partitions</option>
+      ${t.partition_list.map((p) => html`<option value=${p.partition}>Partition ${p.partition} (offsets ${int(p.start)} to ${int(p.end)})</option>`)}
+    </select></label>
+    <fieldset class="choices"><legend>Delete</legend>
+      <label class=${`choice${mode === "all" ? " on" : ""}`}><input type="radio" name="del" checked=${mode === "all"} onChange=${() => setMode("all")} /><span><b>Everything so far</b><small>Every message written up to now.</small></span></label>
+      <label class=${`choice${mode === "offset" ? " on" : ""}`}><input type="radio" name="del" checked=${mode === "offset"} disabled=${!one} onChange=${() => setMode("offset")} /><span><b>Below an offset</b><small>${one ? "Keep the offset you enter and everything after it." : "Pick one partition first."}</small></span></label>
+    </fieldset>
+    ${mode === "offset" && one && html`<label class="field"><span>Offset (${int(one.start)} to ${int(one.end)})</span><input inputmode="numeric" value=${at} onInput=${(e) => setAt(e.target.value)} autofocus /></label>`}
+    <p>${bad ? html`<span class="muted">Enter an offset up to ${one ? int(one.end) : ""}.</span>` : html`About <b>${int(gone)}</b> ${gone === 1 ? "message" : "messages"} will be deleted.`}</p>
+    <label class="field"><span>Type the topic name to confirm</span><input value=${typed} onInput=${(e) => setTyped(e.target.value)} /></label>
+    ${err && html`<${ErrorNote} error=${err} />`}
+    <div class="actions end"><button class="btn" type="button" onClick=${() => onClose(false)}>Cancel</button><button class="btn danger solid" disabled=${busy || bad || typed !== t.name}>Delete records</button></div>
+  </form><//>`;
+}
 function Produce({ topic, partitions, onClose, info, initial }) {
   const [f, setF] = useState({ key: "", value: "", headers: "", partition: "", later: false, at: "", after: "", tombstone: false, ...initial });
   const [err, setErr] = useState(null);
@@ -1796,7 +1873,15 @@ function Palette({ onClose }) {
 
 // ---- shell ----------------------------------------------------------------------
 const mac = /Mac|iPhone|iPad/.test(navigator.platform || navigator.userAgent);
-const Brand = () => html`<a class="brand" href="#/" aria-label="VayuMQ overview"><img src="/logo.svg" alt="" width="34" height="28" /><span>Vayu<b>MQ</b></span></a>`;
+// Where "Enterprise" links point (SSO, roles, audit log, support). Hidden in the enterprise build.
+const ENT_URL = "https://vayumq.com/enterprise/";
+const TALK = [
+  ["Discord", "https://discord.gg/brnpkXtCba"],
+  ["Slack", "https://join.slack.com/t/vayumqworkspace/shared_invite/zt-4jw9li3o0-tWbfVRhmNfl6SwMQkuZ8jw"],
+  ["Ko-fi", "https://ko-fi.com/vayumq"],
+];
+const community = () => features.edition !== "enterprise";
+const Brand = () => html`<a class="brand" href="#/" aria-label="VayuMQ overview"><img src="/logo.svg" alt="" width="30" height="28" /><span>Vayu<b>MQ</b></span></a>`;
 function App() {
   const { parts, query } = useRoute();
   const [info] = useApi(clusters.length ? "/api/overview" : null, 10000);
@@ -1851,6 +1936,8 @@ function App() {
           <span class=${`pulse${!clusters.length ? " idle" : lv.connected ? "" : " off"}`} aria-hidden="true"></span>
           <div><b>${!clusters.length ? "No cluster yet" : !lv.connected ? "Reconnecting" : flowing ? `Live · ${compact(now.in[0] + now.out[0])} msg/s` : "Live · idle"}</b><span class="mono">${info ? info.bootstrap : clusters.length ? "…" : "add one in Settings"}</span></div>
         </div>
+        ${community() && html`<a class="ent-link" href=${ENT_URL} target="_blank" rel="noopener" title="Single sign-on, roles, audit log and support for teams">Enterprise: SSO, roles, support</a>`}
+        ${community() && html`<p class="talk">${TALK.map(([n, u], i) => html`${i ? " · " : ""}<a href=${u} target="_blank" rel="noopener">${n}</a>`)}</p>`}
         <span class="ver">${info ? (info.internals ? `v${info.version}, up ${dur(info.uptime_s + (Date.now() - info._at) / 1000)}` : `${info.kind_label}, ${plural(info.brokers, "broker")}`) : ""}</span>
       </div>
     </nav>
@@ -1888,7 +1975,7 @@ function Login({ methods = [] }) {
   };
   return html`<main class="login-page">
     <form class="login" onSubmit=${submit}>
-      <img src="/logo.svg" alt="" width="64" height="52" />
+      <img src="/logo.svg" alt="" width="64" height="59" />
       <h1>Sign in to VayuMQ</h1>
       <p class="muted">${session.edition === "enterprise" || methods.length ? "Sign in with your console account." : "Use your console user and password (for the built-in console: the same as your Kafka clients)."}</p>
       <label class="field"><span>User</span><input name="username" autocomplete="username" required autofocus /></label>
@@ -2172,6 +2259,27 @@ function ResetOffsets({ g, info, onClose }) {
         : html`<span class="muted small">Preview only: this cluster is view only in the console.</span>`}</div>
   </div><//>`;
 }
+function DeleteOffsets({ g, onClose }) {
+  const topics = [...new Set(g.offsets.map((o) => o.topic))].sort();
+  const [topic, setTopic] = useState(topics[0] || "");
+  const [err, setErr] = useState(null);
+  const [busy, setBusy] = useState(false);
+  const reading = g.members.some((m) => m.assigned.some((a) => a.topic === topic));
+  const n = g.offsets.filter((o) => o.topic === topic).length;
+  const submit = async (e) => {
+    e.preventDefault(); setBusy(true);
+    try { await api(`/api/groups/${enc(g.group)}/offsets/delete`, { method: "POST", body: JSON.stringify({ topic }) }); toast(`${g.group} no longer has offsets on ${topic}`); onClose(true); } catch (x) { setErr(x.message); setBusy(false); }
+  };
+  return html`<${Modal} onClose=${onClose}><form class="form" onSubmit=${submit}>
+    <h2>Delete offsets of ${g.group}</h2>
+    <p class="muted">The group forgets where it was in this topic. If it reads the topic again, it starts from its auto.offset.reset setting. Its offsets on other topics stay.</p>
+    <label class="field"><span>Topic</span><select value=${topic} onChange=${(e) => setTopic(e.target.value)} autofocus>${topics.map((t) => html`<option value=${t}>${t}</option>`)}</select></label>
+    ${reading ? html`<div class="err warnbox" role="alert">${I.alert}<span>A member of the group is reading <b>${topic}</b> right now. Kafka refuses to delete offsets of a topic the group still reads: stop those consumers first.</span></div>`
+      : html`<p>Committed offsets on ${plural(n, "partition")} will be deleted.</p>`}
+    ${err && html`<${ErrorNote} error=${err} />`}
+    <div class="actions end"><button class="btn" type="button" onClick=${() => onClose(false)}>Cancel</button><button class="btn danger solid" disabled=${busy || !topic}>Delete offsets</button></div>
+  </form><//>`;
+}
 function DeleteGroup({ id, onClose }) {
   return html`<${Confirm} title=${`Delete group ${id}?`} danger action="Delete group" typed=${id} body="Its committed offsets are removed. If its consumers start again they begin from their auto.offset.reset setting."
     run=${() => api(`/api/groups/${enc(id)}`, { method: "DELETE" }).then(() => toast(`Group ${id} deleted`))} onClose=${onClose} />`;
@@ -2205,7 +2313,43 @@ function Brokers({ info, query }) {
       </table></div>
       <div class="note">Select a broker to see its settings.${info && info.internals ? " A single VayuMQ node leads every partition." : ""}</div>
     </section>
-    ${sel != null && html`<${BrokerConfigs} id=${sel} key=${sel} />`}`;
+    <${Moves} info=${info} />
+    ${sel != null && html`<${BrokerConfigs} id=${sel} key=${sel} />`}
+    <${Diagnostics} />`;
+}
+// Partitions being moved between brokers (by the console, vayu cluster remove-node or kafka-reassign-partitions.sh).
+function Moves({ info }) {
+  const [d, , reload] = useApi("/api/reassignments", 3000);
+  if (!d || !d.moves.length) return null;
+  const cancel = (m) => api(`/api/topics/${enc(m.topic)}/reassign`, { method: "POST", body: JSON.stringify({ partition: m.partition, replicas: null }) })
+    .then(() => { toast(`Move of ${m.topic}-${m.partition} cancelled`); reload(); }, (x) => toast(x.message, "bad"));
+  return html`<${Panel} title="Partitions being moved" flush actions=${html`<span class="muted">${plural(d.moves.length, "partition")}</span>`}>
+    <div class="table-wrap"><table>
+      <thead><tr><th>Topic</th><th>Partition</th><th>Replicas</th><th>Adding</th><th>Removing</th>${info && info.writes && html`<th><span class="sr">Cancel</span></th>`}</tr></thead>
+      <tbody>${d.moves.map((m) => html`<tr key=${m.topic + m.partition}><td><a class="name" href=${`#/topics/${enc(m.topic)}`}>${m.topic}</a></td><td><span class="pnum">${m.partition}</span></td>
+        <td class="mono">${m.replicas.join(", ")}</td><td class="mono">${m.adding.join(", ") || "–"}</td><td class="mono">${m.removing.join(", ") || "–"}</td>
+        ${info && info.writes && html`<td class="num"><button class="btn sm" onClick=${() => cancel(m)}>Cancel</button></td>`}</tr>`)}</tbody>
+    </table></div>
+  <//>`;
+}
+// One JSON file describing the cluster, for a bug report or a support ticket.
+function Diagnostics() {
+  const [busy, setBusy] = useState(false);
+  const download = async () => {
+    setBusy(true);
+    try {
+      const d = await api("/api/bundle");
+      const a = document.createElement("a");
+      a.href = URL.createObjectURL(new Blob([JSON.stringify(d, null, 2)], { type: "application/json" }));
+      a.download = `vayumq-diagnostics-${d.cluster}-${new Date(d.generated_ms).toISOString().slice(0, 19).replace(/[:T]/g, "-")}.json`;
+      a.click();
+      URL.revokeObjectURL(a.href);
+      toast("Diagnostics bundle downloaded");
+    } catch (x) { toast(`Bundle failed: ${x.message}`, "bad"); }
+    setBusy(false);
+  };
+  return html`<section class="panel"><${SetRow} label="Diagnostics bundle" help=${html`One JSON file with brokers, topics, configs, consumer groups, lag and ACLs. No messages and no passwords. Attach it to a GitHub issue${community() ? html`, or to a ticket if you have <a href=${ENT_URL} target="_blank" rel="noopener">VayuMQ support</a>` : ""}.`}>
+    <button class="btn" onClick=${download} disabled=${busy}>${I.download}${busy ? "Collecting…" : "Download"}</button><//></section>`;
 }
 function BrokerConfigs({ id }) {
   const [d, error] = useApi(`/api/brokers/${enc(id)}/configs`);
@@ -2434,7 +2578,7 @@ function SafetySettings({ s, reload }) {
 function AccessSettings({ s }) {
   const ent = (features && features.enterprise) || {};
   const dir = s ? s.path.replace(/\/[^/]*$/, "") : "~/.config/vayu";
-  const row = (key, label, help) => html`<${SetRow} label=${html`${label} ${ent[key] ? html`<span class="badge ok">On</span>` : html`<span class="badge ent">Enterprise</span>`}`} help=${help}>${ent[key] ? html`<span class="muted small">Managed by VayuMQ Enterprise</span>` : html`<span class="muted small">Not in this edition</span>`}<//>`;
+  const row = (key, label, help) => html`<${SetRow} label=${html`${label} ${ent[key] ? html`<span class="badge ok">On</span>` : html`<span class="badge ent">Enterprise</span>`}`} help=${help}>${ent[key] ? html`<span class="muted small">Managed by VayuMQ Enterprise</span>` : html`<a class="small" href=${ENT_URL} target="_blank" rel="noopener">In VayuMQ Enterprise</a>`}<//>`;
   return html`<${Panel} title="Who can use this console" flush>
     <${SetRow} label="Console login" help=${s && s.login_required ? "Required: everyone signs in before seeing anything." : "Off: anyone who can open this address on this machine can use the console."}>
       ${session.user ? html`<span>Signed in as <b>${session.user}</b></span>` : html`<span class=${`pill ${s && s.login_required ? "ok" : "idle"}`}><i></i>${s && s.login_required ? "Required" : "Off"}</span>`}<//>

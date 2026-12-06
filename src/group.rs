@@ -47,6 +47,7 @@ use kafka_protocol::messages::leave_group_request::MemberIdentity;
 use kafka_protocol::messages::leave_group_response::MemberResponse;
 use kafka_protocol::messages::list_groups_response::ListedGroup;
 use kafka_protocol::messages::offset_commit_response::{OffsetCommitResponsePartition, OffsetCommitResponseTopic};
+use kafka_protocol::messages::offset_delete_response::{OffsetDeleteResponsePartition, OffsetDeleteResponseTopic};
 use kafka_protocol::messages::offset_fetch_response::{
     OffsetFetchResponseGroup, OffsetFetchResponsePartition, OffsetFetchResponsePartitions, OffsetFetchResponseTopic,
     OffsetFetchResponseTopics,
@@ -78,6 +79,7 @@ pub const SUPPORTED: &[(ApiKey, i16, i16)] = &[
     (ApiKey::ListGroups, 0, 5),
     (ApiKey::DescribeGroups, 0, 6),
     (ApiKey::DeleteGroups, 0, 2),
+    (ApiKey::OffsetDelete, 0, 0),
     (ApiKey::TxnOffsetCommit, 0, 5),
     (ApiKey::ConsumerGroupHeartbeat, 0, 1),
     (ApiKey::ConsumerGroupDescribe, 0, 1),
@@ -100,6 +102,7 @@ const REBALANCE_IN_PROGRESS: i16 = 27;
 const INVALID_REQUEST: i16 = 42;
 const NON_EMPTY_GROUP: i16 = 68;
 const GROUP_ID_NOT_FOUND: i16 = 69;
+const GROUP_SUBSCRIBED_TO_TOPIC: i16 = 86;
 const MEMBER_ID_REQUIRED: i16 = 79;
 const FENCED_INSTANCE_ID: i16 = 82;
 const UNSTABLE_OFFSET_COMMIT: i16 = 88;
@@ -1028,6 +1031,55 @@ pub async fn delete_groups(b: &Broker, r: DeleteGroupsRequest, _v: i16) -> Delet
         results.push(DeletableGroupResult::default().with_group_id(id).with_error_code(code));
     }
     DeleteGroupsResponse::default().with_results(results)
+}
+
+/// OffsetDelete (OffsetMetadataManager.deleteOffsets): drops a group's committed offsets of
+/// topics it is not subscribed to; a non-empty group that does not use the consumer protocol
+/// refuses (ClassicGroup.validateOffsetDelete).
+pub async fn offset_delete(b: &Broker, r: OffsetDeleteRequest, _v: i16) -> OffsetDeleteResponse {
+    let fail = |code| OffsetDeleteResponse::default().with_error_code(code);
+    if let Some(code) = not_serving(b) {
+        return fail(code);
+    }
+    let group = r.group_id.to_string();
+    let subscribed: Vec<bool> = {
+        let groups = b.groups.groups.lock().unwrap();
+        let check: Box<dyn Fn(&str) -> bool + '_> = if let Some(g) = groups.classic.get(&group) {
+            let consumer = g.protocol_type.as_deref() == Some("consumer");
+            if g.state != State::Empty && !consumer {
+                return fail(NON_EMPTY_GROUP);
+            }
+            let topics = g.subscribed_topics();
+            Box::new(move |t| topics.as_ref().map_or(consumer, |s| s.contains(t)))
+        } else if let Some(g) = groups.consumer.get(&group) {
+            Box::new(|t| g.subscribed_to(t))
+        } else {
+            return fail(GROUP_ID_NOT_FOUND);
+        };
+        r.topics.iter().map(|t| check(&t.name)).collect()
+    };
+    let mut doomed = vec![];
+    let mut topics = vec![];
+    for (t, sub) in r.topics.iter().zip(subscribed) {
+        let known = b.topic_info(&t.name).map_or(0, |i| i.partitions);
+        let parts = t.partitions.iter().map(|p| {
+            let code = if p.partition_index < 0 || p.partition_index >= known {
+                UNKNOWN_TOPIC_OR_PARTITION
+            } else if sub {
+                GROUP_SUBSCRIBED_TO_TOPIC
+            } else {
+                doomed.push((t.name.to_string(), p.partition_index));
+                0
+            };
+            OffsetDeleteResponsePartition::default().with_partition_index(p.partition_index).with_error_code(code)
+        });
+        topics.push(OffsetDeleteResponseTopic::default().with_name(t.name.clone()).with_partitions(parts.collect()));
+    }
+    if let Err(e) = b.groups.offsets.delete_offsets(&group, doomed).await {
+        tracing::error!("delete offsets of group {group}: {e}");
+        return fail(NOT_COORDINATOR);
+    }
+    OffsetDeleteResponse::default().with_topics(topics)
 }
 
 /// ConsumerGroupHeartbeat (KIP-848). `client` is the request's (client id, client host);

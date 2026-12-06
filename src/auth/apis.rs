@@ -16,6 +16,7 @@ use kafka_protocol::messages::create_partitions_response::CreatePartitionsTopicR
 use kafka_protocol::messages::create_topics_response::CreatableTopicResult;
 use kafka_protocol::messages::delete_acls_response::{DeleteAclsFilterResult, DeleteAclsMatchingAcl};
 use kafka_protocol::messages::delete_groups_response::DeletableGroupResult;
+use kafka_protocol::messages::delete_records_response::{DeleteRecordsPartitionResult, DeleteRecordsTopicResult};
 use kafka_protocol::messages::delete_topics_response::DeletableTopicResult;
 use kafka_protocol::messages::describe_acls_response::{AclDescription, DescribeAclsResource};
 use kafka_protocol::messages::describe_configs_response::DescribeConfigsResult;
@@ -27,6 +28,7 @@ use kafka_protocol::messages::fetch_response::{FetchableTopicResponse, Partition
 use kafka_protocol::messages::incremental_alter_configs_response::AlterConfigsResourceResponse;
 use kafka_protocol::messages::list_offsets_response::{ListOffsetsPartitionResponse, ListOffsetsTopicResponse};
 use kafka_protocol::messages::offset_commit_response::{OffsetCommitResponsePartition, OffsetCommitResponseTopic};
+use kafka_protocol::messages::offset_delete_response::{OffsetDeleteResponsePartition, OffsetDeleteResponseTopic};
 use kafka_protocol::messages::produce_response::PartitionProduceResponse;
 use kafka_protocol::messages::txn_offset_commit_response::{
     TxnOffsetCommitResponsePartition, TxnOffsetCommitResponseTopic,
@@ -223,6 +225,47 @@ pub fn create_partitions(az: &Authz, r: &mut CreatePartitionsRequest) -> Vec<Cre
         ok
     });
     out
+}
+
+/// DeleteRecords (KafkaApis.handleDeleteRecordsRequest): DELETE per topic.
+pub fn delete_records(az: &Authz, r: &mut DeleteRecordsRequest) -> Vec<DeleteRecordsTopicResult> {
+    let mut out = vec![];
+    r.topics.retain(|t| {
+        let ok = az.topic(acl::DELETE, &t.name);
+        if !ok {
+            let parts = t.partitions.iter().map(|p| {
+                DeleteRecordsPartitionResult::default()
+                    .with_partition_index(p.partition_index)
+                    .with_low_watermark(-1)
+                    .with_error_code(TOPIC_AUTHORIZATION_FAILED)
+            });
+            out.push(DeleteRecordsTopicResult::default().with_name(t.name.clone()).with_partitions(parts.collect()));
+        }
+        ok
+    });
+    out
+}
+
+/// OffsetDelete (KafkaApis.handleDeleteOffsetsRequest): DELETE on the group (Err: the whole
+/// request fails), READ per topic.
+pub fn offset_delete(az: &Authz, r: &mut OffsetDeleteRequest) -> Result<Vec<OffsetDeleteResponseTopic>, i16> {
+    if !az.group(acl::DELETE, &r.group_id) {
+        return Err(GROUP_AUTHORIZATION_FAILED);
+    }
+    let mut out = vec![];
+    r.topics.retain(|t| {
+        let ok = az.topic(acl::READ, &t.name);
+        if !ok {
+            let parts = t.partitions.iter().map(|p| {
+                OffsetDeleteResponsePartition::default()
+                    .with_partition_index(p.partition_index)
+                    .with_error_code(TOPIC_AUTHORIZATION_FAILED)
+            });
+            out.push(OffsetDeleteResponseTopic::default().with_name(t.name.clone()).with_partitions(parts.collect()));
+        }
+        ok
+    });
+    Ok(out)
 }
 
 /// Config resources (ConfigHelper / ControllerApis.authorizeAlterResource): topics by name,

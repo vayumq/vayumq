@@ -368,6 +368,12 @@ impl ConsumerGroup {
     }
 
     /// ModernGroup.computeMetadataHash over every subscribed topic (by name and by regex).
+    /// ModernGroup.isSubscribedToTopic: a member names the topic or its regex matched it.
+    pub(super) fn subscribed_to(&self, topic: &str) -> bool {
+        self.members.values().any(|m| m.topics.iter().any(|t| t == topic))
+            || self.regexes.values().any(|r| r.topics.contains(topic))
+    }
+
     fn metadata_hash(&self, topics: &Topics) -> u64 {
         use std::hash::{Hash, Hasher};
         let mut names: BTreeSet<&str> = BTreeSet::new();

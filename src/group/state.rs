@@ -359,6 +359,24 @@ impl Group {
         self.maybe_prepare_rebalance_or_complete_join(now);
     }
 
+    /// ClassicGroup.computeSubscribedTopics: None when unknown (not the consumer protocol, or
+    /// member metadata that does not parse).
+    pub(super) fn subscribed_topics(&self) -> Option<HashSet<String>> {
+        if self.protocol_type.as_deref() != Some("consumer") {
+            return None;
+        }
+        if self.members.is_empty() {
+            return Some(HashSet::new());
+        }
+        let protocol = self.protocol.as_deref()?;
+        let mut all = HashSet::new();
+        for m in self.members.values() {
+            let sub = super::consumer::decode_subscription(&m.metadata(Some(protocol)))?;
+            all.extend(sub.topics.iter().map(|t| t.to_string()));
+        }
+        Some(all)
+    }
+
     /// addMemberThenRebalanceOrCompleteJoin.
     pub(super) fn add_member(&mut self, id: String, j: Join, tx: JoinTx, now: Instant) {
         if self.state == State::PreparingRebalance && self.prev == State::Empty {

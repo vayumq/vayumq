@@ -42,6 +42,8 @@ pub struct Local {
     history: Mutex<VecDeque<Value>>,
     /// Data dir size in bytes, refreshed by the sampler.
     disk: Mutex<u64>,
+    /// Cluster mode: the views of the whole cluster, one per principal (see `cluster_view`).
+    views: Mutex<HashMap<String, Arc<super::remote::Remote>>>,
 }
 
 impl Local {
@@ -57,6 +59,7 @@ impl Local {
             latest: rx,
             history: Mutex::new(VecDeque::new()),
             disk: Mutex::new(0),
+            views: Mutex::default(),
         });
         tokio::spawn(sampler(l.clone(), tx));
         l
@@ -75,6 +78,26 @@ impl Local {
             principal: self.sec.cfg.super_users.first().cloned().unwrap_or_else(|| "User:ANONYMOUS".into()).into(),
             host: "127.0.0.1".into(),
         })
+    }
+
+    /// On a cluster, data lives on whichever node leads a partition or coordinates a group: topics,
+    /// messages, groups and changes go through the Kafka protocol to the right node (over the
+    /// internal port, as `az`'s principal, so the brokers apply its ACLs). None on a single node.
+    pub fn cluster_view(&self, az: &Authz) -> Option<Arc<super::remote::Remote>> {
+        let c = self.b.cluster.clone()?;
+        let p = az.principal.to_string();
+        let mut views = self.views.lock().unwrap();
+        let r = views.entry(p.clone()).or_insert_with(|| {
+            let cfg = super::settings::ClusterCfg {
+                id: "local".into(),
+                name: "This cluster".into(),
+                bootstrap: format!("{}:{}", self.b.host, self.b.port),
+                writes: self.allow_writes,
+                ..Default::default()
+            };
+            super::remote::Remote::forwarded(cfg, c, p)
+        });
+        Some(r.clone())
     }
 
     /// Cluster mode: (brokers, under-replicated partitions, offline partitions) from metadata.
@@ -445,6 +468,53 @@ impl Local {
         let mut resp = group::delete_groups(&self.b, r, 2).await;
         resp.results.extend(denied);
         ops::delete_group_result(&resp)
+    }
+
+    /// Delete a group's committed offsets for one topic (Kafka OffsetDelete).
+    pub async fn delete_offsets(&self, g: &str, v: &Value, az: &Authz) -> Result<Value> {
+        let topic = v["topic"].as_str().context("send the topic")?;
+        let parts: Vec<i32> = self.committed(g).await.into_iter().filter(|x| x.0 == topic).map(|x| x.1).collect();
+        if parts.is_empty() {
+            anyhow::bail!("group {g} has no committed offsets on {topic}");
+        }
+        let mut r = ops::offset_delete_request(g, topic, &parts);
+        let resp = match apis::offset_delete(az, &mut r) {
+            Err(code) => OffsetDeleteResponse::default().with_error_code(code),
+            Ok(denied) => {
+                let mut resp = group::offset_delete(&self.b, r, 0).await;
+                resp.topics.extend(denied);
+                resp
+            }
+        };
+        let out = ops::offset_delete_result(&resp, topic)?;
+        tracing::info!("console: deleted offsets of group {g} on {topic}");
+        Ok(out)
+    }
+
+    /// Delete records below an offset (Kafka DeleteRecords); see ops::delete_records_spec.
+    pub async fn delete_records(&self, topic: &str, v: &Value, az: &Authz) -> Result<Value> {
+        let n = self.b.store.topic(topic).with_context(|| format!("no topic {topic}"))?.partitions;
+        let spec = ops::delete_records_spec(v, &(0..n).collect::<Vec<_>>())?;
+        let mut r = ops::delete_records_request(topic, &spec);
+        let denied = apis::delete_records(az, &mut r);
+        let mut resp = admin::delete_records(&self.b, r, 2).await;
+        resp.topics.extend(denied);
+        let out = ops::delete_records_result(&resp)?;
+        tracing::info!("console: deleted records of {topic} ({} partitions)", spec.len());
+        Ok(out)
+    }
+
+    pub async fn reassign(&self, topic: &str, v: &Value, az: &Authz) -> Result<Value> {
+        let out = ops::reassign_result(
+            &crate::cluster::apis::alter_reassignments(&self.b, az, ops::reassign_request(topic, v)?).await,
+        )?;
+        tracing::info!("console: reassigned {topic}-{} to {}", v["partition"], v["replicas"]);
+        Ok(out)
+    }
+
+    pub fn reassignments(&self, az: &Authz) -> Result<Value> {
+        let r = ListPartitionReassignmentsRequest::default().with_topics(None);
+        ops::reassignments(&crate::cluster::apis::list_reassignments(&self.b, az, r))
     }
 
     pub async fn alter_configs(&self, resource_type: i8, name: &str, v: &Value, az: &Authz) -> Result<Value> {

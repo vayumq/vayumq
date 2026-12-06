@@ -328,6 +328,17 @@ merges its files into the cluster once, when it first catches up (what the clust
 wins). A node that restarts with an old file therefore cannot bring back a user or ACL deleted
 in the meantime. Only salted SCRAM keys are stored, and log lines name users, never keys.
 
+## The built-in console on a cluster
+
+`vayu start --peers ... --console` serves the console from one node, but partitions are led and
+groups coordinated all over the cluster. Every console view and change except Prometheus
+`/metrics` and the scheduler page (both per node) is therefore a normal Kafka request sent to the
+node that owns the data, over the internal port as `rpc::FORWARD`: the request plus the console
+user's principal, answered by that node exactly as if it had come in on its own listener with
+that principal (Kafka's EnvelopeRequest, KIP-590). So every broker applies the user's ACLs, and
+the console needs no client credentials or listener of its own. It trusts the internal port the
+same way Raft and metadata proposals do: with cluster certificates only brokers can connect.
+
 ## Guarantees (what the tests prove)
 
 - `tests/cluster.sh`: 3 nodes form a cluster; Metadata lists 3 brokers and the same leaders,

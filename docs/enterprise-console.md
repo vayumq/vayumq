@@ -2,7 +2,8 @@
 
 The community console (`vayu start --console` and `vayu console`) is complete on its own:
 multi-cluster, Settings, message browser with live tail and filters, produce, offset reset
-with a dry-run preview, topic config editing, ACL editor, brokers, data masking. It contains
+with a dry-run preview, topic config editing, delete records and group offsets, partition
+moves, a diagnostics bundle, ACL editor, brokers, data masking. It contains
 no enterprise features and no license checks.
 
 This page describes the one place where an enterprise build plugs in, and what we plan to
@@ -33,8 +34,8 @@ only caller that builds `Opts`.
 | `audit()` | after every change, successful or not | Fire-and-forget. The community build writes the same facts to the log as `console audit: ...` lines. |
 
 Action names passed to `allow()` and `audit()`: `topic.create`, `topic.delete`, `topic.produce`,
-`topic.configs`, `topic.partitions`, `group.reset`, `group.delete`, `acl.create`, `acl.delete`,
-`settings.edit`. `cluster` is the cluster id from Settings (`local` for the built-in broker);
+`topic.configs`, `topic.partitions`, `topic.delete_records`, `topic.reassign`, `group.reset`,
+`group.delete`, `group.offsets_delete`, `acl.create`, `acl.delete`, `settings.edit`. `cluster` is the cluster id from Settings (`local` for the built-in broker);
 `target` is the topic, group or ACL principal.
 
 Reads (lists, messages, previews including the offset-reset dry run) are not passed through

@@ -606,3 +606,55 @@ async fn consumer_protocol_group_survives_restart() {
     assert!(list_groups(&b, ListGroupsRequest::default(), 5).await.groups.is_empty());
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+fn offset_delete_req(group: &str, topic: &str, parts: &[i32]) -> OffsetDeleteRequest {
+    use kafka_protocol::messages::offset_delete_request::{OffsetDeleteRequestPartition, OffsetDeleteRequestTopic};
+    OffsetDeleteRequest::default().with_group_id(GroupId(s(group))).with_topics(vec![
+        OffsetDeleteRequestTopic::default().with_name(TopicName(s(topic))).with_partitions(
+            parts.iter().map(|p| OffsetDeleteRequestPartition::default().with_partition_index(*p)).collect(),
+        ),
+    ])
+}
+
+fn codes(r: &OffsetDeleteResponse) -> Vec<i16> {
+    r.topics.iter().flat_map(|t| t.partitions.iter().map(|p| p.error_code)).collect()
+}
+
+/// OffsetMetadataManagerTest.testDeleteOffsets / testDeleteGroupOffsetsWithSubscribedTopic,
+/// ClassicGroupTest.testValidateOffsetDelete: unsubscribed offsets go (and stay gone after a
+/// restart), subscribed topics and unknown partitions are refused, a non-consumer group that has
+/// members refuses the whole request.
+#[tokio::test]
+async fn offset_delete_rules() {
+    let dir = tmpdir("offsetdelete");
+    {
+        let b = broker(&dir);
+        b.store.create_topic("t", 2).unwrap();
+        offset_commit(&b, commit_req(42), 9).await;
+        let nobody = offset_delete(&b, offset_delete_req("nobody", "t", &[1]), 0).await;
+        assert_eq!(nobody.error_code, GROUP_ID_NOT_FOUND);
+        let r = offset_delete(&b, offset_delete_req(G, "t", &[1, 0, 9]), 0).await;
+        assert_eq!((r.error_code, codes(&r)), (0, vec![0, 0, UNKNOWN_TOPIC_OR_PARTITION]));
+        assert!(fetch_all(&b).await.is_empty());
+        // A consumer-protocol member whose metadata doesn't parse: every topic counts as subscribed.
+        offset_commit(&b, commit_req(43), 9).await;
+        let _m = join(&b, "").await;
+        let r = offset_delete(&b, offset_delete_req(G, "t", &[1]), 0).await;
+        assert_eq!(codes(&r), vec![GROUP_SUBSCRIBED_TO_TOPIC]);
+    }
+    let b = broker(&dir);
+    assert_eq!(fetch_all(&b).await, vec![("t".into(), 1, 43)]); // the delete was durable, the later commit too
+
+    // A non-empty group of another protocol type refuses (NON_EMPTY_GROUP).
+    let dir2 = tmpdir("offsetdelete2");
+    let b = broker(&dir2);
+    let first = join_group(&b, join_req("", None).with_protocol_type(s("connect")), 9).await;
+    let id = first.member_id.to_string();
+    let b2 = b.clone();
+    let _m =
+        tokio::spawn(async move { join_group(&b2, join_req(&id, None).with_protocol_type(s("connect")), 9).await });
+    tokio::task::yield_now().await;
+    assert_eq!(offset_delete(&b, offset_delete_req(G, "t", &[1]), 0).await.error_code, NON_EMPTY_GROUP);
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&dir2);
+}

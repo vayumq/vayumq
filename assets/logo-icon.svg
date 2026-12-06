@@ -1,18 +1,11 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 -4 128 104" width="128" height="104">
-  <defs>
-    <linearGradient id="breeze" x1="0" y1="0" x2="1" y2="0" gradientUnits="objectBoundingBox">
-      <stop offset="0" stop-color="#FFC46B"/><stop offset=".55" stop-color="#FF9933"/><stop offset="1" stop-color="#E8590C"/>
-    </linearGradient>
-    <mask id="gap" maskUnits="userSpaceOnUse" x="0" y="0" width="128" height="96">
-      <rect width="128" height="96" fill="#fff"/>
-      <path d="M56 56 H98" stroke="#000" stroke-width="15" stroke-linecap="round"/>
-    </mask>
-  </defs>
-  <path class="cloud" mask="url(#gap)" fill="none" stroke="#94A3B8" stroke-width="6" stroke-linejoin="round"
-        d="M24 62 H90 A13 13 0 0 0 89 36 A22 22 0 0 0 47 28 A15 15 0 0 0 23 39 A11.5 11.5 0 0 0 24 62 Z"/>
-  <g fill="none" stroke="url(#breeze)" stroke-width="7" stroke-linecap="round" stroke-linejoin="round">
-    <path d="M56 56 H98 a8.5 8.5 0 1 0 -8.5 -8.5"/>
-    <path d="M6 70 H112 a10.5 10.5 0 1 0 -10.5 -10.5"/>
-    <path d="M30 83 H84 a6.5 6.5 0 1 1 -6.5 6.5"/>
-  </g>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 118" width="128" height="118" role="img" aria-label="VayuMQ vortex">
+  <path fill="#FF8700" d="M4 21 C25 8 63 4 94 10 C111 13 122 19 122 26
+         C122 39 95 47 65 51 C47 54 34 58 29 64
+         L22 53 C17 44 35 39 61 36 C89 33 111 29 112 24
+         C113 18 93 15 73 16 C49 17 26 23 13 33 Z
+         M80 50 C99 46 108 50 108 58 C108 70 88 75 71 79
+         C57 82 48 86 45 91 L38 81 C33 73 47 70 65 67
+         C82 64 96 60 96 56 C96 53 90 51 80 50 Z
+         M78 81 C90 77 97 79 95 86 C92 96 74 98 62 111
+         C57 103 62 97 73 91 C81 86 84 83 78 81 Z"/>
 </svg>

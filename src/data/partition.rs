@@ -21,6 +21,10 @@ pub(super) struct Log {
     /// Oldest first; the last one is active (appended to). Never empty.
     pub(super) segs: Vec<Segment>,
     pub(super) next: i64,
+    /// The log start offset: offsets below it are gone for readers (UnifiedLog.logStartOffset).
+    /// Retention moves it to the first segment; DeleteRecords may move it inside one. Always
+    /// within segs[0].base..=next; persisted in `LOG_START` when it is inside a segment.
+    pub(super) start: i64,
     /// Offsets below this are fsynced on this node.
     pub(super) durable: i64,
     /// Offsets below this are visible to consumers: fsynced here (single node) or on every
@@ -145,7 +149,9 @@ impl Log {
                 by_size += 1;
             }
         }
-        by_time.max(by_size)
+        // UnifiedLog.deleteLogStartOffsetBreachedSegments.
+        let by_start = (0..n.saturating_sub(1)).take_while(|&i| self.segs[i + 1].base <= self.start).count();
+        by_time.max(by_size).max(by_start)
     }
 }
 
@@ -208,6 +214,7 @@ impl Partition {
             cfg,
             segs: vec![],
             next: bases[0],
+            start: 0,
             durable: 0,
             hw: 0,
             repl: None,
@@ -319,6 +326,7 @@ impl Partition {
             tracing::info!("{}: recovered {scanned} bytes after the checkpoint", dir.display());
         }
         (log.hw, log.durable) = (log.next, log.next);
+        log.start = load_start(dir).clamp(log.segs[0].base, log.next);
         log.epochs = load_epochs(dir, log.next)?;
         // ProducerStateManager.loadFromSnapshot skips producers that expired meanwhile.
         log.remove_expired(now_ms(), log.cfg.producer_expiration_ms);
@@ -340,7 +348,27 @@ impl Partition {
     }
 
     pub(super) fn log_start(&self) -> i64 {
-        self.log.lock().unwrap().segs[0].base
+        self.log.lock().unwrap().start
+    }
+
+    /// Moves the log start up to `offset` (UnifiedLog.maybeIncrementLogStartOffset), which must
+    /// not pass the high watermark; whole segments below it go at the next retention pass.
+    /// Returns the log start after the move.
+    pub(super) fn advance_start(&self, offset: i64) -> Result<i64, i16> {
+        let mut log = self.log.lock().unwrap();
+        if offset > log.hw {
+            return Err(OFFSET_OUT_OF_RANGE);
+        }
+        if offset > log.start {
+            if let Err(e) = write_atomic(&self.dir, LOG_START, offset.to_string().as_bytes()) {
+                tracing::error!("{}: log start: {e}", self.dir.display());
+                return Err(KAFKA_STORAGE_ERROR);
+            }
+            log.start = offset;
+            let start = offset;
+            log.aborted.retain(|a| a.last >= start);
+        }
+        Ok(log.start)
     }
 
     pub(super) fn write_checkpoint(&self, key: (i64, i64), bytes: &[u8]) -> io::Result<()> {
@@ -401,7 +429,8 @@ impl Partition {
                 }
             }
             let doomed: Vec<Segment> = log.segs.drain(..n).collect();
-            let start = log.segs[0].base;
+            let start = log.start.max(log.segs[0].base);
+            log.start = start;
             log.aborted.retain(|a| a.last >= start);
             doomed
         };
@@ -591,7 +620,7 @@ impl Partition {
                 let log = self.log.lock().unwrap();
                 // Past the high watermark but within the log is not an error, just nothing yet
                 // (UnifiedLog.read): a new leader's high watermark can trail what consumers saw.
-                if offset < log.segs[0].base || offset > log.next {
+                if offset < log.start || offset > log.next {
                     return Err(OFFSET_OUT_OF_RANGE);
                 }
                 let upto = match upto {
@@ -644,7 +673,7 @@ impl Partition {
         // Limit: batch granularity for max-timestamp and by-time lookups (Kafka resolves the exact record);
         // parse records if consumers need precision
         let found = match ts {
-            -2 | -4 => return (-1, log.segs[0].base), // earliest / earliest-local
+            -2 | -4 => return (-1, log.start), // earliest / earliest-local
             -1 => return (-1, bound),
             // LATEST_TIERED / EARLIEST_PENDING_UPLOAD without remote storage (UnifiedLog.fetchOffsetByTimestamp).
             -5 | -6 => return (-1, -1),
@@ -671,4 +700,12 @@ impl Partition {
 pub(super) fn fatal(what: &str, e: io::Error) -> ! {
     tracing::error!("{what} failed: {e}; exiting to avoid data loss");
     std::process::exit(1);
+}
+
+/// Per-partition file holding the log start offset when DeleteRecords moved it inside a segment
+/// (Kafka keeps one log-start-offset-checkpoint per log dir).
+pub(super) const LOG_START: &str = "log-start-offset";
+
+fn load_start(dir: &Path) -> i64 {
+    fs::read_to_string(dir.join(LOG_START)).ok().and_then(|s| s.trim().parse().ok()).unwrap_or(0)
 }

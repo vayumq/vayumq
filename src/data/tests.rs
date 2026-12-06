@@ -1262,7 +1262,16 @@ mod replication {
     }
 
     fn fetch(replica: i32, leader_epoch: i32, offset: i64, last_epoch: i32) -> ReplicaFetch {
-        ReplicaFetch { topic: "t".into(), partition: 0, replica, leader_epoch, offset, last_epoch, max_bytes: 1 << 20 }
+        ReplicaFetch {
+            topic: "t".into(),
+            partition: 0,
+            replica,
+            leader_epoch,
+            offset,
+            last_epoch,
+            max_bytes: 1 << 20,
+            log_start: 0,
+        }
     }
 
     /// Leader appends `n` one-record batches; returns the last target offset.
@@ -1285,6 +1294,33 @@ mod replication {
 
     fn hw(p: &Partition) -> i64 {
         p.log.lock().unwrap().hw
+    }
+
+    /// A follower's fetch long-polls on the leader; meanwhile a reassignment removes the leader,
+    /// which drops its data. The waiting fetch must answer NOT_LEADER, not "out of range, log
+    /// end 0" from the emptied log: that made the follower wipe its own copy (DelayedFetch
+    /// re-checks leadership when it completes).
+    #[tokio::test]
+    async fn removed_leader_does_not_answer_a_waiting_fetch_from_its_dropped_log() {
+        let store = Arc::new(Store::open(&tmpdir("repl-removed-leader")).unwrap());
+        store.create_topic("t", 1).unwrap();
+        let state = |role, leader_epoch, replicas: Vec<i32>| ReplicaState {
+            role,
+            leader_epoch,
+            partition_epoch: leader_epoch,
+            replicas,
+            isr: vec![1, 2],
+        };
+        store.set_replica_state("t", 0, 1, &state(Role::Leader, 0, vec![1, 2])).unwrap();
+        lead(&store.partition("t", 0).unwrap(), 3).await;
+        let s = store.clone();
+        let waiting =
+            tokio::spawn(async move { s.serve_replica_fetch(&fetch(2, 0, 3, 0), Duration::from_secs(2)).await });
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        store.set_replica_state("t", 0, 1, &state(Role::Offline, 1, vec![2, 3])).unwrap();
+        assert!(store.drop_replica_data("t", 0).unwrap());
+        let r = waiting.await.unwrap();
+        assert_eq!(r.error, NOT_LEADER_OR_FOLLOWER, "{r:?}");
     }
 
     /// PartitionTest.testUpdateFollowerFetchState / testHighWatermarkAdvance-style: the high
@@ -1549,4 +1585,44 @@ mod replication {
         }
         assert_eq!(store.alloc_producer_id().unwrap(), 1 << 40, "node 1's producer ids");
     }
+}
+
+/// Partition.deleteRecordsOnLeader (UnifiedLogTest.testLogStartOffsetMovementDeletesSnapshots,
+/// DeleteRecordsRequestTest): the log start moves inside a segment, reads below it are out of
+/// range, ListOffsets earliest follows it, it survives a restart, -1 means the high watermark,
+/// past the high watermark is refused, compact-only topics refuse, and whole segments below the
+/// start go at the next retention pass.
+#[tokio::test]
+async fn delete_records_moves_log_start() {
+    let dir = tmpdir("delrecords");
+    {
+        let store = Store::open(&dir).unwrap();
+        store.create_topic("t", 1).unwrap();
+        store.create_topic_with_configs("c", 1, &[("cleanup.policy".into(), "compact".into())]).unwrap();
+        let p = store.partition("t", 0).unwrap();
+        p.log.lock().unwrap().cfg.segment_bytes = 10_000;
+        for i in 0..300 {
+            append(&p, &batch(-1, -1, -1, 1, now_ms() + i)).await.unwrap(); // not expired
+        }
+        let t = Duration::from_secs(1);
+        assert_eq!(store.delete_records("t", 0, 50, t).await, (50, 0));
+        assert_eq!(p.log_start(), 50);
+        assert_eq!(p.read(49, 1 << 20, true).unwrap_err(), OFFSET_OUT_OF_RANGE);
+        assert!(p.read(50, 1 << 20, true).is_ok());
+        assert_eq!(p.offset_for(-2), (-1, 50));
+        assert_eq!(store.delete_records("t", 0, 10, t).await, (50, 0)); // never backwards
+        assert_eq!(store.delete_records("t", 0, 301, t).await, (-1, OFFSET_OUT_OF_RANGE));
+        assert_eq!(store.delete_records("t", 0, -7, t).await, (-1, OFFSET_OUT_OF_RANGE));
+        assert_eq!(store.delete_records("c", 0, 0, t).await, (-1, POLICY_VIOLATION));
+        assert_eq!(store.delete_records("nope", 0, 0, t).await, (-1, UNKNOWN_TOPIC_OR_PARTITION));
+        assert_eq!(store.delete_records("t", 0, 140, t).await, (140, 0));
+        assert_eq!(p.retain(now_ms()).unwrap(), 1); // the first segment (0..133) is wholly below
+        assert_eq!(p.log_start(), 140);
+    }
+    let store = Store::open(&dir).unwrap();
+    let p = store.partition("t", 0).unwrap();
+    assert_eq!(p.log_start(), 140);
+    assert_eq!(store.delete_records("t", 0, -1, Duration::from_secs(1)).await, (300, 0));
+    assert_eq!(p.log_start(), 300);
+    fs::remove_dir_all(&dir).unwrap();
 }

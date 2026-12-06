@@ -103,6 +103,8 @@ impl Repl {
 /// the previous fetch, and the leader's high watermark when the last fetch arrived.
 pub(super) struct Follower {
     leo: i64,
+    /// Its log start as of its last fetch, -1 until then (Replica.logStartOffset).
+    log_start: i64,
     pub(super) caught_up: Instant,
     last_fetch: Instant,
     leader_leo_then: i64,
@@ -113,7 +115,7 @@ impl Follower {
     /// Partition.makeLeader resets every replica's state with lastCaughtUpTime = now (ISR members
     /// get the full lag time to send their first fetch before they can be shrunk out).
     fn new(now: Instant) -> Follower {
-        Follower { leo: -1, caught_up: now, last_fetch: now, leader_leo_then: -1, hw_then: i64::MAX }
+        Follower { leo: -1, log_start: -1, caught_up: now, last_fetch: now, leader_leo_then: -1, hw_then: i64::MAX }
     }
 }
 
@@ -129,6 +131,9 @@ pub struct ReplicaFetch {
     /// Epoch of the follower's last batch, -1 when it has none.
     pub last_epoch: i32,
     pub max_bytes: usize,
+    /// The follower's log start (DeleteRecords waits for it); 0 from older nodes.
+    #[serde(default)]
+    pub log_start: i64,
 }
 
 /// The leader's answer; `records` travel after the JSON header.
@@ -256,7 +261,7 @@ impl Partition {
         let mut log = self.log.lock().unwrap();
         if !log.repl.as_ref().is_some_and(|r| r.assigned) {
             // First role after start: what this node knew to be committed, never more.
-            let start = log.segs[0].base;
+            let start = log.start;
             log.hw = log.hw.min(saved_hw.unwrap_or(start).max(start));
         }
         let old = log.repl.as_ref().map(|r| (r.role, r.leader_epoch));
@@ -331,7 +336,7 @@ impl Partition {
     /// Err is the reply to send as is; Ok(true) if the high watermark moved.
     pub(super) fn note_fetch(&self, f: &ReplicaFetch) -> Result<bool, ReplicaFetched> {
         let mut log = self.log.lock().unwrap();
-        let (start, leo, hw) = (log.segs[0].base, log.next, log.hw);
+        let (start, leo, hw) = (log.start, log.next, log.hw);
         let fail =
             |error, diverging| ReplicaFetched { error, hw: -1, log_start: start, leo, diverging, ..Default::default() };
         let Some(r) = log.repl.as_ref().filter(|r| r.role == Role::Leader) else {
@@ -368,6 +373,7 @@ impl Partition {
             st.caught_up = st.last_fetch;
         }
         (st.leo, st.last_fetch, st.leader_leo_then, st.hw_then) = (f.offset, now, leo, hw);
+        st.log_start = f.log_start;
         Ok(log.update_hw())
     }
 
@@ -467,6 +473,26 @@ impl Partition {
     }
 
     /// Follower: the leader's high watermark, capped by what this log has.
+    /// Follower: takes the leader's log start, never past its own high watermark
+    /// (ReplicaFetcherThread: maybeIncrementLogStartOffset(LeaderOffsetIncremented)).
+    pub(super) fn follow_start(&self, leader_start: i64) {
+        let hw = self.log.lock().unwrap().hw;
+        let _ = self.advance_start(leader_start.min(hw)); // a storage error is logged there
+    }
+
+    /// The lowest log start among this replica and every live one (Partition.lowWatermarkIfLeader;
+    /// live = fetched within the replica lag time, Kafka: alive in the metadata).
+    pub(super) fn low_watermark(&self) -> i64 {
+        let log = self.log.lock().unwrap();
+        let now = Instant::now();
+        let Some(r) = log.repl.as_ref() else { return log.start };
+        r.followers
+            .values()
+            .filter(|f| now.duration_since(f.last_fetch) <= REPLICA_LAG_MAX)
+            .map(|f| f.log_start)
+            .fold(log.start, i64::min)
+    }
+
     pub(super) fn follow_hw(&self, leader_hw: i64) {
         let mut log = self.log.lock().unwrap();
         let hw = leader_hw.min(log.durable);
@@ -567,12 +593,23 @@ impl Store {
             let notified = self.appended.notified();
             tokio::pin!(notified);
             notified.as_mut().enable();
+            // Still the leader of the epoch the follower fetched for? Re-checked after every wait,
+            // as Kafka's DelayedFetch does: a leader that a reassignment just removed drops its
+            // data, and an answer from that empty log ("out of range, log end 0") would make the
+            // follower wipe its copy.
+            let leading = |log: &Log| {
+                log.repl.as_ref().is_some_and(|r| r.role == Role::Leader && r.leader_epoch == f.leader_epoch)
+            };
             let (log_start, leo) = {
                 let log = part.log.lock().unwrap();
-                (log.segs[0].base, log.next)
+                if !leading(&log) {
+                    return ReplicaFetched { error: NOT_LEADER_OR_FOLLOWER, hw: -1, ..Default::default() };
+                }
+                (log.start, log.next)
             };
             let (error, hw, records) = match part.read_upto(f.offset, f.max_bytes, true, Upto::End) {
                 Ok((hw, r)) => (0, hw, r),
+                Err(_) if !leading(&part.log.lock().unwrap()) => (NOT_LEADER_OR_FOLLOWER, -1, Bytes::new()),
                 Err(code) => (code, -1, Bytes::new()),
             };
             if error != 0 || !records.is_empty() || tokio::time::Instant::now() >= deadline {
@@ -586,7 +623,7 @@ impl Store {
     pub fn follower_position(&self, topic: &str, p: i32) -> Option<(i64, i32, i64)> {
         let part = self.partition(topic, p)?;
         let log = part.log.lock().unwrap();
-        Some((log.next, log.latest_epoch(), log.segs[0].base))
+        Some((log.next, log.latest_epoch(), log.start))
     }
 
     /// Follower: append what the leader sent, fsync it, then take the leader's high watermark.
@@ -597,7 +634,45 @@ impl Store {
             part.clone().make_durable(next).await;
         }
         part.follow_hw(f.hw);
+        part.follow_start(f.log_start);
         Ok(())
+    }
+
+    /// DeleteRecords on the leader (Partition.deleteRecordsOnLeader, then DelayedDeleteRecords):
+    /// moves the log start to `offset` (-1: the high watermark) and waits until every live
+    /// replica has moved too. Returns (low watermark, error code).
+    pub async fn delete_records(&self, topic: &str, p: i32, offset: i64, timeout: Duration) -> (i64, i16) {
+        let Some(part) = self.partition(topic, p) else { return (-1, UNKNOWN_TOPIC_OR_PARTITION) };
+        if let Err(code) = part.check_leader(-1) {
+            return (-1, code);
+        }
+        let target = {
+            let log = part.log.lock().unwrap();
+            if log.deleted {
+                return (-1, UNKNOWN_TOPIC_OR_PARTITION);
+            }
+            if !log.cfg.delete {
+                return (-1, POLICY_VIOLATION); // compact-only topic
+            }
+            if offset == -1 { log.hw } else { offset }
+        };
+        if target < 0 {
+            return (-1, OFFSET_OUT_OF_RANGE);
+        }
+        if let Err(code) = part.advance_start(target) {
+            return (-1, code);
+        }
+        let deadline = Instant::now() + timeout;
+        loop {
+            let low = part.low_watermark();
+            if low >= target {
+                return (low, 0);
+            }
+            if Instant::now() >= deadline {
+                return (low, REQUEST_TIMED_OUT);
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
     }
 
     /// Follower: handle the leader's reply that the logs diverge (or that our offset is out of

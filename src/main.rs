@@ -287,33 +287,20 @@ struct ConsoleCmd {
     insecure_no_auth: bool,
 }
 
-/// Startup banner: the cloud-and-breeze art blows in (about 0.6 s) when stderr is a
-/// terminal. Plain text when piped or logged; static art with NO_COLOR or VAYU_NO_ANIMATION.
+/// Startup banner: the logo when stderr is a terminal (without colours under NO_COLOR),
+/// then where the broker listens. Plain text only when piped or logged.
 fn banner(listen: &str, data_dir: &str, port: i32) {
     use std::io::{IsTerminal, Write};
     let ver = env!("CARGO_PKG_VERSION");
     let tty = std::io::stderr().is_terminal();
     let color = tty && std::env::var_os("NO_COLOR").is_none();
-    let animate = color && std::env::var_os("VAYU_NO_ANIMATION").is_none();
     let mut err = std::io::stderr().lock();
     if tty {
-        let frames: &[[&str; banner_art::FRAMES[0].len()]] =
-            if animate { &banner_art::FRAMES } else { &banner_art::FRAMES[banner_art::FRAMES.len() - 1..] };
         let strip = |l: &str| l.split('\x1b').map(|p| p.find('m').map_or(p, |i| &p[i + 1..])).collect::<String>();
-        let _ = write!(err, "\n\x1b[?25l"); // hide cursor while animating
-        for (i, frame) in frames.iter().enumerate() {
-            if i > 0 {
-                let _ = write!(err, "\x1b[{}A", frame.len()); // back to the top of the art
-            }
-            for line in frame {
-                let _ = if color { writeln!(err, "\x1b[2K  {line}") } else { writeln!(err, "  {}", strip(line)) };
-            }
-            let _ = err.flush();
-            if i + 1 < frames.len() {
-                std::thread::sleep(std::time::Duration::from_millis(45));
-            }
+        let _ = writeln!(err);
+        for line in banner_art::ART {
+            let _ = if color { writeln!(err, "  {line}") } else { writeln!(err, "  {}", strip(line)) };
         }
-        let _ = write!(err, "\x1b[?25h");
     }
     let (s, b, d, r) = if color { ("\x1b[38;5;208m", "\x1b[1m", "\x1b[2m", "\x1b[0m") } else { ("", "", "", "") };
     let _ = writeln!(

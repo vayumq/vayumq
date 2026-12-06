@@ -87,6 +87,7 @@ pub use config::{
 };
 
 const OFFSET_OUT_OF_RANGE: i16 = 1;
+const POLICY_VIOLATION: i16 = 44;
 const CORRUPT_MESSAGE: i16 = 2;
 const UNKNOWN_TOPIC_OR_PARTITION: i16 = 3;
 const INVALID_REQUIRED_ACKS: i16 = 21;
@@ -794,13 +795,7 @@ impl Store {
                 .map(|p| {
                     let log = p.log.lock().unwrap();
                     let bytes = log.segs.iter().map(|s| s.size).sum();
-                    PartStats {
-                        start: log.segs[0].base,
-                        end: log.hw,
-                        bytes,
-                        segments: log.segs.len(),
-                        rates: p.rates.get(),
-                    }
+                    PartStats { start: log.start, end: log.hw, bytes, segments: log.segs.len(), rates: p.rates.get() }
                 })
                 .collect(),
         )
@@ -867,7 +862,9 @@ impl Store {
             }
             let limit = offset.min(log.hw);
             let n = (1..log.segs.len()).take_while(|&i| log.segs[i].base <= limit).count();
-            log.segs.drain(..n).collect()
+            let doomed = log.segs.drain(..n).collect();
+            log.start = log.start.max(log.segs[0].base);
+            doomed
         };
         for s in &doomed {
             for ext in ["log", "index", "timeindex"] {

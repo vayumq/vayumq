@@ -213,7 +213,7 @@ pub async fn run(
 }
 
 /// A response that may still be waiting (on fsync, or a fetch long-poll).
-type Reply = Pin<Box<dyn Future<Output = Result<BytesMut>> + Send>>;
+pub(crate) type Reply = Pin<Box<dyn Future<Output = Result<BytesMut>> + Send>>;
 
 /// Requests read but not yet answered, per connection (backpressure bound).
 const MAX_IN_FLIGHT: usize = 64;
@@ -322,7 +322,7 @@ async fn sasl(sess: &mut auth::Session, mut frame: Bytes) -> Result<(BytesMut, b
 
 /// Decode one request frame, do its ordered part now, and return the reply
 /// (the full response frame, length prefix included).
-async fn handle(b: &Arc<Broker>, sess: &auth::Session, conn: u64, mut frame: Bytes) -> Result<Reply> {
+pub(crate) async fn handle(b: &Arc<Broker>, sess: &auth::Session, conn: u64, mut frame: Bytes) -> Result<Reply> {
     if frame.len() < 8 {
         bail!("short frame");
     }
@@ -561,6 +561,28 @@ async fn handle(b: &Arc<Broker>, sess: &auth::Session, conn: u64, mut frame: Byt
                 let mut resp = admin::delete_topics(&b, r, version).await;
                 resp.responses.extend(denied);
                 done(ResponseKind::DeleteTopics(resp))
+            })
+        }
+        RequestKind::DeleteRecords(mut r) => {
+            let denied = apis::delete_records(&az, &mut r);
+            Box::pin(async move {
+                let mut resp = admin::delete_records(&b, r, version).await;
+                resp.topics.extend(denied);
+                done(ResponseKind::DeleteRecords(resp))
+            })
+        }
+        RequestKind::OffsetDelete(mut r) => {
+            let denied = apis::offset_delete(&az, &mut r);
+            Box::pin(async move {
+                let resp = match denied {
+                    Err(code) => OffsetDeleteResponse::default().with_error_code(code),
+                    Ok(denied) => {
+                        let mut resp = group::offset_delete(&b, r, version).await;
+                        resp.topics.extend(denied);
+                        resp
+                    }
+                };
+                done(ResponseKind::OffsetDelete(resp))
             })
         }
         RequestKind::CreatePartitions(mut r) => {
