@@ -24,7 +24,7 @@ AI apps (Nov 2026) make it worse: LLM calls fail and get rate-limited (they need
 
 Short form: **Simple. Fast. Proven.**
 
-- **Simple:** one binary (`vayu`) replaces up to 4 systems. Drop-in for Kafka. ~70 MB Docker image (measured 2026-11-29: 70.6 MB, 18.4 MB compressed), no JVM, no tuning.
+- **Simple:** one binary (`vayu`) replaces up to 4 systems. Drop-in for Kafka. Small distroless Docker image, no JVM, no tuning.
 - **Fast:** Rust, no GC pauses, batches stored as received, pipelined requests with grouped fsyncs.
 - **Proven:** every claim is backed by a test anyone can rerun; crash tests and (from v1) millions of simulated failures. No data loss is the core promise.
 
