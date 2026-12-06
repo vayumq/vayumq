@@ -17,11 +17,8 @@
   <a href="https://github.com/vayumq/vayumq/actions/workflows/ci.yml"><img src="https://github.com/vayumq/vayumq/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
   <a href="https://github.com/vayumq/vayumq/releases/latest"><img src="https://img.shields.io/github/v/release/vayumq/vayumq" alt="Latest release"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-AGPL--3.0-blue" alt="License: AGPL-3.0"></a>
-  <img src="https://img.shields.io/badge/status-early%20%C2%B7%20replication%20new-orange" alt="Status: early, replication is new">
-  <br>
-  <a href="https://discord.gg/brnpkXtCba"><img src="https://img.shields.io/badge/Discord-join-5865F2?logo=discord&logoColor=white" alt="Join us on Discord"></a>
-  <a href="https://join.slack.com/t/vayumqworkspace/shared_invite/zt-4jw9li3o0-tWbfVRhmNfl6SwMQkuZ8jw"><img src="https://img.shields.io/badge/Slack-join-4A154B?logo=slack&logoColor=white" alt="Join us on Slack"></a>
-  <a href="https://ko-fi.com/vayumq"><img src="https://img.shields.io/badge/Ko--fi-support-FF5E5B?logo=ko-fi&logoColor=white" alt="Support us on Ko-fi"></a>
+  <a href="https://discord.gg/brnpkXtCba"><img src="https://img.shields.io/badge/Discord-join-5865F2?logo=discord&logoColor=white" alt="Discord"></a>
+  <a href="https://join.slack.com/t/vayumqworkspace/shared_invite/zt-4jw9li3o0-tWbfVRhmNfl6SwMQkuZ8jw"><img src="https://img.shields.io/badge/Slack-join-4A154B?logo=slack&logoColor=white" alt="Slack"></a>
 </p>
 
 <p align="center">
@@ -95,18 +92,19 @@ Runnable clients for Python, Go, Node and Java are in [`examples/`](examples/).
 ## Proof
 
 Every number here comes from a run you can repeat; the screenshots and raw output are in
-[`docs/proof/`](docs/proof/). Measured on 2026-11-28 on a laptop (Intel Core i3-1215U, 8 threads,
-15 GiB RAM, NVMe SSD) that was running other jobs at the same time, so treat throughput as a floor.
+[`docs/proof/`](docs/proof/). Measured on a laptop (Intel Core i3-1215U, 8 threads, 15 GiB RAM,
+NVMe SSD) that was running other jobs at the same time, so treat throughput as a floor. Single-node
+rows are from 2026-11-28, cluster rows from 2026-12-04.
 
 | What | Result | Rerun |
 |---|---|---|
 | Client compatibility | **25/25** scenarios pass across Java, Kafka CLI tools, librdkafka (Python), franz-go, kafkajs, plus `kafka-producer-perf-test` | `compat/run.sh` |
 | Crash safety | 5 × `kill -9` during writes: **340,216 acked, 0 lost, 0 duplicated**, all in order | `tests/crash.sh` |
-| 3-node failover | 10 × `kill -9` of the partition leader under acks=all load: **799,358 acked, 0 lost, 0 duplicated**; consumer group resumed with 0 reprocessed; with 2 of 3 nodes down, 0 writes acked (2026-12-04) | `tests/failover.sh` |
-| Transactions | 3 nodes, 4 rounds of `kill -9` of the transaction coordinator and partition leaders: read_committed sees **6,000/6,000 exactly once, 0 aborted** (2026-12-04) | `tests/transactions.sh` |
-| Cluster operations | add a node, move partitions to it with a `kill -9` mid-move, remove a node, all under acks=all load: **107,800 acked, 0 lost, 0 duplicated**, replicas byte-identical (2026-12-04) | `tests/cluster-ops.sh` |
-| Queues (share groups) | 3,000 records, 4 × `kill -9` of the coordinator and leaders: nothing delivered again after an acknowledgement; read_committed **100/100 committed, 0 aborted** (2026-12-04) | `tests/share-groups.sh` |
-| KIP-848 consumer protocol | coordinator and leader `kill -9`s: **54,611 acked, 54,611 consumed, 0 lost**, no partition owned twice (2026-12-04) | `tests/consumer-protocol.sh` |
+| 3-node failover | 10 × `kill -9` of the partition leader under acks=all load: **799,358 acked, 0 lost, 0 duplicated**; consumer group resumed with 0 reprocessed; with 2 of 3 nodes down, 0 writes acked | `tests/failover.sh` |
+| Transactions | 3 nodes, 4 rounds of `kill -9` of the transaction coordinator and partition leaders: read_committed sees **6,000/6,000 exactly once, 0 aborted** | `tests/transactions.sh` |
+| Cluster operations | add a node, move partitions to it with a `kill -9` mid-move, remove a node, all under acks=all load: **107,800 acked, 0 lost, 0 duplicated**, replicas byte-identical | `tests/cluster-ops.sh` |
+| Queues (share groups) | 3,000 records, 4 × `kill -9` of the coordinator and leaders: nothing delivered again after an acknowledgement; read_committed **100/100 committed, 0 aborted** | `tests/share-groups.sh` |
+| KIP-848 consumer protocol | coordinator and leader `kill -9`s: **54,611 acked, 54,611 consumed, 0 lost**, no partition owned twice | `tests/consumer-protocol.sh` |
 | Cluster security | users and ACLs changed through any node apply on every node; a deleted user stays deleted after restarts; node-to-node mutual TLS refuses plain TCP, other CAs and unauthorized certificates | `tests/cluster-security.sh`, `tests/cluster-tls.sh` |
 | Protocol fuzzing | 20,000 malformed and mutated frames + 5,000 SASL cases: **no crash, no hang** | `cargo test --release --test fuzz` |
 | Kafka Connect | worker restart resumes from compacted topics: **600 lines in, 600 out, none duplicated** | `docs/proof/connect.sh` |
@@ -138,12 +136,15 @@ More: [unit tests](docs/proof/cargo-test.png) · [fuzzer](docs/proof/fuzz.png) �
   </picture>
 </p>
 
-One process: Kafka listeners (plain/TLS/SASL) → request pipeline → per-partition append-only
-segment logs with group-commit fsync → fetch, consumer and share groups, transactions, scheduler, CDC
-connectors, console and MCP on top. In a cluster, a Raft quorum holds the metadata and every
-partition is replicated Kafka-style (leader, followers, ISR). The wire format comes from [`crates/vayumq-protocol`](crates/vayumq-protocol/), our maintained copy of
-[`kafka-protocol-rs`](https://github.com/tychedelia/kafka-protocol-rs) (MIT/Apache); server, storage, groups and everything else are VayuMQ's own code, written against Kafka's
-behaviour and tests. More: [DESIGN.md](DESIGN.md) and the diagrams of the
+One process: Kafka listeners (plain, TLS, SASL) feed a pipelined request handler, which appends to
+per-partition segment logs with group-commit fsync. Fetch, consumer and share groups, transactions,
+the scheduler, CDC, the console and MCP all sit on the same engines. In a cluster, a Raft quorum holds
+the metadata and every partition is replicated Kafka-style (leader, followers, ISR).
+
+The wire format comes from [`crates/vayumq-protocol`](crates/vayumq-protocol/), our maintained copy of
+[`kafka-protocol-rs`](https://github.com/tychedelia/kafka-protocol-rs) (MIT/Apache). The server,
+storage, groups and everything else are VayuMQ's own code, written against Kafka's behaviour and
+tests. More: [DESIGN.md](DESIGN.md) and the diagrams of the
 [write path](docs/diagrams/02-write-path.png), [read path](docs/diagrams/03-read-path.png),
 [storage layout](docs/diagrams/04-storage-layout.png), [consumer groups](docs/diagrams/05-consumer-groups.png),
 [scheduled topics](docs/diagrams/06-scheduled-topics.png), [compaction](docs/diagrams/07-compaction-swap.png),
@@ -172,22 +173,13 @@ Documentation: **[vayumq.github.io](https://vayumq.github.io)** (source in [vayu
 
 VayuMQ is early. What works is tested hard (see [Proof](#proof)); what is missing is listed here.
 
-- **Replication is new.** `vayu start --node-id N --peers ...` runs a cluster that replicates every
-  partition (Raft metadata quorum, Kafka-style ISR and leader epochs; [guide](https://vayumq.github.io/guides/cluster/),
-  [design and limits](docs/replication.md)). Proven by `tests/cluster.sh` (replicas byte-identical) and
-  `tests/failover.sh` (10 × `kill -9` of the leader under acks=all load: 0 acked records lost or
-  duplicated; consumer groups resume at their committed offsets; with 2 of 3 nodes down no write is
-  acked). Users and ACLs are replicated, and node-to-node traffic can be mutual TLS. Nodes can be
-  added and removed and partitions moved while writes continue (`tests/cluster-ops.sh`: kill -9
-  mid-move, 0 acked records lost). Not done yet: scheduled topics and CDC in cluster mode.
-  Without `--peers` VayuMQ is a single node exactly as before.
-- **Transactions and exactly-once** (`transactional.id`, read_committed, KIP-890 transactions V2)
-  work on a single node and in a cluster ([docs/transactions.md](docs/transactions.md)), proven by
-  `tests/transactions.sh` under `kill -9` of the transaction coordinator and partition leaders.
-- **Share groups (queues, KIP-932)** and the **KIP-848 consumer protocol** (`group.protocol=consumer`)
-  work on a single node and in a cluster ([docs/share-groups.md](docs/share-groups.md),
-  [docs/consumer-groups.md](docs/consumer-groups.md)), proven under `kill -9` of the coordinator and
-  partition leaders (`tests/share-groups.sh`, `tests/consumer-protocol.sh`).
+- **Replication is new.** It is proven by `kill -9` tests on one machine, not yet by network-partition
+  or Jepsen-style testing. See the [cluster guide](https://vayumq.github.io/guides/cluster/) and
+  [design and limits](docs/replication.md). Without `--peers`, VayuMQ is a single node.
+- **Single node only for now:** scheduled topics and Postgres CDC.
+- **Kafka APIs not supported yet:** the old `AlterConfigs` (`IncrementalAlterConfigs` works), client
+  quotas, delegation tokens, Kafka Streams groups (KIP-1071). Every supported API
+  and version is in the [compatibility guide](https://vayumq.github.io/guides/kafka-compatibility/).
 - **Not yet for critical production.** Fine for development, testing, CI and internal tools; run a
   3-node cluster for workloads that must survive losing a machine. Run it, break it, tell us.
 
@@ -195,7 +187,7 @@ VayuMQ is early. What works is tested hard (see [Proof](#proof)); what is missin
 
 | Now | Next | Then |
 |---|---|---|
-| The remaining admin APIs (AlterConfigs, client quotas), Helm chart, deterministic simulation testing | Scheduled delivery for share groups, MCP over OAuth for remote agents, scheduled topics and CDC in cluster mode | Tiered storage on S3, Schema Registry (Confluent-compatible API), quotas, Iceberg topics, migration tool, Kubernetes operator, Jepsen |
+| The remaining admin APIs (AlterConfigs, client quotas), Helm chart, deterministic simulation testing | Scheduled delivery for share groups, MCP over OAuth for remote agents, scheduled topics and CDC in cluster mode | Tiered storage on S3, Schema Registry (Confluent-compatible API), Iceberg topics, migration tool, Kubernetes operator, Jepsen |
 
 Full roadmap: [DESIGN.md](DESIGN.md#roadmap).
 
@@ -209,9 +201,6 @@ Full roadmap: [DESIGN.md](DESIGN.md#roadmap).
 | [`tests/`](tests/), [`compat/`](compat/) | crash, cluster, failover and fuzz tests; client compatibility suite |
 | [`examples/`](examples/) | Python, Go, Node and Java clients, scheduled messages, CDC |
 | [`docs/`](docs/) | design notes, diagrams and proof of every claim above |
-
-The documentation website lives in its own repository,
-[vayumq/vayumq.github.io](https://github.com/vayumq/vayumq.github.io).
 
 ## Contributing and community
 
@@ -228,9 +217,8 @@ described in [SECURITY.md](SECURITY.md).
 
 VayuMQ is licensed under the [GNU AGPL v3.0](LICENSE) (`AGPL-3.0-only`). You can run, modify and
 redistribute it freely; if you offer a modified VayuMQ to others over a network, you share your changes
-under the same license. A **commercial license** is available for companies that can't use the AGPL:
-ask in [GitHub Discussions](https://github.com/vayumq/vayumq/discussions) or contact the maintainers
-of the [vayumq organization](https://github.com/vayumq). Third-party notices: [NOTICE](NOTICE).
+under the same license. A **commercial license**, support and enterprise features are available through
+[VayuMQ Enterprise](https://vayumq.com/enterprise/). Third-party notices: [NOTICE](NOTICE).
 
 **Does AGPL affect my applications?** No. Your producers, consumers and services talk to VayuMQ over
 the Kafka protocol; they are separate programs and stay under your own license. The AGPL only asks
@@ -238,10 +226,3 @@ something of you if you **modify VayuMQ itself** and let others use that modifie
 network: then you share those changes to VayuMQ. Running VayuMQ unmodified, internally or in
 production, needs nothing more. If you redistribute the `vayu` binary itself (for example inside a
 product you ship), include its license and point to this source code.
-
-## Trademarks
-
-VayuMQ is developed by Cubiconix Technologies Private Limited. Apache®, Apache Kafka®, Kafka® and Apache
-Pulsar® are trademarks of the Apache Software Foundation. PostgreSQL® is a trademark of the PostgreSQL
-Community Association of Canada. Other product names are trademarks of their owners and are used here
-only to describe compatibility. VayuMQ is not affiliated with or endorsed by any of them.

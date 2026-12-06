@@ -1,6 +1,6 @@
 // Scene builders. Each returns {dur, overlap?, build(root, ctx) -> {update(t)}}; t is local seconds.
 // Layout adapts to landscape (16:9), square and portrait (9:16) from ctx.
-import { Clip, E, Logo, Term, clamp, el, fmt, inout, kf, lerp, prog, px, rise, rng, svgEl } from "./lib.js";
+import { Clip, E, LOGO, Logo, Term, clamp, el, fmt, inout, kf, lerp, prog, px, rise, rng, svgEl } from "./lib.js";
 
 // ---- shared pieces ---------------------------------------------------------------------------
 // Title block (kicker + line), top-left in landscape, top-centre otherwise.
@@ -74,28 +74,30 @@ function breezeCanvas(root, ctx, { count = 7, seed = 3, alpha = 0.55, width = 1.
   };
 }
 
-// Logo lockup: icon (Logo) + wordmark, the wordmark exactly as in assets/logo-dark.svg.
+// Logo lockup: the vortex mark (Logo) + the wordmark, both from assets/logo-dark.svg.
 function lockup(root, ctx, { cx, cy, scale, stack = false }) {
-  const iw = 128 * scale, ih = 104 * scale, gap = 18 * scale;
-  const tw = 284 * scale; // wordmark width in logo units (146..430)
+  const iw = 128 * scale, ih = 118 * scale;
+  const tw = 254 * scale, th = 66 * scale; // wordmark box in logo units: x 143..397, y 28..94
   let ix, iy, tx, ty;
-  if (stack) { ix = cx - iw / 2; iy = cy - ih * 0.9; tx = cx - tw / 2; ty = cy + ih * 0.05; }
-  else { const total = 430 * scale; ix = cx - total / 2; iy = cy - ih / 2; tx = ix + 146 * scale; ty = iy; }
+  if (stack) { ix = cx - iw / 2; iy = cy - ih * 0.9; tx = cx - tw / 2; ty = cy + ih * 0.2; }
+  else { const total = 397 * scale; ix = cx - total / 2; iy = cy - ih / 2; tx = ix + 143 * scale; ty = iy + 28 * scale; }
   const logo = new Logo(root, { x: ix, y: iy, scale });
-  const word = svgEl("svg", { viewBox: "146 -4 284 104", width: tw, height: ih, style: `position:absolute;left:${tx}px;top:${ty}px;overflow:visible` });
-  word.innerHTML = `<defs><clipPath id="wclip${scale | 0}${stack ? "s" : ""}"><rect x="140" y="-10" width="0" height="130"/></clipPath></defs>
-    <g clip-path="url(#wclip${scale | 0}${stack ? "s" : ""})"><text x="146" y="74" font-family="Inter, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="66" letter-spacing="-1.5"><tspan font-weight="800" fill="#F8FAFC">vayu</tspan><tspan font-weight="500" fill="#FF9933">mq</tspan></text></g>`;
+  const id = `wclip${++wid}`;
+  const word = svgEl("svg", { viewBox: "143 28 254 66", width: tw, height: th, style: `position:absolute;left:${tx}px;top:${ty}px;overflow:visible` });
+  word.innerHTML = `<defs><clipPath id="${id}"><rect x="138" y="20" width="0" height="80"/></clipPath></defs>
+    <path clip-path="url(#${id})" fill="#F8FAFC" d="${LOGO.word}"/>`;
   root.append(word);
-  const rect = word.querySelector("rect"), text = word.querySelector("text");
+  const rect = word.querySelector("rect"), path = word.querySelector("path");
   return {
-    logo, bottom: stack ? ty + ih : iy + ih,
-    set(lines, cloud, w) {
-      logo.set(lines, cloud);
-      rect.setAttribute("width", 300 * w);
-      text.setAttribute("transform", `translate(${(1 - w) * -14} 0)`);
+    logo, bottom: stack ? ty + th : iy + ih,
+    set(lines, _cloud, w) {
+      logo.set(lines);
+      rect.setAttribute("width", 270 * w);
+      path.setAttribute("transform", `translate(${(1 - w) * -14} 0)`);
     },
   };
 }
+let wid = 0;
 
 // ---- 1. cold open ----------------------------------------------------------------------------
 export const coldOpen = ({ dur = 7, overlap = 0.4 } = {}) => ({
@@ -555,7 +557,7 @@ export const hero = ({ dur = 8 } = {}) => ({
     const draw = breezeCanvas(root, ctx, { count: 6, seed: 5, alpha: 0.3, width: 1.3 * k });
     const s = 0.95 * k;
     const lx = 64 * k;
-    const L = lockup(root, ctx, { cx: lx + 215 * s, cy: 196 * k, scale: s });
+    const L = lockup(root, ctx, { cx: lx + 198.5 * s, cy: 196 * k, scale: s });
     L.set([1, 1, 1], 1, 1);
     const sub = el("div", { class: "abs", style: { left: px(lx), top: px(270 * k), font: `500 ${23 * k}px/1.35 var(--sans)`, color: "#CBD5E1" } },
       "All your event data in one open binary.");
@@ -601,7 +603,7 @@ export const hero = ({ dur = 8 } = {}) => ({
         box(P.x, P.y, P.w, "Producers", "acks=all", "rgba(255,153,51,.45)");
         g.fillStyle = "#0B1222"; g.strokeStyle = "rgba(255,153,51,.6)"; g.lineWidth = 1.4 * k;
         g.beginPath(); g.arc(V.x, V.y, V.r, 0, 7); g.fill(); g.stroke();
-        g.drawImage(icon, V.x - 21 * k, V.y - 17 * k, 42 * k, 34 * k);
+        g.drawImage(icon, V.x - 19 * k, V.y - 17.5 * k, 38 * k, 35 * k);
         g.fillStyle = "#94A3B8"; g.font = `500 ${11.5 * k}px "Plex Mono"`; g.textAlign = "center";
         g.fillText("vayu", V.x, V.y + V.r + 17 * k); g.textAlign = "left";
         T.forEach((tp) => box(tp.x, tp.y, tp.w, tp.n, "topic", "rgba(148,163,184,.25)"));

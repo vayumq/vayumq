@@ -13,6 +13,8 @@ OUT = os.path.dirname(os.path.abspath(__file__))
 W = 1200
 FONT = "Inter, 'Segoe UI', Helvetica, Arial, sans-serif"
 MONO = "'JetBrains Mono', 'DejaVu Sans Mono', Menlo, monospace"
+_logo = open(os.path.join(OUT, "../../assets/logo-dark.svg")).read()
+LOGO_MARK, LOGO_WORD = (" ".join(_logo.split('d="')[i].split('"')[0].split()) for i in (1, 2))
 
 # fill, stroke, text, per colour; light then dark
 COLORS = {
@@ -164,18 +166,14 @@ class D:
                         f'<marker id="at-{key}" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">'
                         f'<path d="M1 1.2 9 5 1 8.8z" fill="{c}"/></marker>')
         body = "".join(op(dark) for op in self.ops)
-        cloud = t["ink"] if not dark else "#94A3B8"
-        brand = (f'<g transform="translate({W - 178} 38) scale(0.36)">'
-                 f'<path mask="url(#gap)" fill="none" stroke="{cloud}" stroke-width="6" stroke-linejoin="round" d="M24 62 H90 A13 13 0 0 0 89 36 A22 22 0 0 0 47 28 A15 15 0 0 0 23 39 A11.5 11.5 0 0 0 24 62 Z"/>'
-                 '<g fill="none" stroke="url(#breeze)" stroke-width="7" stroke-linecap="round" stroke-linejoin="round">'
-                 '<path d="M56 56 H98 a8.5 8.5 0 1 0 -8.5 -8.5"/><path d="M6 70 H112 a10.5 10.5 0 1 0 -10.5 -10.5"/><path d="M30 83 H84 a6.5 6.5 0 1 1 -6.5 6.5"/></g></g>'
-                 f'<text x="{W - 128}" y="65" font-size="24" letter-spacing="-0.5"><tspan font-weight="800" fill="{t["ink"]}">vayu</tspan><tspan font-weight="500" fill="#FF9933">mq</tspan></text>')
+        k = 0.29  # logo (assets/logo-dark.svg, 401 x 118) at the top right
+        brand = (f'<g transform="translate({W - 40 - 401 * k:.1f} 36) scale({k})">'
+                 f'<path fill="#FF8700" d="{LOGO_MARK}"/><path fill="{t["ink"]}" d="{LOGO_WORD}"/></g>')
         return f'''<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {W} {self.h}" width="{W}" height="{self.h}" font-family="{FONT}">
 <title>{esc(self.title)}</title>
 <defs>
 <linearGradient id="breeze" x1="0" y1="0" x2="1" y2="0"><stop offset="0" stop-color="#FFC46B"/><stop offset=".55" stop-color="#FF9933"/><stop offset="1" stop-color="#E8590C"/></linearGradient>
 <linearGradient id="bar" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#FFC46B"/><stop offset=".55" stop-color="#FF9933"/><stop offset="1" stop-color="#E8590C"/></linearGradient>
-<mask id="gap" maskUnits="userSpaceOnUse" x="0" y="0" width="128" height="96"><rect width="128" height="96" fill="#fff"/><path d="M56 56 H98" stroke="#000" stroke-width="15" stroke-linecap="round"/></mask>
 {markers}
 </defs>
 <rect width="{W}" height="{self.h}" fill="{t["bg"]}"/>
