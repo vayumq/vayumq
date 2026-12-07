@@ -308,11 +308,11 @@ fn banner(listen: &str, data_dir: &str, port: i32) {
             let _ = if color { writeln!(err, "  {line}") } else { writeln!(err, "  {}", strip(line)) };
         }
     }
-    let (s, b, d, r) = if color { ("\x1b[38;5;208m", "\x1b[1m", "\x1b[2m", "\x1b[0m") } else { ("", "", "", "") };
+    let (b, d, r) = if color { ("\x1b[1m", "\x1b[2m", "\x1b[0m") } else { ("", "", "") };
     let _ = writeln!(
         err,
         r#"
-   {b}VayuMQ {ver}{r} {d}·{r} Kafka-compatible streaming {d}·{r} {s}Simple. Fast. Proven.{r}
+   {b}VayuMQ {ver}{r} {d}·{r} Kafka-compatible streaming
 
    {d}Kafka API{r}   {b}{listen}{r}
    {d}Data dir{r}    {data_dir}
@@ -394,6 +394,16 @@ async fn start(s: Start) -> anyhow::Result<()> {
         (Some(c), Some(k)) => Some(auth::tls::server_config(c, k, s.ssl_ca.as_deref(), s.ssl_client_auth)?),
         _ => None,
     };
+    // Fail before the banner, so a busy port is the last thing on screen, not hidden above the logo.
+    for l in &listeners {
+        if let Err(e) = std::net::TcpListener::bind(&l.addr) {
+            anyhow::bail!(
+                "cannot listen on {}: {e}\n\nSomething else (another vayu, or Kafka) is using that port. Stop it, or pick another port:\n  vayu start --listen 0.0.0.0:{}",
+                l.addr,
+                l.advertised_port + 1
+            );
+        }
+    }
     banner(&s.listen, &s.data_dir, port);
     if listeners.iter().any(|l| l.protocol.sasl()) && !sec.has_users() {
         tracing::warn!(
