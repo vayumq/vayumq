@@ -1,0 +1,82 @@
+;; SPDX-License-Identifier: EPL-2.0 OR GPL-2.0-or-later WITH Classpath-exception-2.0
+;; Plugs into jepsen-io/redpanda (same license); modelled on its jepsen.redpanda.db.kafka.
+(ns jepsen.redpanda.db.vayumq
+  "Runs VayuMQ under Jepsen's Redpanda/Kafka test suite. Modelled on jepsen.redpanda.db.kafka.
+  The `vayu` binary is uploaded from the control node (/vayu)."
+  (:require [clojure.string :as str]
+            [clojure.tools.logging :refer [info]]
+            [jepsen [control :as c]
+                    [core :as jepsen]
+                    [db :as db]]
+            [jepsen.control.util :as cu]
+            [jepsen.redpanda.db :as redpanda.db]
+            [jepsen.redpanda.db.redpanda :as rdb]))
+
+(def dir "/opt/vayu")
+(def bin (str dir "/vayu"))
+(def data (str dir "/data"))
+(def log-file (str dir "/vayu.log"))
+(def pid-file (str dir "/vayu.pid"))
+
+(defn vayu-id
+  "VayuMQ node ids start at 1; Jepsen's start at 0."
+  [test node]
+  (inc (rdb/node-id test node)))
+
+(defn peers
+  [test]
+  (->> (:nodes test)
+       (map (fn [n] (str (vayu-id test n) "@" n ":9093")))
+       (str/join ",")))
+
+(defrecord DB [node-ids tcpdump]
+  db/DB
+  (setup! [this test node]
+    (rdb/gen-node-id! test node)
+    (jepsen/synchronize test)
+    (c/su
+      (c/exec :mkdir :-p data)
+      (c/upload "/vayu" bin)
+      (c/exec :chmod "0755" bin))
+    (when (:tcpdump test) (db/setup! tcpdump test node))
+    (db/start! this test node)
+    (Thread/sleep 5000))
+
+  (teardown! [this test node]
+    (db/kill! this test node)
+    (c/su (c/exec :rm :-rf dir))
+    (when (:tcpdump test) (db/teardown! tcpdump test node)))
+
+  db/Process
+  (start! [this test node]
+    (c/su
+      (cu/start-daemon!
+        {:chdir dir :logfile log-file :pidfile pid-file}
+        bin
+        :start
+        :--listen "0.0.0.0:9092"
+        :--advertised-host node
+        :--data-dir data
+        :--node-id (vayu-id test node)
+        :--peers (peers test)
+        :--default-replication-factor (or (:default-topic-replications test) 3))))
+
+  (kill! [this test node]
+    (c/su (cu/stop-daemon! bin pid-file)))
+
+  db/Pause
+  (pause! [this test node] (c/su (cu/grepkill! :stop "/opt/vayu/vayu")))
+  (resume! [this test node] (c/su (cu/grepkill! :cont "/opt/vayu/vayu")))
+
+  db/LogFiles
+  (log-files [this test node]
+    (merge (when (:tcpdump test) (db/log-files tcpdump test node))
+           {log-file "vayu.log"}))
+
+  redpanda.db/DB
+  (node-id [this test node] (rdb/node-id test node))
+  (topic-partition-state [this node topic-partition] :not-implemented))
+
+(defn db []
+  (map->DB {:node-ids (atom {})
+            :tcpdump  (db/tcpdump {:ports [9092 9093]})}))

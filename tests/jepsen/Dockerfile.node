@@ -1,0 +1,19 @@
+# A Jepsen DB node: sshd plus every package jepsen.os.debian installs, so setup needs no downloads.
+FROM ubuntu:26.04
+ENV DEBIAN_FRONTEND=noninteractive
+RUN apt-get update && apt-get install -y --no-install-recommends \
+      openssh-server sudo ca-certificates apt-transport-https apt-utils build-essential bzip2 colorized-logs \
+      curl dirmngr faketime iproute2 iptables iputils-ping less logrotate man-db netcat-openbsd ntpsec-ntpdate \
+      psmisc procps rsyslog tar tcpdump unzip vim wget \
+    && rm -rf /var/lib/apt/lists/* \
+    && mkdir -p /run/sshd /root/.ssh && chmod 700 /root/.ssh \
+    && sed -i 's/^#\?PermitRootLogin.*/PermitRootLogin prohibit-password/' /etc/ssh/sshd_config \
+    && touch /var/cache/apt/pkgcache.bin
+# Jepsen 0.3.7 also installs libzip4 and ntpdate, older Debian names this Ubuntu lacks (ntpsec-ntpdate
+# above replaces ntpdate; libzip is unused here): empty placeholder packages satisfy the install.
+RUN apt-get update && apt-get install -y --no-install-recommends equivs && cd /tmp \
+    && for p in libzip4 ntpdate; do printf 'Package: %s\nVersion: 1:99\nDescription: placeholder for Jepsen\n' $p > $p.ctl \
+       && equivs-build $p.ctl >/dev/null && dpkg -i ${p}_99_all.deb; done \
+    && rm -rf /tmp/* /var/lib/apt/lists/* && touch /var/cache/apt/pkgcache.bin
+COPY id_ed25519.pub /root/.ssh/authorized_keys
+CMD ["/usr/sbin/sshd", "-D", "-e"]

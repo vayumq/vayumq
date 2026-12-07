@@ -1,0 +1,5 @@
+# The Jepsen control node: Leiningen plus what Jepsen shells out to (git for the run record,
+# gnuplot and graphviz for its plots).
+FROM clojure:temurin-21-lein
+RUN apt-get update && apt-get install -y --no-install-recommends git gnuplot-nox graphviz openssh-client \
+    && rm -rf /var/lib/apt/lists/*
