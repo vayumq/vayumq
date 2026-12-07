@@ -66,7 +66,7 @@ New source files start with the two-line SPDX header used everywhere else
 | `src/mcp.rs` | MCP server for AI agents | none |
 | `src/client.rs`, `src/cli.rs`, `src/bench.rs` | Small Kafka client, CLI commands, load generator | `kafka-console-*`, `kafka-producer-perf-test` |
 | `src/metrics.rs` | Lock-free counters for the console and `/metrics` | Kafka metrics |
-| `examples/`, `compat/`, `tests/`, `bench/`, `docs/proof/` | Example clients, client matrix, crash/fuzz tests, scoreboard, proof scripts | |
+| `examples/`, `compat/`, `tests/`, `bench/`, `docs/proof/` | Example clients, client matrix, crash/fuzz tests, scoreboard, proof scripts and raw output | |
 
 Every source file starts with a `//!` comment: what it does, which Kafka classes it follows and
 the invariants it keeps. Read that first.
