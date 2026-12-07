@@ -577,15 +577,15 @@ def security():
 
 
 def testing():
-    d = D("09-how-we-prove-it", "How we prove it", "Every claim maps to a test anyone can rerun. Numbers from runs on a laptop, 2026-11-28 to 2026-12-04.", 820,
+    d = D("09-how-we-prove-it", "How we prove it", "Every claim maps to a test anyone can rerun.", 820,
           "cargo test · tests/fuzz.rs · compat/run.sh · tests/crash.sh · tests/failover.sh · vayu bench")
     layers = [  # top to bottom
-        ("Benchmarks", "vayu bench · bench/scoreboard.sh", "preliminary: shared laptop, rerun before quoting", "slate", "chart"),
+        ("Benchmarks", "vayu bench · bench/scoreboard.sh", "preliminary: rerun on your hardware before quoting", "slate", "chart"),
         ("Cluster failover", "tests/failover.sh · cluster-ops.sh", "10 × kill -9 of leaders: 699,796 acked, 0 lost or duplicated", "purple", "server"),
         ("Crash test", "KILLS=5 tests/crash.sh", "kill -9 under load: 340,216 acked, 0 lost, 0 duplicated", "red", "skull"),
         ("Client compatibility", "compat/run.sh", "Java · Kafka CLI · librdkafka · franz-go · kafkajs: 26/26 PASS", "blue", "users"),
         ("Protocol fuzzing", "cargo test --release --test fuzz", "20,000 TCP + 5,000 SASL cases, broker never died", "amber", "bug"),
-        ("Unit + integration tests", "cargo test --release", "232 passed: storage, replication, groups, transactions, queues", "green", "check"),
+        ("Unit + integration tests", "cargo test --release", "244 passed: storage, replication, groups, transactions, queues", "green", "check"),
     ]
     cx, top, lh, gap = 350, 140, 92, 12
     n = len(layers)

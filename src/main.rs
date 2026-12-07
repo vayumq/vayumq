@@ -322,8 +322,8 @@ fn banner(listen: &str, console: Option<&str>, data_dir: &str) {
    {d}Docs{r}          https://vayumq.github.io
    {d}Discussions{r}   https://github.com/vayumq/vayumq/discussions
    {d}Issues{r}        https://github.com/vayumq/vayumq/issues
-   {d}Discord{r}       https://discord.gg/brnpkXtCba
-   {d}Slack{r}         https://join.slack.com/t/vayumqworkspace/shared_invite/zt-4jw9li3o0-tWbfVRhmNfl6SwMQkuZ8jw
+   {d}Discord{r}       https://vayumq.com/discord
+   {d}Slack{r}         https://vayumq.com/slack
 "#
     );
 }
