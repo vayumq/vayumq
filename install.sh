@@ -17,8 +17,16 @@ set -eu
 
 REPO=${VAYU_REPO:-vayumq/vayumq}
 
+if [ -t 1 ] && [ -z "${NO_COLOR:-}" ]; then
+    B=$(printf '\033[1m') D=$(printf '\033[2m') G=$(printf '\033[32m') R=$(printf '\033[31m') O=$(printf '\033[38;5;208m') N=$(printf '\033[0m')
+else
+    B='' D='' G='' R='' O='' N=''
+fi
 say() { printf '%s\n' "$*"; }
-die() { printf 'install.sh: %s\n' "$*" >&2; exit 1; }
+ok() { printf '  %s✓%s %s\n' "$G" "$N" "$*"; }
+row() { printf '  %s%-10s%s %s\n' "$D" "$1" "$N" "$2"; }
+die() { printf '\n  %s✗ %s%s\n' "$R" "$*" "$N" >&2; exit 1; }
+tilde() { case $1 in "$HOME"/*) printf '~%s' "${1#"$HOME"}" ;; *) printf '%s' "$1" ;; esac; }
 
 # --- source build (running from a checkout) -------------------------------------------
 here=$(cd "$(dirname "$0")" 2>/dev/null && pwd || true)
@@ -48,8 +56,13 @@ else
     fi
     file=vayu-$target.tar.gz
 
-    if command -v curl >/dev/null 2>&1; then fetch() { curl -fsSL "$1" -o "$2"; }
-    elif command -v wget >/dev/null 2>&1; then fetch() { wget -qO "$2" "$1"; }
+    # fetch quietly; fetch_bar shows a progress bar on a terminal
+    if command -v curl >/dev/null 2>&1; then
+        fetch() { curl -fsSL "$1" -o "$2"; }
+        if [ -t 2 ]; then fetch_bar() { curl -fL --progress-bar "$1" -o "$2"; }; else fetch_bar() { fetch "$@"; }; fi
+    elif command -v wget >/dev/null 2>&1; then
+        fetch() { wget -qO "$2" "$1"; }
+        fetch_bar() { wget -q --show-progress -O "$2" "$1" 2>/dev/null || fetch "$@"; }
     else die "need curl or wget"
     fi
     if command -v sha256sum >/dev/null 2>&1; then sum() { sha256sum "$1" | cut -d' ' -f1; }
@@ -57,28 +70,49 @@ else
     else die "need sha256sum or shasum to verify the download"
     fi
 
+    dir=${PREFIX:+$PREFIX/bin}
+    dir=${dir:-$HOME/.local/bin}
     tmp=$(mktemp -d)
     trap 'rm -rf "$tmp"' EXIT
-    say "Downloading $file from $base"
-    fetch "$base/$file" "$tmp/$file" || die "download failed: $base/$file"
+
+    say ""
+    say "  ${B}${O}VayuMQ${N}${B} installer${N}"
+    say ""
+    row Platform "$(uname -s | tr '[:upper:]' '[:lower:]') $arch"
+    row Release "${VAYU_VERSION:-latest}"
+    row Location "$(tilde "$dir")/vayu"
+    say ""
+    fetch_bar "$base/$file" "$tmp/$file" || die "download failed: $base/$file"
+    size=$(wc -c < "$tmp/$file" | awk '{ printf "%.1f MB", $1 / 1048576 }')
+    ok "Downloaded $file ($size)"
     fetch "$base/$file.sha256" "$tmp/$file.sha256" || die "checksum download failed: $base/$file.sha256"
     want=$(cut -d' ' -f1 "$tmp/$file.sha256")
     got=$(sum "$tmp/$file")
     [ "$want" = "$got" ] || die "checksum mismatch for $file (expected $want, got $got); not installing"
+    ok "Checksum verified (SHA-256)"
     tar -xzf "$tmp/$file" -C "$tmp"
-    dir=${PREFIX:+$PREFIX/bin}
-    dir=${dir:-$HOME/.local/bin}
     mkdir -p "$dir" || die "cannot create $dir (try PREFIX=\$HOME/.local or run with sudo)"
     install -m 0755 "$tmp/vayu-$target/vayu" "$dir/vayu" 2>/dev/null || cp "$tmp/vayu-$target/vayu" "$dir/vayu"
     chmod 0755 "$dir/vayu"
     BIN=$dir/vayu
+    ok "Installed $(tilde "$BIN")"
 fi
 
-say ""
-say "Installed: $BIN ($("$BIN" version 2>/dev/null || echo vayu))"
+version=$("$BIN" version 2>/dev/null || echo vayu)
+next() {
+    say ""
+    say "  ${B}${version} is ready.${N}"
+    say ""
+    say "  Get started:"
+    say "    ${B}vayu start --console${N}   ${D}# broker on :9092, console on http://127.0.0.1:9080${N}"
+    say "    ${B}vayu --help${N}            ${D}# every command${N}"
+    say ""
+    say "  Docs: https://vayumq.github.io"
+    say ""
+}
 FOUND=$(command -v vayu || true)
 if [ "$FOUND" = "$BIN" ]; then
-    say "Start a broker with:  vayu start --console"
+    next
     exit 0
 fi
 # Not on PATH (or an older vayu comes first): add the directory in the shell's startup file,
@@ -93,9 +127,9 @@ case "${SHELL:-}" in
 esac
 if [ -z "${VAYU_NO_MODIFY_PATH:-}" ] && ! grep -qsF "$line" "$rc"; then
     mkdir -p "$(dirname "$rc")"
-    printf '\n# vayu\n%s\n' "$line" >> "$rc" && say "Added $bindir to PATH in $rc"
+    printf '\n# vayu\n%s\n' "$line" >> "$rc" && ok "Added $(tilde "$bindir") to PATH in $(tilde "$rc")"
 fi
+next
+say "  New terminals find vayu on their own. To use it in this one, run:"
+say "    ${B}export PATH=\"$bindir:\$PATH\"${N}"
 say ""
-say "To use vayu in this terminal, run:"
-say "  export PATH=\"$bindir:\$PATH\""
-say "(new terminals pick it up automatically). Then start a broker with:  vayu start --console"
