@@ -6,6 +6,8 @@ All notable changes to VayuMQ are listed here. The format follows
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-07
+
 ### Added
 
 - AlterConfigs (the old, non-incremental API that librdkafka's `alter_configs`, Redpanda Console
@@ -14,14 +16,15 @@ All notable changes to VayuMQ are listed here. The format follows
 - Client quotas: AlterClientQuotas and DescribeClientQuotas for `producer_byte_rate` and
   `consumer_byte_rate` per user, client id or both, with defaults and Kafka's precedence
   (`kafka-configs.sh --entity-type users|clients`). Produce and Fetch are throttled to them: the
-  response carries `throttle_time_ms` and the connection is muted meanwhile (KIP-219); a throttled
-  fetch answers empty. Replicated through Raft in a cluster (metadata level 2: a cluster raises it
+  response carries `throttle_time_ms` and the connection is muted meanwhile (KIP-219); a fetch
+  returns at most one second of the quota and is throttled after it. Replicated through Raft in a cluster (metadata level 2: a cluster raises it
   once every node runs this version). Not yet: `request_percentage`, `controller_mutation_rate`,
   IP connection-rate quotas (`tests/quotas.sh`).
 - Network partition test (`tests/partition.sh`): a TCP proxy between the nodes isolates leaders
   and the controller, cuts one direction only, splits two followers, flaps links and slows them,
   while a producer writes with acks=all; every acked message must survive, exactly once and in
-  order, and the replicas must end byte-identical.
+  order, and the replicas must end byte-identical. Also pauses the leader with SIGSTOP. 82 rounds:
+  6,536,860 acked, 0 lost, 0 duplicated.
 - `--cluster-listen`: bind cluster traffic to another address than this node's `--peers` entry
   (behind NAT or a proxy).
 - AlterReplicaLogDirs: a broker has one log dir, so moving a replica to it succeeds and changes
@@ -45,11 +48,19 @@ All notable changes to VayuMQ are listed here. The format follows
 
 ### Changed
 
+- `install.sh` shows the platform, a download progress bar and each step, adds the install
+  directory to PATH in the shell's startup file (`VAYU_NO_MODIFY_PATH=1` skips it), and says what
+  to run next.
+- `vayu start` checks its ports before printing anything, so a busy port is a short error with the
+  fix instead of a message under the logo; the banner shows the console URL and community links,
+  and "Successfully started VayuMQ!" appears once the ports accept connections.
+- Shorter README; the rendered proof images are gone (the raw output stays in `docs/proof/raw/`).
 - New logo (the vortex mark) in the README, console and favicon.
 - The `vayu start` banner shows the new logo, without animation (`VAYU_NO_ANIMATION` is no longer needed).
 
 ### Fixed
 
+- serde_json 1.0.157, for two new advisories.
 - **Share groups: a record could be delivered once more than `share.delivery.count.limit`** when
   the partition leader crashed during its last delivery after a snapshot had recorded that
   count. Such a record is now archived instead of delivered again (found by
@@ -132,5 +143,6 @@ First public release.
   directory per broker; rebalancing counts partitions, not load. Do not run critical production workloads on it yet.
 - Share groups have no scheduled (delayed) delivery yet.
 
-[Unreleased]: https://github.com/vayumq/vayumq/compare/v0.1.0...HEAD
+[Unreleased]: https://github.com/vayumq/vayumq/compare/v0.2.0...HEAD
+[0.2.0]: https://github.com/vayumq/vayumq/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/vayumq/vayumq/releases/tag/v0.1.0
