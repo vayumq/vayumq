@@ -293,34 +293,65 @@ struct ConsoleCmd {
     insecure_no_auth: bool,
 }
 
-/// Startup banner: the logo when stderr is a terminal (without colours under NO_COLOR),
-/// then where the broker listens. Plain text only when piped or logged.
-fn banner(listen: &str, data_dir: &str, port: i32) {
-    use std::io::{IsTerminal, Write};
-    let ver = env!("CARGO_PKG_VERSION");
-    let tty = std::io::stderr().is_terminal();
-    let color = tty && std::env::var_os("NO_COLOR").is_none();
+/// Startup banner: the logo when stderr is a terminal (without colours under NO_COLOR), where
+/// the broker listens and where to find the community. Plain text when piped or logged.
+fn banner(listen: &str, console: Option<&str>, data_dir: &str) {
+    use std::io::Write;
+    let (tty, b, d, r) = style();
     let mut err = std::io::stderr().lock();
     if tty {
         let strip = |l: &str| l.split('\x1b').map(|p| p.find('m').map_or(p, |i| &p[i + 1..])).collect::<String>();
         let _ = writeln!(err);
         for line in banner_art::ART {
-            let _ = if color { writeln!(err, "  {line}") } else { writeln!(err, "  {}", strip(line)) };
+            let _ = if b.is_empty() { writeln!(err, "  {}", strip(line)) } else { writeln!(err, "  {line}") };
         }
     }
-    let (b, d, r) = if color { ("\x1b[1m", "\x1b[2m", "\x1b[0m") } else { ("", "", "") };
+    let ver = env!("CARGO_PKG_VERSION");
+    let console = console.map(|c| format!("\n   {d}Console{r}     {b}{c}{r}")).unwrap_or_default();
     let _ = writeln!(
         err,
         r#"
    {b}VayuMQ {ver}{r} {d}·{r} Kafka-compatible streaming
 
-   {d}Kafka API{r}   {b}{listen}{r}
+   {d}Kafka API{r}   {b}{listen}{r}{console}
    {d}Data dir{r}    {data_dir}
    {d}License{r}     AGPL-3.0
 
-   {d}Try it:{r}  echo hi | vayu produce hello -b localhost:{port}
-            vayu consume hello -b localhost:{port} --from-beginning
+   {b}Welcome to the VayuMQ community!{r}
+
+   {d}Docs{r}          https://vayumq.github.io
+   {d}Discussions{r}   https://github.com/vayumq/vayumq/discussions
+   {d}Issues{r}        https://github.com/vayumq/vayumq/issues
+   {d}Discord{r}       https://discord.gg/brnpkXtCba
+   {d}Slack{r}         https://join.slack.com/t/vayumqworkspace/shared_invite/zt-4jw9li3o0-tWbfVRhmNfl6SwMQkuZ8jw
 "#
+    );
+}
+
+/// (stderr is a terminal, bold, dim, reset); no escapes when piped or under NO_COLOR.
+fn style() -> (bool, &'static str, &'static str, &'static str) {
+    use std::io::IsTerminal;
+    let tty = std::io::stderr().is_terminal();
+    match tty && std::env::var_os("NO_COLOR").is_none() {
+        true => (tty, "\x1b[1m", "\x1b[2m", "\x1b[0m"),
+        false => (tty, "", "", ""),
+    }
+}
+
+/// Prints the success line once every port answers on loopback, so it never claims a broker
+/// that is not accepting connections yet.
+async fn announce_ready(addrs: Vec<String>, kafka_port: i32) {
+    for a in addrs {
+        let a = a.replace("0.0.0.0:", "127.0.0.1:").replace("[::]:", "[::1]:");
+        while tokio::net::TcpStream::connect(&a).await.is_err() {
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+    }
+    let (_, b, d, r) = style();
+    let g = if b.is_empty() { "" } else { "\x1b[32m" };
+    let flag = if kafka_port == 9092 { String::new() } else { format!(" -b localhost:{kafka_port}") };
+    eprintln!(
+        "\n   {g}{b}✓ Successfully started VayuMQ!{r}\n\n   {d}Try it:{r}  echo hi | vayu produce hello{flag}\n            vayu consume hello{flag} --from-beginning\n"
     );
 }
 
@@ -404,7 +435,14 @@ async fn start(s: Start) -> anyhow::Result<()> {
             );
         }
     }
-    banner(&s.listen, &s.data_dir, port);
+    let console_url = s.console.as_deref().map(|a| {
+        let a = a.replace("0.0.0.0:", "localhost:");
+        format!("{}://{a}", if tls.is_some() { "https" } else { "http" })
+    });
+    banner(&s.listen, console_url.as_deref(), &s.data_dir);
+    let mut ready: Vec<String> = listeners.iter().map(|l| l.addr.clone()).collect();
+    ready.extend(s.console.clone());
+    tokio::spawn(announce_ready(ready, port));
     if listeners.iter().any(|l| l.protocol.sasl()) && !sec.has_users() {
         tracing::warn!(
             "SASL listener but no users yet: add one with `vayu user add NAME --data-dir {}` (broker stopped) or kafka-configs.sh",
