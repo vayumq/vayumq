@@ -24,7 +24,8 @@ curl -fsSL https://raw.githubusercontent.com/vayumq/vayumq/main/install.sh | sh
 ```
 
 Linux and macOS, x86_64 and ARM. The script downloads a release binary, checks its checksum and
-installs `vayu` to `~/.local/bin`. Or run the Docker image:
+installs `vayu` to `~/.local/bin`, adding it to your PATH. Open a new terminal afterwards. Or
+run the Docker image:
 
 ```sh
 docker run -d -p 9092:9092 -v vayu-data:/data ghcr.io/vayumq/vayumq

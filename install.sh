@@ -77,5 +77,25 @@ fi
 say ""
 say "Installed: $BIN ($("$BIN" version 2>/dev/null || echo vayu))"
 FOUND=$(command -v vayu || true)
-[ "$FOUND" = "$BIN" ] || say "Note: add $(dirname "$BIN") to the front of PATH (vayu on PATH now: ${FOUND:-none})"
-say "Start a broker with:  vayu start --console"
+if [ "$FOUND" = "$BIN" ]; then
+    say "Start a broker with:  vayu start --console"
+    exit 0
+fi
+# Not on PATH (or an older vayu comes first): add the directory in the shell's startup file,
+# as rustup and bun do. VAYU_NO_MODIFY_PATH=1 skips it.
+bindir=$(dirname "$BIN")
+case "${SHELL:-}" in
+    */zsh) rc=$HOME/.zshrc line="export PATH=\"$bindir:\$PATH\"" ;;
+    */bash) rc=$HOME/.bashrc line="export PATH=\"$bindir:\$PATH\""
+        [ "$(uname -s)" = Darwin ] && rc=$HOME/.bash_profile ;;
+    */fish) rc=$HOME/.config/fish/conf.d/vayu.fish line="fish_add_path $bindir" ;;
+    *) rc=$HOME/.profile line="export PATH=\"$bindir:\$PATH\"" ;;
+esac
+if [ -z "${VAYU_NO_MODIFY_PATH:-}" ] && ! grep -qsF "$line" "$rc"; then
+    mkdir -p "$(dirname "$rc")"
+    printf '\n# vayu\n%s\n' "$line" >> "$rc" && say "Added $bindir to PATH in $rc"
+fi
+say ""
+say "To use vayu in this terminal, run:"
+say "  export PATH=\"$bindir:\$PATH\""
+say "(new terminals pick it up automatically). Then start a broker with:  vayu start --console"
