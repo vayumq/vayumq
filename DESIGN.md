@@ -72,7 +72,7 @@ Storage modes (later, chosen per topic): **fast** (local disk + Raft) and **chea
 | **0.2** | **DeleteRecords** and **OffsetDelete** (Kafka Streams purging, `--delete-offsets`); retry backoff for share groups; console: delete records and group offsets, partition moves, diagnostics bundle; built-in console on a cluster reaches every node (request forwarding); Kafka Streams exactly-once and N-1 rolling-upgrade tests |
 | **Now** | Helm chart, Grafana dashboards; deterministic simulation testing |
 | **Next** | Scheduled delivery for share groups; MCP over OAuth for remote agents; scheduled topics and CDC in cluster mode |
-| **Then** | Tiered storage on S3; Schema Registry (Confluent-compatible REST API) with broker-side validation; request-time and connection-rate quotas; rack awareness and follower fetching; Iceberg topics; migration tool; Kubernetes operator; MySQL CDC; large payloads (claim-check to S3); Jepsen |
+| **Then** | Tiered storage on S3; Schema Registry (Confluent-compatible REST API) with broker-side validation; request-time and connection-rate quotas; rack awareness and follower fetching; Iceberg topics; migration tool; Kubernetes operator; MySQL CDC; large payloads (claim-check to S3); an independent Jepsen analysis (we run Jepsen's test suite ourselves: [results](tests/jepsen/README.md)) |
 | **Enterprise** | SSO + RBAC, audit logs, migration tool with offset preservation, multi-region replication, BYOC control plane, Indian compliance pack (RBI/SEBI), **Oracle / SQL Server / DB2 CDC** |
 
 ## New features beyond Kafka
