@@ -364,6 +364,12 @@ same way Raft and metadata proposals do: with cluster certificates only brokers 
   be full. Result: **every acked record is found exactly once, in order and at its acked offset,
   and the replicas are byte-identical**. 2026-12-07: 82 rounds (40 mixed with 4-10 s faults, 30
   with 10-25 s faults, 12 pauses of 6-20 s), 6,536,860 acked, 0 lost, 0 duplicated.
+- `tests/jepsen/` ([results](../tests/jepsen/README.md)): Jepsen's Kafka test suite
+  (jepsen-io/redpanda), run by us against 5 nodes in Docker with partitions, kill -9 and SIGSTOP,
+  including transactions, crashing clients and faults on every node at once: the queue workload is
+  valid in all 11 configurations (no acked message lost, duplicated or reordered). Its list-append
+  workload found a stale end offset after leader changes (fixed: OFFSET_NOT_AVAILABLE, KIP-207);
+  one stale read from a just-resumed deposed leader remains, as in Kafka (no leader leases).
 - `tests/transactions.sh`: a Java exactly-once consume-transform-produce loop runs while the
   transaction coordinator and partition leaders are killed with `kill -9` in turns; a
   `read_committed` consumer then sees **every input exactly once and no aborted record**, a
@@ -419,7 +425,9 @@ same way Raft and metadata proposals do: with cluster certificates only brokers 
 - Fixed timings: heartbeat 500 ms, session timeout 5 s, replica lag 10 s, Raft election
   1-2 s. A leader failover takes about 5-9 s in the tests (fencing), Kafka's default is ~9 s.
 - Deterministic simulation and an independent Jepsen analysis are not done; the proof today is the
-  kill -9 and partition tests above (one machine, loopback, three nodes) and the unit tests.
+  tests above (one machine: loopback with three nodes, Docker with five) and the unit tests.
+- No leader leases: a deposed leader that was paused or cut off can serve stale reads until it
+  learns of the new leader (as in Kafka). Acked writes are not lost.
   Clock skew and disk faults (fsync errors, torn writes beyond the tail) are not injected.
 
 ## Dependencies added

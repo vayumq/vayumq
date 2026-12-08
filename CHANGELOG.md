@@ -6,6 +6,18 @@ All notable changes to VayuMQ are listed here. The format follows
 
 ## [Unreleased]
 
+### Added
+
+- `tests/jepsen/`: runs Jepsen's Kafka test suite (jepsen-io/redpanda) against a 5-node cluster in
+  Docker. The queue workload is valid under partitions, kill, pause, transactions and crashing
+  clients ([results](tests/jepsen/README.md)).
+
+### Fixed
+
+- A new leader whose high watermark has not yet reached the start of its epoch answers ListOffsets
+  with OFFSET_NOT_AVAILABLE instead of an end offset older than acknowledged writes (KIP-207).
+  Found by Jepsen's list-append workload.
+
 ## [0.2.0] - 2026-12-07
 
 ### Added

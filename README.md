@@ -79,6 +79,7 @@ below is a script you can run yourself.
 | [`tests/crash.sh`](tests/crash.sh) | `kill -9` a single node under load, 5 times | 340,216 acked, 0 lost, 0 duplicated |
 | [`tests/failover.sh`](tests/failover.sh) | `kill -9` the partition leader of a 3-node cluster, 10 times | 799,358 acked, 0 lost, 0 duplicated |
 | [`tests/partition.sh`](tests/partition.sh) | Cut, slow and pause network links between nodes, 82 rounds | 6,536,860 acked, 0 lost, 0 duplicated |
+| [`tests/jepsen/`](tests/jepsen/) | Jepsen's Kafka test suite, 5 nodes: partitions, kill, pause, transactions | queue workload valid in 11 of 11 runs |
 | [`tests/transactions.sh`](tests/transactions.sh) | `kill -9` the transaction coordinator and leaders | 6,000 of 6,000 read exactly once |
 | [`compat/run.sh`](compat/) | 25 scenarios across 5 Kafka clients | 25 of 25 pass |
 | [`tests/fuzz.rs`](tests/fuzz.rs) | 25,000 malformed requests | no crash, no hang |
@@ -92,8 +93,8 @@ VayuMQ is early. Use it for development, CI and internal tools, but not for crit
 yet.
 
 - A single node is the most tested setup.
-- Clustering is new. So far it has been tested with crashes and network faults on one machine,
-  not by an independent Jepsen analysis. [Design and limits](docs/replication.md)
+- Clustering is new. It has been tested with crashes, network faults and Jepsen's test suite on
+  one machine, but not by an independent Jepsen analysis. [Design and limits](docs/replication.md)
 - Scheduled delivery and CDC run on a single node only.
 - Not supported yet: delegation tokens, Kafka Streams groups (KIP-1071) and request-rate quotas.
 

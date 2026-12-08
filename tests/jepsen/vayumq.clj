@@ -10,7 +10,8 @@
                     [db :as db]]
             [jepsen.control.util :as cu]
             [jepsen.redpanda.db :as redpanda.db]
-            [jepsen.redpanda.db.redpanda :as rdb]))
+            [jepsen.redpanda.db.redpanda :as rdb]
+            [slingshot.slingshot :refer [try+]]))
 
 (def dir "/opt/vayu")
 (def bin (str dir "/vayu"))
@@ -28,6 +29,12 @@
   (->> (:nodes test)
        (map (fn [n] (str (vayu-id test n) "@" n ":9093")))
        (str/join ",")))
+
+(defn signal!
+  "Sends a signal to the vayu process, if it runs."
+  [sig]
+  (try+ (c/su (c/exec :pkill (str "-" sig) :-x "vayu"))
+        (catch [:type :jepsen.control/nonzero-exit, :exit 1] _ nil)))
 
 (defrecord DB [node-ids tcpdump]
   db/DB
@@ -65,8 +72,10 @@
     (c/su (cu/stop-daemon! bin pid-file)))
 
   db/Pause
-  (pause! [this test node] (c/su (cu/grepkill! :stop "/opt/vayu/vayu")))
-  (resume! [this test node] (c/su (cu/grepkill! :cont "/opt/vayu/vayu")))
+  ; By exact process name: grepkill!'s `pgrep -f | xargs kill` stopped its own xargs once
+  ; (vayu already killed by the kill nemesis), which hung the nemesis for hours.
+  (pause! [this test node] (signal! "STOP"))
+  (resume! [this test node] (signal! "CONT"))
 
   db/LogFiles
   (log-files [this test node]

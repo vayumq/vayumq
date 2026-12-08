@@ -9,8 +9,9 @@ set -euo pipefail
 T=$(cd "$(dirname "$0")" && pwd)
 ROOT=$(cd "$T/../.." && pwd)
 WORK=${WORK:-/var/tmp/vayu-jepsen}
-SUITE=${SUITE:-$HOME/broker/reference/jepsen-redpanda}   # git clone https://github.com/jepsen-io/redpanda
-SUITE_COMMIT=${SUITE_COMMIT:-$(git -C "$SUITE" rev-parse HEAD)}
+SUITE=${SUITE:-$WORK/jepsen-redpanda}   # a clone of https://github.com/jepsen-io/redpanda
+SUITE_COMMIT=${SUITE_COMMIT:-002187b}   # the commit these results were produced with
+[ -d "$SUITE/.git" ] || git clone -q https://github.com/jepsen-io/redpanda "$SUITE"
 NET=jepsen-vayu IMAGE=jepsen-vayu-node CONTROL_IMAGE=jepsen-vayu-control
 NODES="n1 n2 n3 n4 n5"
 

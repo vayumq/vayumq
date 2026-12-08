@@ -95,6 +95,7 @@ const UNSUPPORTED_FOR_MESSAGE_FORMAT: i16 = 43;
 const OUT_OF_ORDER_SEQUENCE_NUMBER: i16 = 45;
 const INVALID_PRODUCER_EPOCH: i16 = 47;
 const KAFKA_STORAGE_ERROR: i16 = 56;
+const OFFSET_NOT_AVAILABLE: i16 = 78;
 const INVALID_RECORD: i16 = 87;
 
 #[cfg(test)]
@@ -664,7 +665,13 @@ pub async fn list_offsets(b: &Broker, req: ListOffsetsRequest, _version: i16) ->
                         Some(Ok(_)) => {
                             let part = part.expect("invariant: matched Some");
                             let (ts, off) = part.offset_for_isolation(p.timestamp, committed);
-                            r.with_timestamp(ts).with_offset(off)
+                            // Latest, or a time lookup that found nothing below the bound.
+                            let past_bound = p.timestamp == -1 || ((p.timestamp >= 0 || p.timestamp == -3) && off < 0);
+                            if past_bound && part.hw_behind_epoch_start() {
+                                r.with_error_code(OFFSET_NOT_AVAILABLE).with_timestamp(-1).with_offset(-1)
+                            } else {
+                                r.with_timestamp(ts).with_offset(off)
+                            }
                         }
                     }
                 })

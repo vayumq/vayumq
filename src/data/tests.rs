@@ -1353,6 +1353,27 @@ mod replication {
         assert_eq!(l.note_fetch(&fetch(2, 4, 99, 4)).unwrap_err().diverging, Some((4, 4)));
     }
 
+    /// PartitionTest.testFetchOffsetForTimestampEpochTypeValidation-style (KIP-207): a new leader
+    /// whose high watermark is below the start of its epoch must not hand out a stale end offset.
+    /// Found by Jepsen's list-append workload: an acked append was missing from later reads
+    /// while the new leader's high watermark could not advance.
+    #[tokio::test]
+    async fn new_leader_reports_offsets_unavailable_until_its_high_watermark_catches_up() {
+        let l = part("repl-kip207-old", "2");
+        l.set_state(1, &st(Role::Leader, 0, 0, &[1, 2, 3]), None).unwrap();
+        lead(&l, 3).await;
+        let f = part("repl-kip207-new", "2");
+        f.set_state(2, &st(Role::Follower(1), 0, 0, &[1, 2, 3]), None).unwrap();
+        replicate(&l, &f, 0).await;
+        assert!(!f.hw_behind_epoch_start(), "followers never answer ListOffsets");
+        f.set_state(2, &st(Role::Leader, 1, 1, &[2, 3]), None).unwrap();
+        assert!(hw(&f) < 3);
+        assert!(f.hw_behind_epoch_start(), "epoch 1 starts at 3, committed is unknown");
+        assert_eq!(f.note_fetch(&fetch(3, 1, 3, 0)), Ok(true));
+        assert_eq!(hw(&f), 3);
+        assert!(!f.hw_behind_epoch_start());
+    }
+
     /// PartitionTest.testAppendRecordsAsLeaderWithMinIsr / testHighWatermarkNotAdvancedUnderMinIsr
     /// (KIP-966): below min.insync.replicas acks=all is refused and the high watermark stops;
     /// a waiting acks=all produce fails when leadership moves (Partition.makeFollower).
