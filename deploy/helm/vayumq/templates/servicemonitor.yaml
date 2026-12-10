@@ -1,0 +1,37 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+# Copyright (c) 2026 VayuMQ authors
+{{- $monitor := .Values.metrics.serviceMonitor }}
+{{- if $monitor.enabled }}
+{{- if not .Values.console.enabled }}
+{{- fail "metrics.serviceMonitor.enabled requires console.enabled" }}
+{{- end }}
+{{- if and (not .Values.console.insecureNoAuth) (not $monitor.basicAuth) }}
+{{- fail "authenticated console metrics require metrics.serviceMonitor.basicAuth" }}
+{{- end }}
+apiVersion: monitoring.coreos.com/v1
+kind: ServiceMonitor
+metadata:
+  name: {{ include "vayumq.name" . }}
+  labels:
+    {{- include "vayumq.labels" . | nindent 4 }}
+    {{- with $monitor.labels }}
+    {{- toYaml . | nindent 4 }}
+    {{- end }}
+spec:
+  selector:
+    matchLabels:
+      {{- include "vayumq.selectorLabels" . | nindent 6 }}
+  endpoints:
+    - port: console
+      path: /metrics
+      interval: {{ $monitor.interval | quote }}
+      scheme: {{ ternary "https" "http" (not (empty .Values.tls.existingSecret)) }}
+      {{- with $monitor.basicAuth }}
+      basicAuth:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with $monitor.tlsConfig }}
+      tlsConfig:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+{{- end }}

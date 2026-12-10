@@ -1,0 +1,11 @@
+{{/* SPDX-License-Identifier: AGPL-3.0-only
+     Copyright (c) 2026 VayuMQ authors */ -}}
+{{- $name := include "vayumq.name" . -}}
+{{- $bootstrap := printf "%s.%s.svc.%s:9092" $name .Release.Namespace .Values.clusterDomain -}}
+{{- $image := include "vayumq.image" . -}}
+Bootstrap address (inside the cluster): {{ $bootstrap }}
+{{ if or .Values.sasl.enabled .Values.tls.existingSecret .Values.sasl.authorizer -}}
+Configure the client with the release's TLS, SASL and ACL settings before running these commands.
+{{ end }}
+printf 'hello\n' | kubectl run {{ $name }}-produce -n {{ .Release.Namespace }} --rm -i --restart=Never --image={{ $image }} -- produce demo --bootstrap {{ $bootstrap }}
+kubectl run {{ $name }}-consume -n {{ .Release.Namespace }} --rm -i --restart=Never --image={{ $image }} -- consume demo --bootstrap {{ $bootstrap }} --from-beginning --max-messages 1

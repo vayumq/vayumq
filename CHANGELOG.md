@@ -16,6 +16,7 @@ All notable changes to VayuMQ are listed here. The format follows
   `__vayu_cdc_state-0`. On failover, the new leader replays pending batches idempotently and
   resumes from the Postgres replication slot. `tests/cdc-cluster.sh` checks leader death and
   fencing of a resumed broker against Postgres 17.
+- Helm chart for single-node and clustered VayuMQ on Kubernetes (`deploy/helm/vayumq/`).
 - `tests/jepsen/`: runs Jepsen's Kafka test suite (jepsen-io/redpanda) against a 5-node cluster in
   Docker. The queue workload is valid under partitions, kill, pause, transactions and crashing
   clients ([results](tests/jepsen/README.md)).

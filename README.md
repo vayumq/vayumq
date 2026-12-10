@@ -35,6 +35,11 @@ docker run -d -p 9092:9092 -v vayu-data:/data ghcr.io/vayumq/vayumq
 
 To build from source, run `cargo install --locked --git https://github.com/vayumq/vayumq`.
 
+## Kubernetes
+
+From the repo root, run `helm install vayumq ./deploy/helm/vayumq`.
+See the [chart README](deploy/helm/vayumq/README.md) for a three-node install and configuration.
+
 ## Get started
 
 ```sh

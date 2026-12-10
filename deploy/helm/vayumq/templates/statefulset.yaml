@@ -1,0 +1,260 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+# Copyright (c) 2026 VayuMQ authors
+{{- $replicas := int .Values.replicas }}
+{{- $tls := .Values.tls }}
+{{- $sasl := .Values.sasl }}
+{{- $bootstrap := $sasl.bootstrap }}
+{{- $console := .Values.console }}
+{{- if lt $replicas 1 }}
+{{- fail "replicas must be at least 1" }}
+{{- end }}
+{{- if and $console.enabled (not $console.insecureNoAuth) (not $tls.existingSecret) }}
+{{- fail "console.enabled requires tls.existingSecret or console.insecureNoAuth" }}
+{{- end }}
+{{- if and $bootstrap.existingSecret (not $bootstrap.username) }}
+{{- fail "sasl.bootstrap.existingSecret requires sasl.bootstrap.username" }}
+{{- end }}
+{{- $protocol := "PLAINTEXT" }}
+{{- if $tls.existingSecret }}
+{{- $protocol = "SSL" }}
+{{- end }}
+{{- if $sasl.enabled }}
+{{- $protocol = printf "SASL_%s" $protocol }}
+{{- end }}
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: {{ include "vayumq.name" . }}
+  labels:
+    {{- include "vayumq.labels" . | nindent 4 }}
+spec:
+  serviceName: {{ include "vayumq.headless" . }}
+  replicas: {{ $replicas }}
+  podManagementPolicy: OrderedReady
+  updateStrategy:
+    type: RollingUpdate
+    rollingUpdate:
+      partition: {{ .Values.rollingUpdate.partition }}
+  selector:
+    matchLabels:
+      {{- include "vayumq.selectorLabels" . | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "vayumq.selectorLabels" . | nindent 8 }}
+      {{- with .Values.podAnnotations }}
+      annotations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+    spec:
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        fsGroup: 65532
+        seccompProfile:
+          type: RuntimeDefault
+      {{- with .Values.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.affinity }}
+      affinity:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.topologySpreadConstraints }}
+      topologySpreadConstraints:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with $bootstrap.existingSecret }}
+      initContainers:
+        - name: bootstrap-user
+          image: {{ include "vayumq.image" $ | quote }}
+          imagePullPolicy: {{ $.Values.image.pullPolicy }}
+          args: ["user", "add", {{ $bootstrap.username | quote }}, "--data-dir", "/data"]
+          env:
+            - name: VAYU_USER_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: {{ . | quote }}
+                  key: {{ $bootstrap.passwordKey | quote }}
+          securityContext:
+            {{- include "vayumq.securityContext" $ | nindent 12 }}
+          resources:
+            {{- toYaml $.Values.resources | nindent 12 }}
+          volumeMounts:
+            - name: data
+              mountPath: /data
+      {{- end }}
+      containers:
+        - name: vayumq
+          image: {{ include "vayumq.image" . | quote }}
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          securityContext:
+            {{- include "vayumq.securityContext" . | nindent 12 }}
+          args:
+            - start
+            {{- if $console.enabled }}
+            - --console
+            - "0.0.0.0:9080"
+            {{- if $console.insecureNoAuth }}
+            - --console-insecure-no-auth
+            {{- end }}
+            {{- end }}
+            {{- with .Values.extraArgs }}
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
+          env:
+            - name: POD_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
+            - name: POD_NAMESPACE
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.namespace
+            - name: VAYUMQ_LISTEN
+              value: {{ printf "%s://0.0.0.0:9092" $protocol | quote }}
+            - name: VAYUMQ_DATA_DIR
+              value: /data
+            - name: VAYUMQ_ADVERTISED_HOST
+              value: {{ printf "$(POD_NAME).%s.$(POD_NAMESPACE).svc.%s" (include "vayumq.headless" .) .Values.clusterDomain | quote }}
+            - name: VAYUMQ_ADVERTISED_PORT
+              value: "9092"
+            - name: VAYUMQ_DEFAULT_REPLICATION_FACTOR
+              value: {{ min 3 $replicas | quote }}
+            - name: VAYUMQ_DEFAULT_PARTITIONS
+              value: {{ .Values.broker.defaultPartitions | quote }}
+            - name: VAYUMQ_MIN_FREE_DISK_BYTES
+              value: {{ .Values.broker.minFreeDiskBytes | quote }}
+            {{- if gt $replicas 1 }}
+            {{- $peers := list }}
+            {{- $name := include "vayumq.name" . }}
+            {{- $domain := include "vayumq.podDomain" . }}
+            {{- range $ordinal := until $replicas }}
+            {{- $peers = append $peers (printf "%d@%s-%d.%s:9193" $ordinal $name $ordinal $domain) }}
+            {{- end }}
+            - name: VAYUMQ_NODE_ID
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.labels['apps.kubernetes.io/pod-index']
+            - name: VAYUMQ_PEERS
+              value: {{ join "," $peers | quote }}
+            - name: VAYUMQ_CLUSTER_LISTEN
+              value: "0.0.0.0:9193"
+            {{- end }}
+            {{- if $tls.existingSecret }}
+            - name: VAYUMQ_SSL_CERT
+              value: /etc/vayumq/tls/broker/tls.crt
+            - name: VAYUMQ_SSL_KEY
+              value: /etc/vayumq/tls/broker/tls.key
+            - name: VAYUMQ_SSL_CLIENT_AUTH
+              value: {{ $tls.clientAuth | quote }}
+            {{- if $tls.caEnabled }}
+            - name: VAYUMQ_SSL_CA
+              value: /etc/vayumq/tls/broker/ca.crt
+            {{- end }}
+            {{- end }}
+            {{- if and (gt $replicas 1) $tls.clusterExistingSecret }}
+            - name: VAYUMQ_CLUSTER_SSL_CERT
+              value: /etc/vayumq/tls/cluster/tls.crt
+            - name: VAYUMQ_CLUSTER_SSL_KEY
+              value: /etc/vayumq/tls/cluster/tls.key
+            - name: VAYUMQ_CLUSTER_SSL_CA
+              value: /etc/vayumq/tls/cluster/ca.crt
+            {{- end }}
+            {{- if $sasl.enabled }}
+            - name: VAYUMQ_SASL_ENABLED_MECHANISMS
+              value: {{ $sasl.mechanisms | quote }}
+            {{- end }}
+            {{- if $sasl.authorizer }}
+            - name: VAYUMQ_AUTHORIZER
+              value: "true"
+            {{- end }}
+            {{- with $sasl.superUsers }}
+            - name: VAYUMQ_SUPER_USERS
+              value: {{ . | quote }}
+            {{- end }}
+            {{- if $console.enabled }}
+            - name: VAYU_CONSOLE_CONFIG
+              value: /data/console.toml
+            {{- end }}
+            {{- with .Values.extraEnv }}
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
+          ports:
+            - name: kafka
+              containerPort: 9092
+            {{- if gt $replicas 1 }}
+            - name: cluster
+              containerPort: 9193
+            {{- end }}
+            {{- if $console.enabled }}
+            - name: console
+              containerPort: 9080
+            {{- end }}
+          startupProbe:
+            tcpSocket:
+              port: kafka
+            periodSeconds: 5
+            timeoutSeconds: 2
+            failureThreshold: 60
+          readinessProbe:
+            tcpSocket:
+              port: kafka
+            periodSeconds: 5
+            timeoutSeconds: 2
+            failureThreshold: 3
+          livenessProbe:
+            tcpSocket:
+              port: kafka
+            periodSeconds: 10
+            timeoutSeconds: 2
+            failureThreshold: 12
+          resources:
+            {{- toYaml .Values.resources | nindent 12 }}
+          volumeMounts:
+            - name: data
+              mountPath: /data
+            {{- if $tls.existingSecret }}
+            - name: broker-tls
+              mountPath: /etc/vayumq/tls/broker
+              readOnly: true
+            {{- end }}
+            {{- if and (gt $replicas 1) $tls.clusterExistingSecret }}
+            - name: cluster-tls
+              mountPath: /etc/vayumq/tls/cluster
+              readOnly: true
+            {{- end }}
+      {{- if or $tls.existingSecret (and (gt $replicas 1) $tls.clusterExistingSecret) }}
+      volumes:
+        {{- with $tls.existingSecret }}
+        - name: broker-tls
+          secret:
+            secretName: {{ . | quote }}
+            defaultMode: 0440
+        {{- end }}
+        {{- if and (gt $replicas 1) $tls.clusterExistingSecret }}
+        - name: cluster-tls
+          secret:
+            secretName: {{ $tls.clusterExistingSecret | quote }}
+            defaultMode: 0440
+        {{- end }}
+      {{- end }}
+  volumeClaimTemplates:
+    - metadata:
+        name: data
+      spec:
+        accessModes:
+          - ReadWriteOnce
+        {{- if ne .Values.persistence.storageClass nil }}
+        storageClassName: {{ .Values.persistence.storageClass | quote }}
+        {{- end }}
+        resources:
+          requests:
+            storage: {{ .Values.persistence.size | quote }}

@@ -1,0 +1,43 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+# Copyright (c) 2026 VayuMQ authors
+
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "vayumq.headless" . }}
+  labels:
+    {{- include "vayumq.labels" . | nindent 4 }}
+spec:
+  clusterIP: None
+  publishNotReadyAddresses: true
+  selector:
+    {{- include "vayumq.selectorLabels" . | nindent 4 }}
+  ports:
+    - name: kafka
+      port: 9092
+      targetPort: kafka
+    {{- if gt (int .Values.replicas) 1 }}
+    - name: cluster
+      port: 9193
+      targetPort: cluster
+    {{- end }}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "vayumq.name" . }}
+  labels:
+    {{- include "vayumq.labels" . | nindent 4 }}
+spec:
+  type: ClusterIP
+  selector:
+    {{- include "vayumq.selectorLabels" . | nindent 4 }}
+  ports:
+    - name: kafka
+      port: 9092
+      targetPort: kafka
+    {{- if .Values.console.enabled }}
+    - name: console
+      port: 9080
+      targetPort: console
+    {{- end }}

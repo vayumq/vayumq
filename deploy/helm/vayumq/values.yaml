@@ -1,0 +1,65 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+# Copyright (c) 2026 VayuMQ authors
+
+replicas: 1
+clusterDomain: cluster.local
+
+image:
+  repository: ghcr.io/vayumq/vayumq
+  tag: ""
+  pullPolicy: IfNotPresent
+
+persistence:
+  size: 10Gi
+  # null uses the default class. "" requests a volume without a class.
+  storageClass: null
+
+broker:
+  defaultPartitions: 1
+  minFreeDiskBytes: 268435456
+
+rollingUpdate:
+  partition: 0
+
+tls:
+  # Existing Secret with tls.crt and tls.key. Include ca.crt when caEnabled is true.
+  existingSecret: ""
+  caEnabled: false
+  clientAuth: none
+  # Existing Secret with tls.crt, tls.key and ca.crt for cluster mTLS.
+  clusterExistingSecret: ""
+
+sasl:
+  enabled: false
+  mechanisms: SCRAM-SHA-256,SCRAM-SHA-512
+  authorizer: false
+  superUsers: ""
+  # Optional first user. Remove the Secret reference after provisioning.
+  bootstrap:
+    username: ""
+    existingSecret: ""
+    passwordKey: password
+
+console:
+  # A non-loopback console needs TLS and a SASL user for login.
+  enabled: false
+  # Use only inside a trusted cluster network.
+  insecureNoAuth: false
+
+metrics:
+  serviceMonitor:
+    enabled: false
+    interval: 30s
+    labels: {}
+    # Prometheus Operator Secret selectors for username and password.
+    basicAuth: {}
+    tlsConfig: {}
+
+resources: {}
+nodeSelector: {}
+tolerations: []
+affinity: {}
+topologySpreadConstraints: []
+podAnnotations: {}
+extraEnv: []
+extraArgs: []
