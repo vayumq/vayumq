@@ -511,16 +511,12 @@ async fn start(s: Start) -> anyhow::Result<()> {
     share::spawn(broker.clone());
     match internal {
         Some(l) => {
-            // Limit: built-in CDC is single-node only for now (docs/replication.md)
-            tracing::warn!("cluster mode: built-in CDC is not available yet");
             cluster::run(broker.clone(), l, sec.clone());
             schedule::spawn_cluster(broker.clone());
         }
-        None => {
-            schedule::spawn(broker.clone())?;
-            cdc::spawn(broker.clone())?;
-        }
+        None => schedule::spawn(broker.clone())?,
     }
+    cdc::spawn(broker.clone())?;
     txn::spawn(broker.clone());
     // The MCP server is a Kafka client of this broker over loopback, on a listener without TLS.
     let mcp_listener = listeners

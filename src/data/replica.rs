@@ -778,7 +778,10 @@ impl Store {
         self.finish_internal_append(part, target, epoch, timeout).await
     }
 
-    /// Fence an internal append against a topic incarnation and the scheduler's ownership.
+    /// Fence an internal append against a topic incarnation and the writer's ownership.
+    /// With `replay` and an expected offset, only a cached duplicate at that offset can
+    /// succeed after the log end has moved. Without an expected offset, replay can also
+    /// deduplicate earlier batches of a non-wrapping producer from its latest sequence.
     pub async fn append_scheduled(
         &self,
         (topic, id, p): (&str, Uuid, i32),

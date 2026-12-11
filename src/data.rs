@@ -72,7 +72,7 @@ use replica::*;
 use segment::*;
 
 pub use producer_state::{PRODUCER_ID_EXPIRATION_CHECK_MS, PRODUCER_ID_EXPIRATION_MS};
-pub use replica::{ReplicaFetch, ReplicaFetched, ReplicaState, Role};
+pub use replica::{FENCED_LEADER_EPOCH, ReplicaFetch, ReplicaFetched, ReplicaState, Role};
 
 /// Per partition of a transactional produce: the verification guard to append with, or the
 /// error to answer (see `Store::start_verification`).

@@ -12,6 +12,10 @@ All notable changes to VayuMQ are listed here. The format follows
   and producer sequences to resume delivery after failover without losing or duplicating records
   within the producer-id expiration window. `tests/schedule-cluster.sh` checks broker pauses,
   stale writes, target recreation and due-to-visible delivery latency.
+- Built-in Postgres CDC in cluster mode. Connectors run on the leader of
+  `__vayu_cdc_state-0`. On failover, the new leader replays pending batches idempotently and
+  resumes from the Postgres replication slot. `tests/cdc-cluster.sh` checks leader death and
+  fencing of a resumed broker against Postgres 17.
 - `tests/jepsen/`: runs Jepsen's Kafka test suite (jepsen-io/redpanda) against a 5-node cluster in
   Docker. The queue workload is valid under partitions, kill, pause, transactions and crashing
   clients ([results](tests/jepsen/README.md)).

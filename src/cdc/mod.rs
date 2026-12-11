@@ -15,6 +15,8 @@
 //!                            `vayu cdc add/remove` over the Kafka protocol; survives restarts.
 //!   `__vayu_cdc_state`       compacted, key = name -> source state (snapshot progress),
 //!                            key = "status:<name>" -> last `Status` (for `vayu cdc list`).
+//! In a cluster the state partition leader runs the connectors. See cluster.rs for ownership,
+//! compare-and-append and Kafka producer replay of durable batch intents.
 //!
 //! Exactly once into VayuMQ (no event missed, none duplicated, across broker and database
 //! crashes): every record carries header `vayu-cdc-pos` = "<run> <lsn> <index>", the position of
@@ -48,10 +50,13 @@ use crate::client::{self, Headers, topic_name};
 use crate::data;
 use crate::server::Broker;
 
+mod cluster;
 pub mod convert;
 pub mod pg;
 pub mod pgoutput;
 pub mod postgres;
+
+pub use cluster::{OWNER_TIMEOUT, serve_rpc};
 
 pub const CONNECTORS: &str = "__vayu_cdc_connectors";
 pub const STATE: &str = "__vayu_cdc_state";
@@ -143,7 +148,7 @@ pub trait Source: Send + Sync {
     /// which the supervisor calls it again (crash-only: all progress is durable).
     fn run(&self, sink: &mut Sink) -> impl Future<Output = Result<()>> + Send;
     /// After `vayu cdc remove`: drop what `run` created in the database (slot, publication).
-    fn cleanup(&self, state: Option<serde_json::Value>) -> impl Future<Output = Result<()>> + Send;
+    fn cleanup(&self, state: serde_json::Value) -> impl Future<Output = Result<()>> + Send;
 }
 
 // ---------------------------------------------------------------------------
@@ -154,6 +159,7 @@ type KeyValue = (Option<Bytes>, Option<Bytes>, Headers);
 
 pub struct Sink {
     b: Arc<Broker>,
+    state: Option<Arc<cluster::StateLog>>,
     pub name: String,
     /// Run id stamped into positions; set by the source from its state.
     pub run: String,
@@ -184,8 +190,8 @@ pub fn topic_for(prefix: &str, schema: &str, table: &str) -> String {
 }
 
 impl Sink {
-    pub fn new(b: Arc<Broker>, name: &str) -> Sink {
-        Sink { b, name: name.to_string(), run: String::new(), pending: BTreeMap::new(), count: 0, bytes: 0 }
+    fn new(b: Arc<Broker>, name: &str, state: Option<Arc<cluster::StateLog>>) -> Sink {
+        Sink { b, state, name: name.to_string(), run: String::new(), pending: BTreeMap::new(), count: 0, bytes: 0 }
     }
 
     pub fn status(&self, f: impl FnOnce(&mut Status)) {
@@ -193,16 +199,25 @@ impl Sink {
     }
 
     pub async fn load_state(&self) -> Result<Option<serde_json::Value>> {
-        let v = latest(&self.b, STATE).await?.remove(&self.name).flatten();
+        let v = match &self.state {
+            Some(s) => s.get(&self.name).await?,
+            None => {
+                let (start, end) = bounds(&self.b, STATE).await?;
+                latest(&self.b, STATE, start, end).await?.remove(&self.name).flatten()
+            }
+        };
         v.map(|v| serde_json::from_slice(&v).context("corrupt CDC state")).transpose()
     }
 
     /// Durable (fsynced) before it returns.
     pub async fn save_state(&self, v: &serde_json::Value) -> Result<()> {
-        put(&self.b, STATE, &self.name, Some(serde_json::to_vec(v)?)).await
+        write_state(&self.b, self.state.as_deref(), &self.name, Some(serde_json::to_vec(v)?.into())).await
     }
 
-    pub fn ensure_topic(&self, topic: &str) -> Result<()> {
+    pub async fn ensure_topic(&self, topic: &str) -> Result<()> {
+        if let Some(c) = &self.b.cluster {
+            return cluster::ensure_output_topic(c, topic).await;
+        }
         if self.b.store.topic(topic).is_none() {
             self.b.store.create_topic_with_configs(
                 topic,
@@ -221,7 +236,12 @@ impl Sink {
             return Ok(None);
         }
         // The last batch may hold many records; read from the batch containing end - 1.
-        Ok(read(&self.b, topic, end - 1, 0).await?.into_iter().rfind(|r| r.offset == end - 1))
+        read(&self.b, topic, end - 1)
+            .await?
+            .into_iter()
+            .find(|r| r.offset == end - 1)
+            .map(Some)
+            .with_context(|| format!("{topic}-0: missing last record at offset {}", end - 1))
     }
 
     pub fn push(&mut self, topic: &str, key: Option<String>, value: Option<String>, headers: Headers) {
@@ -244,8 +264,8 @@ impl Sink {
     }
 
     /// Appends everything pushed; returns once it is durable. Batches go to all topics at
-    /// once (appends happen in call order, so per-topic order holds) and each stays under
-    /// BATCH_BYTES unless a single record is bigger.
+    /// once on a single broker. Cluster writes publish and clear one durable intent at a time.
+    /// Each batch stays under BATCH_BYTES unless a single record is bigger.
     pub async fn flush(&mut self) -> Result<()> {
         let now = client::now_ms();
         let mut waits = vec![];
@@ -260,11 +280,16 @@ impl Sink {
                     .peek()
                     .map_or(0, |n| n.0.as_ref().map_or(0, Bytes::len) + n.1.as_ref().map_or(0, Bytes::len) + 64);
                 if it.peek().is_none() || size + next > BATCH_BYTES {
-                    let enc = client::encode_records(std::mem::take(&mut batch), now)?;
-                    waits.push((
-                        topic.clone(),
-                        data::produce(&self.b, client::produce_request(&topic, vec![(0, enc)], -1), 9),
-                    ));
+                    let records = std::mem::take(&mut batch);
+                    if let Some(state) = &self.state {
+                        state.publish(&self.b, &self.name, &topic, records).await?;
+                    } else {
+                        let enc = client::encode_records(records, now)?;
+                        waits.push((
+                            topic.clone(),
+                            data::produce(&self.b, client::produce_request(&topic, vec![(0, enc)], -1), 9),
+                        ));
+                    }
                     size = 0;
                 }
             }
@@ -276,7 +301,7 @@ impl Sink {
             let r = &resp.responses[0].partition_responses[0];
             if r.error_code != 0 {
                 let msg = r.error_message.as_deref().unwrap_or_default();
-                bail!("writing to {topic}: error {} {msg}", r.error_code);
+                bail!("writing to {topic}-0: error {} {msg}", r.error_code);
             }
         }
         Ok(())
@@ -287,49 +312,62 @@ impl Sink {
 // Broker-internal topic access (same Produce/Fetch/ListOffsets paths as clients, like schedule.rs).
 
 async fn bounds(b: &Broker, topic: &str) -> Result<(i64, i64)> {
+    if b.cluster.is_some() { cluster::bounds(b, topic).await } else { bounds_local(b, topic, -1).await }
+}
+
+async fn bounds_local(b: &Broker, topic: &str, epoch: i32) -> Result<(i64, i64)> {
     let mut out = [0; 2];
     for (i, ts) in [-2, -1].into_iter().enumerate() {
         let req = ListOffsetsRequest::default().with_replica_id(BrokerId(-1)).with_topics(vec![
-            ListOffsetsTopic::default()
-                .with_name(topic_name(topic))
-                .with_partitions(vec![ListOffsetsPartition::default().with_partition_index(0).with_timestamp(ts)]),
+            ListOffsetsTopic::default().with_name(topic_name(topic)).with_partitions(vec![
+                ListOffsetsPartition::default()
+                    .with_partition_index(0)
+                    .with_timestamp(ts)
+                    .with_current_leader_epoch(epoch),
+            ]),
         ]);
         let resp = data::list_offsets(b, req, 8).await;
         let r = &resp.topics[0].partitions[0];
         if r.error_code != 0 {
-            bail!("offsets of {topic}: error {}", r.error_code);
+            bail!("offsets of {topic}-0: error {}", r.error_code);
         }
         out[i] = r.offset;
     }
     Ok((out[0], out[1]))
 }
 
-async fn read(b: &Broker, topic: &str, at: i64, wait_ms: i32) -> Result<Vec<Record>> {
+async fn read(b: &Broker, topic: &str, at: i64) -> Result<Vec<Record>> {
+    let records =
+        if b.cluster.is_some() { cluster::read(b, topic, at).await? } else { read_local(b, topic, at, -1).await? };
+    Ok(client::decode(records)?.into_iter().filter(|r| r.offset >= at).collect())
+}
+
+async fn read_local(b: &Broker, topic: &str, at: i64, epoch: i32) -> Result<Bytes> {
     let req = FetchRequest::default()
         .with_replica_id(BrokerId(-1))
-        .with_max_wait_ms(wait_ms)
+        .with_max_wait_ms(0)
         .with_min_bytes(1)
         .with_max_bytes(4 << 20)
         .with_topics(vec![FetchTopic::default().with_topic(topic_name(topic)).with_partitions(vec![
-            FetchPartition::default().with_partition(0).with_fetch_offset(at).with_partition_max_bytes(4 << 20),
+            FetchPartition::default().with_partition(0).with_fetch_offset(at).with_partition_max_bytes(4 << 20)
+                .with_current_leader_epoch(epoch),
         ])]);
     let resp = data::fetch(b, req, 12).await;
     let r = &resp.responses[0].partitions[0];
     if r.error_code != 0 {
-        bail!("read {topic} at {at}: error {}", r.error_code);
+        bail!("read {topic}-0 at offset {at}: error {}", r.error_code);
     }
-    Ok(client::decode(r.records.clone().unwrap_or_default())?.into_iter().filter(|r| r.offset >= at).collect())
+    Ok(r.records.clone().unwrap_or_default())
 }
 
 /// Latest value per key of a compacted internal topic (None = tombstone).
-async fn latest(b: &Broker, topic: &str) -> Result<HashMap<String, Option<Bytes>>> {
-    let (mut at, end) = bounds(b, topic).await?;
+async fn latest(b: &Broker, topic: &str, mut at: i64, end: i64) -> Result<HashMap<String, Option<Bytes>>> {
     let mut out = HashMap::new();
     while at < end {
-        let recs = read(b, topic, at, 0).await?;
-        let Some(last) = recs.last() else { bail!("{topic}: no records at {at} below {end}") };
+        let recs = read(b, topic, at).await?;
+        let Some(last) = recs.last() else { bail!("{topic}-0: no records at offset {at} below {end}") };
         at = last.offset + 1;
-        for r in recs {
+        for r in recs.into_iter().take_while(|r| r.offset < end) {
             if let Some(k) = r.key.as_ref().and_then(|k| std::str::from_utf8(k).ok()) {
                 out.insert(k.to_string(), r.value);
             }
@@ -338,12 +376,20 @@ async fn latest(b: &Broker, topic: &str) -> Result<HashMap<String, Option<Bytes>
     Ok(out)
 }
 
-async fn put(b: &Arc<Broker>, topic: &str, key: &str, value: Option<Vec<u8>>) -> Result<()> {
-    let batch = client::encode_batch([(Some(Bytes::from(key.to_string())), value.map(Bytes::from))], client::now_ms())?;
-    let resp = data::produce(b, client::produce_request(topic, vec![(0, batch)], -1), 9).await;
+async fn write_state(
+    b: &Arc<Broker>,
+    state: Option<&cluster::StateLog>,
+    key: &str,
+    value: Option<Bytes>,
+) -> Result<()> {
+    if let Some(state) = state {
+        return state.put(b, key, value).await;
+    }
+    let batch = client::encode_batch([(Some(Bytes::from(key.to_string())), value)], client::now_ms())?;
+    let resp = data::produce(b, client::produce_request(STATE, vec![(0, batch)], -1), 9).await;
     let code = resp.responses[0].partition_responses[0].error_code;
     if code != 0 {
-        bail!("writing {topic}: error {code}");
+        bail!("writing {STATE}-0: error {code}");
     }
     Ok(())
 }
@@ -365,22 +411,28 @@ fn ensure_topics(b: &Broker) -> Result<()> {
 }
 
 fn source(cfg: &Config) -> Result<postgres::PgSource> {
+    check_url(&cfg.url)?;
     if cfg.url.starts_with("postgres://") || cfg.url.starts_with("postgresql://") {
         return postgres::PgSource::new(cfg.clone());
     }
-    bail!("unsupported database URL {:?} (postgres:// only for now)", cfg.url)
+    bail!("unsupported database URL scheme (expected postgres:// or postgresql://)")
 }
 
-async fn supervise(b: Arc<Broker>, cfg: Config) {
+async fn supervise(b: Arc<Broker>, cfg: Config, state: Option<Arc<cluster::StateLog>>) {
     let mut backoff = 1;
     loop {
         let started = std::time::Instant::now();
-        let mut sink = Sink::new(b.clone(), &cfg.name);
+        let mut sink = Sink::new(b.clone(), &cfg.name, state.clone());
         sink.status(|s| s.state = "starting".into());
-        let err = match source(&cfg) {
-            Ok(src) => src.run(&mut sink).await.err().unwrap_or_else(|| anyhow::anyhow!("source stopped")),
-            Err(e) => e,
-        };
+        let result = async {
+            let src = source(&cfg)?;
+            if let Some(state) = &state {
+                state.replay(&b, &cfg.name).await?;
+            }
+            src.run(&mut sink).await
+        }
+        .await;
+        let err = result.err().unwrap_or_else(|| anyhow::anyhow!("source stopped"));
         let msg = format!("{err:#}");
         if started.elapsed() > Duration::from_secs(60) {
             backoff = 1; // it ran fine for a while: this is a new failure, retry fast
@@ -395,135 +447,177 @@ async fn supervise(b: Arc<Broker>, cfg: Config) {
     }
 }
 
-async fn cleanup(b: Arc<Broker>, cfg: Config) {
-    let Ok(Some(state)) = Sink::new(b.clone(), &cfg.name).load_state().await else {
-        return; // nothing created, or cleaned up before a restart
-    };
-    let state = Some(state);
-    let r = match source(&cfg) {
-        Ok(src) => src.cleanup(state).await,
-        Err(e) => Err(e),
-    };
-    match r {
-        Ok(()) => tracing::info!("cdc {}: removed", cfg.name),
-        Err(e) => tracing::error!("cdc {}: removed, but cleaning up the database failed: {e:#}", cfg.name),
+async fn cleanup(b: Arc<Broker>, cfg: Config, state: Option<Arc<cluster::StateLog>>) -> Result<()> {
+    if let Some(state) = &state {
+        state.replay(&b, &cfg.name).await?;
     }
-    for key in [cfg.name.clone(), format!("status:{}", cfg.name)] {
-        if let Err(e) = put(&b, STATE, &key, None).await {
-            tracing::error!("cdc {}: {e:#}", cfg.name);
-        }
+    let sink = Sink::new(b.clone(), &cfg.name, state.clone());
+    if let Some(value) = sink.load_state().await? {
+        source(&cfg)?.cleanup(value).await?;
+        write_state(&b, state.as_deref(), &cfg.name, None).await?;
+        tracing::info!("cdc {}: removed from {STATE}-0 and dropped Postgres replication slot", cfg.name);
     }
+    write_state(&b, state.as_deref(), &format!("status:{}", cfg.name), None).await?;
     STATUS.lock().unwrap().remove(&cfg.name);
+    Ok(())
 }
 
-/// Starts the CDC supervisor: watches `__vayu_cdc_connectors` and runs one task per connector.
+// Dropping the leadership session cancels every worker, including ones in startup or backoff.
+struct Worker(tokio::task::JoinHandle<()>);
+
+impl Drop for Worker {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+/// Starts the CDC supervisor: watches the config topic and runs one task per connector.
 pub fn spawn(b: Arc<Broker>) -> Result<()> {
-    ensure_topics(&b)?;
-    tokio::spawn(async move {
-        let mut running: HashMap<String, (Config, tokio::task::JoinHandle<()>)> = HashMap::new();
-        // A connector removed and added again under the same name starts after its cleanup.
-        let mut cleanups: HashMap<String, tokio::task::JoinHandle<()>> = HashMap::new();
-        let mut at = 0;
-        let mut saved: HashMap<String, Status> = HashMap::new();
-        let mut tick = 0u64;
-        loop {
-            match read_configs(&b, &mut at).await {
-                Ok(changes) => {
-                    for (name, cfg) in changes {
-                        if running.get(&name).is_some_and(|(c, _)| Some(c) == cfg.as_ref()) {
-                            continue;
-                        }
-                        if let Some((_, h)) = running.remove(&name) {
-                            h.abort();
-                        }
-                        let prev = cleanups.remove(&name);
-                        match cfg {
-                            Some(c) if c.removed => {
-                                let b = b.clone();
-                                cleanups.insert(
-                                    name,
-                                    tokio::spawn(async move {
-                                        if let Some(p) = prev {
-                                            let _ = p.await;
-                                        }
-                                        tokio::time::sleep(Duration::from_millis(500)).await; // let the aborted stream's connection close
-                                        cleanup(b, c).await
-                                    }),
-                                );
-                            }
-                            Some(c) => {
-                                tracing::info!("cdc {name}: starting ({} -> {}.*)", c.url, c.topic_prefix);
-                                let b = b.clone();
-                                let c2 = c.clone();
-                                let h = tokio::spawn(async move {
-                                    if let Some(p) = prev {
-                                        let _ = p.await;
+    if let Some(c) = b.cluster.clone() {
+        cluster::spawn(b, c);
+    } else {
+        ensure_topics(&b)?;
+        tokio::spawn(run_supervisor(b, None));
+    }
+    Ok(())
+}
+
+async fn run_supervisor(b: Arc<Broker>, state: Option<Arc<cluster::StateLog>>) {
+    let mut running: HashMap<String, (Config, Worker)> = HashMap::new();
+    // A connector removed and added again under the same name starts after its cleanup.
+    let mut cleanups: HashMap<String, Worker> = HashMap::new();
+    let mut at = 0;
+    let mut saved: HashMap<String, Status> = HashMap::new();
+    let mut tick = 0u64;
+    loop {
+        cleanups.retain(|_, h| !h.0.is_finished());
+        match read_configs(&b, &mut at).await {
+            Ok(changes) => {
+                for (name, cfg) in changes {
+                    if running.get(&name).is_some_and(|(c, _)| Some(c) == cfg.as_ref()) {
+                        continue;
+                    }
+                    if let Some((_, mut h)) = running.remove(&name) {
+                        h.0.abort();
+                        let _ = (&mut h.0).await;
+                    }
+                    saved.remove(&name);
+                    let prev = cleanups.remove(&name);
+                    let state = state.clone();
+                    match cfg {
+                        Some(c) if c.removed => {
+                            let b = b.clone();
+                            cleanups.insert(
+                                name,
+                                Worker(tokio::spawn(async move {
+                                    if let Some(mut p) = prev {
+                                        let _ = (&mut p.0).await;
                                     }
-                                    supervise(b, c2).await
-                                });
-                                running.insert(name, (c, h));
-                            }
-                            None => {}
+                                    loop {
+                                        match cleanup(b.clone(), c.clone(), state.clone()).await {
+                                            Ok(()) => break,
+                                            Err(e) => {
+                                                tracing::warn!("cdc {}: cleanup at {STATE}-0 failed: {e:#}", c.name)
+                                            }
+                                        }
+                                        tokio::time::sleep(Duration::from_secs(1)).await;
+                                    }
+                                })),
+                            );
+                        }
+                        Some(c) => {
+                            tracing::info!("cdc {name}: starting from {STATE}-0, output prefix {}", c.topic_prefix);
+                            let b = b.clone();
+                            let c2 = c.clone();
+                            let h = Worker(tokio::spawn(async move {
+                                if let Some(mut p) = prev {
+                                    let _ = (&mut p.0).await;
+                                }
+                                supervise(b, c2, state).await
+                            }));
+                            running.insert(name, (c, h));
+                        }
+                        None => {
+                            STATUS.lock().unwrap().remove(&name);
                         }
                     }
                 }
-                Err(e) => tracing::warn!("cdc: reading {CONNECTORS}: {e:#}"),
             }
-            tick += 1;
-            {
-                // Persist status for `vayu cdc list` (Kafka Connect's status topic): a new state or
-                // error at once, counters every 10 s.
-                let now: Vec<(String, Status)> = STATUS
-                    .lock()
-                    .unwrap()
-                    .iter()
-                    .filter(|(n, _)| running.contains_key(*n))
-                    .map(|(n, s)| (n.clone(), s.clone()))
-                    .collect();
-                for (name, s) in now {
-                    let old = saved.get(&name);
-                    let urgent = old.is_none_or(|o| (&o.state, &o.error) != (&s.state, &s.error));
-                    if old != Some(&s) && (urgent || tick.is_multiple_of(10)) {
-                        let mut v = serde_json::to_value(&s).unwrap_or_default();
-                        v["updated_ms"] = client::now_ms().into();
-                        if put(&b, STATE, &format!("status:{name}"), serde_json::to_vec(&v).ok()).await.is_ok() {
+            Err(e) => tracing::warn!("cdc: reading {CONNECTORS}-0: {e:#}"),
+        }
+        tick += 1;
+        {
+            // Persist status for `vayu cdc list` (Kafka Connect's status topic): a new state or
+            // error at once, counters every 10 s.
+            let now: Vec<(String, Status)> = STATUS
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|(n, _)| running.contains_key(*n))
+                .map(|(n, s)| (n.clone(), s.clone()))
+                .collect();
+            for (name, s) in now {
+                let old = saved.get(&name);
+                let urgent = old.is_none_or(|o| (&o.state, &o.error) != (&s.state, &s.error));
+                if old != Some(&s) && (urgent || tick.is_multiple_of(10)) {
+                    let mut v = serde_json::to_value(&s).unwrap_or_default();
+                    v["updated_ms"] = client::now_ms().into();
+                    match write_state(
+                        &b,
+                        state.as_deref(),
+                        &format!("status:{name}"),
+                        serde_json::to_vec(&v).ok().map(Bytes::from),
+                    )
+                    .await
+                    {
+                        Ok(()) => {
                             saved.insert(name, s);
                         }
+                        Err(e) => tracing::warn!("cdc {name}: saving status in {STATE}-0: {e:#}"),
                     }
                 }
             }
-            tokio::time::sleep(Duration::from_secs(1)).await;
         }
-    });
-    Ok(())
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    }
 }
 
 /// New connector records since `at` (name -> config, None for a tombstone), in order.
 async fn read_configs(b: &Broker, at: &mut i64) -> Result<Vec<(String, Option<Config>)>> {
     let (start, end) = bounds(b, CONNECTORS).await?;
-    *at = (*at).max(start);
+    let mut next = (*at).max(start);
     let mut out = vec![];
-    while *at < end {
-        let recs = read(b, CONNECTORS, *at, 0).await?;
-        let Some(last) = recs.last() else { break };
-        *at = last.offset + 1;
-        for r in recs {
-            let Some(name) = r.key.as_ref().and_then(|k| std::str::from_utf8(k).ok()).map(str::to_string) else {
+    while next < end {
+        let recs = read(b, CONNECTORS, next).await?;
+        let Some(last) = recs.last() else { bail!("{CONNECTORS}-0: no records at offset {next} below {end}") };
+        next = last.offset + 1;
+        for r in recs.into_iter().take_while(|r| r.offset < end) {
+            let Some(name) = r.key.as_ref().and_then(|k| std::str::from_utf8(k).ok()).filter(|k| valid_name(k)) else {
+                tracing::warn!("{CONNECTORS}-0: ignoring invalid connector key at offset {}", r.offset);
                 continue;
             };
-            match r.value.as_ref().map(|v| serde_json::from_slice::<Config>(v)) {
+            let name = name.to_string();
+            match r.value {
                 None => out.push((name, None)),
-                Some(Ok(c)) => out.push((name, Some(c))),
-                Some(Err(e)) => tracing::warn!("cdc: ignoring bad connector record {name}: {e}"),
+                Some(v) => match parse_config(&name, &v) {
+                    Some(c) => out.push((name, Some(c))),
+                    None => tracing::warn!("{CONNECTORS}-0: ignoring invalid config for {name} at offset {}", r.offset),
+                },
             }
         }
     }
+    *at = end.max(*at);
     // Only the latest record per name matters (a remove followed by an add is just the add).
     let mut seen = std::collections::HashSet::new();
     out.reverse();
     out.retain(|(n, _)| seen.insert(n.clone()));
     out.reverse();
     Ok(out)
+}
+
+fn parse_config(name: &str, value: &[u8]) -> Option<Config> {
+    let cfg: Config = serde_json::from_slice(value).ok()?;
+    (cfg.name == name && !cfg.tables.is_empty() && check_url(&cfg.url).is_ok()).then_some(cfg)
 }
 
 // ---------------------------------------------------------------------------
@@ -578,35 +672,35 @@ pub fn valid_name(n: &str) -> bool {
 }
 
 async fn all_configs(c: &mut client::Conn) -> Result<BTreeMap<String, Config>> {
-    let mut out = BTreeMap::new();
-    for (k, v) in read_compacted(c, CONNECTORS).await? {
-        match v.map(|v| serde_json::from_slice::<Config>(&v)) {
-            Some(Ok(cfg)) if !cfg.removed => {
-                out.insert(k, cfg);
-            }
-            _ => {
-                out.remove(&k);
-            }
-        }
-    }
-    Ok(out)
+    Ok(read_compacted(c, CONNECTORS, valid_name)
+        .await?
+        .into_iter()
+        .filter_map(|(k, v)| {
+            let cfg = parse_config(&k, &v?)?;
+            (!cfg.removed).then_some((k, cfg))
+        })
+        .collect())
 }
 
-async fn read_compacted(c: &mut client::Conn, topic: &str) -> Result<Vec<(String, Option<Bytes>)>> {
+async fn read_compacted(
+    c: &mut client::Conn,
+    topic: &str,
+    keep: impl Fn(&str) -> bool,
+) -> Result<HashMap<String, Option<Bytes>>> {
     let end = c
         .list_offsets(topic, &[0], -1)
         .await
         .with_context(|| format!("{topic} not found: is this a VayuMQ broker with CDC?"))?[0];
     let mut at = c.list_offsets(topic, &[0], -2).await?[0];
-    let mut out = vec![];
+    let mut out = HashMap::new();
     while at < end {
         let got = c.fetch(topic, &[(0, at)], 1000).await?;
         let recs = got.into_iter().flat_map(|(_, _, r)| r).collect::<Vec<_>>();
         let Some(last) = recs.last() else { break };
         at = last.offset + 1;
-        for r in recs {
-            if let Some(k) = r.key.as_ref().and_then(|k| std::str::from_utf8(k).ok()) {
-                out.push((k.to_string(), r.value));
+        for r in recs.into_iter().take_while(|r| r.offset < end) {
+            if let Some(k) = r.key.as_ref().and_then(|k| std::str::from_utf8(k).ok()).filter(|k| keep(k)) {
+                out.insert(k.to_string(), r.value);
             }
         }
     }
@@ -623,7 +717,8 @@ async fn put_config(c: &mut client::Conn, cfg: &Config) -> Result<()> {
 }
 
 pub async fn cli(bootstrap: &str, cmd: Cdc) -> Result<()> {
-    let mut c = client::Conn::connect(bootstrap).await?;
+    let mut route = crate::cli::Leaders::new(client::Conn::connect(bootstrap).await?, CONNECTORS).await?;
+    let c = route.conn(0).await?;
     match cmd {
         Cdc::Add { name, url, tables, topic_prefix, snapshot, password_env, password_file } => {
             if !valid_name(&name) {
@@ -639,7 +734,7 @@ pub async fn cli(bootstrap: &str, cmd: Cdc) -> Result<()> {
             if tables.is_empty() {
                 bail!("--tables is empty");
             }
-            if all_configs(&mut c).await?.contains_key(&name) {
+            if all_configs(c).await?.contains_key(&name) {
                 bail!("connector {name} already exists (vayu cdc remove {name} first)");
             }
             let prefix = topic_prefix.unwrap_or_else(|| name.clone());
@@ -654,7 +749,7 @@ pub async fn cli(bootstrap: &str, cmd: Cdc) -> Result<()> {
                 removed: false,
             };
             source(&cfg)?; // validates the URL
-            put_config(&mut c, &cfg).await?;
+            put_config(c, &cfg).await?;
             println!(
                 "added {name}: {} -> topics {}",
                 tables.join(", "),
@@ -670,12 +765,16 @@ pub async fn cli(bootstrap: &str, cmd: Cdc) -> Result<()> {
             println!("watch it with: vayu cdc list");
         }
         Cdc::List => {
-            let cfgs = all_configs(&mut c).await?;
-            let status: HashMap<String, serde_json::Value> = read_compacted(&mut c, STATE)
-                .await?
-                .into_iter()
-                .filter_map(|(k, v)| Some((k.strip_prefix("status:")?.to_string(), serde_json::from_slice(&v?).ok()?)))
-                .collect();
+            let cfgs = all_configs(c).await?;
+            let mut route = crate::cli::Leaders::new(client::Conn::connect(bootstrap).await?, STATE).await?;
+            let status: HashMap<String, serde_json::Value> =
+                read_compacted(route.conn(0).await?, STATE, |k| k.starts_with("status:"))
+                    .await?
+                    .into_iter()
+                    .filter_map(|(k, v)| {
+                        Some((k.strip_prefix("status:")?.to_string(), serde_json::from_slice(&v?).ok()?))
+                    })
+                    .collect();
             if cfgs.is_empty() {
                 println!("no connectors (add one with: vayu cdc add NAME postgres://user@host/db --tables public.t)");
             }
@@ -706,9 +805,9 @@ pub async fn cli(bootstrap: &str, cmd: Cdc) -> Result<()> {
             }
         }
         Cdc::Remove { name } => {
-            let Some(mut cfg) = all_configs(&mut c).await?.remove(&name) else { bail!("no connector {name}") };
+            let Some(mut cfg) = all_configs(c).await?.remove(&name) else { bail!("no connector {name}") };
             cfg.removed = true;
-            put_config(&mut c, &cfg).await?;
+            put_config(c, &cfg).await?;
             println!("removed {name}; the broker drops its replication slot and publication (topics are kept)");
         }
     }
@@ -722,10 +821,33 @@ mod tests {
     #[test]
     fn names_and_urls() {
         assert!(valid_name("shop_1") && !valid_name("Shop") && !valid_name("a-b") && !valid_name(""));
+        assert!(valid_name(&"a".repeat(50)) && !valid_name(&"a".repeat(51)));
         assert!(check_url("postgres://cdc@db:5432/app").is_ok());
         assert!(check_url("postgres://cdc:secret@db/app").is_err());
         assert!(check_url("postgres://db/app?x=a:b@c").is_ok());
         assert_eq!(topic_for("shop", "public", "order items"), "shop.public.order_items");
+    }
+
+    #[test]
+    fn stored_config_keeps_the_connector_key_and_rejects_empty_tables() {
+        let mut cfg = serde_json::json!({
+            "name": "shop",
+            "url": "postgres://cdc@host/app",
+            "tables": ["public.orders"],
+            "topic_prefix": "shop",
+            "snapshot": "never"
+        });
+        let parse = |k, v: &serde_json::Value| parse_config(k, v.to_string().as_bytes());
+        assert!(!parse("shop", &cfg).unwrap().removed);
+        assert!(parse("other", &cfg).is_none());
+        assert!(parse_config("shop", b"not json").is_none());
+        cfg["removed"] = true.into();
+        assert!(parse("shop", &cfg).unwrap().removed);
+        cfg["tables"] = serde_json::json!([]);
+        assert!(parse("shop", &cfg).is_none());
+        cfg["tables"] = serde_json::json!(["public.orders"]);
+        cfg["url"] = "postgres://cdc:secret@host/app".into();
+        assert!(parse("shop", &cfg).is_none());
     }
 
     #[test]
@@ -771,21 +893,21 @@ mod tests {
         {
             let b = open();
             ensure_topics(&b).unwrap();
-            let s = Sink::new(b.clone(), "shop");
+            let s = Sink::new(b.clone(), "shop", None);
             assert_eq!(s.load_state().await.unwrap(), None);
             s.save_state(&serde_json::json!({"run": "a", "tables_done": 1})).await.unwrap();
             s.save_state(&serde_json::json!({"run": "a", "tables_done": 2})).await.unwrap();
-            Sink::new(b.clone(), "other").save_state(&serde_json::json!({"run": "b"})).await.unwrap();
+            Sink::new(b.clone(), "other", None).save_state(&serde_json::json!({"run": "b"})).await.unwrap();
         }
         let b = open(); // reopen: state comes back from the fsynced log
         ensure_topics(&b).unwrap();
-        let s = Sink::new(b.clone(), "shop");
+        let s = Sink::new(b.clone(), "shop", None);
         assert_eq!(s.load_state().await.unwrap(), Some(serde_json::json!({"run": "a", "tables_done": 2})));
-        put(&b, STATE, "shop", None).await.unwrap();
+        write_state(&b, None, "shop", None).await.unwrap();
         assert_eq!(s.load_state().await.unwrap(), None);
         // sink writes and reads back the last position of a topic
-        let mut s = Sink::new(b.clone(), "shop");
-        s.ensure_topic("shop.public.t").unwrap();
+        let mut s = Sink::new(b.clone(), "shop", None);
+        s.ensure_topic("shop.public.t").await.unwrap();
         assert!(s.last("shop.public.t").await.unwrap().is_none());
         for i in 0..3u64 {
             s.push(

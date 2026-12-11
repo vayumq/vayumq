@@ -306,7 +306,12 @@ impl Conn {
         let mut rd = self.rd;
         tokio::spawn(async move {
             loop {
-                let r = match read_msg(&mut rd).await {
+                let msg = tokio::select! {
+                    biased;
+                    _ = tx.closed() => return,
+                    msg = read_msg(&mut rd) => msg,
+                };
+                let r = match msg {
                     Ok((b'd', b)) => Ok(b),
                     Ok((b'E', b)) => Err(anyhow::anyhow!("Postgres: {}", error_text(b))),
                     Ok((b'c', _)) => Err(anyhow::anyhow!("Postgres ended the replication stream")),
@@ -360,6 +365,24 @@ pub fn parse_lsn(s: &str) -> Option<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn dropping_copy_stream_closes_an_idle_connection() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let client = TcpStream::connect(listener.local_addr().unwrap()).await.unwrap();
+        let (mut server, _) = listener.accept().await.unwrap();
+        let (rd, wr) = client.into_split();
+        let (mut rx, wr) = Conn { rd: BufReader::new(rd), wr: Writer(wr) }.into_copy_stream(1);
+        // Keep the peer idle after one message, as a walsender with nothing to stream would be.
+        server.write_all(b"d\0\0\0\x05x").await.unwrap();
+        assert_eq!(rx.recv().await.unwrap().unwrap(), b"x"[..]);
+        drop(rx);
+        // Drop the write half without shutting down TCP writes. The reader task owns the last
+        // half and must release it even if the peer sends nothing further.
+        wr.0.forget();
+        let mut byte = [0];
+        assert_eq!(tokio::time::timeout(Duration::from_secs(1), server.read(&mut byte)).await.unwrap().unwrap(), 0);
+    }
 
     #[test]
     fn lsn_roundtrip() {

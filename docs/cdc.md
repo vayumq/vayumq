@@ -64,6 +64,23 @@ Connectors are stored in the compacted topic `__vayu_cdc_connectors` and run ins
 they come back after a broker restart with nothing to configure. Progress lives in
 `__vayu_cdc_state` and in Postgres' replication slot.
 
+### Using a cluster
+
+Run `vayu cdc add`, `list` and `remove` with `-b HOST:PORT` pointing to any live broker. Give
+every broker access to the same Postgres server and credentials. If you use `--password-file`,
+place it at the same path on each broker. The leader of `__vayu_cdc_state-0` starts one worker
+per connector. When leadership moves, the old worker closes its Postgres connections and the
+new leader takes over. Each source's PostgreSQL walsender holds a session advisory lock, which
+it releases when its connection closes. Configure `wal_sender_timeout` to bound how long a
+streaming PostgreSQL session can hold a slot after losing its network connection.
+[PostgreSQL replication protocol](https://www.postgresql.org/docs/17/protocol-replication.html)
+
+The two internal topics and the output topics CDC creates use the configured cluster replication
+factor. A three-node cluster with replication factor 3 and `min.insync.replicas=2` can continue
+after one broker dies. If there are too few in-sync replicas, CDC waits to make progress and
+Postgres retains the WAL. Allow enough live brokers to create new topics at the configured
+replication factor, and reserve `__vayu_cdc_connectors` and `__vayu_cdc_state` for CDC.
+
 ## 3. Event format
 
 Same as Debezium's PostgreSQL connector with `JsonConverter` and `schemas.enable=false`, so
@@ -125,21 +142,30 @@ header `vayu-cdc-pos` (and snapshot rows `vayu-cdc-snap`) that VayuMQ uses for e
   drops, including a crash in the middle of the initial snapshot.
 - **Order:** transactions in commit order; per table (topic) the total order of changes, so per
   key the order Postgres applied them. Rolled back transactions never appear.
-- **Postgres keeps WAL only as long as needed:** the slot's `confirmed_flush_lsn` is advanced
-  only after the records are fsynced in VayuMQ; when idle it follows the server so WAL of other
-  tables is not held.
+- **Postgres keeps WAL only as long as needed.** The slot's `confirmed_flush_lsn` advances
+  after VayuMQ has made the records durable, including replication in cluster mode. When
+  idle it follows the server so WAL of other tables can be recycled.
 
 How: each record's header holds its position in Postgres' commit order (commit LSN, index in
-the transaction). The topic is the offset store: after a restart Postgres replays from the
-slot's confirmed position and VayuMQ drops what the topic already has. A crash during the
-snapshot resumes from a new snapshot after the last written primary key; changes of
-transactions that new snapshot already saw are skipped for exactly the rows it covered
-(Postgres' own snapshot visibility rule). Details in `src/cdc/mod.rs` and
-`src/cdc/postgres.rs`.
+the transaction). After a restart, Postgres replays from the slot's confirmed position and
+VayuMQ drops what the output topic already has. In a cluster, the leader first compare-and-appends
+against the committed end of the state partition to fence stale writers. Before sending a batch
+it records the batch, destination offset and Kafka producer identity in the state topic. A
+successor replays any pending batch with the original producer and sequence before it resumes
+from the slot. A batch already present at that offset is reused, including after the producer
+cache has expired.
+
+A crash during the snapshot resumes from a new snapshot after the last written primary key.
+VayuMQ skips changes that the new snapshot already saw for the rows it covered, using
+Postgres' snapshot visibility rule. Details in `src/cdc/mod.rs` and `src/cdc/postgres.rs`.
 
 Proof, rerunnable: `docs/proof/cdc.sh` (210 000 snapshot rows, ~50 000 operations in multi-row
 transactions with rollbacks and primary key changes, broker killed during the snapshot and
 4 times while streaming, Postgres killed once; a confluent-kafka consumer checks every key).
+For cluster failover, run `tests/cdc-cluster.sh` with an existing `target/release/vayu` or set
+`CDC_TEST_BIN` to a debug build. It kills the state leader while Postgres
+commits changes, restarts the broker, then pauses and resumes a live leader to test fencing.
+It checks every change and tombstone in two output topics for gaps, duplicates and per-key order.
 
 ## 5. Limits (v0)
 
@@ -148,6 +174,10 @@ transactions with rollbacks and primary key changes, broker killed during the sn
 - No MD5 password auth (SCRAM-SHA-256, cleartext over a trusted link, or trust).
 - One partition per CDC topic (per-table total order). A topic must be written only by its
   connector.
+- Cluster connectors share one state partition. Each batch is written twice, once as an intent
+  in the state topic and once in the output topic. Atomic commits of output records and CDC
+  source offsets would remove the intent write. The encoded batch limit is 16 MiB. Preserve both
+  internal topics and the latest output records so CDC can resume from its durable positions.
 - A table without a primary key: key null, no tombstones; a crash during *its* snapshot copies
   its rows again (at-least-once for that table's snapshot only).
 - Adding tables to a running connector: remove and add it again (a new snapshot).

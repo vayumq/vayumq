@@ -528,6 +528,24 @@ pub fn encode_records(
     records: impl IntoIterator<Item = (Option<Bytes>, Option<Bytes>, Headers)>,
     timestamp_ms: i64,
 ) -> Result<Bytes> {
+    encode_with_producer(records, timestamp_ms, -1)
+}
+
+/// One batch from a fresh idempotent producer (Kafka epoch and base sequence both zero).
+pub fn encode_idempotent_records(
+    records: impl IntoIterator<Item = (Option<Bytes>, Option<Bytes>, Headers)>,
+    timestamp_ms: i64,
+    pid: i64,
+) -> Result<Bytes> {
+    encode_with_producer(records, timestamp_ms, pid)
+}
+
+fn encode_with_producer(
+    records: impl IntoIterator<Item = (Option<Bytes>, Option<Bytes>, Headers)>,
+    timestamp_ms: i64,
+    pid: i64,
+) -> Result<Bytes> {
+    let epoch = if pid < 0 { -1 } else { 0 };
     let records: Vec<Record> = records
         .into_iter()
         .enumerate()
@@ -536,13 +554,13 @@ pub fn encode_records(
             control: false,
             delete_horizon: false,
             partition_leader_epoch: -1,
-            producer_id: -1,
-            producer_epoch: -1,
+            producer_id: pid,
+            producer_epoch: epoch,
             timestamp_type: TimestampType::Creation,
             offset: i as i64,
             // The encoder splits batches where offset - sequence changes; i - 1 keeps
             // it constant and writes base sequence -1 (no idempotence), as Java does.
-            sequence: i as i32 - 1,
+            sequence: i as i32 + i32::from(epoch),
             timestamp: timestamp_ms,
             key,
             value,

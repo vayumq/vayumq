@@ -412,7 +412,6 @@ same way Raft and metadata proposals do: with cluster certificates only brokers 
   (AlterReplicaLogDirs accepts only that dir). No ELR (KIP-966 eligible leader replicas); unclean election only on
   request.
 - The rebalancer's imbalance percentage counts partitions, not load.
-- **Built-in CDC is disabled in cluster mode** (warning at start).
 - Scheduled topics use the cluster's default replication factor. A new cluster creates
   `vayu.schedule` and `__vayu_schedule_state` once enough brokers register to meet that factor.
   The schedule partition leader resumes delivery from replicated intents on failover.
@@ -428,6 +427,8 @@ same way Raft and metadata proposals do: with cluster certificates only brokers 
   the replicated input log start only past records that are delivered and no longer needed
   for replay. During a rolling upgrade, delivery can pause until the controller and the
   schedule, state and target partition leaders support the scheduler RPC.
+- Built-in Postgres CDC follows leadership of `__vayu_cdc_state-0`. See [CDC](cdc.md) for its
+  replication requirements and recovery protocol.
 - **Converting an existing single-node data dir into a cluster** is not supported: start the
   cluster on empty data dirs.
 - `__consumer_offsets` is a single partition (one coordinator for all groups) and is not

@@ -130,19 +130,22 @@ pub struct Cluster {
     ready: std::sync::atomic::AtomicBool,
 }
 
+/// Topic id, live leader and leader epoch.
+type PartitionLeader = (Uuid, i32, i32);
+
 #[derive(serde::Serialize, serde::Deserialize)]
 pub struct ScheduleMetadata {
-    pub owner: Option<(Uuid, i32, i32)>,
+    pub owner: Option<PartitionLeader>,
     pub destinations: Vec<ScheduleDestination>,
 }
 
 #[derive(serde::Serialize, serde::Deserialize)]
 pub struct ScheduleDestination {
-    pub leader: Option<(Uuid, i32, i32)>,
+    pub leader: Option<PartitionLeader>,
     pub topic: Option<(Uuid, i32)>,
 }
 
-fn partition_leader(m: &Meta, topic: &str, p: i32) -> Option<(Uuid, i32, i32)> {
+fn partition_leader(m: &Meta, topic: &str, p: i32) -> Option<PartitionLeader> {
     let t = m.topics.get(topic)?;
     let part = t.parts.get(usize::try_from(p).ok()?)?;
     m.brokers.get(&part.leader).filter(|b| !b.fenced)?;
@@ -270,7 +273,7 @@ impl Cluster {
     }
 
     /// Topic incarnation and current leader, without copying metadata.
-    pub fn partition_leader(&self, topic: &str, p: i32) -> Option<(Uuid, i32, i32)> {
+    pub fn partition_leader(&self, topic: &str, p: i32) -> Option<PartitionLeader> {
         partition_leader(&self.meta.lock().unwrap(), topic, p)
     }
 
@@ -305,6 +308,29 @@ impl Cluster {
                 })
                 .collect(),
         })
+    }
+
+    pub fn cdc_leaders(&self, topic: &str) -> (Option<PartitionLeader>, Option<PartitionLeader>) {
+        let m = self.meta.lock().unwrap();
+        (partition_leader(&m, crate::cdc::STATE, 0), partition_leader(&m, topic, 0))
+    }
+
+    /// ReadIndex fences a CDC worker even when its broker has stale local metadata. Like
+    /// Kafka's ReplicationControlManager, the controller decides which node owns the partition.
+    pub async fn confirm_cdc_leaders(&self, topic: &str) -> Result<(Option<PartitionLeader>, Option<PartitionLeader>)> {
+        let leader = self.controller().context("no controller for CDC ownership check")?;
+        if leader == self.me {
+            return self.read_cdc_leaders(topic).await;
+        }
+        let addr = self.addr_of(leader).context("no internal address for CDC controller")?;
+        let reply = rpc::Conn::new(addr).call(rpc::CDC_OWNER, topic.as_bytes(), crate::cdc::OWNER_TIMEOUT).await?;
+        Ok(serde_json::from_slice(&reply)?)
+    }
+
+    async fn read_cdc_leaders(&self, topic: &str) -> Result<(Option<PartitionLeader>, Option<PartitionLeader>)> {
+        tokio::time::timeout(crate::cdc::OWNER_TIMEOUT, self.raft.ensure_linearizable(openraft::ReadPolicy::ReadIndex))
+            .await??;
+        Ok(self.cdc_leaders(topic))
     }
 
     /// Internal address of node `id`: from the Raft membership (so nodes added later are found),
@@ -1112,6 +1138,11 @@ async fn handle(b: &Arc<Broker>, c: &Arc<Cluster>, kind: u8, body: Vec<u8>) -> i
         rpc::SCHEDULE_METADATA => {
             let (p, dests): (i32, Vec<(&str, i32)>) = serde_json::from_slice(&body).map_err(io::Error::other)?;
             json(&c.read_schedule_metadata(p, &dests).await.map_err(io::Error::other)?)
+        }
+        rpc::CDC => crate::cdc::serve_rpc(b, &body).await?,
+        rpc::CDC_OWNER => {
+            let topic = std::str::from_utf8(&body).map_err(io::Error::other)?;
+            json(&c.read_cdc_leaders(topic).await.map_err(io::Error::other)?)
         }
         k => return Err(io::Error::other(format!("unknown internal request kind {k}"))),
     })

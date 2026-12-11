@@ -34,6 +34,9 @@
 //! slot's confirmed_flush_lsn. Events are buffered, flushed (fsync) when the socket has nothing
 //! more ready or the buffer is full, and only then is the commit's end LSN reported as flushed
 //! (standby status update), like Debezium's commitOffset -> flushLsn after Kafka acks.
+//! A session advisory lock on the connector name serializes snapshot, streaming and cleanup
+//! while leadership changes. The walsender holds the lock so its timeout releases the lock
+//! and the slot together if the broker disappears without closing its connection.
 //! Change -> events (Debezium PostgresChangeRecordEmitter / RelationalChangeRecordEmitter):
 //!   INSERT -> c; UPDATE -> u (before = old row under REPLICA IDENTITY FULL, else null); UPDATE of
 //!   the primary key -> d (old key) + tombstone + c (new key); DELETE -> d + tombstone (only
@@ -69,6 +72,9 @@ pub struct State {
     pub slot: String,
     pub publication: String,
     pub created_publication: bool,
+    /// Persisted before slot creation, so a successor can adopt the slot after a crash.
+    #[serde(default)]
+    pub setup_pending: bool,
     /// Consistent point of the slot.
     pub start_lsn: u64,
     pub snapshot_done: bool,
@@ -194,6 +200,14 @@ impl PgSource {
             replication,
         };
         Conn::connect(&o).await
+    }
+
+    async fn lock_source(&self, q: &mut Conn) -> Result<()> {
+        let sql = format!("SELECT pg_try_advisory_lock(1986090357, hashtext({}))::text", lit(&self.slot));
+        if q.value(&sql).await?.as_deref() != Some("true") {
+            bail!("replication slot {}: the previous CDC worker still holds the source lock", self.slot);
+        }
+        Ok(())
     }
 
     /// Catalog lookups and checks with clear errors.
@@ -340,38 +354,51 @@ impl Source for PgSource {
         let mut q = self.connect(false).await?;
         let tables = self.tables(&mut q).await?;
         for t in &tables {
-            sink.ensure_topic(&t.topic)?;
+            sink.ensure_topic(&t.topic).await?;
         }
         let mut st: State = match sink.load_state().await? {
             Some(v) => serde_json::from_value(v).context("corrupt CDC state")?,
             None => State::default(),
         };
-        let slot = self.slot_lsn(&mut q).await?;
         let mut repl = self.connect(true).await.with_context(|| {
             format!(
                 "replication connection (fix: ALTER ROLE {} REPLICATION; and allow it in pg_hba.conf)",
                 ident(&self.user)
             )
         })?;
+        self.lock_source(&mut repl).await?;
+        let mut slot = self.slot_lsn(&mut q).await?;
         let mut exported = None;
         if st.run.is_empty() {
-            // New connector (or crashed before its first state write): fresh slot.
+            // A slot without a recorded run is left over from an older connector.
             if slot.is_some() {
                 q.query(&format!("SELECT pg_drop_replication_slot({})", lit(&self.slot))).await?;
+                slot = None;
             }
             self.ensure_publication(&mut q, &tables, &mut st).await?;
-            let mode = if self.cfg.snapshot == SnapshotMode::Initial { "export" } else { "nothing" };
-            let r = repl.query(&format!("CREATE_REPLICATION_SLOT {} LOGICAL pgoutput (SNAPSHOT '{mode}')", ident(&self.slot))).await.with_context(|| format!("create replication slot {} (needs the REPLICATION attribute and a free slot: max_replication_slots)", self.slot))?;
-            let row = r.first().and_then(|r| r.rows.first()).context("CREATE_REPLICATION_SLOT returned nothing")?;
-            st.start_lsn =
-                row.get(1).cloned().flatten().as_deref().and_then(pg::parse_lsn).context("no consistent point")?;
-            exported = row.get(2).cloned().flatten();
             st.run = uuid::Uuid::new_v4().simple().to_string();
             st.slot = self.slot.clone();
             st.publication = self.publication.clone();
-            st.snapshot_done = self.cfg.snapshot == SnapshotMode::Never;
+            st.setup_pending = true;
             sink.save_state(&serde_json::to_value(&st)?).await?;
-            tracing::info!("cdc {}: created slot {} at {}", self.cfg.name, self.slot, lsn_text(st.start_lsn));
+        }
+        if st.setup_pending {
+            if let Some(lsn) = slot {
+                // No feedback can have been sent yet. Keep the slot's original consistent point.
+                st.start_lsn = lsn;
+                tracing::info!("cdc {}: recovered slot {} at {}", self.cfg.name, self.slot, lsn_text(lsn));
+            } else {
+                let mode = if self.cfg.snapshot == SnapshotMode::Initial { "export" } else { "nothing" };
+                let r = repl.query(&format!("CREATE_REPLICATION_SLOT {} LOGICAL pgoutput (SNAPSHOT '{mode}')", ident(&self.slot))).await.with_context(|| format!("create replication slot {} (needs the REPLICATION attribute and a free slot: max_replication_slots)", self.slot))?;
+                let row = r.first().and_then(|r| r.rows.first()).context("CREATE_REPLICATION_SLOT returned nothing")?;
+                st.start_lsn =
+                    row.get(1).and_then(|v| v.as_deref()).and_then(pg::parse_lsn).context("no consistent point")?;
+                exported = row.get(2).cloned().flatten();
+                tracing::info!("cdc {}: created slot {} at {}", self.cfg.name, self.slot, lsn_text(st.start_lsn));
+            }
+            st.snapshot_done = self.cfg.snapshot == SnapshotMode::Never;
+            st.setup_pending = false;
+            sink.save_state(&serde_json::to_value(&st)?).await?;
         } else if slot.is_none() {
             bail!(
                 "replication slot {} is gone (dropped in Postgres?): changes since the last confirmed position may be lost; vayu cdc remove {} and add it again to snapshot afresh",
@@ -390,9 +417,10 @@ impl Source for PgSource {
         self.stream(repl, sink, &tables, &st).await
     }
 
-    async fn cleanup(&self, state: Option<serde_json::Value>) -> Result<()> {
-        let st: State = state.map(serde_json::from_value).transpose()?.unwrap_or_default();
+    async fn cleanup(&self, state: serde_json::Value) -> Result<()> {
+        let st: State = serde_json::from_value(state)?;
         let mut q = self.connect(false).await?;
+        self.lock_source(&mut q).await?;
         // The aborted stream's walsender may still hold the slot for a moment.
         for i in 0.. {
             let r = q
@@ -861,6 +889,16 @@ impl PgSource {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn slot_setup_state_roundtrips_and_loads_legacy_state() {
+        let mut state = State { run: "a".into(), slot: "vayu_shop".into(), setup_pending: true, ..State::default() };
+        let mut serialized = serde_json::to_value(&state).unwrap();
+        assert_eq!(serde_json::from_value::<State>(serialized.clone()).unwrap(), state);
+        serialized.as_object_mut().unwrap().remove("setup_pending");
+        state.setup_pending = false;
+        assert_eq!(serde_json::from_value::<State>(serialized).unwrap(), state);
+    }
 
     #[test]
     fn url_parsing() {

@@ -118,6 +118,10 @@ async fn scheduled_append_fences_incarnations_and_proves_replay() {
         OUT_OF_ORDER_SEQUENCE_NUMBER
     );
     assert_eq!(store.append_scheduled(("t", id, 0), &first, None, true, epoch, timeout).await, 0);
+    assert_eq!(
+        store.append_scheduled(("t", id, 0), &first, Some(0), true, epoch, timeout).await,
+        OUT_OF_ORDER_SEQUENCE_NUMBER
+    );
     let gap = batch(3, 0, 8, 1, now_ms());
     assert_eq!(
         store.append_scheduled(("t", id, 0), &gap, None, true, epoch, timeout).await,
@@ -142,6 +146,58 @@ async fn scheduled_append_fences_incarnations_and_proves_replay() {
     assert_eq!(store.delete_scheduled_records("t", id, 0, 3, 2, timeout).await, (-1, UNKNOWN_TOPIC_OR_PARTITION));
     assert_eq!(store.partition("t", 0).unwrap().read(0, 1 << 20, true).unwrap().0, 0);
     drop(store);
+    fs::remove_dir_all(&dir).unwrap();
+}
+
+/// UnifiedLog returns a duplicate's original offsets. A CDC retry can finish an uncommitted
+/// append at that offset even when newer data has moved the log end.
+#[tokio::test]
+async fn fenced_replay_waits_for_the_original_append() {
+    let dir = tmpdir("fenced-replay");
+    let store = Store::open(&dir).unwrap();
+    store.enter_cluster_mode(1).unwrap();
+    let id = store.create_topic("t", 1).unwrap().id;
+    let part = store.partition("t", 0).unwrap();
+    let st = ReplicaState { role: Role::Leader, leader_epoch: 2, partition_epoch: 2, replicas: vec![1], isr: vec![1] };
+    store.set_replica_state("t", 0, 1, &st).unwrap();
+    let record = batch(42, 0, 0, 2, now_ms());
+    let fence = |expected| {
+        move |epoch| {
+            if epoch == Some(expected) { Ok(()) } else { Err(replica::FENCED_LEADER_EPOCH) }
+        }
+    };
+    assert_eq!(part.append_checked(&record, true, None, Some(0), true, fence(2)), Ok((0, 2, Some(2))));
+    let other = batch(43, 0, 0, 1, now_ms());
+    assert_eq!(part.append_as_leader(&other, true, None), Ok((2, 3, Some(2))));
+    assert_eq!(part.read(0, 1024, true).unwrap().0, 0);
+    assert_eq!(part.append_checked(&record, true, None, Some(0), true, fence(2)), Ok((0, 2, Some(2))));
+
+    let timeout = Duration::from_secs(1);
+    assert_eq!(store.append_scheduled(("t", id, 0), &record, Some(0), true, fence(2), timeout).await, 0);
+    assert_eq!(part.read(0, 1024, true).unwrap().0, 3);
+    assert_eq!(
+        store.append_scheduled(("t", id, 0), &record, Some(3), true, fence(2), timeout).await,
+        replica::FENCED_LEADER_EPOCH
+    );
+
+    let st = ReplicaState { leader_epoch: 3, partition_epoch: 3, ..st };
+    store.set_replica_state("t", 0, 1, &st).unwrap();
+    let next = batch(44, 0, 0, 1, now_ms());
+    assert_eq!(
+        store.append_scheduled(("t", id, 0), &next, Some(3), true, fence(2), timeout).await,
+        replica::FENCED_LEADER_EPOCH
+    );
+    assert_eq!(
+        store.append_scheduled(("t", id, 0), &next, Some(0), true, fence(3), timeout).await,
+        replica::FENCED_LEADER_EPOCH
+    );
+    assert_eq!(
+        store.append_scheduled(("t", Uuid::new_v4(), 0), &next, Some(3), true, fence(3), timeout).await,
+        UNKNOWN_TOPIC_OR_PARTITION
+    );
+    assert_eq!(store.append_scheduled(("t", id, 0), &next, Some(3), true, fence(3), timeout).await, 0);
+    assert_eq!(part.read(0, 1024, true).unwrap().0, 4);
+    drop((part, store));
     fs::remove_dir_all(&dir).unwrap();
 }
 

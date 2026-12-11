@@ -98,7 +98,9 @@ yet.
 - A single node is the most tested setup.
 - Clustering is new. It has been tested with crashes, network faults and Jepsen's test suite on
   one machine, but not by an independent Jepsen analysis. [Design and limits](docs/replication.md)
-- Scheduled delivery runs on a single node or a cluster. Built-in CDC runs on a single node only.
+- Scheduled delivery and built-in Postgres CDC both run on a single node or a cluster.
+  In a cluster, the CDC state partition leader runs the connectors. A new leader takes over
+  on failover. [CDC guide](docs/cdc.md)
 - Not supported yet: delegation tokens, Kafka Streams groups (KIP-1071) and request-rate quotas.
 
 The roadmap is in [DESIGN.md](DESIGN.md#roadmap).

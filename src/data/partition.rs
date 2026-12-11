@@ -520,16 +520,26 @@ impl Partition {
         let mut log = self.log.lock().unwrap();
         let epoch = log.leader_check(acks_all)?;
         fence(epoch)?;
-        if expect_next.is_some_and(|x| x != log.next) {
+        let at_expected = expect_next.is_none_or(|x| x == log.next);
+        let replay_at = expect_next.filter(|_| replay);
+        if !at_expected && replay_at.is_none() {
             return Err(super::replica::FENCED_LEADER_EPOCH);
         }
         if h.pid >= 0 {
             match log.check_seq(&h) {
+                // UnifiedLog returns a cached duplicate's original offsets. CDC may be
+                // retrying an uncommitted batch and must wait only for that batch.
+                Ok(Seq::Dup(off)) if let Some(expected) = replay_at => {
+                    if off != expected {
+                        return Err(super::replica::FENCED_LEADER_EPOCH);
+                    }
+                    return Ok((off, off + i64::from(h.last_delta) + 1, epoch));
+                }
                 Ok(Seq::Dup(off)) => return Ok((off, log.next, epoch)),
                 // Cluster intents start a fresh producer at sequence 0 and never wrap.
                 // Kafka's five-batch window can evict an early batch of a large intent.
                 // A later sequence proves the earlier batch landed, since gaps are rejected.
-                Err(OUT_OF_ORDER_SEQUENCE_NUMBER) if replay => {
+                Err(OUT_OF_ORDER_SEQUENCE_NUMBER) if replay && replay_at.is_none() => {
                     let Some(&(_, last, off)) =
                         log.producers.get(&h.pid).filter(|p| p.epoch == h.epoch).and_then(|p| p.recent.back())
                     else {
@@ -544,6 +554,9 @@ impl Partition {
                 Ok(Seq::Append) => {}
             }
             log.check_txn(&h, guard)?;
+        }
+        if !at_expected {
+            return Err(super::replica::FENCED_LEADER_EPOCH);
         }
         self.write(&mut log, buf, &h, epoch).map(|base| (base, log.next, epoch))
     }

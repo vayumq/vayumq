@@ -171,7 +171,7 @@ pub async fn topic(bootstrap: &str, cmd: Topic) -> Result<()> {
 /// together in one batch per partition; an interactive line goes out at once.
 /// Connections to partition leaders: the bootstrap connection on a single node, one per leader
 /// in a cluster (a Kafka client's metadata cache, minus the retries).
-struct Leaders {
+pub(crate) struct Leaders {
     boot: Conn,
     /// partition -> leader address; empty on a single node.
     leader: std::collections::HashMap<i32, String>,
@@ -179,7 +179,7 @@ struct Leaders {
 }
 
 impl Leaders {
-    async fn new(mut boot: Conn, topic: &str) -> Result<Leaders> {
+    pub(crate) async fn new(mut boot: Conn, topic: &str) -> Result<Leaders> {
         let md = boot.metadata(Some(&[topic])).await?;
         let mut leader = std::collections::HashMap::new();
         if md.brokers.len() > 1 {
@@ -194,7 +194,7 @@ impl Leaders {
         Ok(Leaders { boot, leader, conns: Default::default() })
     }
 
-    async fn conn(&mut self, p: i32) -> Result<&mut Conn> {
+    pub(crate) async fn conn(&mut self, p: i32) -> Result<&mut Conn> {
         let Some(addr) = self.leader.get(&p) else { return Ok(&mut self.boot) };
         if !self.conns.contains_key(addr) {
             self.conns.insert(addr.clone(), Conn::connect(addr).await?);
