@@ -5,10 +5,10 @@
 //! Kafka's kafka-topics / kafka-console-producer / kafka-console-consumer where
 //! they map, so existing Kafka users already know them.
 
-use std::io::Write;
+use std::io::{self, Write};
 use std::time::{Duration, Instant};
 
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, bail};
 use bytes::Bytes;
 use clap::{Args, Subcommand};
 use kafka_protocol::messages::*;
@@ -278,7 +278,25 @@ pub async fn produce(bootstrap: &str, a: Produce) -> Result<()> {
     Ok(())
 }
 
+/// Flushes what is left and prints the summary; a reader that closed the pipe is not an error.
+fn finish(out: &mut impl Write, seen: u64) -> Result<()> {
+    match out.flush() {
+        Err(e) if e.kind() == io::ErrorKind::BrokenPipe => return Ok(()),
+        r => r.context("flush stdout")?,
+    }
+    eprintln!("Processed a total of {seen} messages");
+    Ok(())
+}
+
 pub async fn consume(bootstrap: &str, a: Consume) -> Result<()> {
+    let mut interrupt = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())?;
+    tokio::spawn(async move {
+        interrupt.recv().await;
+        // The main thread can be blocked writing to a full pipe. Exit from a runtime
+        // worker so an interrupt needs neither a stdout flush nor runtime shutdown.
+        std::process::exit(128 + libc::SIGINT);
+    });
+
     let mut c = Conn::connect(bootstrap).await?;
     let n = c.partitions(&a.topic, false).await?;
     let parts: Vec<i32> = match a.partition {
@@ -296,7 +314,7 @@ pub async fn consume(bootstrap: &str, a: Consume) -> Result<()> {
     }
     let mut at: Vec<(i32, i64)> = parts.into_iter().zip(offsets).collect();
     let (mut seen, mut last) = (0u64, Instant::now());
-    let mut out = std::io::stdout().lock();
+    let mut out = io::stdout().lock();
     loop {
         let mut got = vec![];
         for group in route.by_leader(&at) {
@@ -305,27 +323,40 @@ pub async fn consume(bootstrap: &str, a: Consume) -> Result<()> {
         }
         for (p, _hw, recs) in got {
             for r in recs {
-                if a.print_offset {
-                    write!(out, "{p}\t{}\t", r.offset)?;
+                let written = (|| -> io::Result<()> {
+                    if a.print_offset {
+                        write!(out, "{p}\t{}\t", r.offset)?;
+                    }
+                    if a.print_key {
+                        write!(out, "{}\t", r.key.as_deref().map_or("null".into(), String::from_utf8_lossy))?;
+                    }
+                    out.write_all(r.value.as_deref().unwrap_or(b"null"))?;
+                    out.write_all(b"\n")
+                })();
+                // Like Kafka's ConsoleConsumer.checkErr, stop when the output closes.
+                // Rust ignores SIGPIPE, so a closed pipe is reported as BrokenPipe.
+                if let Err(e) = written {
+                    if e.kind() == io::ErrorKind::BrokenPipe {
+                        return Ok(());
+                    }
+                    return Err(e)
+                        .with_context(|| format!("write stdout for {} partition {p} offset {}", a.topic, r.offset));
                 }
-                if a.print_key {
-                    write!(out, "{}\t", r.key.as_deref().map_or("null".into(), String::from_utf8_lossy))?;
-                }
-                out.write_all(r.value.as_deref().unwrap_or(b"null"))?;
-                out.write_all(b"\n")?;
                 if let Some(x) = at.iter_mut().find(|x| x.0 == p) {
                     x.1 = r.offset + 1; // a partition we didn't ask for is ignored, not a panic
                 }
                 seen += 1;
                 last = Instant::now();
                 if a.max_messages.is_some_and(|m| seen >= m) {
-                    out.flush()?;
-                    eprintln!("Processed a total of {seen} messages");
-                    return Ok(());
+                    return finish(&mut out, seen);
                 }
             }
         }
-        out.flush()?;
+        // One flush per poll, not per record.
+        match out.flush() {
+            Err(e) if e.kind() == io::ErrorKind::BrokenPipe => return Ok(()),
+            r => r.with_context(|| format!("flush stdout for {}", a.topic))?,
+        }
         if a.timeout_ms.is_some_and(|t| last.elapsed() >= Duration::from_millis(t)) {
             eprintln!("Processed a total of {seen} messages");
             return Ok(());

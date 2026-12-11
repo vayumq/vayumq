@@ -12,6 +12,14 @@ Both share committed offsets (OffsetCommit / OffsetFetch), ListGroups, DeleteGro
 durable group log. `kafka-consumer-groups.sh --list/--describe/--reset-offsets/--delete` works on
 groups of either protocol.
 
+## Reading records from the CLI
+
+`vayu consume` reads partitions directly without joining a group or committing offsets.
+For example, `vayu consume orders --from-beginning | jq .` prints JSON records from
+the earliest offset. Ctrl-C exits the consumer with status 130, including when a slow
+reader fills the pipe. If the reader closes the pipe first, the consumer exits quietly
+with status 0 when it next writes.
+
 ## The consumer protocol (KIP-848)
 
 Follows Kafka's group coordinator (`group-coordinator/.../GroupMetadataManager.java`,
