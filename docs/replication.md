@@ -412,8 +412,22 @@ same way Raft and metadata proposals do: with cluster certificates only brokers 
   (AlterReplicaLogDirs accepts only that dir). No ELR (KIP-966 eligible leader replicas); unclean election only on
   request.
 - The rebalancer's imbalance percentage counts partitions, not load.
-- **Scheduled topics (`vayu.schedule`) and built-in CDC are disabled in cluster mode** (warning at
-  start); they assume one node owns the topics.
+- **Built-in CDC is disabled in cluster mode** (warning at start).
+- Scheduled topics use the cluster's default replication factor. A new cluster creates
+  `vayu.schedule` and `__vayu_schedule_state` once enough brokers register to meet that factor.
+  The schedule partition leader resumes delivery from replicated intents on failover.
+  Destination leaders check scheduler ownership against the metadata quorum. If the target or
+  quorum is temporarily unavailable, the intent is retried. When metadata elects a new state or
+  target leader, the scheduler abandons requests to the previous leader and recovers from
+  replicated state. Followers also abandon pending fetches to their previous leader. An intent
+  for a deleted target is logged and discarded, even if a new topic has the same name.
+- Delivery times use broker wall clocks. Keep broker clocks synchronized. After a backward
+  step, a record waits until its due time is reached. Replays rely on the target's producer
+  state, which expires after `producer.id.expiration.ms` (one day by default).
+- In cluster mode the scheduler manages retention and deletion of its two topics. It advances
+  the replicated input log start only past records that are delivered and no longer needed
+  for replay. During a rolling upgrade, delivery can pause until the controller and the
+  schedule, state and target partition leaders support the scheduler RPC.
 - **Converting an existing single-node data dir into a cluster** is not supported: start the
   cluster on empty data dirs.
 - `__consumer_offsets` is a single partition (one coordinator for all groups) and is not

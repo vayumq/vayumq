@@ -8,6 +8,10 @@ All notable changes to VayuMQ are listed here. The format follows
 
 ### Added
 
+- Scheduled topics in cluster mode. Schedule partition leaders use replicated delivery intents
+  and producer sequences to resume delivery after failover without losing or duplicating records
+  within the producer-id expiration window. `tests/schedule-cluster.sh` checks broker pauses,
+  stale writes, target recreation and due-to-visible delivery latency.
 - `tests/jepsen/`: runs Jepsen's Kafka test suite (jepsen-io/redpanda) against a 5-node cluster in
   Docker. The queue workload is valid under partitions, kill, pause, transactions and crashing
   clients ([results](tests/jepsen/README.md)).
@@ -16,6 +20,8 @@ All notable changes to VayuMQ are listed here. The format follows
 
 - `vayu consume` exits promptly on Ctrl-C even when stdout is blocked by a full pipe.
   If the reader closes the pipe first, the consumer exits quietly with status 0.
+- Scheduled delivery and follower replication switch to the new partition leader when metadata
+  changes, even if an RPC to a paused broker is still waiting for a reply.
 - A new leader whose high watermark has not yet reached the start of its epoch answers ListOffsets
   with OFFSET_NOT_AVAILABLE instead of an end offset older than acknowledged writes (KIP-207).
   Found by Jepsen's list-append workload.

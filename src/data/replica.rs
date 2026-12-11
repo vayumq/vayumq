@@ -488,7 +488,7 @@ impl Partition {
     /// (ReplicaFetcherThread: maybeIncrementLogStartOffset(LeaderOffsetIncremented)).
     pub(super) fn follow_start(&self, leader_start: i64) {
         let hw = self.log.lock().unwrap().hw;
-        let _ = self.advance_start(leader_start.min(hw)); // a storage error is logged there
+        let _ = self.advance_start(leader_start.min(hw), None); // a storage error is logged there
     }
 
     /// The lowest log start among this replica and every live one (Partition.lowWatermarkIfLeader;
@@ -654,27 +654,58 @@ impl Store {
     /// replica has moved too. Returns (low watermark, error code).
     pub async fn delete_records(&self, topic: &str, p: i32, offset: i64, timeout: Duration) -> (i64, i16) {
         let Some(part) = self.partition(topic, p) else { return (-1, UNKNOWN_TOPIC_OR_PARTITION) };
-        if let Err(code) = part.check_leader(-1) {
-            return (-1, code);
-        }
-        let target = {
+        self.delete_records_on(part, offset, None, timeout).await
+    }
+
+    /// Scheduler GC is bound to the source topic incarnation and leadership epoch.
+    pub async fn delete_scheduled_records(
+        &self,
+        topic: &str,
+        id: Uuid,
+        p: i32,
+        epoch: i32,
+        offset: i64,
+        timeout: Duration,
+    ) -> (i64, i16) {
+        let Some(t) = self.get(topic).filter(|t| t.info.id == id) else { return (-1, UNKNOWN_TOPIC_OR_PARTITION) };
+        let Some(part) = usize::try_from(p).ok().and_then(|p| t.parts.get(p)) else {
+            return (-1, UNKNOWN_TOPIC_OR_PARTITION);
+        };
+        self.delete_records_on(part.clone(), offset, Some(epoch), timeout).await
+    }
+
+    async fn delete_records_on(
+        &self,
+        part: Arc<Partition>,
+        offset: i64,
+        expected: Option<i32>,
+        timeout: Duration,
+    ) -> (i64, i16) {
+        let (target, epoch) = {
             let log = part.log.lock().unwrap();
-            if log.deleted {
-                return (-1, UNKNOWN_TOPIC_OR_PARTITION);
+            let epoch = match log.leader_check(false) {
+                Ok(epoch) => epoch,
+                Err(code) => return (-1, code),
+            };
+            if expected.is_some() && expected != epoch {
+                return (-1, FENCED_LEADER_EPOCH);
             }
             if !log.cfg.delete {
                 return (-1, POLICY_VIOLATION); // compact-only topic
             }
-            if offset == -1 { log.hw } else { offset }
+            (if offset == -1 { log.hw } else { offset }, epoch)
         };
         if target < 0 {
             return (-1, OFFSET_OUT_OF_RANGE);
         }
-        if let Err(code) = part.advance_start(target) {
+        if let Err(code) = part.advance_start(target, epoch) {
             return (-1, code);
         }
         let deadline = Instant::now() + timeout;
         loop {
+            if let Err(code) = part.check_leader(epoch.unwrap_or(-1)) {
+                return (-1, code);
+            }
             let low = part.low_watermark();
             if low >= target {
                 return (low, 0);
@@ -723,16 +754,66 @@ impl Store {
     /// Leader: appends one batch with acks=all semantics and waits for the ISR (internal writers:
     /// the group coordinator). Returns the error code, 0 when replicated.
     pub async fn append_replicated(&self, topic: &str, p: i32, batch: &[u8], timeout: Duration) -> i16 {
+        self.append_replicated_at(topic, p, batch, None, timeout).await
+    }
+
+    /// `append_replicated` as a compare-and-append: refused with FENCED_LEADER_EPOCH unless the
+    /// log ends at `expect_next` (see `Partition::append_as_leader_at`).
+    pub async fn append_replicated_at(
+        &self,
+        topic: &str,
+        p: i32,
+        batch: &[u8],
+        expect_next: Option<i64>,
+        timeout: Duration,
+    ) -> i16 {
         let Some(part) = self.partition(topic, p) else { return UNKNOWN_TOPIC_OR_PARTITION };
         if super::disk::full() {
             return KAFKA_STORAGE_ERROR;
         }
-        let (_, target, epoch) = match part.append_as_leader(batch, true, None) {
+        let (_, target, epoch) = match part.append_as_leader_at(batch, true, None, expect_next) {
             Ok(r) => r,
             Err(code) => return code,
         };
+        self.finish_internal_append(part, target, epoch, timeout).await
+    }
+
+    /// Fence an internal append against a topic incarnation and the scheduler's ownership.
+    pub async fn append_scheduled(
+        &self,
+        (topic, id, p): (&str, Uuid, i32),
+        batch: &[u8],
+        expect_next: Option<i64>,
+        replay: bool,
+        fence: impl FnOnce(Option<i32>) -> Result<(), i16>,
+        timeout: Duration,
+    ) -> i16 {
+        let Some(t) = self.get(topic).filter(|t| t.info.id == id) else { return UNKNOWN_TOPIC_OR_PARTITION };
+        let Some(part) = usize::try_from(p).ok().and_then(|p| t.parts.get(p)) else {
+            return UNKNOWN_TOPIC_OR_PARTITION;
+        };
+        if super::disk::full() {
+            return KAFKA_STORAGE_ERROR;
+        }
+        match part.append_checked(batch, true, None, expect_next, replay, fence) {
+            Ok((_, target, epoch)) => self.finish_internal_append(part.clone(), target, epoch, timeout).await,
+            Err(code) => code,
+        }
+    }
+
+    async fn finish_internal_append(
+        &self,
+        part: Arc<Partition>,
+        target: i64,
+        epoch: Option<i32>,
+        timeout: Duration,
+    ) -> i16 {
         self.appended.notify_waiters();
-        part.clone().make_durable(target).await;
+        // Like Produce, finish the fsync even if the caller is cancelled after the append.
+        // Otherwise the log end can stay ahead of the high watermark and fence all retries.
+        if tokio::spawn(part.clone().make_durable(target)).await.is_err() {
+            return KAFKA_STORAGE_ERROR;
+        }
         match epoch {
             Some(e) => part.wait_replicated(target, e, timeout).await,
             None => 0,

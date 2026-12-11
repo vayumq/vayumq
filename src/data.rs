@@ -34,7 +34,8 @@
 //! files; only bytes after the checkpoint position are CRC-checked and re-indexed
 //! (Kafka's recovery point + producer snapshot, merged into one file). Checkpoints
 //! are written on every segment roll and every `MAINTENANCE_EVERY`, so after a
-//! crash at most the active segment is scanned.
+//! crash at most the active segment is scanned. State-topic retention keeps the segment with the
+//! last committed scheduler state, even if a new segment contains an uncommitted replacement.
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::fs::{self, File, OpenOptions};
@@ -419,11 +420,19 @@ async fn maintenance(topics: std::sync::Weak<Topics>) {
     loop {
         tick.tick().await;
         let Some(topics) = topics.upgrade() else { return };
-        let parts: Vec<_> = topics.read().unwrap().values().flat_map(|t| t.parts.clone()).collect();
+        let parts: Vec<_> = topics
+            .read()
+            .unwrap()
+            .values()
+            .flat_map(|t| {
+                let keep_latest = t.info.name == crate::schedule::STATE_TOPIC;
+                t.parts.iter().map(move |p| (p.clone(), keep_latest))
+            })
+            .collect();
         drop(topics);
         let _ = tokio::task::spawn_blocking(move || {
-            for p in parts {
-                if let Err(e) = p.retain(now_ms()) {
+            for (p, keep_latest) in parts {
+                if let Err(e) = p.retain(now_ms(), keep_latest) {
                     tracing::error!("{}: retention: {e}", p.dir.display());
                 }
                 if let Err(e) = p.checkpoint() {

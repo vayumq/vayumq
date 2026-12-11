@@ -48,6 +48,10 @@ pub const SHARE: u8 = 13;
 /// reply the response frame. The built-in console uses it to reach partition leaders and group
 /// coordinators as the logged-in user. It trusts the internal port as Raft and PROPOSE already do.
 pub const FORWARD: u8 = 14;
+/// The scheduler reading or appending on a partition leader (`crate::schedule`).
+pub const SCHEDULE: u8 = 15;
+/// A scheduler's source and destination metadata check against the quorum.
+pub const SCHEDULE_METADATA: u8 = 16;
 
 /// Snapshots and fetch replies fit well below this.
 const MAX_FRAME: usize = 256 << 20;

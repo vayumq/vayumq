@@ -452,12 +452,18 @@ async fn alter_topic(
     if let Err(e) = b.store.check_topic_configs(&name, &changes) {
         return (INVALID_CONFIG, Some(e));
     }
-    if !validate_only && let Some(c) = &b.cluster {
+    if let Some(c) = &b.cluster {
         // A cluster changes the replicated metadata; every node applies it to its partitions.
         let configs = match b.store.merged_topic_configs(&name, &changes) {
             Ok(m) => m,
             Err(e) => return (INVALID_CONFIG, Some(e)),
         };
+        if let Err((code, msg)) = crate::cluster::meta::check_schedule_configs(&name, &configs) {
+            return (code, Some(msg));
+        }
+        if validate_only {
+            return (0, None);
+        }
         return match c.propose(crate::cluster::Cmd::SetConfigs { name: name.clone(), configs: configs.clone() }).await {
             Ok(()) => {
                 c.wait_for(|m| m.topics.get(&name).is_some_and(|t| t.configs == configs)).await;
@@ -512,11 +518,16 @@ pub async fn delete_topics(b: &Broker, r: DeleteTopicsRequest, _v: i16) -> Delet
                 None => out.with_error_code(if name.is_some() { UNKNOWN_TOPIC_OR_PARTITION } else { UNKNOWN_TOPIC_ID }),
                 Some(t) => {
                     let out = out.with_name(Some(TopicName(s(t.name.clone())))).with_topic_id(t.id);
-                    match delete_topic(b, &t.name).await {
-                        Ok(()) => out,
-                        Err(e) => {
-                            tracing::warn!("delete {}: {e:#}", t.name);
-                            out.with_error_code(UNKNOWN_SERVER_ERROR).with_error_message(Some(s(format!("{e:#}"))))
+                    if b.cluster.is_some() && crate::schedule::internal_topic(&t.name) {
+                        out.with_error_code(POLICY_VIOLATION)
+                            .with_error_message(Some(s(format!("Cannot delete scheduler topic {}", t.name))))
+                    } else {
+                        match delete_topic(b, &t.name).await {
+                            Ok(()) => out,
+                            Err(e) => {
+                                tracing::warn!("delete {}: {e:#}", t.name);
+                                out.with_error_code(UNKNOWN_SERVER_ERROR).with_error_message(Some(s(format!("{e:#}"))))
+                            }
                         }
                     }
                 }
@@ -531,9 +542,12 @@ pub async fn delete_topics(b: &Broker, r: DeleteTopicsRequest, _v: i16) -> Delet
 pub async fn delete_records(b: &Broker, r: DeleteRecordsRequest, _v: i16) -> DeleteRecordsResponse {
     let timeout = std::time::Duration::from_millis(r.timeout_ms.max(0) as u64);
     let calls = r.topics.iter().map(|t| {
-        futures_util::future::join_all(
-            t.partitions.iter().map(|p| b.store.delete_records(&t.name, p.partition_index, p.offset, timeout)),
-        )
+        futures_util::future::join_all(t.partitions.iter().map(|p| async move {
+            if b.cluster.is_some() && crate::schedule::internal_topic(&t.name) {
+                return (-1, POLICY_VIOLATION);
+            }
+            b.store.delete_records(&t.name, p.partition_index, p.offset, timeout).await
+        }))
     });
     let done = futures_util::future::join_all(calls).await;
     let topics = r.topics.iter().zip(done).map(|(t, done)| {

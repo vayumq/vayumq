@@ -102,6 +102,7 @@ Fetch is the mirror image: `data::fetch` reads whole batches below the high wate
 | Crash (kill -9) | `PORT=9492 KILLS=5 tests/crash.sh` | idempotent acks=all producer; must report 0 lost, 0 duplicated |
 | 3-node cluster | `tests/cluster.sh` | ports 29192-29393, data in /var/tmp/vayu-repl; replicas must be byte-identical |
 | Failover (kill -9 the leader) | `ROUNDS=10 tests/failover.sh` | must report 0 lost, 0 duplicated; groups resume; nothing acked with 2 of 3 down |
+| Scheduled delivery failover | `CARGO_BUILD_JOBS=2 cargo build --release` then `tests/schedule-cluster.sh` | Reuses the binary (`VAYU_BIN` overrides the path), times each phase and checks when records become visible after kill and pause |
 | Lint | `cargo fmt --all --check && cargo clippy --all-targets -- -D warnings` | CI fails on any warning |
 | Dependencies | `cargo deny check` | licenses, advisories, sources (`deny.toml`) |
 | Examples | `python examples/python/produce_consume.py` (etc.) | see [`examples/`](examples/) |

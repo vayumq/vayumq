@@ -21,7 +21,11 @@
 //! - Data: each node reconciles its local partitions with the metadata (`reconcile`, Kafka's
 //!   ReplicaManager.applyDelta): leader, follower or nothing; a follower runs a fetcher task
 //!   (`follow`, Kafka's ReplicaFetcherThread) that pulls from the leader over the internal port.
+//!   A leader change interrupts the outstanding fetch before the follower fetches from its
+//!   new leader.
 //!   The log-level rules (high watermark, ISR, truncation) live in `data/replica.rs`.
+//! - Scheduled delivery uses the same replica leaders for state and target writes. A ReadIndex
+//!   against the metadata quorum fences deposed schedulers before writes are admitted.
 //!
 //! See docs/replication.md for the design, the guarantees and what is not done yet.
 
@@ -126,6 +130,25 @@ pub struct Cluster {
     ready: std::sync::atomic::AtomicBool,
 }
 
+#[derive(serde::Serialize, serde::Deserialize)]
+pub struct ScheduleMetadata {
+    pub owner: Option<(Uuid, i32, i32)>,
+    pub destinations: Vec<ScheduleDestination>,
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+pub struct ScheduleDestination {
+    pub leader: Option<(Uuid, i32, i32)>,
+    pub topic: Option<(Uuid, i32)>,
+}
+
+fn partition_leader(m: &Meta, topic: &str, p: i32) -> Option<(Uuid, i32, i32)> {
+    let t = m.topics.get(topic)?;
+    let part = t.parts.get(usize::try_from(p).ok()?)?;
+    m.brokers.get(&part.leader).filter(|b| !b.fenced)?;
+    Some((t.id, part.leader, part.leader_epoch))
+}
+
 /// `--peers 1@host:port,2@host:port`.
 pub fn parse_peers(s: &str) -> Result<BTreeMap<i32, String>> {
     let mut out = BTreeMap::new();
@@ -225,6 +248,63 @@ impl Cluster {
     /// A copy of the current metadata as this node has applied it.
     pub fn meta(&self) -> Meta {
         self.meta.lock().unwrap().clone()
+    }
+
+    /// A topic's id and partition count, without copying the metadata.
+    pub fn topic_info(&self, name: &str) -> Option<(Uuid, i32)> {
+        self.meta.lock().unwrap().topics.get(name).map(|t| (t.id, t.parts.len() as i32))
+    }
+
+    pub fn topic_overrides(&self, name: &str) -> Option<BTreeMap<String, String>> {
+        self.meta.lock().unwrap().topics.get(name).map(|t| t.configs.clone())
+    }
+
+    /// Can an internal topic be created at the configured default replication factor yet?
+    pub fn default_rf_available(&self) -> bool {
+        self.meta.lock().unwrap().brokers.values().filter(|b| !b.fenced).count() >= self.default_rf as usize
+    }
+
+    /// A tombstone distinguishes deletion from a topic whose creation has not reached this node.
+    pub fn topic_deleted(&self, id: Uuid) -> bool {
+        self.meta.lock().unwrap().deleted.contains(&id)
+    }
+
+    /// Topic incarnation and current leader, without copying metadata.
+    pub fn partition_leader(&self, topic: &str, p: i32) -> Option<(Uuid, i32, i32)> {
+        partition_leader(&self.meta.lock().unwrap(), topic, p)
+    }
+
+    /// Read committed metadata at the controller, even when a broker has just resumed and
+    /// still has its old metadata. Kafka's ReplicationControlManager fences brokers, and
+    /// openraft's ReadIndex makes this check independent of the receiver's metadata lag.
+    pub async fn schedule_metadata(&self, p: i32, dests: &[(&str, i32)]) -> Result<ScheduleMetadata> {
+        let leader = self.controller().context("no controller for scheduler fence")?;
+        if leader == self.me {
+            return self.read_schedule_metadata(p, dests).await;
+        }
+        let addr = self.addr_of(leader).context("no internal address for controller")?;
+        let req = serde_json::to_vec(&(p, dests))?;
+        let reply = rpc::Conn::new(addr).call(rpc::SCHEDULE_METADATA, &req, crate::schedule::FENCE_TIMEOUT).await?;
+        Ok(serde_json::from_slice(&reply)?)
+    }
+
+    async fn read_schedule_metadata(&self, p: i32, dests: &[(&str, i32)]) -> Result<ScheduleMetadata> {
+        tokio::time::timeout(
+            crate::schedule::FENCE_TIMEOUT,
+            self.raft.ensure_linearizable(openraft::ReadPolicy::ReadIndex),
+        )
+        .await??;
+        let m = self.meta.lock().unwrap();
+        Ok(ScheduleMetadata {
+            owner: partition_leader(&m, crate::schedule::TOPIC, p),
+            destinations: dests
+                .iter()
+                .map(|&(topic, partition)| ScheduleDestination {
+                    leader: partition_leader(&m, topic, partition),
+                    topic: m.topics.get(topic).map(|t| (t.id, t.parts.len() as i32)),
+                })
+                .collect(),
+        })
     }
 
     /// Internal address of node `id`: from the Raft membership (so nodes added later are found),
@@ -334,18 +414,24 @@ impl Cluster {
 
     /// Waits up to 5 s until this node's metadata satisfies `f`.
     pub async fn wait_for(&self, f: impl Fn(&Meta) -> bool) {
+        let _ = tokio::time::timeout(Duration::from_secs(5), self.wait_for_metadata(f)).await;
+    }
+
+    /// Signals work routed to a specific topic incarnation, leader and epoch to retry.
+    pub(crate) async fn wait_for_leader_change(&self, topic: &str, p: i32, leader: (Uuid, i32, i32)) {
+        self.wait_for_metadata(|m| partition_leader(m, topic, p) != Some(leader)).await;
+    }
+
+    async fn wait_for_metadata(&self, f: impl Fn(&Meta) -> bool) {
         let mut rx = self.changed.clone();
-        let _ = tokio::time::timeout(Duration::from_secs(5), async {
-            loop {
-                if f(&self.meta.lock().unwrap()) {
-                    return;
-                }
-                if rx.changed().await.is_err() {
-                    return;
-                }
+        loop {
+            if f(&self.meta.lock().unwrap()) {
+                return;
             }
-        })
-        .await;
+            if rx.changed().await.is_err() {
+                return;
+            }
+        }
     }
 
     /// Controller side of a heartbeat: note the time; (re)register the broker if needed.
@@ -1022,6 +1108,11 @@ async fn handle(b: &Arc<Broker>, c: &Arc<Cluster>, kind: u8, body: Vec<u8>) -> i
             out
         }
         rpc::SHARE => crate::share::serve_rpc(b, &body).await?,
+        rpc::SCHEDULE => crate::schedule::serve_rpc(b, &body).await?,
+        rpc::SCHEDULE_METADATA => {
+            let (p, dests): (i32, Vec<(&str, i32)>) = serde_json::from_slice(&body).map_err(io::Error::other)?;
+            json(&c.read_schedule_metadata(p, &dests).await.map_err(io::Error::other)?)
+        }
         k => return Err(io::Error::other(format!("unknown internal request kind {k}"))),
     })
 }
@@ -1165,7 +1256,7 @@ fn reconcile_topic(
             }
             let key = (name.clone(), i as i32);
             if matches!(role, Role::Follower(_)) && fetchers.get(&key).is_none_or(|h| h.is_finished()) {
-                fetchers.insert(key.clone(), tokio::spawn(follow(b.clone(), c.clone(), key.0, key.1)));
+                fetchers.insert(key.clone(), tokio::spawn(follow(b.clone(), c.clone(), key.0, key.1, t.id)));
             }
         }
     }
@@ -1175,7 +1266,7 @@ fn reconcile_topic(
 /// Follower loop for one partition (ReplicaFetcherThread): fetch from the leader at our log
 /// end, truncate when told the logs diverge, append + fsync, take the leader's high watermark.
 /// Ends when this node stops following the partition.
-async fn follow(b: Arc<Broker>, c: Arc<Cluster>, topic: String, p: i32) {
+async fn follow(b: Arc<Broker>, c: Arc<Cluster>, topic: String, p: i32, id: Uuid) {
     let mut conns: HashMap<i32, rpc::Conn> = HashMap::new();
     let pause = || tokio::time::sleep(Duration::from_millis(200));
     loop {
@@ -1202,7 +1293,23 @@ async fn follow(b: Arc<Broker>, c: Arc<Cluster>, topic: String, p: i32) {
         };
         let body = serde_json::to_vec(&req).expect("invariant: serializes");
         let conn = conns.entry(leader).or_insert_with(|| rpc::Conn::new(addr));
-        let out = match conn.call(rpc::FETCH, &body, FETCH_WAIT + Duration::from_secs(5)).await {
+        // Like Kafka's ReplicaFetcherManager, stop fetching from the old leader when the
+        // metadata changes. An outstanding fetch to a paused broker can otherwise delay ISR
+        // replication on its replacement. Drop the interrupted connection with its unread reply.
+        let result = tokio::select! {
+            biased;
+            _ = c.wait_for_leader_change(&topic, p, (id, leader, leader_epoch)) => {
+                conns.remove(&leader);
+                tracing::debug!("{topic}-{p}@{offset}: stopped fetch from node {leader} in epoch {leader_epoch}: leadership changed");
+                if c.topic_info(&topic).is_none_or(|(current, _)| current != id) {
+                    return;
+                }
+                pause().await; // let reconcile apply the new role locally
+                continue;
+            }
+            result = conn.call(rpc::FETCH, &body, FETCH_WAIT + Duration::from_secs(5)) => result,
+        };
+        let out = match result {
             Ok(o) => o,
             Err(_) => {
                 pause().await;

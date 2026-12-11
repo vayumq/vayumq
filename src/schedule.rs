@@ -10,22 +10,31 @@
 //! to murmur2(key) % partitions like Kafka's default partitioner, so they share a partition with
 //! the key's unscheduled records; null keys go to schedule offset % partitions.
 //!
-//! Storage (Kafka's internal-topic pattern, so replication later covers it for free):
+//! Storage (Kafka's internal-topic pattern, replicated in cluster mode):
 //!   `vayu.schedule`          the pending records themselves, retention off; whole segments below
-//!                            the lowest undelivered offset are deleted by the scheduler.
-//!   `__vayu_schedule_state`  one partition per schedule partition; its last record is the whole
-//!                            scheduler state for that partition (retention.bytes keeps ~1 MiB).
+//!                            the lowest offset needed for delivery or replay are deleted.
+//!   `__vayu_schedule_state`  one partition per schedule partition; retention keeps the latest
+//!                            committed state even while its successor is being replicated.
 //!
 //! Progress is a time cursor, not a set of acked offsets: records are delivered in (due, offset)
 //! order, so with state (K, S) the delivered records are exactly those with offset < S and
 //! (due, offset) <= K. A record that arrives already past K ("late", e.g. a past due time) is
 //! delivered by the next state write, which also advances S over it.
 //!
-//! Exactly once: every state record is written (fsynced) *before* its deliveries and lists them as
-//! an intent: (target partition, first sequence, schedule offsets), sent with a producer id owned
-//! by this scheduler incarnation. On restart the last intent is re-sent with the same producer id
-//! and sequences, so whatever already landed is answered as a duplicate by the idempotent-producer
-//! check in data.rs (`Log::check_seq`) and the rest is appended. Then a fresh producer id is used.
+//! Exactly once: every state record is made durable (acks=all) *before* delivery and lists it as
+//! an intent with target partitions, producer sequences and schedule offsets. Recovery replays
+//! the last intent with the original producer id and sequences. Kafka's idempotent-producer check
+//! deduplicates recorded batches. Cluster intents each use a fresh producer id and sequences
+//! starting at zero, so a later sequence also proves that an older batch of the intent landed.
+//!
+//! In a cluster, each schedule partition leader runs a scheduler. Destination leaders check the
+//! source and destination epochs against the metadata quorum before admitting a write. On takeover
+//! the scheduler compare-and-appends the last committed state at its expected log end before
+//! replaying it. A delivery already admitted before fencing is covered by the same replay and
+//! deduplication. Planned deliveries name the target topic id so they cannot cross a recreation.
+//! A destination leader change interrupts RPCs to the old destination so recovery can follow
+//! the new leader while the old broker is still paused.
+//! Garbage collection advances the replicated log start only below pending and replay offsets.
 //!
 //! Index: per partition a binary heap of (due ms, offset), 16 bytes per pending record; payloads
 //! stay in the log and are read back when due. That is the in-memory part of Pulsar's
@@ -34,7 +43,7 @@
 //! earliest entry, never one timer per message. Memory is capped like a timing wheel's overflow
 //! (Kafka TimingWheel.java): past `INDEX_CAP` entries the latest-due half is dropped and a horizon
 //! H remembered; records due >= H are re-read from the log (from the lowest dropped offset) when H
-//! comes near. Bound: <= 2 x INDEX_CAP x 16 B (Vec growth) per schedule partition.
+//! comes near. The cap is soft when many records share a due millisecond (see `evict`).
 // Limit: no on-disk index snapshot, restart re-reads the pending part of the log; Pulsar-style
 // bucket snapshots (bucket/ImmutableBucket.java) if startup with 100M+ pending is too slow.
 // Limit: a delivery replayed after a restart is deduplicated by producer state, which expires after
@@ -42,11 +51,12 @@
 
 use std::cmp::Reverse;
 use std::collections::{BinaryHeap, HashMap, HashSet};
+use std::io;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
-use bytes::{Bytes, BytesMut};
+use bytes::{Buf, Bytes, BytesMut};
 use kafka_protocol::indexmap::IndexMap;
 use kafka_protocol::messages::fetch_request::{FetchPartition, FetchTopic};
 use kafka_protocol::messages::list_offsets_request::{ListOffsetsPartition, ListOffsetsTopic};
@@ -54,9 +64,12 @@ use kafka_protocol::messages::produce_response::{BatchIndexAndErrorMessage, Part
 use kafka_protocol::messages::*;
 use kafka_protocol::protocol::StrBytes;
 use kafka_protocol::records::{Compression, Record, RecordBatchEncoder, RecordEncodeOptions, TimestampType};
+use serde::{Deserialize, Serialize};
+use uuid::Uuid;
 
 use crate::client::{self, topic_name};
-use crate::data;
+use crate::cluster::{Cluster, Cmd, rpc};
+use crate::data::{self, Role};
 use crate::server::Broker;
 
 pub const TOPIC: &str = "vayu.schedule";
@@ -65,8 +78,17 @@ pub const H_TARGET: &str = "vayu-target";
 pub const H_AT: &str = "vayu-deliver-at";
 pub const H_AFTER: &str = "vayu-deliver-after";
 
+pub fn internal_topic(name: &str) -> bool {
+    matches!(name, TOPIC | STATE_TOPIC)
+}
+
 const CORRUPT_MESSAGE: i16 = 2;
 const INVALID_TOPIC_EXCEPTION: i16 = 17;
+const TOPIC_ALREADY_EXISTS: i16 = 36;
+const INVALID_PARTITIONS: i16 = 37;
+const OUT_OF_ORDER_SEQUENCE_NUMBER: i16 = 45;
+const FENCED_LEADER_EPOCH: i16 = 74;
+const REQUEST_TIMED_OUT: i16 = 7;
 const INVALID_RECORD: i16 = 87;
 
 /// Longest idle wait between scans; also bounds how late a newly produced due record is noticed.
@@ -86,6 +108,11 @@ const INDEX_CAP: usize = 1 << 20;
 /// Re-read dropped entries this long before the horizon is reached.
 const LOOKAHEAD_MS: i64 = 1000;
 const GC_EVERY: Duration = Duration::from_secs(10);
+const WRITE_TIMEOUT: Duration = Duration::from_secs(10);
+pub const FENCE_TIMEOUT: Duration = Duration::from_secs(2);
+const LEADERSHIP_TICK: Duration = Duration::from_millis(250);
+const STATE_CONFIGS: [(&str, &str); 3] =
+    [("retention.ms", "-1"), ("retention.bytes", "1048576"), ("segment.bytes", "1048576")];
 
 /// Read-only view for the console, per schedule partition: (indexed pending, more due after the
 /// index horizon, next due ms). Updated once per scheduler loop.
@@ -166,7 +193,11 @@ fn parse_iso(s: &str) -> Option<i64> {
     let offset = match &b[at..] {
         [b'Z' | b'z'] => 0,
         [sign @ (b'+' | b'-'), _, _, b':', _, _] => {
-            let m = num(at + 1, 2)? * 60 + num(at + 4, 2)?;
+            let (hours, minutes) = (num(at + 1, 2)?, num(at + 4, 2)?);
+            if minutes > 59 || hours > 18 || (hours == 18 && minutes != 0) {
+                return None;
+            }
+            let m = hours * 60 + minutes;
             if *sign == b'+' { m } else { -m }
         }
         _ => return None,
@@ -223,10 +254,10 @@ fn check_batch(b: &Broker, records: Bytes) -> Result<(), (i16, Option<i32>, Stri
     for (i, r) in recs.iter().enumerate() {
         let bad = |m: String| (INVALID_RECORD, Some(i as i32), format!("{TOPIC}: record {i}: {m}"));
         let (_, target) = parse(r).map_err(bad)?;
-        if target == TOPIC || target == STATE_TOPIC {
+        if internal_topic(&target) {
             return Err(bad(format!("{H_TARGET} cannot be the internal topic {target}")));
         }
-        if b.store.topic(&target).is_none() {
+        if target_info(b, &target).is_none() {
             return Err(bad(format!("unknown {H_TARGET} topic {target:?} (create it first)")));
         }
     }
@@ -250,8 +281,144 @@ pub fn add_rejected(
 }
 
 // ---------------------------------------------------------------------------
-// Broker-internal client helpers (the scheduler goes through the same Produce/Fetch/ListOffsets
-// paths as any client, so it gets their validation, durability and dedup).
+// Broker-internal client helpers: the same log validation, durability and dedup as clients.
+
+fn target_info(b: &Broker, topic: &str) -> Option<(Uuid, i32)> {
+    match &b.cluster {
+        Some(c) => c.topic_info(topic),
+        None => b.store.topic(topic).map(|t| (t.id, t.partitions)),
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+struct Owner {
+    id: Uuid,
+    p: i32,
+    node: i32,
+    epoch: i32,
+}
+
+impl Owner {
+    fn matches(self, leader: Option<(Uuid, i32, i32)>) -> bool {
+        leader == Some((self.id, self.node, self.epoch))
+    }
+}
+
+/// `None` means a single-node store. Cluster routes use the metadata epoch even for local calls.
+fn route(b: &Broker, topic: &str, p: i32) -> Result<Option<(Owner, Option<String>)>> {
+    let Some(c) = &b.cluster else { return Ok(None) };
+    let (id, node, epoch) = c.partition_leader(topic, p).with_context(|| format!("no leader for {topic}-{p}"))?;
+    let addr = if node == b.node_id {
+        None
+    } else {
+        Some(c.addr_of(node).with_context(|| format!("no internal address for node {node} leading {topic}-{p}"))?)
+    };
+    Ok(Some((Owner { id, p, node, epoch }, addr)))
+}
+
+/// `rpc::SCHEDULE`: u32 JSON header length, header, then the raw batch for Append.
+#[derive(Serialize, Deserialize)]
+struct Rpc<'a> {
+    topic: &'a str,
+    dest: Owner,
+    op: Op,
+}
+
+#[derive(Serialize, Deserialize)]
+enum Op {
+    Append { owner: Owner, expect_next: Option<i64>, due: Option<i64>, replay: bool },
+    Read { at: i64, max_bytes: i32 },
+    Bounds,
+}
+
+async fn call(b: &Broker, addr: String, req: Rpc<'_>, batch: &[u8]) -> Result<Vec<u8>> {
+    let Rpc { topic, dest, .. } = &req;
+    let Owner { id, p, node, epoch } = *dest;
+    let c = b.cluster.as_ref().context("scheduler RPC requires cluster mode")?;
+    let head = serde_json::to_vec(&req)?;
+    let mut body = Vec::with_capacity(4 + head.len() + batch.len());
+    body.extend((head.len() as u32).to_be_bytes());
+    body.extend(head);
+    body.extend_from_slice(batch);
+    // Limit: fresh internal connection per call, as for transaction markers.
+    let mut conn = rpc::Conn::new(addr);
+    tokio::select! {
+        biased;
+        _ = c.wait_for_leader_change(topic, p, (id, node, epoch)) => {
+            bail!("scheduler RPC to {topic}-{p} interrupted: node {node} lost leadership in epoch {epoch}");
+        }
+        reply = conn.call(rpc::SCHEDULE, &body, WRITE_TIMEOUT + Duration::from_secs(5)) => {
+            reply.with_context(|| format!("scheduler RPC to {topic}-{p} on node {node} in epoch {epoch}"))
+        }
+    }
+}
+
+/// Serves an internal request directly on the partition leader, like `rpc::TXN`.
+pub async fn serve_rpc(b: &Broker, mut body: &[u8]) -> io::Result<Vec<u8>> {
+    let size = body.try_get_u32().map_err(io::Error::other)? as usize;
+    let (head, batch) = body.split_at_checked(size).ok_or_else(|| io::Error::other("short scheduler header"))?;
+    let req = serde_json::from_slice(head).map_err(io::Error::other)?;
+    serve_local(b, req, batch, 0).await.map_err(io::Error::other)
+}
+
+fn local_owner(b: &Broker, topic: &str, dest: Owner) -> bool {
+    dest.node == b.node_id
+        && b.store.topic(topic).is_some_and(|t| t.id == dest.id)
+        && b.store.replica_role(topic, dest.p) == Some((Role::Leader, dest.epoch))
+}
+
+async fn serve_local(b: &Broker, req: Rpc<'_>, batch: &[u8], wait_ms: i32) -> Result<Vec<u8>> {
+    let Rpc { topic, dest, op } = req;
+    let p = dest.p;
+    if let Op::Append { owner, expect_next, due, replay } = op {
+        let c = b.cluster.as_ref().context("scheduler RPC requires cluster mode")?;
+        let started = Instant::now();
+        let meta = c.schedule_metadata(owner.p, &[(topic, p)]).await.with_context(|| {
+            format!("{TOPIC}-{} epoch {}: checking scheduler fence for {topic}-{p}", owner.p, owner.epoch)
+        })?;
+        let code = if owner.matches(meta.owner) && dest.matches(meta.destinations.first().and_then(|d| d.leader)) {
+            b.store
+                .append_scheduled(
+                    (topic, dest.id, p),
+                    batch,
+                    expect_next,
+                    replay,
+                    |epoch| {
+                        if started.elapsed() >= FENCE_TIMEOUT
+                            || !owner.matches(c.partition_leader(TOPIC, owner.p))
+                            || !dest.matches(c.partition_leader(topic, p))
+                            || epoch != Some(dest.epoch)
+                            || dest.node != b.node_id
+                        {
+                            return Err(FENCED_LEADER_EPOCH);
+                        }
+                        if due.is_some_and(|ms| now_ms() < ms) {
+                            return Err(REQUEST_TIMED_OUT);
+                        }
+                        Ok(())
+                    },
+                    WRITE_TIMEOUT,
+                )
+                .await
+        } else {
+            FENCED_LEADER_EPOCH
+        };
+        return Ok(code.to_be_bytes().to_vec());
+    }
+
+    if !local_owner(b, topic, dest) {
+        bail!("{topic}-{p}: no longer local leader in epoch {}", dest.epoch);
+    }
+    let reply = match op {
+        Op::Read { at, max_bytes } => read_local(b, topic, p, at, max_bytes, wait_ms, dest.epoch).await?.to_vec(),
+        Op::Bounds => serde_json::to_vec(&bounds_local(b, topic, p, dest.epoch).await?)?,
+        Op::Append { .. } => unreachable!(),
+    };
+    if !local_owner(b, topic, dest) {
+        bail!("{topic}-{p}: leadership changed during read in epoch {}", dest.epoch);
+    }
+    Ok(reply)
+}
 
 pub(crate) async fn read(
     b: &Broker,
@@ -261,30 +428,67 @@ pub(crate) async fn read(
     max_bytes: i32,
     wait_ms: i32,
 ) -> Result<Vec<Record>> {
+    let records = match route(b, topic, p)? {
+        None => read_local(b, topic, p, at, max_bytes, wait_ms, -1).await?,
+        Some((dest, addr)) => {
+            let req = Rpc { topic, dest, op: Op::Read { at, max_bytes } };
+            match addr {
+                None => serve_local(b, req, &[], wait_ms).await?,
+                Some(addr) => call(b, addr, req, &[]).await?,
+            }
+            .into()
+        }
+    };
+    Ok(client::decode(records)?.into_iter().filter(|r| r.offset >= at).collect())
+}
+
+async fn read_local(
+    b: &Broker,
+    topic: &str,
+    p: i32,
+    at: i64,
+    max_bytes: i32,
+    wait_ms: i32,
+    epoch: i32,
+) -> Result<Bytes> {
     let req = FetchRequest::default()
         .with_replica_id(BrokerId(-1))
         .with_max_wait_ms(wait_ms)
         .with_min_bytes(1)
         .with_max_bytes(max_bytes)
         .with_topics(vec![FetchTopic::default().with_topic(topic_name(topic)).with_partitions(vec![
-            FetchPartition::default().with_partition(p).with_fetch_offset(at).with_partition_max_bytes(max_bytes),
+            FetchPartition::default().with_partition(p).with_fetch_offset(at)
+                .with_current_leader_epoch(epoch).with_partition_max_bytes(max_bytes),
         ])]);
     let resp = data::fetch(b, req, 12).await;
     let r = &resp.responses[0].partitions[0];
     if r.error_code != 0 {
         bail!("read {topic}-{p} at {at}: error {}", r.error_code);
     }
-    Ok(client::decode(r.records.clone().unwrap_or_default())?.into_iter().filter(|r| r.offset >= at).collect())
+    Ok(r.records.clone().unwrap_or_default())
 }
 
 /// (log start, high watermark).
 async fn bounds(b: &Broker, topic: &str, p: i32) -> Result<(i64, i64)> {
+    let Some((dest, addr)) = route(b, topic, p)? else { return bounds_local(b, topic, p, -1).await };
+    let req = Rpc { topic, dest, op: Op::Bounds };
+    let reply = match addr {
+        None => serve_local(b, req, &[], 0).await?,
+        Some(addr) => call(b, addr, req, &[]).await?,
+    };
+    Ok(serde_json::from_slice(&reply)?)
+}
+
+async fn bounds_local(b: &Broker, topic: &str, p: i32, epoch: i32) -> Result<(i64, i64)> {
     let mut out = [0; 2];
     for (i, ts) in [-2, -1].into_iter().enumerate() {
         let req = ListOffsetsRequest::default().with_replica_id(BrokerId(-1)).with_topics(vec![
-            ListOffsetsTopic::default()
-                .with_name(topic_name(topic))
-                .with_partitions(vec![ListOffsetsPartition::default().with_partition_index(p).with_timestamp(ts)]),
+            ListOffsetsTopic::default().with_name(topic_name(topic)).with_partitions(vec![
+                ListOffsetsPartition::default()
+                    .with_partition_index(p)
+                    .with_current_leader_epoch(epoch)
+                    .with_timestamp(ts),
+            ]),
         ]);
         let resp = data::list_offsets(b, req, 8).await;
         let r = &resp.topics[0].partitions[0];
@@ -296,9 +500,18 @@ async fn bounds(b: &Broker, topic: &str, p: i32) -> Result<(i64, i64)> {
     Ok((out[0], out[1]))
 }
 
-async fn append(b: &Arc<Broker>, topic: &str, p: i32, batch: Bytes) -> i16 {
-    let resp = data::produce(b, client::produce_request(topic, vec![(p, batch)], -1), 9).await;
-    resp.responses[0].partition_responses[0].error_code
+async fn append_cluster(b: &Broker, (topic, p, id): (&str, i32, Option<Uuid>), op: Op, batch: &[u8]) -> Result<i16> {
+    let Some((dest, addr)) = route(b, topic, p)? else { bail!("{topic}-{p}: scheduler route requires cluster mode") };
+    if id.is_some_and(|id| dest.id != id) {
+        bail!("{topic}-{p}: target incarnation changed");
+    }
+    let req = Rpc { topic, dest, op };
+    let reply = match addr {
+        None => serve_local(b, req, batch, 0).await?,
+        Some(addr) => call(b, addr, req, batch).await?,
+    };
+    let code = reply.try_into().ok().context("invalid scheduler append reply")?;
+    Ok(i16::from_be_bytes(code))
 }
 
 async fn new_pid(b: &Broker) -> Result<i64> {
@@ -313,14 +526,52 @@ fn now_ms() -> i64 {
     client::now_ms()
 }
 
+fn local_leader(b: &Broker, p: i32) -> Option<Owner> {
+    let (id, node, epoch) = b.cluster.as_ref()?.partition_leader(TOPIC, p)?;
+    let owner = Owner { id, p, node, epoch };
+    local_owner(b, TOPIC, owner).then_some(owner)
+}
+
+fn check_owner(b: &Broker, owner: Option<Owner>) -> Result<()> {
+    if let Some(owner) = owner
+        && local_leader(b, owner.p) != Some(owner)
+    {
+        bail!("{TOPIC}-{}: scheduler lost leadership in epoch {}", owner.p, owner.epoch);
+    }
+    Ok(())
+}
+
+async fn write_state(b: &Arc<Broker>, p: i32, end: i64, value: Bytes, now: i64, owner: Option<Owner>) -> Result<()> {
+    let batch = client::encode_batch([(None, Some(value))], now)?;
+    check_owner(b, owner)?;
+    let code = match owner {
+        Some(owner) => {
+            append_cluster(
+                b,
+                (STATE_TOPIC, p, None),
+                Op::Append { owner, expect_next: Some(end), due: None, replay: false },
+                &batch,
+            )
+            .await?
+        }
+        None => b.store.append_replicated_at(STATE_TOPIC, p, &batch, Some(end), WRITE_TIMEOUT).await,
+    };
+    if code != 0 {
+        bail!("{TOPIC}-{p}: writing scheduler state at {STATE_TOPIC}-{p}@{end}: error {code}");
+    }
+    Ok(())
+}
+
 // ---------------------------------------------------------------------------
 // Scheduler state record (value of the last record in __vayu_schedule_state-<p>):
-// version u8 = 1 | K due i64 | K offset i64 | S i64 | producer id i64 | groups u32,
-// per group: topic (u16 len + utf8) | partition i32 | first seq i32 | n u32 | n x schedule offset i64.
+// version u8 (1 or 2) | K due i64 | K offset i64 | S i64 | producer id i64 | groups u32,
+// per group: topic (u16 len + utf8) | topic UUID (v2) | partition i32 | first seq i32
+//            | n u32 | n x schedule offset i64.
 
 #[derive(Clone, Debug, PartialEq)]
 struct Group {
     topic: String,
+    id: Option<Uuid>,
     part: i32,
     seq: i32,
     offsets: Vec<i64>,
@@ -335,7 +586,8 @@ struct State {
 }
 
 fn encode_state(st: &State) -> Vec<u8> {
-    let mut v = vec![1u8];
+    let version = if st.groups.iter().any(|g| g.id.is_some()) { 2 } else { 1 };
+    let mut v = vec![version];
     for x in [st.k.0, st.k.1, st.s, st.pid] {
         v.extend(x.to_be_bytes());
     }
@@ -343,6 +595,9 @@ fn encode_state(st: &State) -> Vec<u8> {
     for g in &st.groups {
         v.extend((g.topic.len() as u16).to_be_bytes());
         v.extend(g.topic.as_bytes());
+        if version == 2 {
+            v.extend(g.id.unwrap_or_default().as_bytes());
+        }
         v.extend(g.part.to_be_bytes());
         v.extend(g.seq.to_be_bytes());
         v.extend((g.offsets.len() as u32).to_be_bytes());
@@ -359,7 +614,8 @@ fn decode_state(mut b: &[u8]) -> Option<State> {
         b = t;
         Some(h)
     };
-    if take(1)? != [1] {
+    let version = *take(1)?.first()?;
+    if !matches!(version, 1 | 2) {
         return None;
     }
     let mut i64s = [0i64; 4];
@@ -371,11 +627,20 @@ fn decode_state(mut b: &[u8]) -> Option<State> {
     for _ in 0..n {
         let len = u16::from_be_bytes(take(2)?.try_into().ok()?) as usize;
         let topic = String::from_utf8(take(len)?.to_vec()).ok()?;
+        let id = if version == 2 {
+            let id = Uuid::from_slice(take(16)?).ok()?;
+            (!id.is_nil()).then_some(id)
+        } else {
+            None
+        };
         let part = i32::from_be_bytes(take(4)?.try_into().ok()?);
         let seq = i32::from_be_bytes(take(4)?.try_into().ok()?);
         let count = u32::from_be_bytes(take(4)?.try_into().ok()?);
         let offsets = (0..count).map(|_| Some(i64::from_be_bytes(take(8)?.try_into().ok()?))).collect::<Option<_>>()?;
-        groups.push(Group { topic, part, seq, offsets });
+        groups.push(Group { topic, id, part, seq, offsets });
+    }
+    if !b.is_empty() {
+        return None;
     }
     let [kd, ko, s, pid] = i64s;
     Some(State { k: (kd, ko), s, pid, groups })
@@ -422,13 +687,16 @@ fn next_seq(seq: i32, n: usize) -> i32 {
 
 struct Sched {
     p: i32,
+    owner: Option<Owner>,
+    /// Expected log end of the state partition, including the takeover write.
+    state_end: i64,
     /// Delivered = offset < s && (due, offset) <= k (see module docs). Durable as of the last state write.
     k: (i64, i64),
     s: i64,
     pid: i64,
     /// Next sequence per target partition, keyed by topic id: a target deleted and recreated
     /// under the same name has no state for our producer id and must start again at 0.
-    seqs: HashMap<(uuid::Uuid, i32), i32>,
+    seqs: HashMap<(Uuid, i32), i32>,
     /// Pending (due, offset) with offset < s, key > k, due < horizon.
     heap: BinaryHeap<Reverse<(i64, i64)>>,
     horizon: i64,
@@ -444,29 +712,44 @@ struct Sched {
 
 impl Sched {
     /// Load the last state, re-send its intent, rebuild the index from the log.
-    async fn recover(b: &Arc<Broker>, p: i32, cap: usize) -> Result<Sched> {
-        let (_, end) = bounds(b, STATE_TOPIC, p).await?;
+    async fn recover(b: &Arc<Broker>, p: i32, cap: usize, owner: Option<Owner>) -> Result<Sched> {
+        check_owner(b, owner)?;
         let (start, hw) = bounds(b, TOPIC, p).await?;
+        let (_, end) = bounds(b, STATE_TOPIC, p).await?;
         let mut st = State { k: (i64::MIN, i64::MIN), s: start, pid: -1, groups: vec![] };
-        if end > 0 {
+        let mut value = if end > 0 {
             let last = read(b, STATE_TOPIC, p, end - 1, 1, 0).await?.into_iter().find(|r| r.offset == end - 1);
-            let value = last.and_then(|r| r.value).context("scheduler state record missing")?;
+            let value = last
+                .and_then(|r| r.value)
+                .with_context(|| format!("scheduler state record missing at {STATE_TOPIC}-{p}@{}", end - 1))?;
             // Refuse to run rather than guess: a fresh state would deliver everything again.
             st = decode_state(&value)
                 .with_context(|| format!("corrupt scheduler state at {STATE_TOPIC}-{p}@{}", end - 1))?;
-        }
+            value
+        } else {
+            encode_state(&st).into()
+        };
         if st.s > hw {
+            if owner.is_some() {
+                bail!("{TOPIC}-{p}: state is ahead of the high watermark ({} > {hw})", st.s);
+            }
             tracing::warn!(
                 "{TOPIC}-{p}: state is ahead of the log ({} > {hw}); topic was recreated, starting fresh",
                 st.s
             );
             st = State { k: (i64::MIN, i64::MIN), s: start, pid: -1, groups: vec![] };
+            value = encode_state(&st).into();
         }
+        // Compare against the log end, not just the high watermark used for the read. If a
+        // concurrent or still-uncommitted write follows the state we read, retry recovery.
+        write_state(b, p, end, value, now_ms(), owner).await?;
         let mut s = Sched {
             p,
+            owner,
+            state_end: end + 1,
             k: st.k,
             s: st.s.max(start),
-            pid: new_pid(b).await?,
+            pid: if owner.is_none() { new_pid(b).await? } else { -1 },
             seqs: HashMap::new(),
             heap: BinaryHeap::new(),
             horizon: i64::MAX,
@@ -476,25 +759,16 @@ impl Sched {
             intent_min: st.groups.iter().flat_map(|g| g.offsets.iter().copied()).min().unwrap_or(i64::MAX),
             delivered: 0,
         };
-        let now = now_ms();
         for g in &st.groups {
             let recs = s.fetch(b, &g.offsets).await?;
-            let code = append(b, &g.topic, g.part, encode_delivery(&recs, st.pid, g.seq, now)?).await;
-            match code {
-                // Sent in order, so a batch older than the dedup window was applied before.
-                45 => tracing::info!("{TOPIC}-{p}: intent batch for {}-{} already delivered", g.topic, g.part),
-                0 => tracing::info!(
-                    "{TOPIC}-{p}: replayed intent of {} records to {}-{} (duplicates dropped by producer id)",
+            if s.send(b, g, &recs, st.pid, now_ms(), true).await? {
+                tracing::info!(
+                    "{TOPIC}-{p}: replayed intent of {} records starting at offset {} to {}-{}",
                     recs.len(),
+                    g.offsets[0],
                     g.topic,
                     g.part
-                ),
-                c => tracing::error!(
-                    "{TOPIC}-{p}: dropping {} scheduled records for {}-{}: error {c} on replay",
-                    recs.len(),
-                    g.topic,
-                    g.part
-                ),
+                );
             }
         }
         s.scan_range(b, start, s.s, i64::MIN).await?;
@@ -561,17 +835,35 @@ impl Sched {
     }
 
     /// Read newly produced schedule records (long-polling up to `wait_ms`).
-    async fn scan(&mut self, b: &Broker, wait_ms: i32) -> Result<()> {
+    /// Returns true when a clock rollback leaves an already-passed cursor ahead of a new record.
+    async fn scan(&mut self, b: &Broker, wait_ms: i32, now: i64) -> Result<bool> {
+        check_owner(b, self.owner)?;
+        if self.late.iter().any(|r| parse(r).is_ok_and(|(due, _)| due > now)) {
+            return Ok(true);
+        }
+        let mut late_bytes = self.late.iter().map(rec_size).sum::<usize>();
         for r in read(b, TOPIC, self.p, self.s, SCAN_BYTES, wait_ms).await? {
-            self.s = r.offset + 1;
+            let next = r.offset + 1;
             match parse(&r) {
-                Ok((due, _)) if (due, r.offset) <= self.k => self.late.push(r),
+                Ok((due, _)) if (due, r.offset) <= self.k => {
+                    if due > now {
+                        // Advancing S would mark this offset delivered on recovery. Leave it
+                        // unread until the wall clock catches up and it can enter an intent.
+                        return Ok(true);
+                    }
+                    late_bytes += rec_size(&r);
+                    if self.late.len() == MAX_BATCH || (!self.late.is_empty() && late_bytes > MAX_BATCH_BYTES) {
+                        break;
+                    }
+                    self.late.push(r);
+                }
                 Ok((due, _)) => self.index(due, r.offset),
                 // Validated on produce, so only records written by an older broker get here.
                 Err(e) => tracing::warn!("{TOPIC}-{}: skipping invalid record at {}: {e}", self.p, r.offset),
             }
+            self.s = next;
         }
-        Ok(())
+        Ok(false)
     }
 
     /// Records at `offsets` (any order), in that order.
@@ -598,6 +890,9 @@ impl Sched {
 
     /// Write the intent for everything due at `now` (plus late records). Returns what to deliver.
     async fn plan(&mut self, b: &Arc<Broker>, now: i64) -> Result<Vec<(Group, Vec<Record>)>> {
+        if self.late.iter().any(|r| parse(r).is_ok_and(|(due, _)| due > now)) {
+            return Ok(vec![]);
+        }
         if self.far_from.is_some() && now.saturating_add(LOOKAHEAD_MS) >= self.horizon {
             let old = self.horizon;
             let from = self.far_from.take().expect("invariant: checked is_some above");
@@ -606,8 +901,9 @@ impl Sched {
         }
         // Never move k over records dropped from the index.
         let limit = if self.far_from.is_some() { now.min(self.horizon - 1) } else { now };
+        let cap = MAX_BATCH - self.late.len();
         let mut taken = vec![];
-        while taken.len() < MAX_BATCH
+        while taken.len() < cap
             && let Some(&Reverse(e)) = self.heap.peek()
             && e.0 <= limit
         {
@@ -630,13 +926,41 @@ impl Sched {
             self.heap.push(Reverse(e));
         }
         recs.truncate(keep);
-        let full = taken.len() < offsets.len() || taken.len() == MAX_BATCH;
+        let full = taken.len() < offsets.len() || taken.len() == cap;
         let k = if full { *taken.last().unwrap_or(&self.k) } else { (limit, i64::MAX) }.max(self.k);
 
+        // Cluster replay can prove an evicted batch was applied using a later sequence of the
+        // same intent. A fresh producer per intent keeps this range starting at 0 and non-wrapping.
+        if self.owner.is_some() {
+            self.pid = new_pid(b).await?;
+        }
+        let due: Vec<_> = std::mem::take(&mut self.late)
+            .into_iter()
+            .chain(recs)
+            .filter_map(|r| parse(&r).ok().map(|(_, topic)| (r, topic)))
+            .collect();
+        let mut targets = HashMap::new();
+        if let (Some(c), Some(owner)) = (&b.cluster, self.owner) {
+            let names: HashSet<_> = due.iter().map(|(_, topic)| (topic.as_str(), -1)).collect();
+            let names: Vec<_> = names.into_iter().collect();
+            let meta = c.schedule_metadata(self.p, &names).await.with_context(|| {
+                format!("{TOPIC}-{}: resolving targets for state offset {}", self.p, self.state_end)
+            })?;
+            if !owner.matches(meta.owner) {
+                bail!("{TOPIC}-{}: scheduler fenced in epoch {}", self.p, owner.epoch);
+            }
+            anyhow::ensure!(names.len() == meta.destinations.len(), "incomplete scheduler target lookup");
+            targets.extend(
+                names.into_iter().zip(meta.destinations).map(|((topic, _), dest)| (topic.to_string(), dest.topic)),
+            );
+        }
         let mut groups: Vec<(Group, Vec<Record>, usize)> = vec![];
-        for r in std::mem::take(&mut self.late).into_iter().chain(recs) {
-            let Ok((_, target)) = parse(&r) else { continue };
-            let Some(t) = b.store.topic(&target) else {
+        for (r, target) in due {
+            let info = match self.owner {
+                Some(_) => targets.get(&target).copied().flatten(),
+                None => target_info(b, &target),
+            };
+            let Some((id, partitions)) = info else {
                 tracing::error!(
                     "{TOPIC}-{}: dropping scheduled record {}: target topic {target} no longer exists",
                     self.p,
@@ -645,20 +969,26 @@ impl Sched {
                 continue;
             };
             let part = match &r.key {
-                Some(key) => (crate::cli::murmur2(key) & 0x7fff_ffff) % t.partitions,
-                None => (r.offset % t.partitions as i64) as i32,
+                Some(key) => (crate::cli::murmur2(key) & 0x7fff_ffff) % partitions,
+                None => (r.offset % partitions as i64) as i32,
             };
             // Latest batch for this partition; a full one is followed by the next sequence range.
             let size = rec_size(&r) + RECORD_OVERHEAD;
-            let last = groups.iter().rposition(|(g, ..)| g.topic == target && g.part == part);
+            let last = groups
+                .iter()
+                .rposition(|(g, ..)| g.topic == target && g.id == self.owner.map(|_| id) && g.part == part);
             let i = match last {
                 Some(i) if groups[i].2 + size <= DELIVERY_BYTES => i,
                 _ => {
                     let seq = match last {
                         Some(i) => next_seq(groups[i].0.seq, groups[i].1.len()),
-                        None => *self.seqs.get(&(t.id, part)).unwrap_or(&0),
+                        None => *self.seqs.get(&(id, part)).unwrap_or(&0),
                     };
-                    groups.push((Group { topic: target, part, seq, offsets: vec![] }, vec![], 0));
+                    groups.push((
+                        Group { topic: target, id: self.owner.map(|_| id), part, seq, offsets: vec![] },
+                        vec![],
+                        0,
+                    ));
                     groups.len() - 1
                 }
             };
@@ -668,28 +998,83 @@ impl Sched {
         }
         let groups: Vec<(Group, Vec<Record>)> = groups.into_iter().map(|(g, r, _)| (g, r)).collect();
         let st = State { k, s: self.s, pid: self.pid, groups: groups.iter().map(|g| g.0.clone()).collect() };
-        let batch = client::encode_batch([(None, Some(Bytes::from(encode_state(&st))))], now)?;
-        let code = append(b, STATE_TOPIC, self.p, batch).await;
-        if code != 0 {
-            bail!("{TOPIC}-{}: writing scheduler state: error {code}", self.p);
-        }
+        write_state(b, self.p, self.state_end, encode_state(&st).into(), now, self.owner).await?;
+        self.state_end += 1;
         self.k = k;
         self.intent_min = st.groups.iter().flat_map(|g| g.offsets.iter().copied()).min().unwrap_or(i64::MAX);
         Ok(groups)
     }
 
+    async fn send(
+        &self,
+        b: &Arc<Broker>,
+        g: &Group,
+        recs: &[Record],
+        pid: i64,
+        now: i64,
+        replay: bool,
+    ) -> Result<bool> {
+        check_owner(b, self.owner)?;
+        let Some(first) = g.offsets.first() else { bail!("{TOPIC}-{}: empty scheduler intent", self.p) };
+        let target = || format!("{}-{}", g.topic, g.part);
+        let due = recs
+            .iter()
+            .try_fold(i64::MIN, |latest, r| parse(r).map(|(due, _)| latest.max(due)))
+            .map_err(anyhow::Error::msg)?;
+        let code = match self.owner {
+            Some(owner) => {
+                let c = b.cluster.as_ref().context("scheduler owner requires cluster mode")?;
+                if g.id.is_some_and(|id| c.topic_deleted(id)) {
+                    tracing::error!(
+                        "{TOPIC}-{}@{first}: dropping {} scheduled records for deleted target {} ({:?})",
+                        self.p,
+                        recs.len(),
+                        target(),
+                        g.id
+                    );
+                    return Ok(false);
+                }
+                let batch = encode_delivery(recs, pid, g.seq, now_ms().max(due))?;
+                append_cluster(
+                    b,
+                    (&g.topic, g.part, g.id),
+                    Op::Append { owner, expect_next: None, due: Some(due), replay: replay && g.id.is_some() },
+                    &batch,
+                )
+                .await
+                .with_context(|| format!("{TOPIC}-{}@{first}: appending to {}", self.p, target()))?
+            }
+            None => {
+                if replay && target_info(b, &g.topic).is_none() {
+                    tracing::error!("{TOPIC}-{}@{first}: dropping intent for deleted target {}", self.p, target());
+                    return Ok(false);
+                }
+                if now_ms() < due {
+                    bail!("{TOPIC}-{}@{first}: delivery to {} is due at {due}", self.p, target());
+                }
+                let batch = encode_delivery(recs, pid, g.seq, now.max(due))?;
+                let resp = data::produce(b, client::produce_request(&g.topic, vec![(g.part, batch)], -1), 9).await;
+                resp.responses[0].partition_responses[0].error_code
+            }
+        };
+        if code == 0 || (replay && self.owner.is_none() && code == OUT_OF_ORDER_SEQUENCE_NUMBER) {
+            return Ok(true);
+        }
+        let action = if replay { "replaying intent" } else { "delivering" };
+        bail!("{TOPIC}-{}@{first}: {action} to {}: error {code}", self.p, target());
+    }
+
     async fn deliver(&mut self, b: &Arc<Broker>, groups: Vec<(Group, Vec<Record>)>, now: i64) -> Result<usize> {
         let mut n = 0;
         for (g, recs) in groups {
-            let code = append(b, &g.topic, g.part, encode_delivery(&recs, self.pid, g.seq, now)?).await;
-            if code != 0 {
-                // Restart from the durable intent: the replay re-sends this batch once more.
-                bail!("{TOPIC}-{}: delivering to {}-{}: error {code}", self.p, g.topic, g.part);
+            if self.send(b, &g, &recs, self.pid, now, false).await? {
+                if self.owner.is_none()
+                    && let Some((id, _)) = target_info(b, &g.topic)
+                {
+                    self.seqs.insert((id, g.part), next_seq(g.seq, recs.len()));
+                }
+                n += recs.len();
             }
-            if let Some(t) = b.store.topic(&g.topic) {
-                self.seqs.insert((t.id, g.part), next_seq(g.seq, recs.len()));
-            }
-            n += recs.len();
         }
         self.delivered += n as u64;
         DELIVERED.fetch_add(n as u64, std::sync::atomic::Ordering::Relaxed);
@@ -714,14 +1099,17 @@ fn rec_size(r: &Record) -> usize {
         + r.headers.iter().map(|(k, v)| k.len() + v.as_ref().map_or(0, Bytes::len)).sum::<usize>()
 }
 
-async fn run(b: Arc<Broker>, p: i32) -> Result<()> {
-    let mut s = Sched::recover(&b, p, INDEX_CAP).await?;
+async fn run(b: Arc<Broker>, p: i32, owner: Option<Owner>) -> Result<()> {
+    let mut s = Sched::recover(&b, p, INDEX_CAP, owner).await?;
     let (mut last_gc, mut reported, mut last_pending) = (Instant::now(), 0, String::new());
     let mut last_upcoming = Instant::now();
     loop {
         let wait = s.heap.peek().map_or(TICK_MS, |e| e.0.0.saturating_sub(now_ms()).clamp(0, TICK_MS));
-        s.scan(&b, wait as i32).await?;
+        let blocked = s.scan(&b, wait as i32, now_ms()).await?;
         s.step(&b, now_ms()).await?;
+        if blocked {
+            tokio::time::sleep(Duration::from_millis(TICK_MS as u64)).await;
+        }
         STATS.lock().unwrap().insert(p, (s.heap.len(), s.far_from.is_some(), s.heap.peek().map(|e| e.0.0)));
         if last_upcoming.elapsed() >= Duration::from_secs(1) {
             last_upcoming = Instant::now();
@@ -737,11 +1125,27 @@ async fn run(b: Arc<Broker>, p: i32) -> Result<()> {
         }
         if last_gc.elapsed() >= GC_EVERY {
             last_gc = Instant::now();
-            let deleted = b.store.delete_before(TOPIC, p, s.low_watermark())?;
+            let low = s.low_watermark();
+            let deleted = if let Some(owner) = owner {
+                check_owner(&b, Some(owner))?;
+                let (replicated, code) = b
+                    .store
+                    .delete_scheduled_records(TOPIC, owner.id, p, owner.epoch, low, Duration::from_secs(1))
+                    .await;
+                if code != 0 {
+                    tracing::warn!("{TOPIC}-{p}: GC below offset {low}: replica log start {replicated}, error {code}");
+                }
+                0
+            } else {
+                b.store.delete_before(TOPIC, p, low)?
+            };
+            if deleted > 0 {
+                tracing::info!("{TOPIC}-{p}: {deleted} old segments deleted");
+            }
             let pending = s.pending();
             if s.delivered > reported || deleted > 0 || pending != last_pending {
                 tracing::info!(
-                    "{TOPIC}-{p}: delivered {} (total {}), {pending} pending, {deleted} old segments deleted",
+                    "{TOPIC}-{p}: delivered {} (total {}), {pending} pending",
                     s.delivered - reported,
                     s.delivered
                 );
@@ -773,8 +1177,8 @@ fn ensure_topics(b: &Broker) -> Result<i32> {
     match b.store.topic(STATE_TOPIC) {
         None => {
             // Keeps the newest ~1 MiB: the last record is the state, older ones are history.
-            let cfg = [("retention.ms", "-1"), ("retention.bytes", "1048576"), ("segment.bytes", "1048576")];
-            b.store.create_topic_with_configs(STATE_TOPIC, n, &cfg.map(|(k, v)| (k.to_string(), v.to_string())))?;
+            let cfg = STATE_CONFIGS.map(|(k, v)| (k.to_string(), v.to_string()));
+            b.store.create_topic_with_configs(STATE_TOPIC, n, &cfg)?;
         }
         Some(t) if t.partitions < n => b.store.add_partitions(STATE_TOPIC, n)?,
         _ => {}
@@ -795,7 +1199,7 @@ pub fn spawn(b: Arc<Broker>) -> Result<()> {
                         let b = b.clone();
                         tokio::spawn(async move {
                             loop {
-                                if let Err(e) = run(b.clone(), p).await {
+                                if let Err(e) = run(b.clone(), p, None).await {
                                     tracing::error!("{TOPIC}-{p}: {e:#}; restarting from durable state");
                                 }
                                 tokio::time::sleep(Duration::from_secs(1)).await;
@@ -810,6 +1214,112 @@ pub fn spawn(b: Arc<Broker>) -> Result<()> {
         }
     });
     Ok(())
+}
+
+async fn create_topic(c: &Cluster, topic: &str, n: i32, configs: &[(&str, &str)]) -> Result<()> {
+    // Cluster::create_topic would clamp the default RF if brokers are still registering.
+    if c.default_rf_available()
+        && let Err((code, msg)) =
+            c.create_topic(topic, n, -1, configs.iter().map(|&(k, v)| (k.into(), v.into())).collect()).await
+        && code != TOPIC_ALREADY_EXISTS
+    {
+        bail!("creating {topic}: {msg} ({code})");
+    }
+    Ok(())
+}
+
+async fn ensure_cluster_topics(c: &Cluster, default_partitions: i32) -> Result<()> {
+    let Some((_, n)) = c.topic_info(TOPIC) else {
+        return create_topic(c, TOPIC, default_partitions, &[("retention.ms", "-1")]).await;
+    };
+    if let Some(mut configs) = c.topic_overrides(TOPIC)
+        && (configs.get("retention.ms").is_none_or(|v| v != "-1")
+            || configs.get("retention.bytes").is_some_and(|v| v != "-1")
+            || configs.get("cleanup.policy").is_some_and(|v| v != "delete"))
+    {
+        tracing::warn!(
+            "{TOPIC}: retention would delete pending schedules; resetting retention.ms/retention.bytes to -1"
+        );
+        configs.extend([
+            ("retention.ms".into(), "-1".into()),
+            ("retention.bytes".into(), "-1".into()),
+            ("cleanup.policy".into(), "delete".into()),
+        ]);
+        if let Err((code, msg)) = c.propose(Cmd::SetConfigs { name: TOPIC.into(), configs }).await {
+            bail!("setting {TOPIC} retention: {msg} ({code})");
+        }
+    }
+    match c.topic_info(STATE_TOPIC) {
+        None => create_topic(c, STATE_TOPIC, n, &STATE_CONFIGS).await?,
+        Some((_, have)) if have < n => {
+            let cmd = Cmd::AddPartitions { name: STATE_TOPIC.into(), total: n };
+            // INVALID_PARTITIONS: a concurrent proposal already grew the topic to this size.
+            if let Err((code, msg)) = c.propose(cmd).await
+                && code != INVALID_PARTITIONS
+            {
+                bail!("growing {STATE_TOPIC}: {msg} ({code})");
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+/// Runs one task for each schedule partition led here, like txn::spawn follows its state topic.
+pub fn spawn_cluster(b: Arc<Broker>) {
+    let c = b.cluster.clone().expect("invariant: cluster scheduler needs a cluster");
+    let topics = c.clone();
+    let default_partitions = b.default_partitions;
+    // Controller requests may take seconds; keep the leadership checks independent.
+    tokio::spawn(async move {
+        loop {
+            if topics.caught_up()
+                && let Err(e) = ensure_cluster_topics(&topics, default_partitions).await
+            {
+                tracing::warn!("{TOPIC}: {e:#}");
+            }
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        }
+    });
+    tokio::spawn(async move {
+        let mut running: HashMap<i32, (Owner, tokio::task::JoinHandle<()>)> = HashMap::new();
+        loop {
+            let count = c.topic_info(TOPIC).map_or(0, |(_, n)| n);
+            running.retain(|&p, (owner, task)| {
+                if p < count && local_leader(&b, p) == Some(*owner) && !task.is_finished() {
+                    return true;
+                }
+                task.abort();
+                STATS.lock().unwrap().remove(&p);
+                UPCOMING.lock().unwrap().remove(&p);
+                false
+            });
+            let count = count.min(c.topic_info(STATE_TOPIC).map_or(0, |(_, n)| n));
+            for p in 0..count {
+                if let Some(owner) = local_leader(&b, p) {
+                    running.entry(p).or_insert_with(|| {
+                        let b = b.clone();
+                        let task = tokio::spawn(async move {
+                            let mut backoff = Duration::from_millis(250);
+                            loop {
+                                let started = Instant::now();
+                                if let Err(e) = run(b.clone(), p, Some(owner)).await {
+                                    if started.elapsed() >= Duration::from_secs(30) {
+                                        backoff = LEADERSHIP_TICK;
+                                    }
+                                    tracing::warn!("{TOPIC}-{p}: {e:#}; retrying from durable state in {backoff:?}");
+                                }
+                                tokio::time::sleep(backoff).await;
+                                backoff = (backoff * 2).min(Duration::from_secs(5));
+                            }
+                        });
+                        (owner, task)
+                    });
+                }
+            }
+            tokio::time::sleep(LEADERSHIP_TICK).await;
+        }
+    });
 }
 
 #[cfg(test)]
@@ -900,7 +1410,7 @@ mod tests {
     }
 
     async fn tick(s: &mut Sched, b: &Arc<Broker>, now: i64) -> usize {
-        s.scan(b, 0).await.unwrap();
+        s.scan(b, 0, now).await.unwrap();
         s.step(b, now).await.unwrap()
     }
 
@@ -923,13 +1433,20 @@ mod tests {
 
     #[test]
     fn state_roundtrip() {
-        let st = State {
+        let mut st = State {
             k: (5, -1),
             s: 9,
             pid: 3,
-            groups: vec![Group { topic: "t".into(), part: 2, seq: 7, offsets: vec![1, 4] }],
+            groups: vec![Group { topic: "t".into(), id: None, part: 2, seq: 7, offsets: vec![1, 4] }],
         };
-        assert_eq!(decode_state(&encode_state(&st)), Some(st));
+        assert_eq!(decode_state(&encode_state(&st)).as_ref(), Some(&st));
+        st.groups[0].id = Some(Uuid::new_v4());
+        let mut v2 = encode_state(&st);
+        assert_eq!(v2[0], 2);
+        assert_eq!(decode_state(&v2), Some(st));
+        assert_eq!(decode_state(&v2[..v2.len() - 1]), None);
+        v2.push(0);
+        assert_eq!(decode_state(&v2), None);
         assert_eq!(decode_state(&[1, 2, 3]), None);
     }
 
@@ -973,7 +1490,7 @@ mod tests {
         use std::io::Write;
         let dir = tmpdir("compressed");
         let b = broker(&dir);
-        let mut s = Sched::recover(&b, 0, INDEX_CAP).await.unwrap();
+        let mut s = Sched::recover(&b, 0, INDEX_CAP, None).await.unwrap();
         for (c, name) in [(Compression::Lz4, "lz4"), (Compression::Gzip, "gzip"), (Compression::Zstd, "zstd")] {
             let r = rec(Some("k"), name, 1, &[(H_TARGET, "t"), (H_AT, "100")]);
             let mut buf = BytesMut::new();
@@ -1017,7 +1534,7 @@ mod tests {
     async fn due_order_past_due_and_headers() {
         let dir = tmpdir("order");
         let b = broker(&dir);
-        let mut s = Sched::recover(&b, 0, INDEX_CAP).await.unwrap();
+        let mut s = Sched::recover(&b, 0, INDEX_CAP, None).await.unwrap();
         at(&b, "c", 3000).await;
         at(&b, "a", 1000).await;
         at(&b, "b", 2000).await;
@@ -1046,34 +1563,34 @@ mod tests {
     async fn restart_and_crash_never_lose_or_duplicate() {
         let dir = tmpdir("crash");
         let b = broker(&dir);
-        let mut s = Sched::recover(&b, 0, INDEX_CAP).await.unwrap();
+        let mut s = Sched::recover(&b, 0, INDEX_CAP, None).await.unwrap();
         for i in 0..6 {
             at(&b, &format!("m{i}"), 1000 * (i + 1)).await;
         }
         assert_eq!(tick(&mut s, &b, 2000).await, 2); // m0, m1 delivered
         // Crash after the intent is durable but before delivering m2.
-        s.scan(&b, 0).await.unwrap();
+        s.scan(&b, 0, now_ms()).await.unwrap();
         let groups = s.plan(&b, 3000).await.unwrap();
         assert_eq!(groups.len(), 1);
         drop((s, groups, b));
 
         // Restart (store reopened from disk): the intent is replayed, m2 delivered once.
         let b = broker(&dir);
-        let mut s = Sched::recover(&b, 0, INDEX_CAP).await.unwrap();
+        let mut s = Sched::recover(&b, 0, INDEX_CAP, None).await.unwrap();
         assert_eq!(target(&b).await, ["m0", "m1", "m2"]);
         assert_eq!(s.heap.len(), 3);
         // Crash after delivering m3, before any further state write.
         assert_eq!(tick(&mut s, &b, 4000).await, 1);
         drop((s, b));
         let b = broker(&dir);
-        let mut s = Sched::recover(&b, 0, INDEX_CAP).await.unwrap();
+        let mut s = Sched::recover(&b, 0, INDEX_CAP, None).await.unwrap();
         assert_eq!(target(&b).await, ["m0", "m1", "m2", "m3"], "replayed intent deduplicated");
         // Due while "down": delivered right after restart, still once.
         assert_eq!(tick(&mut s, &b, 99_000).await, 2);
         assert_eq!(target(&b).await, ["m0", "m1", "m2", "m3", "m4", "m5"]);
         drop((s, b));
         let b = broker(&dir);
-        let mut s = Sched::recover(&b, 0, INDEX_CAP).await.unwrap();
+        let mut s = Sched::recover(&b, 0, INDEX_CAP, None).await.unwrap();
         assert_eq!(tick(&mut s, &b, 99_000).await, 0);
         assert_eq!(target(&b).await.len(), 6);
         drop((s, b));
@@ -1081,15 +1598,56 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn recovery_fences_the_previous_scheduler_before_replaying() {
+        let dir = tmpdir("fence");
+        let b = broker(&dir);
+        let mut old = Sched::recover(&b, 0, INDEX_CAP, None).await.unwrap();
+        at(&b, "first", 1000).await;
+        at(&b, "second", 2000).await;
+        old.scan(&b, 0, now_ms()).await.unwrap();
+        old.plan(&b, 1000).await.unwrap(); // durable intent, with delivery still pending
+
+        let mut new = Sched::recover(&b, 0, INDEX_CAP, None).await.unwrap();
+        assert_eq!(new.state_end, old.state_end + 1);
+        assert_eq!(target(&b).await, ["first"]);
+        assert!(old.plan(&b, 2000).await.unwrap_err().to_string().contains("error 74"));
+        assert_eq!(tick(&mut new, &b, 2000).await, 1);
+        assert_eq!(target(&b).await, ["first", "second"]);
+        drop(b);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn recovery_retries_an_intent_whose_delivery_fails() {
+        let dir = tmpdir("replay-error");
+        let b = broker(&dir);
+        let mut s = Sched::recover(&b, 0, INDEX_CAP, None).await.unwrap();
+        let value = "x".repeat(1000);
+        at(&b, &value, 1000).await;
+        s.scan(&b, 0, now_ms()).await.unwrap();
+        s.plan(&b, 1000).await.unwrap();
+
+        b.store.set_topic_configs("t", &[("max.message.bytes".into(), Some("100".into()))]).unwrap();
+        let e = Sched::recover(&b, 0, INDEX_CAP, None).await.err().expect("the target rejected the batch");
+        assert!(e.to_string().contains("replaying intent"));
+        assert!(target(&b).await.is_empty());
+        b.store.set_topic_configs("t", &[("max.message.bytes".into(), None)]).unwrap();
+        Sched::recover(&b, 0, INDEX_CAP, None).await.unwrap();
+        assert_eq!(target(&b).await, [value]);
+        drop(b);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[tokio::test]
     async fn big_rounds_split_into_batches_and_survive_a_crash_mid_delivery() {
         let dir = tmpdir("split");
         let b = broker(&dir);
-        let mut s = Sched::recover(&b, 0, INDEX_CAP).await.unwrap();
+        let mut s = Sched::recover(&b, 0, INDEX_CAP, None).await.unwrap();
         let big = "x".repeat(300_000);
         for i in 0..3 {
             at(&b, &big, 1000 + i).await;
         }
-        s.scan(&b, 0).await.unwrap();
+        s.scan(&b, 0, now_ms()).await.unwrap();
         let mut groups = s.plan(&b, 2000).await.unwrap();
         let seqs: Vec<i32> = groups.iter().map(|g| g.0.seq).collect();
         assert_eq!(seqs, [0, 1, 2], "one record per batch for one partition, consecutive sequences");
@@ -1097,7 +1655,7 @@ mod tests {
         s.deliver(&b, groups, 2000).await.unwrap(); // crash after the first of three batches
         drop((s, b));
         let b = broker(&dir);
-        let _s = Sched::recover(&b, 0, INDEX_CAP).await.unwrap();
+        let _s = Sched::recover(&b, 0, INDEX_CAP, None).await.unwrap();
         assert_eq!(target(&b).await.len(), 3);
         drop((_s, b));
         std::fs::remove_dir_all(&dir).unwrap();
@@ -1108,7 +1666,7 @@ mod tests {
         let dir = tmpdir("gc");
         let b = broker(&dir);
         b.store.set_topic_configs(TOPIC, &[("segment.bytes".into(), Some("1048576".into()))]).unwrap();
-        let mut s = Sched::recover(&b, 0, INDEX_CAP).await.unwrap();
+        let mut s = Sched::recover(&b, 0, INDEX_CAP, None).await.unwrap();
         let big = "x".repeat(300_000);
         for i in 0..8 {
             at(&b, &big, 1000 + i).await;
@@ -1127,7 +1685,7 @@ mod tests {
         // Still recoverable and the pending one still delivered once.
         drop((s, b));
         let b = broker(&dir);
-        let mut s = Sched::recover(&b, 0, INDEX_CAP).await.unwrap();
+        let mut s = Sched::recover(&b, 0, INDEX_CAP, None).await.unwrap();
         assert_eq!(tick(&mut s, &b, 2_000_000).await, 1);
         assert_eq!(target(&b).await.len(), 9);
         drop((s, b));
@@ -1138,12 +1696,12 @@ mod tests {
     async fn bounded_index_rereads_far_future_from_log() {
         let dir = tmpdir("cap");
         let b = broker(&dir);
-        let mut s = Sched::recover(&b, 0, 4).await.unwrap();
+        let mut s = Sched::recover(&b, 0, 4, None).await.unwrap();
         let dues = [9, 3, 7, 1, 8, 2, 10, 6, 4, 5];
         for d in dues {
             at(&b, &d.to_string(), d * 10_000).await;
         }
-        s.scan(&b, 0).await.unwrap();
+        s.scan(&b, 0, now_ms()).await.unwrap();
         assert!(s.heap.len() <= 4 && s.far_from.is_some());
         let mut delivered = 0;
         for now in (0..=12).map(|i| i * 10_000) {
@@ -1168,6 +1726,8 @@ mod tests {
             "2026-01-00T00:00:00Z",
             "2026-01-01T24:00:00Z",
             "2026-01-01T00:00:00+0530",
+            "2026-01-01T00:00:00+05:60",
+            "2026-01-01T00:00:00-18:01",
         ] {
             assert_eq!(parse_iso(bad), None, "{bad}");
         }
@@ -1195,18 +1755,22 @@ mod tests {
     async fn far_future_and_clock_jumps() {
         let dir = tmpdir("clock");
         let b = broker(&dir);
-        let mut s = Sched::recover(&b, 0, INDEX_CAP).await.unwrap();
+        let mut s = Sched::recover(&b, 0, INDEX_CAP, None).await.unwrap();
         at(&b, "never", i64::MAX).await;
         at(&b, "soon", 2000).await;
         assert_eq!(tick(&mut s, &b, 5000).await, 1);
         assert_eq!(tick(&mut s, &b, 1000).await, 0, "clock went back: nothing again");
         at(&b, "mid", 3000).await; // due before the cursor already passed: delivered once
-        assert_eq!(tick(&mut s, &b, 1000).await, 1);
+        assert_eq!(tick(&mut s, &b, 1000).await, 0);
+        assert!(!s.scan(&b, 0, 3000).await.unwrap());
+        assert!(s.scan(&b, 0, 2999).await.unwrap(), "rollback with a buffered late record");
+        assert_eq!(s.step(&b, 2999).await.unwrap(), 0);
+        assert_eq!(s.step(&b, 3000).await.unwrap(), 1);
         assert_eq!(tick(&mut s, &b, now_ms()).await, 0);
         // Due at i64::MAX is an ordinary pending record, not "beyond the index horizon".
         assert_eq!((s.heap.len(), s.far_from), (1, None));
         drop(s);
-        let mut s = Sched::recover(&b, 0, INDEX_CAP).await.unwrap();
+        let mut s = Sched::recover(&b, 0, INDEX_CAP, None).await.unwrap();
         assert_eq!(tick(&mut s, &b, now_ms()).await, 0, "restart: nothing re-sent");
         assert_eq!(s.heap.len(), 1);
         let mut got = target(&b).await;
@@ -1224,7 +1788,7 @@ mod tests {
     async fn target_deleted_or_recreated() {
         let dir = tmpdir("target");
         let b = broker(&dir);
-        let mut s = Sched::recover(&b, 0, INDEX_CAP).await.unwrap();
+        let mut s = Sched::recover(&b, 0, INDEX_CAP, None).await.unwrap();
         at(&b, "first", 1000).await;
         assert_eq!(tick(&mut s, &b, 1000).await, 1);
         at(&b, "gone", 2000).await;

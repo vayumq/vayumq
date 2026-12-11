@@ -354,8 +354,16 @@ impl Partition {
     /// Moves the log start up to `offset` (UnifiedLog.maybeIncrementLogStartOffset), which must
     /// not pass the high watermark; whole segments below it go at the next retention pass.
     /// Returns the log start after the move.
-    pub(super) fn advance_start(&self, offset: i64) -> Result<i64, i16> {
+    pub(super) fn advance_start(&self, offset: i64, epoch: Option<i32>) -> Result<i64, i16> {
         let mut log = self.log.lock().unwrap();
+        if log.deleted {
+            return Err(UNKNOWN_TOPIC_OR_PARTITION);
+        }
+        if let Some(epoch) = epoch
+            && log.leader_check(false)? != Some(epoch)
+        {
+            return Err(super::replica::FENCED_LEADER_EPOCH);
+        }
         if offset > log.hw {
             return Err(OFFSET_OUT_OF_RANGE);
         }
@@ -412,13 +420,19 @@ impl Partition {
     }
 
     /// Delete whole segments past retention.ms / retention.bytes. Returns how many.
-    pub(super) fn retain(&self, now: i64) -> io::Result<usize> {
+    pub(super) fn retain(&self, now: i64, keep_latest: bool) -> io::Result<usize> {
         let doomed: Vec<Segment> = {
             let mut log = self.log.lock().unwrap();
             if log.deleted || !log.cfg.delete {
                 return Ok(0);
             }
-            let n = log.deletable(now);
+            let mut n = log.deletable(now);
+            if keep_latest {
+                // A rolled segment can contain the last committed scheduler state while the
+                // active segment contains only an uncommitted replacement.
+                let committed = log.segs.partition_point(|s| s.base < log.hw);
+                n = n.min(committed.saturating_sub(1));
+            }
             if n == 0 {
                 return Ok(0);
             }
@@ -461,6 +475,31 @@ impl Partition {
         acks_all: bool,
         guard: Option<u64>,
     ) -> Result<(i64, i64, Option<i32>), i16> {
+        self.append_as_leader_at(records, acks_all, guard, None)
+    }
+
+    /// `append_as_leader`, refused with FENCED_LEADER_EPOCH unless the log ends at `expect_next`
+    /// (compare-and-append, checked under the log lock): an internal writer that lost its turn,
+    /// e.g. a deposed scheduler, cannot write after its successor.
+    pub(super) fn append_as_leader_at(
+        &self,
+        records: &[u8],
+        acks_all: bool,
+        guard: Option<u64>,
+        expect_next: Option<i64>,
+    ) -> Result<(i64, i64, Option<i32>), i16> {
+        self.append_checked(records, acks_all, guard, expect_next, false, |_| Ok(()))
+    }
+
+    pub(super) fn append_checked(
+        &self,
+        records: &[u8],
+        acks_all: bool,
+        guard: Option<u64>,
+        expect_next: Option<i64>,
+        replay: bool,
+        fence: impl FnOnce(Option<i32>) -> Result<(), i16>,
+    ) -> Result<(i64, i64, Option<i32>), i16> {
         let b = validate::request(i16::MAX, records)?;
         // Validate outside the log lock: decompressing a batch takes a while.
         let cfg = self.log.lock().unwrap().cfg.clone();
@@ -480,9 +519,29 @@ impl Partition {
         let h = Header::read(&buf);
         let mut log = self.log.lock().unwrap();
         let epoch = log.leader_check(acks_all)?;
+        fence(epoch)?;
+        if expect_next.is_some_and(|x| x != log.next) {
+            return Err(super::replica::FENCED_LEADER_EPOCH);
+        }
         if h.pid >= 0 {
-            if let Seq::Dup(off) = log.check_seq(&h)? {
-                return Ok((off, log.next, epoch));
+            match log.check_seq(&h) {
+                Ok(Seq::Dup(off)) => return Ok((off, log.next, epoch)),
+                // Cluster intents start a fresh producer at sequence 0 and never wrap.
+                // Kafka's five-batch window can evict an early batch of a large intent.
+                // A later sequence proves the earlier batch landed, since gaps are rejected.
+                Err(OUT_OF_ORDER_SEQUENCE_NUMBER) if replay => {
+                    let Some(&(_, last, off)) =
+                        log.producers.get(&h.pid).filter(|p| p.epoch == h.epoch).and_then(|p| p.recent.back())
+                    else {
+                        return Err(OUT_OF_ORDER_SEQUENCE_NUMBER);
+                    };
+                    if h.last_seq() >= last {
+                        return Err(OUT_OF_ORDER_SEQUENCE_NUMBER);
+                    }
+                    return Ok((off, log.next, epoch));
+                }
+                Err(code) => return Err(code),
+                Ok(Seq::Append) => {}
             }
             log.check_txn(&h, guard)?;
         }

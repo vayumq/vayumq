@@ -73,6 +73,103 @@ async fn roundtrip_and_recovery() {
 }
 
 #[tokio::test]
+async fn append_replicated_at_fences_unexpected_log_ends() {
+    let dir = tmpdir("compare-append");
+    let store = Store::open(&dir).unwrap();
+    store.enter_cluster_mode(1).unwrap();
+    store.create_topic("t", 1).unwrap();
+    let state =
+        ReplicaState { role: Role::Leader, leader_epoch: 0, partition_epoch: 0, replicas: vec![1], isr: vec![1] };
+    store.set_replica_state("t", 0, 1, &state).unwrap();
+
+    let record = batch(-1, -1, -1, 1, now_ms());
+    let timeout = Duration::from_secs(1);
+    assert_eq!(store.append_replicated_at("t", 0, &record, Some(1), timeout).await, replica::FENCED_LEADER_EPOCH);
+    assert_eq!(store.append_replicated_at("t", 0, &record, Some(0), timeout).await, 0);
+    assert_eq!(store.append_replicated_at("t", 0, &record, Some(0), timeout).await, replica::FENCED_LEADER_EPOCH);
+    assert_eq!(store.append_replicated_at("t", 0, &record, Some(1), timeout).await, 0);
+    assert_eq!(store.partition("t", 0).unwrap().read(0, 1 << 20, true).unwrap().0, 2);
+    fs::remove_dir_all(&dir).unwrap();
+}
+
+/// ProducerAppendInfo retains five batches. A later sequence of a non-wrapping intent
+/// proves earlier batches landed, while a sequence gap must still fail.
+#[tokio::test]
+async fn scheduled_append_fences_incarnations_and_proves_replay() {
+    let dir = tmpdir("schedule-append");
+    let store = Store::open(&dir).unwrap();
+    store.enter_cluster_mode(1).unwrap();
+    store.create_topic("t", 1).unwrap();
+    let state =
+        ReplicaState { role: Role::Leader, leader_epoch: 3, partition_epoch: 3, replicas: vec![1], isr: vec![1] };
+    store.set_replica_state("t", 0, 1, &state).unwrap();
+    let id = store.topic("t").unwrap().id;
+    let timeout = Duration::from_secs(1);
+    let epoch = |e| if e == Some(3) { Ok(()) } else { Err(replica::FENCED_LEADER_EPOCH) };
+    for seq in 0..7 {
+        assert_eq!(
+            store.append_scheduled(("t", id, 0), &batch(3, 0, seq, 1, now_ms()), None, false, epoch, timeout).await,
+            0
+        );
+    }
+    let first = batch(3, 0, 0, 1, now_ms());
+    assert_eq!(
+        store.append_scheduled(("t", id, 0), &first, None, false, epoch, timeout).await,
+        OUT_OF_ORDER_SEQUENCE_NUMBER
+    );
+    assert_eq!(store.append_scheduled(("t", id, 0), &first, None, true, epoch, timeout).await, 0);
+    let gap = batch(3, 0, 8, 1, now_ms());
+    assert_eq!(
+        store.append_scheduled(("t", id, 0), &gap, None, true, epoch, timeout).await,
+        OUT_OF_ORDER_SEQUENCE_NUMBER
+    );
+    let next = batch(3, 0, 7, 1, now_ms());
+    assert_eq!(
+        store.append_scheduled(("t", id, 0), &next, None, false, |_| Err(replica::FENCED_LEADER_EPOCH), timeout).await,
+        replica::FENCED_LEADER_EPOCH
+    );
+    assert_eq!(store.partition("t", 0).unwrap().read(0, 1 << 20, true).unwrap().0, 7);
+    assert_eq!(store.delete_scheduled_records("t", id, 0, 2, 2, timeout).await, (-1, replica::FENCED_LEADER_EPOCH));
+    assert_eq!(store.delete_scheduled_records("t", id, 0, 3, 2, timeout).await, (2, 0));
+
+    store.delete_topic("t").unwrap();
+    store.create_topic("t", 1).unwrap();
+    store.set_replica_state("t", 0, 1, &state).unwrap();
+    assert_eq!(
+        store.append_scheduled(("t", id, 0), &first, None, true, epoch, timeout).await,
+        UNKNOWN_TOPIC_OR_PARTITION
+    );
+    assert_eq!(store.delete_scheduled_records("t", id, 0, 3, 2, timeout).await, (-1, UNKNOWN_TOPIC_OR_PARTITION));
+    assert_eq!(store.partition("t", 0).unwrap().read(0, 1 << 20, true).unwrap().0, 0);
+    drop(store);
+    fs::remove_dir_all(&dir).unwrap();
+}
+
+/// UnifiedLog retention must keep the latest committed state through a roll and crash.
+#[tokio::test]
+async fn scheduler_state_retention_keeps_last_committed_segment() {
+    let dir = tmpdir("schedule-state-retention");
+    let store = Store::open(&dir).unwrap();
+    store.create_topic_with_configs("state", 1, &[("retention.ms".into(), "0".into())]).unwrap();
+    let p = store.partition("state", 0).unwrap();
+    let record = batch(-1, -1, -1, 1, 1);
+    for _ in 0..2 {
+        append(&p, &record).await.unwrap();
+        p.roll(&mut p.log.lock().unwrap()).unwrap();
+    }
+    let (_, target) = p.append(&record).unwrap();
+    assert_eq!(p.retain(now_ms(), true).unwrap(), 1);
+    assert_eq!(p.log_start(), 1);
+    assert_eq!(p.read(1, 1, true).unwrap().0, 2);
+    p.clone().make_durable(target).await;
+    assert_eq!(p.retain(now_ms(), true).unwrap(), 1);
+    assert_eq!(p.log_start(), 2);
+    assert_eq!(p.retain(now_ms(), true).unwrap(), 0);
+    drop((p, store));
+    fs::remove_dir_all(&dir).unwrap();
+}
+
+#[tokio::test]
 async fn idempotent_producer() {
     let dir = tmpdir("idem");
     let store = Store::open(&dir).unwrap();
@@ -318,11 +415,11 @@ async fn retention_deletes_segments_and_moves_log_start() {
     let p = Arc::new(Partition::open(&dir, cfg(10_000)).unwrap());
     fill(&p, 1000).await;
     let total: u64 = p.log.lock().unwrap().segs.iter().map(|s| s.size).sum();
-    assert_eq!(p.retain(now_ms()).unwrap(), 0); // defaults: keep everything
+    assert_eq!(p.retain(now_ms(), false).unwrap(), 0); // defaults: keep everything
 
     // retention.bytes: delete oldest whole segments while the rest still exceeds the limit.
     p.log.lock().unwrap().cfg.retention_bytes = (total / 2) as i64;
-    let deleted = p.retain(now_ms()).unwrap();
+    let deleted = p.retain(now_ms(), false).unwrap();
     assert!(deleted >= 3, "{deleted}");
     let start = p.log_start();
     assert!(start > 0);
@@ -338,18 +435,18 @@ async fn retention_deletes_segments_and_moves_log_start() {
     // Data not yet durable (above the high watermark) is never deleted.
     p.log.lock().unwrap().cfg.retention_ms = 1000;
     let (_, target) = p.append(&batch(-1, -1, -1, 1, 1)).unwrap();
-    p.retain(now_ms()).unwrap();
+    p.retain(now_ms(), false).unwrap();
     assert!(p.log_start() < 1000);
     p.clone().make_durable(target).await;
 
     // retention.ms with old timestamps: everything expires; a new empty segment starts at the end.
-    assert!(p.retain(now_ms()).unwrap() > 0);
+    assert!(p.retain(now_ms(), false).unwrap() > 0);
     assert_eq!(p.log_start(), 1001);
     assert_eq!(files(&dir, "log"), vec![1001]);
     assert_eq!(p.read(1001, 100, true).unwrap(), (1001, Bytes::new()));
     assert_eq!(p.read(5, 100, true), Err(OFFSET_OUT_OF_RANGE));
     assert_eq!(append(&p, &batch(-1, -1, -1, 1, now_ms())).await, Ok(1001));
-    assert_eq!(p.retain(now_ms()).unwrap(), 0); // fresh timestamps are kept
+    assert_eq!(p.retain(now_ms(), false).unwrap(), 0); // fresh timestamps are kept
     drop(p);
 
     // The log start survives a restart.
@@ -778,14 +875,14 @@ async fn retention_boundaries() {
     assert_eq!(first_max, 1132);
     // retention.ms: a segment exactly retention.ms old stays; one ms older goes.
     p.log.lock().unwrap().cfg.retention_ms = 1000;
-    assert_eq!(p.retain(first_max + 1000).unwrap(), 0);
-    assert_eq!(p.retain(500).unwrap(), 0); // timestamps in the future of `now`: never deleted
+    assert_eq!(p.retain(first_max + 1000, false).unwrap(), 0);
+    assert_eq!(p.retain(500, false).unwrap(), 0); // timestamps in the future of `now`: never deleted
     // compact-only keeps everything; compact,delete deletes.
     p.log.lock().unwrap().cfg.delete = false;
-    assert_eq!(p.retain(first_max + 1001).unwrap(), 0);
+    assert_eq!(p.retain(first_max + 1001, false).unwrap(), 0);
     p.log.lock().unwrap().cfg.compact = true;
     p.log.lock().unwrap().cfg.delete = true;
-    assert_eq!(p.retain(first_max + 1001).unwrap(), 1);
+    assert_eq!(p.retain(first_max + 1001, false).unwrap(), 1);
     assert_eq!(p.log_start(), 133);
 
     // retention.bytes: under the limit nothing goes; 0 deletes everything, leaving an empty
@@ -794,12 +891,12 @@ async fn retention_boundaries() {
     log.cfg.retention_ms = -1;
     log.cfg.retention_bytes = log.segs.iter().map(|s| s.size as i64).sum();
     drop(log);
-    assert_eq!(p.retain(now_ms()).unwrap(), 0);
+    assert_eq!(p.retain(now_ms(), false).unwrap(), 0);
     p.log.lock().unwrap().cfg.retention_bytes = 0;
-    assert!(p.retain(now_ms()).unwrap() >= 2);
+    assert!(p.retain(now_ms(), false).unwrap() >= 2);
     assert_eq!((p.log_start(), p.offset_for(-1)), (300, (-1, 300)));
     assert_eq!(files(&dir, "log"), vec![300]);
-    assert_eq!(p.retain(now_ms()).unwrap(), 0); // never the empty active segment
+    assert_eq!(p.retain(now_ms(), false).unwrap(), 0); // never the empty active segment
     fs::remove_dir_all(&dir).unwrap();
 }
 
@@ -813,10 +910,10 @@ async fn retention_without_timestamps_uses_mtime() {
         append(&p, &batch(-1, -1, -1, 1, -1)).await.unwrap();
     }
     p.log.lock().unwrap().cfg.retention_ms = 60_000;
-    assert_eq!(p.retain(now_ms()).unwrap(), 0); // just written
+    assert_eq!(p.retain(now_ms(), false).unwrap(), 0); // just written
     let old = SystemTime::now() - Duration::from_secs(3600);
     File::open(seg_path(&dir, 0, "log")).unwrap().set_modified(old).unwrap();
-    assert_eq!(p.retain(now_ms()).unwrap(), 1);
+    assert_eq!(p.retain(now_ms(), false).unwrap(), 1);
     assert_eq!(p.log_start(), 133);
     fs::remove_dir_all(&dir).unwrap();
 }
@@ -1637,7 +1734,7 @@ async fn delete_records_moves_log_start() {
         assert_eq!(store.delete_records("c", 0, 0, t).await, (-1, POLICY_VIOLATION));
         assert_eq!(store.delete_records("nope", 0, 0, t).await, (-1, UNKNOWN_TOPIC_OR_PARTITION));
         assert_eq!(store.delete_records("t", 0, 140, t).await, (140, 0));
-        assert_eq!(p.retain(now_ms()).unwrap(), 1); // the first segment (0..133) is wholly below
+        assert_eq!(p.retain(now_ms(), false).unwrap(), 1); // the first segment (0..133) is wholly below
         assert_eq!(p.log_start(), 140);
     }
     let store = Store::open(&dir).unwrap();

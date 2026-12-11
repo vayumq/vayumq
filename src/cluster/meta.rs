@@ -40,8 +40,23 @@ pub const NO_LEADER: i32 = -1;
 /// client quotas.
 pub const LEVEL: u32 = 2;
 
+/// Protect the input and the intent from ordinary topic retention and compaction.
+pub(crate) fn check_schedule_configs(name: &str, configs: &BTreeMap<String, String>) -> Reply {
+    if crate::schedule::internal_topic(name) && configs.get("cleanup.policy").is_some_and(|policy| policy != "delete") {
+        return err(POLICY_VIOLATION, format!("{name} requires cleanup.policy=delete"));
+    }
+    if name == crate::schedule::TOPIC
+        && (configs.get("retention.ms").is_none_or(|v| v != "-1")
+            || configs.get("retention.bytes").is_some_and(|v| v != "-1"))
+    {
+        return err(POLICY_VIOLATION, format!("{name} requires retention.ms and retention.bytes of -1"));
+    }
+    Ok(())
+}
+
 const UNKNOWN_TOPIC_OR_PARTITION: i16 = 3;
 const NOT_LEADER_OR_FOLLOWER: i16 = 6;
+const POLICY_VIOLATION: i16 = 44;
 const UNSUPPORTED_VERSION: i16 = 35;
 const TOPIC_ALREADY_EXISTS: i16 = 36;
 const INVALID_PARTITIONS: i16 = 37;
@@ -310,11 +325,19 @@ impl Meta {
                 if *partitions < 1 {
                     return err(INVALID_PARTITIONS, "Number of partitions was set to an invalid non-positive value.");
                 }
+                let mut configs = configs.clone();
+                if name == crate::schedule::TOPIC {
+                    configs.entry("retention.ms".into()).or_insert_with(|| "-1".into());
+                }
+                check_schedule_configs(name, &configs)?;
                 let parts = self.place(name, 0, *partitions, *replication_factor)?;
-                self.topics.insert(name.clone(), Topic { id: *id, configs: configs.clone(), parts });
+                self.topics.insert(name.clone(), Topic { id: *id, configs, parts });
                 Ok(())
             }
             Cmd::DeleteTopic { name } => {
+                if crate::schedule::internal_topic(name) {
+                    return err(POLICY_VIOLATION, format!("Cannot delete scheduler topic {name}"));
+                }
                 let Some(t) = self.topics.remove(name) else {
                     return err(UNKNOWN_TOPIC_OR_PARTITION, format!("unknown topic {name}"));
                 };
@@ -339,6 +362,7 @@ impl Meta {
             }
             Cmd::SetConfigs { name, configs } => match self.topics.get_mut(name) {
                 Some(t) => {
+                    check_schedule_configs(name, configs)?;
                     t.configs = configs.clone();
                     Ok(())
                 }
@@ -742,6 +766,30 @@ mod tests {
 
     /// ScramControlManager.replay: upsert and remove per (user, mechanism); a user with no
     /// mechanism left is gone. Replayed on another copy, the result is the same.
+    #[test]
+    fn scheduler_topics_reject_unsafe_metadata_changes() {
+        use crate::schedule::{STATE_TOPIC, TOPIC};
+        let mut m = cluster(3);
+        create(&mut m, TOPIC, 1, 3).unwrap();
+        create(&mut m, STATE_TOPIC, 1, 3).unwrap();
+        assert_eq!(m.topics[TOPIC].configs["retention.ms"], "-1");
+        for name in [TOPIC, STATE_TOPIC] {
+            let mut configs = m.topics[name].configs.clone();
+            configs.insert("cleanup.policy".into(), "compact,delete".into());
+            assert_eq!(m.apply(&Cmd::SetConfigs { name: name.into(), configs }).unwrap_err().0, POLICY_VIOLATION);
+            assert_eq!(m.apply(&Cmd::DeleteTopic { name: name.into() }).unwrap_err().0, POLICY_VIOLATION);
+        }
+        for (key, value) in [("retention.bytes", "0"), ("retention.ms", "1")] {
+            let mut configs = m.topics[TOPIC].configs.clone();
+            configs.insert(key.into(), value.into());
+            assert_eq!(m.apply(&Cmd::SetConfigs { name: TOPIC.into(), configs }).unwrap_err().0, POLICY_VIOLATION);
+        }
+        assert_eq!(
+            m.apply(&Cmd::SetConfigs { name: TOPIC.into(), configs: BTreeMap::new() }).unwrap_err().0,
+            POLICY_VIOLATION
+        );
+    }
+
     #[test]
     fn users_replicate_deterministically() {
         let (a, b) = (cred("a"), cred("b"));

@@ -57,7 +57,8 @@ works too; there are examples for Python, Go, Node and Java in [`examples/`](exa
 - **Queues.** Kafka share groups (KIP-932): each record goes to one consumer and is acknowledged on
   its own, with redelivery and a limit for poison messages. [Docs](docs/share-groups.md)
 - **Scheduled delivery.** Produce to `vayu.schedule` with a `vayu-deliver-after` header and the
-  record arrives at that time, exactly once, even across crashes.
+  record arrives when due. In a cluster, new partition leaders resume exactly-once delivery from
+  replicated intents after a crash or broker pause, within the producer ID expiration window.
   [Guide](https://vayumq.github.io/guides/scheduled-topics/)
 - **Postgres CDC.** `vayu cdc add` snapshots tables, then streams every committed change as
   Debezium-compatible JSON. No Kafka Connect needed, though Connect and Debezium work too.
@@ -97,7 +98,7 @@ yet.
 - A single node is the most tested setup.
 - Clustering is new. It has been tested with crashes, network faults and Jepsen's test suite on
   one machine, but not by an independent Jepsen analysis. [Design and limits](docs/replication.md)
-- Scheduled delivery and CDC run on a single node only.
+- Scheduled delivery runs on a single node or a cluster. Built-in CDC runs on a single node only.
 - Not supported yet: delegation tokens, Kafka Streams groups (KIP-1071) and request-rate quotas.
 
 The roadmap is in [DESIGN.md](DESIGN.md#roadmap).
