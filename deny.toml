@@ -24,6 +24,7 @@ allow = [
     "0BSD",
     "Unicode-3.0",
     "Unlicense",
+    "CDLA-Permissive-2.0", # webpki-roots: Mozilla root certificates, for HTTPS JWKS fetches
     "AGPL-3.0-only", # VayuMQ itself
 ]
 confidence-threshold = 0.8
