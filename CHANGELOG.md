@@ -25,6 +25,7 @@ All notable changes to VayuMQ are listed here. The format follows
   each require a separate development flag. [Setup](docs/security.md)
 
 ### Fixed
+- Broker logs no longer contain terminal color codes when written to a file or pipe.
 
 - `vayu consume` exits promptly on Ctrl-C even when stdout is blocked by a full pipe.
   If the reader closes the pipe first, the consumer exits quietly with status 0.

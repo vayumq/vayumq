@@ -389,6 +389,7 @@ async fn start(s: Start) -> anyhow::Result<()> {
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info,openraft=warn".into()),
         )
+        .with_ansi(std::io::IsTerminal::is_terminal(&std::io::stdout())) // no color codes in log files
         .init();
     let port_of = |addr: &str| -> anyhow::Result<i32> {
         addr.rsplit(':').next().unwrap_or_default().parse().map_err(|_| anyhow::anyhow!("bad listen address {addr}"))
@@ -574,6 +575,7 @@ async fn start(s: Start) -> anyhow::Result<()> {
 async fn console_cmd(c: ConsoleCmd, bootstrap: &[String], security: &client::SecurityArgs) -> anyhow::Result<()> {
     tracing_subscriber::fmt()
         .with_env_filter(tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()))
+        .with_ansi(std::io::IsTerminal::is_terminal(&std::io::stdout()))
         .init();
     let config = c.config.unwrap_or_else(console::default_config_path);
     let mut extra: Vec<console::ClusterCfg> = vec![];
