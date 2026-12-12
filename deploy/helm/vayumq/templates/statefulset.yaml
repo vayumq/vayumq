@@ -129,9 +129,9 @@ spec:
             - name: VAYUMQ_DEFAULT_REPLICATION_FACTOR
               value: {{ min 3 $replicas | quote }}
             - name: VAYUMQ_DEFAULT_PARTITIONS
-              value: {{ .Values.broker.defaultPartitions | quote }}
+              value: {{ .Values.broker.defaultPartitions | int64 | toString | quote }}
             - name: VAYUMQ_MIN_FREE_DISK_BYTES
-              value: {{ .Values.broker.minFreeDiskBytes | quote }}
+              value: {{ .Values.broker.minFreeDiskBytes | int64 | toString | quote }} {{- /* int64: Helm reads large YAML numbers as floats (2.68e+08) */}}
             {{- if gt $replicas 1 }}
             {{- $peers := list }}
             {{- $name := include "vayumq.name" . }}
