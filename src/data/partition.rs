@@ -734,29 +734,30 @@ impl Partition {
     /// ListOffsets lookup (read_uncommitted): (timestamp, offset).
     #[cfg(test)]
     pub(super) fn offset_for(&self, ts: i64) -> (i64, i64) {
-        self.offset_for_isolation(ts, false)
+        self.log.lock().unwrap().offset_for_isolation(ts, false)
     }
+}
 
+impl Log {
     /// ListOffsets lookup: (timestamp, offset), below the last stable offset when `committed`
     /// (Partition.fetchOffsetForTimestamp, lastFetchableOffset).
     pub(super) fn offset_for_isolation(&self, ts: i64, committed: bool) -> (i64, i64) {
-        let log = self.log.lock().unwrap();
-        let bound = if committed { log.lso() } else { log.hw };
+        let bound = if committed { self.lso() } else { self.hw };
         // Limit: batch granularity for max-timestamp and by-time lookups (Kafka resolves the exact record);
         // parse records if consumers need precision
         let found = match ts {
-            -2 | -4 => return (-1, log.start), // earliest / earliest-local
+            -2 | -4 => return (-1, self.start), // earliest / earliest-local
             -1 => return (-1, bound),
             // LATEST_TIERED / EARLIEST_PENDING_UPLOAD without remote storage (UnifiedLog.fetchOffsetByTimestamp).
             -5 | -6 => return (-1, -1),
-            -3 => Ok(log
+            -3 => Ok(self
                 .segs
                 .iter()
                 .rev()
                 .filter(|s| s.max_ts >= 0 && s.max_ts_off < bound)
                 .max_by_key(|s| s.max_ts)
                 .map(|s| (s.max_ts, s.max_ts_off))),
-            ts => log.segs.iter().find(|s| s.max_ts >= ts).map_or(Ok(None), |s| s.offset_for_time(ts, bound)),
+            ts => self.segs.iter().find(|s| s.max_ts >= ts).map_or(Ok(None), |s| s.offset_for_time(ts, bound)),
         };
         found
             .unwrap_or_else(|e| {

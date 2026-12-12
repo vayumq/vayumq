@@ -96,6 +96,7 @@ const UNSUPPORTED_FOR_MESSAGE_FORMAT: i16 = 43;
 const OUT_OF_ORDER_SEQUENCE_NUMBER: i16 = 45;
 const INVALID_PRODUCER_EPOCH: i16 = 47;
 const KAFKA_STORAGE_ERROR: i16 = 56;
+const LEADER_NOT_AVAILABLE: i16 = 5;
 const OFFSET_NOT_AVAILABLE: i16 = 78;
 const INVALID_RECORD: i16 = 87;
 
@@ -656,7 +657,7 @@ fn fetch_once(b: &Broker, req: &FetchRequest) -> (FetchResponse, usize, bool) {
 
 /// ListOffsets: by timestamp, or the special values -1 latest, -2 earliest, -3 max timestamp,
 /// -4 earliest local, -5/-6 tiered storage (none here).
-pub async fn list_offsets(b: &Broker, req: ListOffsetsRequest, _version: i16) -> ListOffsetsResponse {
+pub async fn list_offsets(b: &Broker, req: ListOffsetsRequest, version: i16) -> ListOffsetsResponse {
     let committed = req.isolation_level == 1;
     let topics = req
         .topics
@@ -667,21 +668,22 @@ pub async fn list_offsets(b: &Broker, req: ListOffsetsRequest, _version: i16) ->
                 .iter()
                 .map(|p| {
                     let r = ListOffsetsPartitionResponse::default().with_partition_index(p.partition_index);
-                    let part = b.store.partition(&t.name, p.partition_index);
-                    match part.as_ref().map(|part| part.check_leader(p.current_leader_epoch)) {
-                        None => r.with_error_code(UNKNOWN_TOPIC_OR_PARTITION).with_timestamp(-1).with_offset(-1),
-                        Some(Err(code)) => r.with_error_code(code).with_timestamp(-1).with_offset(-1),
-                        Some(Ok(_)) => {
-                            let part = part.expect("invariant: matched Some");
-                            let (ts, off) = part.offset_for_isolation(p.timestamp, committed);
-                            // Latest, or a time lookup that found nothing below the bound.
-                            let past_bound = p.timestamp == -1 || ((p.timestamp >= 0 || p.timestamp == -3) && off < 0);
-                            if past_bound && part.log.lock().unwrap().hw_behind_epoch_start() {
-                                r.with_error_code(OFFSET_NOT_AVAILABLE).with_timestamp(-1).with_offset(-1)
-                            } else {
-                                r.with_timestamp(ts).with_offset(off)
-                            }
-                        }
+                    let Some(part) = b.store.partition(&t.name, p.partition_index) else {
+                        return r.with_error_code(UNKNOWN_TOPIC_OR_PARTITION).with_timestamp(-1).with_offset(-1);
+                    };
+                    // Take one snapshot: HW can catch up between choosing the bound and checking it.
+                    let log = part.log.lock().unwrap();
+                    if let Err(code) = log.check_leader(p.current_leader_epoch) {
+                        return r.with_error_code(code).with_timestamp(-1).with_offset(-1);
+                    }
+                    let (ts, off) = log.offset_for_isolation(p.timestamp, committed);
+                    let past_bound = p.timestamp == -1 || ((p.timestamp >= 0 || p.timestamp == -3) && off < 0);
+                    if past_bound && log.hw_behind_epoch_start() {
+                        // ReplicaManager: only ListOffsets v5 and newer know OFFSET_NOT_AVAILABLE.
+                        let code = if version >= 5 { OFFSET_NOT_AVAILABLE } else { LEADER_NOT_AVAILABLE };
+                        r.with_error_code(code).with_timestamp(-1).with_offset(-1)
+                    } else {
+                        r.with_timestamp(ts).with_offset(off)
                     }
                 })
                 .collect();
@@ -947,7 +949,7 @@ impl Store {
 
     /// ListOffsets' lookup (-1 latest, -2 earliest, else a timestamp); None if nothing is that late.
     pub fn share_offset_for(&self, topic: &str, p: i32, ts: i64) -> Option<i64> {
-        Some(self.partition(topic, p)?.offset_for_isolation(ts, false).1).filter(|o| *o >= 0)
+        Some(self.partition(topic, p)?.log.lock().unwrap().offset_for_isolation(ts, false).1).filter(|o| *o >= 0)
     }
 
     /// Woken after any append becomes readable.

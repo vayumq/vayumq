@@ -12,6 +12,8 @@
 //!   its fetches and moves the high watermark to the lowest offset durable on every in-sync
 //!   replica, and only while the ISR has at least min.insync.replicas members (Kafka 4, KIP-966).
 //!   acks=all waits for the high watermark.
+//!   ListOffsets and ISR expansion use the log end when this process became leader, even if
+//!   the persisted epoch began earlier (Partition.leaderEpochStartOffsetOpt).
 //! - Follower: appends the leader's batches unchanged (offsets and epochs kept), fsyncs them before
 //!   its next fetch reports them (so the high watermark means "fsynced on every in-sync replica"),
 //!   and truncates to the point where its log diverges from the leader's (KIP-101, KIP-279,
@@ -70,6 +72,9 @@ pub(super) struct Repl {
     pub(super) me: i32,
     pub(super) role: Role,
     pub(super) leader_epoch: i32,
+    /// Leader only. The epoch cache keeps the original start for divergence checks, but after
+    /// a restart even writes later in that same epoch may have been acknowledged before the crash.
+    leader_epoch_start: i64,
     partition_epoch: i32,
     pub(super) isr: Vec<i32>,
     /// Every assigned replica (during a reassignment: target and removing ones).
@@ -89,6 +94,7 @@ impl Repl {
             me,
             role: Role::Offline,
             leader_epoch: -1,
+            leader_epoch_start: 0,
             partition_epoch: -1,
             isr: vec![],
             replicas: vec![],
@@ -246,19 +252,13 @@ impl Log {
     /// what is committed: ListOffsets answers OFFSET_NOT_AVAILABLE (retriable) instead of a stale
     /// end offset (KIP-207, Partition.fetchOffsetForTimestamp).
     pub(super) fn hw_behind_epoch_start(&self) -> bool {
-        self.repl
-            .as_ref()
-            .filter(|r| r.role == Role::Leader)
-            .is_some_and(|r| self.epochs.iter().find(|e| e.0 == r.leader_epoch).is_some_and(|e| e.1 > self.hw))
+        self.repl.as_ref().is_some_and(|r| r.role == Role::Leader && self.hw < r.leader_epoch_start)
     }
-}
 
-impl Partition {
     /// Clients may only fetch from, and list offsets of, the leader; a client that names a leader
     /// epoch must name the current one (KafkaApis / Partition.getLeaderEpoch checks).
     pub(super) fn check_leader(&self, client_epoch: i32) -> Result<(), i16> {
-        let log = self.log.lock().unwrap();
-        match &log.repl {
+        match &self.repl {
             None => Ok(()),
             Some(r) if r.role != Role::Leader => Err(NOT_LEADER_OR_FOLLOWER),
             Some(r) if client_epoch >= 0 && client_epoch < r.leader_epoch => Err(FENCED_LEADER_EPOCH),
@@ -266,9 +266,14 @@ impl Partition {
             Some(_) => Ok(()),
         }
     }
+}
 
-    /// Applies metadata for this partition. On becoming leader of a new epoch the epoch starts at
-    /// the log end (Partition.makeLeader); waiting acks=all produces re-check their epoch.
+impl Partition {
+    pub(super) fn check_leader(&self, client_epoch: i32) -> Result<(), i16> {
+        self.log.lock().unwrap().check_leader(client_epoch)
+    }
+
+    /// Partition.makeLeader takes the log end on becoming leader, never on ISR-only changes.
     pub(super) fn set_state(&self, me: i32, st: &ReplicaState, saved_hw: Option<i64>) -> io::Result<()> {
         let mut log = self.log.lock().unwrap();
         if !log.repl.as_ref().is_some_and(|r| r.assigned) {
@@ -285,8 +290,8 @@ impl Partition {
         {
             return Ok(()); // nothing changed (reconcile calls this every second)
         }
+        let next = log.next;
         if new_term && st.role == Role::Leader {
-            let next = log.next;
             log.assign_epoch(&self.dir, st.leader_epoch, next)?;
         }
         let now = Instant::now();
@@ -294,6 +299,7 @@ impl Partition {
         repl.assigned = true;
         if new_term {
             repl.followers.clear();
+            repl.leader_epoch_start = next;
         }
         if st.role == Role::Leader {
             // Replicas a reassignment adds are tracked from now on, removed ones are forgotten
@@ -400,7 +406,6 @@ impl Partition {
         if r.alter_pending.is_some_and(|t| now - t < ALTER_RETRY) {
             return None;
         }
-        let epoch_start = log.epochs.iter().find(|e| e.0 == r.leader_epoch).map_or(leo, |e| e.1);
         // An ISR member that has not fetched yet keeps its place for the lag time (Replica.isCaughtUp
         // with lastCaughtUpTime from makeLeader), instead of being shrunk out at the first tick.
         let in_sync =
@@ -418,7 +423,7 @@ impl Partition {
                 !r.isr.contains(id)
                     && f.leo >= 0
                     && f.leo >= f.hw_then
-                    && f.leo >= epoch_start
+                    && f.leo >= r.leader_epoch_start
                     && now - f.last_fetch <= JOIN_FETCH_AGE // still fetching: not a dead node's last word
             })
             .map(|(id, _)| *id)

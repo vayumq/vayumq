@@ -331,8 +331,8 @@ async fn last_stable_offset_and_aborted_index() {
     assert_eq!(i64_at(&data, 0), 0);
     assert_eq!(data.len(), batch(-1, -1, -1, 2, ts).len(), "read_committed stops at the LSO");
     assert!(p.fetch(0, 1 << 20, true, false).unwrap().2.len() > data.len());
-    assert_eq!(p.offset_for_isolation(-1, true), (-1, 2));
-    assert_eq!(p.offset_for_isolation(-1, false), (-1, 6));
+    assert_eq!(p.log.lock().unwrap().offset_for_isolation(-1, true), (-1, 2));
+    assert_eq!(p.log.lock().unwrap().offset_for_isolation(-1, false), (-1, 6));
     // A plain batch from a producer with an open transaction is refused.
     assert_eq!(p.append(&batch(5, 0, 2, 1, ts)), Err(INVALID_TXN_STATE));
     assert_eq!(marker(&p, 5, 0, false, false).await, Ok(6)); // abort 5
@@ -1750,7 +1750,7 @@ mod replication {
         assert_eq!(l.note_fetch(&fetch(2, 4, 99, 4)).unwrap_err().diverging, Some((4, 4)));
     }
 
-    /// PartitionTest.testFetchOffsetForTimestampEpochTypeValidation-style (KIP-207): a new leader
+    /// PartitionTest.testMonotonicOffsetsAfterLeaderChange (KIP-207): a new leader
     /// whose high watermark is below the start of its epoch must not hand out a stale end offset.
     /// Found by Jepsen's list-append workload: an acked append was missing from later reads
     /// while the new leader's high watermark could not advance.
@@ -1778,6 +1778,92 @@ mod replication {
         assert_eq!(store.lag_end("t", 0, topic.id, Some(1)), Some(3));
         assert_eq!(store.lag_end("t", 0, topic.id, Some(0)), None);
         assert_eq!(store.lag_end("t", 0, Uuid::new_v4(), Some(1)), None);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// PartitionTest.testMonotonicOffsetsAfterLeaderChange, with a restart in the same epoch.
+    /// Jepsen list-append: the leader restarts after an ack and one ISR member stays down.
+    #[tokio::test]
+    async fn restarted_leader_cannot_return_a_checkpoint_older_than_an_ack() {
+        use kafka_protocol::messages::list_offsets_request::{ListOffsetsPartition, ListOffsetsTopic};
+
+        async fn lookup(b: &Broker, ts: i64, epoch: i32, isolation: i8, version: i16) -> (i16, i64) {
+            let part = ListOffsetsPartition::default().with_current_leader_epoch(epoch).with_timestamp(ts);
+            let topic = ListOffsetsTopic::default().with_name(TopicName("t".into())).with_partitions(vec![part]);
+            let req = ListOffsetsRequest::default()
+                .with_replica_id(BrokerId(-1))
+                .with_isolation_level(isolation)
+                .with_topics(vec![topic]);
+            let resp = list_offsets(b, req, version).await;
+            let r = &resp.topics[0].partitions[0];
+            (r.error_code, r.offset)
+        }
+
+        let dir = tmpdir("repl-restart-same-epoch");
+        let state = st(Role::Leader, 6, 20, &[1, 2, 3]);
+        {
+            let b = broker(&dir);
+            b.store.enter_cluster_mode(1).unwrap();
+            b.store.create_topic("t", 1).unwrap();
+            b.store.set_replica_state("t", 0, 1, &state).unwrap();
+            let l = b.store.partition("t", 0).unwrap();
+            for end in [1, 2] {
+                assert_eq!(lead(&l, 1).await, end);
+                for id in [2, 3] {
+                    l.note_fetch(&fetch(id, 6, end, 6)).unwrap();
+                }
+                assert_eq!(l.wait_replicated(end, 6, Duration::ZERO).await, 0);
+                if end == 1 {
+                    b.store.save_hws().unwrap();
+                }
+            }
+            assert_eq!(lookup(&b, -1, 6, 1, 8).await, (0, 2));
+        }
+
+        let b = broker(&dir);
+        b.store.enter_cluster_mode(1).unwrap();
+        b.store.set_replica_state("t", 0, 1, &state).unwrap();
+        let l = b.store.partition("t", 0).unwrap();
+        assert_eq!(l.log.lock().unwrap().epochs, [(6, 0)]);
+        assert_eq!(l.note_fetch(&fetch(2, 6, 2, 6)), Ok(false));
+        assert_eq!(hw(&l), 1);
+        assert_eq!(lookup(&b, -1, 6, 1, 8).await, (OFFSET_NOT_AVAILABLE, -1));
+        assert_eq!(lookup(&b, -1, -1, 0, 8).await, (OFFSET_NOT_AVAILABLE, -1));
+        assert_eq!(lookup(&b, -1, 6, 1, 4).await, (LEADER_NOT_AVAILABLE, -1));
+        assert_eq!(lookup(&b, 101, 6, 1, 8).await, (OFFSET_NOT_AVAILABLE, -1));
+        assert_eq!(lookup(&b, 100, 6, 1, 8).await, (0, 0));
+        assert_eq!(lookup(&b, -2, 6, 1, 8).await, (0, 0));
+        assert_eq!(lookup(&b, -1, 5, 1, 8).await, (FENCED_LEADER_EPOCH, -1));
+        assert_eq!(lookup(&b, -1, 7, 1, 8).await, (UNKNOWN_LEADER_EPOCH, -1));
+
+        // Fencing replica 3 restores the acknowledged end. An unreplicated append since
+        // restart must not move the recovery boundary on this same-epoch ISR update.
+        lead(&l, 1).await;
+        b.store.set_replica_state("t", 0, 1, &st(Role::Leader, 6, 21, &[1, 2])).unwrap();
+        assert_eq!(lookup(&b, -1, 6, 1, 8).await, (0, 2));
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// PartitionTest.testFollowerDoesNotJoinISRUntilCaughtUpToOffsetWithinCurrentLeaderEpoch.
+    /// A replica at the checkpoint can still be missing acknowledged records after a restart.
+    #[tokio::test]
+    async fn restarted_leader_requires_joining_replica_to_reach_recovered_end() {
+        let dir = tmpdir("repl-restart-isr");
+        let state = st(Role::Leader, 8, 22, &[1, 2]);
+        {
+            let l = Arc::new(Partition::open(&dir, cfg(1 << 20)).unwrap());
+            l.set_state(1, &state, None).unwrap();
+            lead(&l, 3).await;
+            assert_eq!(l.note_fetch(&fetch(2, 8, 3, 8)), Ok(true));
+        }
+        let l = Partition::open(&dir, cfg(1 << 20)).unwrap();
+        l.set_state(1, &state, Some(1)).unwrap();
+        l.note_fetch(&fetch(3, 8, 1, 8)).unwrap();
+        assert_eq!(l.isr_proposal(Instant::now()), None);
+        l.note_fetch(&fetch(3, 8, 3, 8)).unwrap();
+        assert_eq!(l.isr_proposal(Instant::now()), Some((8, 22, vec![1, 2, 3])));
+        assert_eq!(l.note_fetch(&fetch(2, 8, 3, 8)), Ok(true));
+        assert!(!l.log.lock().unwrap().hw_behind_epoch_start());
         fs::remove_dir_all(dir).unwrap();
     }
 

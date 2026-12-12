@@ -251,6 +251,12 @@ Kafka's model, pull-based:
   (`UnifiedLog.read`), because a new leader's high watermark can trail what consumers already saw.
 - Each node saves its partitions' high watermarks every 2 s (`replication-offset-checkpoint`); on
   restart a partition starts from that (never higher), as Kafka does.
+- A leader remembers the log end when it takes leadership, including after a restart in the
+  same epoch (`Partition.makeLeader`). Until the high watermark reaches that offset, ListOffsets
+  returns a retriable error for latest and unresolved timestamp lookups (KIP-207). A replica
+  joining the ISR must also reach this offset. ISR updates leave the boundary in place.
+  The [Jepsen timeline](../tests/jepsen/stale-read.md) shows why the persisted epoch start
+  alone is insufficient.
 
 ### Leader epochs and truncation (KIP-101, KIP-279, KIP-320)
 

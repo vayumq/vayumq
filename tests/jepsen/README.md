@@ -42,6 +42,9 @@ Queue workload (every acked message must be read, in order, with no duplicates).
 - The rerun found one remaining stale read. A leader that had been paused (SIGSTOP) served one
   read from its old state in the 40 ms after it resumed, before it learned it had been replaced.
   Kafka has the same window: it has no leader leases.
+- The [2026-12-12 run](stale-read.md) also exposed a restart in the same leader epoch.
+  ListOffsets now waits for the high watermark to reach the log end at leadership activation
+  by returning a retriable error. The deposed-leader window above remains.
 
 **abort** is invalid for every Kafka-compatible broker. The workload expects a consumer to rewind
 after an aborted transaction, but the suite's client never rewinds (the seek is commented out in
