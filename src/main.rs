@@ -98,7 +98,7 @@ struct Start {
     #[arg(long, env = "VAYUMQ_SSL_CLIENT_AUTH", value_enum, default_value = "none")]
     ssl_client_auth: auth::tls::ClientAuth,
     /// SASL mechanisms offered on SASL listeners (Kafka sasl.enabled.mechanisms): any of
-    /// SCRAM-SHA-256, SCRAM-SHA-512, PLAIN. PLAIN sends the password itself: use it with SASL_SSL.
+    /// SCRAM-SHA-256, SCRAM-SHA-512, PLAIN, OAUTHBEARER. Use SASL_SSL for PLAIN and OAUTHBEARER.
     #[arg(
         long,
         env = "VAYUMQ_SASL_ENABLED_MECHANISMS",
@@ -106,6 +106,8 @@ struct Start {
         value_delimiter = ','
     )]
     sasl_enabled_mechanisms: Vec<String>,
+    #[command(flatten)]
+    oauthbearer: auth::oauthbearer::Options,
     /// Enforce ACLs (Kafka authorizer.class.name=StandardAuthorizer). Manage them with
     /// `vayu acl` or kafka-acls.sh
     #[arg(long, env = "VAYUMQ_AUTHORIZER")]
@@ -117,7 +119,7 @@ struct Start {
     #[arg(long, env = "VAYUMQ_ALLOW_EVERYONE_IF_NO_ACL_FOUND")]
     allow_everyone_if_no_acl_found: bool,
     /// SASL session lifetime; clients must re-authenticate before it ends (Kafka
-    /// connections.max.reauth.ms, KIP-368). 0 = never
+    /// connections.max.reauth.ms, KIP-368). 0 = no broker limit, OAuth tokens still expire
     #[arg(long, env = "VAYUMQ_CONNECTIONS_MAX_REAUTH_MS", default_value_t = 0)]
     connections_max_reauth_ms: i64,
     /// Where topics and offsets are stored
@@ -407,10 +409,15 @@ async fn start(s: Start) -> anyhow::Result<()> {
     let port = listeners[0].advertised_port;
     for m in &s.sasl_enabled_mechanisms {
         anyhow::ensure!(
-            matches!(m.as_str(), "PLAIN" | "SCRAM-SHA-256" | "SCRAM-SHA-512"),
-            "unsupported SASL mechanism {m} (use PLAIN, SCRAM-SHA-256, SCRAM-SHA-512)"
+            matches!(m.as_str(), "PLAIN" | "SCRAM-SHA-256" | "SCRAM-SHA-512" | auth::oauthbearer::MECHANISM),
+            "unsupported SASL mechanism {m} (use PLAIN, SCRAM-SHA-256, SCRAM-SHA-512, OAUTHBEARER)"
         );
     }
+    let sasl = listeners.iter().any(|l| l.protocol.sasl());
+    let oauthbearer = s
+        .oauthbearer
+        .validator(sasl && s.sasl_enabled_mechanisms.iter().any(|m| m == auth::oauthbearer::MECHANISM))
+        .await?;
     let sec = Arc::new(auth::Security::open(
         s.data_dir.as_ref(),
         auth::Config {
@@ -419,6 +426,7 @@ async fn start(s: Start) -> anyhow::Result<()> {
             allow_if_no_acl: s.allow_everyone_if_no_acl_found,
             mechanisms: s.sasl_enabled_mechanisms.clone(),
             reauth_ms: s.connections_max_reauth_ms.max(0),
+            oauthbearer,
         },
     )?);
     let tls = match (&s.ssl_cert, &s.ssl_key) {
@@ -443,7 +451,7 @@ async fn start(s: Start) -> anyhow::Result<()> {
     let mut ready: Vec<String> = listeners.iter().map(|l| l.addr.clone()).collect();
     ready.extend(s.console.clone());
     tokio::spawn(announce_ready(ready, port));
-    if listeners.iter().any(|l| l.protocol.sasl()) && !sec.has_users() {
+    if sasl && !sec.has_users() && s.sasl_enabled_mechanisms.iter().any(|m| m != auth::oauthbearer::MECHANISM) {
         tracing::warn!(
             "SASL listener but no users yet: add one with `vayu user add NAME --data-dir {}` (broker stopped) or kafka-configs.sh",
             s.data_dir
@@ -453,6 +461,9 @@ async fn start(s: Start) -> anyhow::Result<()> {
         && s.sasl_enabled_mechanisms.iter().any(|m| m == "PLAIN")
     {
         tracing::warn!("PLAIN on a SASL_PLAINTEXT listener sends passwords in clear text; prefer SASL_SSL or SCRAM");
+    }
+    if sec.cfg.oauthbearer.is_some() && listeners.iter().any(|l| l.protocol == server::Protocol::SaslPlaintext) {
+        tracing::warn!("OAUTHBEARER on a SASL_PLAINTEXT listener sends bearer tokens in clear text; use SASL_SSL");
     }
     if s.authorizer && sec.cfg.super_users.is_empty() {
         tracing::warn!(

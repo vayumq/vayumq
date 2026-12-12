@@ -67,8 +67,14 @@ works too; there are examples for Python, Go, Node and Java in [`examples/`](exa
   standalone against Apache Kafka and Redpanda. [Guide](https://vayumq.github.io/guides/console/)
 - **Clustering.** A Raft metadata quorum with Kafka-style replication, mutual TLS between nodes,
   and adding or removing nodes online. [Guide](https://vayumq.github.io/guides/cluster/)
-- **Security.** TLS, SASL PLAIN and SCRAM, and ACLs.
-  [Guide](https://vayumq.github.io/guides/security/)
+- **Security.** TLS, SASL PLAIN, SCRAM and OAUTHBEARER, and ACLs. Use SASL_SSL for bearer tokens.
+  Configure OIDC with an HTTPS key endpoint and exact issuer and audience checks using
+  `--oauthbearer-jwks-url`, `--oauthbearer-expected-issuer` and `--oauthbearer-expected-audience`.
+  Use `--oauthbearer-jwks-refresh-ms`, `--oauthbearer-principal-claim` and
+  `--oauthbearer-clock-skew-seconds` to tune validation. `--connections-max-reauth-ms` caps
+  session length alongside token expiry. Reserve `--oauthbearer-allow-http-jwks` (loopback HTTP)
+  and `--oauthbearer-allow-unsecured` (unsigned tokens) for separate local tests.
+  [OAUTHBEARER setup and flags](docs/security.md) · [Security guide](https://vayumq.github.io/guides/security/)
 - **MCP.** `vayu mcp` lets AI agents inspect any Kafka-compatible cluster. It is read-only unless
   you allow writes. [Guide](https://vayumq.github.io/guides/mcp/)
 

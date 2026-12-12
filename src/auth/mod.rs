@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Copyright (c) 2026 VayuMQ authors
 
-//! Security: SASL authentication (PLAIN, SCRAM-SHA-256/512), the user store, Kafka ACLs and
+//! Security: SASL authentication (PLAIN, SCRAM-SHA-256/512, OAUTHBEARER), the user store, Kafka ACLs and
 //! per-connection sessions. TLS lives in `tls.rs`, per-API authorization rules in `apis.rs`.
 //!
 //! Users and ACLs are small JSON files in the data dir (`users.json`, `acls.json`), written
@@ -15,6 +15,7 @@
 pub mod acl;
 pub mod apis;
 pub mod cli;
+pub mod oauthbearer;
 pub mod scram;
 pub mod tls;
 
@@ -75,8 +76,9 @@ pub struct Config {
     pub allow_if_no_acl: bool,
     /// sasl.enabled.mechanisms
     pub mechanisms: Vec<String>,
-    /// connections.max.reauth.ms (0 = sessions never expire)
+    /// connections.max.reauth.ms (0 = no broker limit, OAuth tokens still expire).
     pub reauth_ms: i64,
+    pub oauthbearer: Option<Arc<oauthbearer::Validator>>,
 }
 
 pub struct Security {
@@ -424,8 +426,11 @@ impl Authz {
 
 enum State {
     Start,
-    Handshaked(Option<Mechanism>), // None = PLAIN
+    Plain,
+    HandshakedScram(Mechanism),
     Scram(Box<scram::ScramPending>),
+    OAuth,
+    OAuthError,
     Done,
 }
 
@@ -440,23 +445,46 @@ pub struct Session {
     state: State,
     authenticated: bool,
     mechanism: Option<String>,
-    expires: Option<Instant>,
+    expires: Option<tokio::time::Instant>,
+    token_expires_ms: Option<i64>,
 }
 
 impl Session {
     /// `principal`: User:ANONYMOUS, or the client certificate DN on SSL listeners.
     pub fn new(sec: Arc<Security>, principal: String, ip: IpAddr, port: i32, sasl: bool) -> Session {
         let az = Authz { sec, principal: principal.into(), host: ip.to_string().into() };
-        Session { az, ip, port, sasl, state: State::Start, authenticated: !sasl, mechanism: None, expires: None }
+        Session {
+            az,
+            ip,
+            port,
+            sasl,
+            state: State::Start,
+            authenticated: !sasl,
+            mechanism: None,
+            expires: None,
+            token_expires_ms: None,
+        }
     }
 
     pub fn authenticated(&self) -> bool {
         self.authenticated
     }
 
-    /// KIP-368: past connections.max.reauth.ms without re-authenticating, only SASL requests are served.
+    pub fn oauth_exchange(&self) -> bool {
+        matches!(self.state, State::OAuth | State::OAuthError)
+    }
+
+    /// KIP-368: past the broker limit or the token expiry, only SASL requests are served.
     pub fn expired(&self) -> bool {
-        self.expires.is_some_and(|t| Instant::now() >= t)
+        // A forward wall-clock correction can expire the JWT early. A backward one
+        // cannot prolong the session beyond the lifetime sent in SaslAuthenticate.
+        self.expires.is_some_and(|t| tokio::time::Instant::now() >= t)
+            || self.token_expires_ms.is_some_and(|exp| oauthbearer::unix_ms() >= exp)
+    }
+
+    // Only broker-defined reasons and the established identity belong in diagnostics.
+    pub fn log_failure(&self, reason: &'static str) {
+        tracing::info!(peer = %self.ip, principal = ?self.az.principal, mechanism = self.mechanism.as_deref().unwrap_or("unknown"), %reason, "SASL authentication failed");
     }
 
     fn mechanisms(&self) -> Vec<StrBytes> {
@@ -469,17 +497,25 @@ impl Session {
         let wanted = r.mechanism.to_string();
         let enabled = self.az.sec.cfg.mechanisms.contains(&wanted);
         let reauth_ok = self.mechanism.as_ref().is_none_or(|m| *m == wanted);
+        let next = match wanted.as_str() {
+            "PLAIN" => Some(State::Plain),
+            oauthbearer::MECHANISM => self.az.sec.cfg.oauthbearer.as_ref().map(|_| State::OAuth),
+            name => Mechanism::from_name(name).map(State::HandshakedScram),
+        };
         match self.state {
-            State::Start | State::Done if enabled && reauth_ok => {
-                self.state = State::Handshaked(Mechanism::from_name(&wanted));
-                self.mechanism = Some(wanted);
-                (resp, true)
-            }
             State::Start | State::Done => {
-                tracing::debug!("{}: unsupported SASL mechanism {wanted:?}", self.ip);
+                if let Some(next) = next.filter(|_| enabled && reauth_ok) {
+                    self.state = next;
+                    self.mechanism = Some(wanted);
+                    return (resp, true);
+                }
+                self.log_failure("unsupported SASL mechanism or mechanism change");
                 (resp.with_error_code(UNSUPPORTED_SASL_MECHANISM), false)
             }
-            _ => (resp.with_error_code(ILLEGAL_SASL_STATE), false),
+            _ => {
+                self.log_failure("unexpected SaslHandshake");
+                (resp.with_error_code(ILLEGAL_SASL_STATE), false)
+            }
         }
     }
 
@@ -488,23 +524,33 @@ impl Session {
         let resp = SaslAuthenticateResponse::default().with_error_message(None);
         let sec = self.az.sec.clone();
         let mech = self.mechanism.clone().unwrap_or_default();
+        let phase = if self.authenticated { "re-authentication" } else { "authentication" };
         let fail = |msg: Option<&str>| {
-            SaslAuthenticateResponse::default().with_error_code(SASL_AUTHENTICATION_FAILED).with_error_message(Some(s(msg.map_or_else(
-                // No detail by default: it could reveal whether the user exists (SaslServerAuthenticator).
-                || format!("Authentication failed during authentication due to invalid credentials with SASL mechanism {mech}"),
-                String::from,
-            ))))
+            SaslAuthenticateResponse::default().with_error_code(SASL_AUTHENTICATION_FAILED).with_error_message(Some(s(
+                msg.map_or_else(
+                    // No detail by default: it could reveal whether the user exists (SaslServerAuthenticator).
+                    || {
+                        format!(
+                            "Authentication failed during {phase} due to invalid credentials with SASL mechanism {mech}"
+                        )
+                    },
+                    String::from,
+                ),
+            )))
         };
-        if sec.blocked(self.ip) {
+        if !matches!(self.state, State::OAuthError) && sec.blocked(self.ip) {
+            self.log_failure("too many failed attempts");
             tokio::time::sleep(FAILED_AUTH_DELAY).await;
             return (
                 fail(Some("Authentication failed: too many failed attempts from this address, try again later")),
                 false,
             );
         }
+        let mut life = sec.cfg.reauth_ms;
+        let mut token_expires_ms = None;
         let outcome: Result<(String, Bytes), Option<&'static str>> =
             match std::mem::replace(&mut self.state, State::Start) {
-                State::Handshaked(None) => match scram::parse_plain(&r.auth_bytes) {
+                State::Plain => match scram::parse_plain(&r.auth_bytes) {
                     None => Err(Some("Authentication failed: Invalid SASL/PLAIN response")),
                     Some((user, pass)) => {
                         let (sec, u) = (sec.clone(), user.clone());
@@ -513,7 +559,7 @@ impl Session {
                         if ok { Ok((user, Bytes::new())) } else { Err(None) }
                     }
                 },
-                State::Handshaked(Some(m)) => match scram::server_first(m, &r.auth_bytes, |u| sec.credential(u, m)) {
+                State::HandshakedScram(m) => match scram::server_first(m, &r.auth_bytes, |u| sec.credential(u, m)) {
                     Ok((reply, pending)) => {
                         self.state = State::Scram(Box::new(pending));
                         return (resp.with_auth_bytes(reply.into()), true);
@@ -524,7 +570,37 @@ impl Session {
                     Ok((user, reply)) => Ok((user, reply.into())),
                     Err(_) => Err(None),
                 },
+                State::OAuth => match oauthbearer::initial_response(&r.auth_bytes) {
+                    None => Err(Some("Invalid OAUTHBEARER client first message")),
+                    Some((authzid, jwt)) => {
+                        let validator =
+                            sec.cfg.oauthbearer.as_ref().expect("invariant: OAuth handshake requires a validator");
+                        match validator.validate(jwt).await {
+                            Ok(token) if authzid.is_empty() || authzid == token.user => {
+                                token_expires_ms = Some(token.expires_ms);
+                                life = if life > 0 { life.min(token.lifetime_ms) } else { token.lifetime_ms };
+                                Ok((token.user, Bytes::new()))
+                            }
+                            Ok(_) => Err(Some("OAUTHBEARER authorization ID differs from token principal")),
+                            Err(reason) => {
+                                self.log_failure(reason);
+                                sec.failed(self.ip);
+                                self.state = State::OAuthError;
+                                return (
+                                    resp.with_auth_bytes(Bytes::from_static(oauthbearer::INVALID_TOKEN.as_bytes())),
+                                    true,
+                                );
+                            }
+                        }
+                    }
+                },
+                State::OAuthError => {
+                    let msg = (r.auth_bytes.as_ref() == b"\x01").then_some(oauthbearer::INVALID_TOKEN);
+                    tokio::time::sleep(FAILED_AUTH_DELAY).await;
+                    return (fail(msg), false);
+                }
                 State::Start | State::Done => {
+                    self.log_failure("unexpected SaslAuthenticate");
                     self.state = if self.authenticated { State::Done } else { State::Start };
                     return (
                         SaslAuthenticateResponse::default()
@@ -538,18 +614,21 @@ impl Session {
             Ok((user, reply)) => {
                 let principal = format!("User:{user}");
                 if self.authenticated && *self.az.principal != principal {
+                    self.log_failure("principal change during re-authentication");
+                    sec.failed(self.ip);
                     return (fail(Some("Cannot change principals during re-authentication")), false);
                 }
                 self.az.principal = principal.into();
                 self.authenticated = true;
                 self.state = State::Done;
-                let life = sec.cfg.reauth_ms;
-                self.expires = (life > 0).then(|| Instant::now() + Duration::from_millis(life as u64));
-                tracing::debug!("{}: authenticated as {} with {mech}", self.ip, self.az.principal);
+                self.token_expires_ms = token_expires_ms;
+                let now = tokio::time::Instant::now();
+                self.expires = (life > 0).then(|| now.checked_add(Duration::from_millis(life as u64)).unwrap_or(now));
+                tracing::debug!(ip = %self.ip, principal = ?self.az.principal, mechanism = %mech, %phase, "SASL authentication completed");
                 (resp.with_auth_bytes(reply).with_session_lifetime_ms(if version >= 1 { life } else { 0 }), true)
             }
             Err(msg) => {
-                tracing::info!("{}: SASL {mech} authentication failed", self.ip);
+                self.log_failure(msg.unwrap_or("invalid credentials"));
                 sec.failed(self.ip);
                 tokio::time::sleep(FAILED_AUTH_DELAY).await;
                 (fail(msg), false)
@@ -646,6 +725,215 @@ mod tests {
         assert!(raw.contains("stored_key") && !raw.contains("\"pw\""));
         assert!(Security::open(&d, Config::default()).unwrap().check_password("alice", "pw"));
         let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// SaslServerAuthenticator: enabling OAuth does not route another mechanism through it.
+    #[tokio::test(start_paused = true)]
+    async fn oauthbearer_mixed_listener() {
+        let d = tmp("oauth-mixed");
+        let mut security = sec(&d, &["PLAIN", "SCRAM-SHA-256", "SCRAM-SHA-512", oauthbearer::MECHANISM]);
+        let ip = "127.0.0.1".parse().unwrap();
+        let mut missing = Session::new(security.clone(), "User:ANONYMOUS".into(), ip, 9092, true);
+        let handshake = |mech: &str| SaslHandshakeRequest::default().with_mechanism(s(mech));
+        assert_eq!(missing.handshake(handshake(oauthbearer::MECHANISM)).0.error_code, UNSUPPORTED_SASL_MECHANISM);
+        drop(missing);
+        Arc::get_mut(&mut security).unwrap().cfg.oauthbearer = Some(oauthbearer::tests::signed().await.0);
+        let new = |sasl| Session::new(security.clone(), "User:ANONYMOUS".into(), ip, 9092, sasl);
+        let anon = new(false);
+        assert!(anon.authenticated() && !anon.expired() && !anon.oauth_exchange());
+        assert_eq!(&*anon.az.principal, "User:ANONYMOUS");
+        let mut plain = new(true);
+        assert!(plain.handshake(handshake("PLAIN")).1);
+        let request = |bytes| SaslAuthenticateRequest::default().with_auth_bytes(bytes);
+        let (res, keep) = plain.authenticate(request(Bytes::from_static(b"\0alice\0pw")), 2).await;
+        assert!(keep && res.error_code == 0 && res.session_lifetime_ms == 0);
+        assert_eq!(&*plain.az.principal, "User:alice");
+        assert!(!plain.handshake(handshake(oauthbearer::MECHANISM)).1);
+        for mech in Mechanism::ALL {
+            let mut sess = new(true);
+            assert!(sess.handshake(handshake(mech.name())).1);
+            let (mut client, first) = scram::ScramClient::new(mech, "alice", "pw");
+            let (res, keep) = sess.authenticate(request(first.into()), 2).await;
+            assert!(keep && !sess.authenticated());
+            let last = client.final_message(&res.auth_bytes).unwrap();
+            let (res, keep) = sess.authenticate(request(last.into()), 2).await;
+            client.verify(&res.auth_bytes).unwrap();
+            assert!(keep && sess.authenticated() && res.session_lifetime_ms == 0);
+            assert_eq!(&*sess.az.principal, "User:alice");
+        }
+        let _ = std::fs::remove_dir_all(d);
+    }
+
+    /// OAuthBearerSaslServerTest: extensions, authzid and the final acknowledgment of an OAuth error.
+    #[tokio::test(start_paused = true)]
+    async fn oauthbearer_exchange_and_reauth_lifetimes() {
+        let now = oauthbearer::unix_ms() / 1000;
+        let (validator, sign) = oauthbearer::tests::signed().await;
+        let session = |reauth_ms| {
+            let sec = Security::open(
+                &tmp("oauth"),
+                Config {
+                    mechanisms: vec![oauthbearer::MECHANISM.into()],
+                    oauthbearer: Some(validator.clone()),
+                    reauth_ms,
+                    ..Config::default()
+                },
+            )
+            .unwrap();
+            Session::new(Arc::new(sec), "User:ANONYMOUS".into(), "127.0.0.1".parse().unwrap(), 9092, true)
+        };
+        let handshake = |sess: &mut Session| {
+            let (res, keep) = sess.handshake(SaslHandshakeRequest::default().with_mechanism(s(oauthbearer::MECHANISM)));
+            assert!(keep && res.error_code == 0 && sess.oauth_exchange());
+        };
+        let request = |user, authzid, exp| {
+            let token = sign(user, exp);
+            SaslAuthenticateRequest::default()
+                .with_auth_bytes(format!("n,{authzid},\x01auth=Bearer {token}\x01trace=example\x01\x01").into())
+        };
+        let response =
+            |bytes: &'static [u8]| SaslAuthenticateRequest::default().with_auth_bytes(Bytes::from_static(bytes));
+
+        let mut sess = session(10_000);
+        handshake(&mut sess);
+        let (res, keep) = sess.authenticate(request("alice", "a=alice", now + 5), 2).await;
+        assert!(keep && res.error_code == 0 && res.auth_bytes.is_empty());
+        assert_eq!(&*sess.az.principal, "User:alice");
+        assert!((1..=5_000).contains(&res.session_lifetime_ms));
+        assert!(!sess.oauth_exchange());
+
+        // Same principal re-authenticates before expiry. The broker limit wins for a longer token.
+        handshake(&mut sess);
+        let (res, keep) = sess.authenticate(request("alice", "", now + 120), 2).await;
+        assert!(keep && res.error_code == 0);
+        assert_eq!(res.session_lifetime_ms, 10_000);
+        tokio::time::advance(Duration::from_millis(9_999)).await;
+        assert!(!sess.expired());
+        tokio::time::advance(Duration::from_millis(1)).await;
+        assert!(sess.expired());
+        handshake(&mut sess);
+        let (res, keep) = sess.authenticate(request("bob", "", now + 120), 2).await;
+        assert!(!keep && res.error_code == SASL_AUTHENTICATION_FAILED);
+        assert_eq!(&*res.error_message.unwrap(), "Cannot change principals during re-authentication");
+
+        for version in [0, 1, 2] {
+            let mut sess = session(0);
+            handshake(&mut sess);
+            let (res, keep) = sess.authenticate(request("alice", "", now + 60), version).await;
+            assert!(keep && res.error_code == 0 && !sess.expired());
+            assert_eq!(res.session_lifetime_ms > 0, version > 0);
+            tokio::time::advance(Duration::from_secs(60)).await;
+            assert!(sess.expired(), "even with no broker limit and for v{version}");
+        }
+        let mut sess = session(0);
+        handshake(&mut sess);
+        let (res, keep) = sess.authenticate(request("alice", "", now - 1), 2).await;
+        assert!(keep && !sess.authenticated());
+        assert_eq!(res.auth_bytes, oauthbearer::INVALID_TOKEN.as_bytes());
+
+        // Wall time can jump past expiration while the monotonic timer is still running.
+        let mut sess = session(0);
+        handshake(&mut sess);
+        assert!(sess.authenticate(request("alice", "", now + 60), 2).await.1);
+        sess.token_expires_ms = Some(oauthbearer::unix_ms());
+        assert!(sess.expired());
+
+        for ack in [&b"\x01"[..], &b"wrong"[..]] {
+            let mut sess = session(0);
+            for _ in 0..MAX_FAILURES - 1 {
+                sess.az.sec.failed(sess.ip);
+            }
+            handshake(&mut sess);
+            let (res, keep) = sess.authenticate(request("alice", "", now - 60), 2).await;
+            assert!(keep && res.error_code == 0 && res.session_lifetime_ms == 0 && res.error_message.is_none());
+            assert_eq!(res.auth_bytes, oauthbearer::INVALID_TOKEN.as_bytes());
+            assert!(sess.az.sec.blocked(sess.ip) && !sess.authenticated());
+            let (res, keep) = sess.authenticate(response(ack), 2).await;
+            assert!(!keep && res.error_code == SASL_AUTHENTICATION_FAILED && res.auth_bytes.is_empty());
+            assert_eq!(
+                &*res.error_message.unwrap(),
+                if ack == b"\x01" {
+                    oauthbearer::INVALID_TOKEN
+                } else {
+                    "Authentication failed during authentication due to invalid credentials with SASL mechanism OAUTHBEARER"
+                }
+            );
+        }
+
+        let mut sess = session(0);
+        handshake(&mut sess);
+        let (res, keep) = sess.authenticate(request("alice", "a=bob", now + 60), 2).await;
+        assert!(!keep && res.error_code == SASL_AUTHENTICATION_FAILED && !sess.authenticated());
+        assert_eq!(&*res.error_message.unwrap(), "OAUTHBEARER authorization ID differs from token principal");
+        let mut sess = session(0);
+        handshake(&mut sess);
+        let (res, keep) = sess.authenticate(response(b""), 2).await;
+        assert!(!keep && res.error_code == SASL_AUTHENTICATION_FAILED && !sess.authenticated());
+    }
+
+    /// OAuthBearerSaslServerTest: malformed messages fail without logging any credential bytes.
+    #[tokio::test(start_paused = true)]
+    async fn oauthbearer_bad_frames_and_failure_log() {
+        #[derive(Clone, Default)]
+        struct Log(Arc<Mutex<Vec<u8>>>);
+        impl Write for Log {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().write(buf)
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let log = Log::default();
+        let writer = log.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .without_time()
+            .with_ansi(false)
+            .with_max_level(tracing::Level::DEBUG)
+            .with_writer(move || writer.clone())
+            .finish();
+        let _guard = tracing::subscriber::set_default(subscriber);
+        let (validator, sign) = oauthbearer::tests::signed().await;
+        let mut sec = Security::disabled();
+        sec.cfg.mechanisms = vec![oauthbearer::MECHANISM.into(), "PLAIN".into()];
+        sec.cfg.oauthbearer = Some(validator);
+        let sec = Arc::new(sec);
+        let new = || Session::new(sec.clone(), "User:ANONYMOUS".into(), "192.0.2.7".parse().unwrap(), 9092, true);
+        let handshake = || SaslHandshakeRequest::default().with_mechanism(s(oauthbearer::MECHANISM));
+        let now = oauthbearer::unix_ms() / 1000;
+        let jwt = sign("sensitive-claim", now + 60);
+        let expired = sign("sensitive-claim", now - 1);
+        let auth = format!("auth=Bearer {jwt}");
+        for msg in [
+            Vec::new(),
+            format!("n,,\x01extension={jwt}\x01\x01").into_bytes(),
+            format!("n,,\x01auth=Basic {jwt}\x01\x01").into_bytes(),
+            format!("n,,\x01{auth}\x01{auth}\x01\x01").into_bytes(),
+            format!("n,,\x01{auth}\x01bad-name=x\x01\x01").into_bytes(),
+            format!("n,,\x01{auth}\x01trace=x\x01trace=y\x01\x01").into_bytes(),
+            format!("n,,\x01{auth}{}\x01\x01", "a".repeat(16384)).into_bytes(),
+            [format!("n,,\x01{auth}\x01trace=").as_bytes(), b"\xff\x01\x01"].concat(),
+            format!("n,a={jwt},\x01{auth}\x01\x01").into_bytes(),
+        ] {
+            let mut sess = new();
+            assert!(sess.handshake(handshake()).1);
+            let (r, keep) = sess.authenticate(SaslAuthenticateRequest::default().with_auth_bytes(msg.into()), 2).await;
+            assert!(!keep && r.error_code == SASL_AUTHENTICATION_FAILED && !sess.authenticated());
+            assert!(!r.error_message.unwrap().contains(&jwt));
+        }
+        let mut sess = new();
+        assert!(sess.handshake(handshake()).1);
+        let req =
+            SaslAuthenticateRequest::default().with_auth_bytes(format!("n,,\x01auth=Bearer {expired}\x01\x01").into());
+        assert_eq!(sess.authenticate(req, 2).await.0.auth_bytes, oauthbearer::INVALID_TOKEN.as_bytes());
+        assert!(!sess.authenticated());
+        assert_eq!(sess.handshake(handshake()).0.error_code, ILLEGAL_SASL_STATE);
+        assert!(!new().handshake(SaslHandshakeRequest::default().with_mechanism(s(jwt.clone()))).1);
+        let logs = String::from_utf8(log.0.lock().unwrap().clone()).unwrap();
+        for expected in ["peer=192.0.2.7", "User:ANONYMOUS", "JWT expired", "Invalid OAUTHBEARER", "authorization ID"] {
+            assert!(logs.contains(expected), "missing {expected}");
+        }
+        assert!(!logs.contains("sensitive-claim") && !logs.contains(&jwt) && !logs.contains(&expired));
     }
 
     #[test]

@@ -245,43 +245,64 @@ where
         anyhow::Ok(())
     });
     let read = async {
-        let deadline = tokio::time::Instant::now() + PRE_AUTH_TIMEOUT;
+        let mut deadline = tokio::time::Instant::now() + PRE_AUTH_TIMEOUT;
         loop {
             let authed = sess.authenticated();
-            let len = if authed {
-                rd.read_i32().await
+            let authenticating = sess.oauth_exchange();
+            let bounded = !authed || authenticating;
+            let len = if bounded {
+                tokio::time::timeout_at(deadline, rd.read_i32()).await.with_context(|| {
+                    sess.log_failure("SASL exchange timed out");
+                    format!("SASL exchange timed out for {:?}", sess.az.principal)
+                })?
             } else {
-                tokio::time::timeout_at(deadline, rd.read_i32())
-                    .await
-                    .map_err(|_| anyhow::anyhow!("not authenticated in time"))?
+                rd.read_i32().await
             };
             let len = match len {
                 Ok(n) => n as usize,
                 Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(()),
                 Err(e) => return Err(e.into()),
             };
-            if len > if authed { MAX_FRAME } else { MAX_PRE_AUTH_FRAME } {
+            if len > if bounded { MAX_PRE_AUTH_FRAME } else { MAX_FRAME } {
+                if bounded {
+                    sess.log_failure("SASL frame exceeds limit");
+                }
                 bail!("frame of {len} bytes exceeds limit");
             }
             let mut frame = vec![0u8; len];
-            rd.read_exact(&mut frame).await?;
+            let body = rd.read_exact(&mut frame);
+            if bounded {
+                tokio::time::timeout_at(deadline, body).await.with_context(|| {
+                    sess.log_failure("SASL exchange timed out");
+                    format!("SASL exchange timed out for {:?}", sess.az.principal)
+                })??;
+            } else {
+                body.await?;
+            }
             let key = if len >= 2 { i16::from_be_bytes([frame[0], frame[1]]) } else { -1 };
             let is_sasl = key == ApiKey::SaslHandshake as i16 || key == ApiKey::SaslAuthenticate as i16;
-            if sess.sasl && (is_sasl || (!authed && key != ApiKey::ApiVersions as i16)) {
+            if sess.sasl && (is_sasl || authenticating || (!authed && key != ApiKey::ApiVersions as i16)) {
                 if !is_sasl {
                     // As Kafka's SaslServerAuthenticator: close, no answer.
-                    bail!("{:?} before authentication", ApiKey::try_from(key));
+                    sess.log_failure("request before authentication completed");
+                    bail!("{:?} before authentication completed for {:?}", ApiKey::try_from(key), sess.az.principal);
                 }
-                let (reply, keep) = sasl(&mut sess, Bytes::from(frame)).await?;
+                let (reply, keep) = sasl(&mut sess, Bytes::from(frame)).await.map_err(|_| {
+                    sess.log_failure("malformed SASL request");
+                    anyhow::anyhow!("malformed SASL request")
+                })?;
+                if authed && !authenticating && sess.oauth_exchange() {
+                    deadline = tokio::time::Instant::now() + PRE_AUTH_TIMEOUT;
+                }
                 if tx.send(ready(Ok(reply))).await.is_err() || !keep {
                     return Ok(());
                 }
                 continue;
             }
-            if sess.expired() {
-                bail!("session expired (connections.max.reauth.ms) without re-authentication");
-            }
             quota::unmuted(conn).await; // a throttled client's next request waits (KIP-219)
+            if sess.expired() {
+                bail!("SASL session expired for {:?} without re-authentication", sess.az.principal);
+            }
             if tx.send(handle(&broker, &sess, conn, Bytes::from(frame)).await?).await.is_err() {
                 return Ok(()); // writer died; its error is reported below
             }
@@ -320,12 +341,20 @@ async fn sasl(sess: &mut auth::Session, mut frame: Bytes) -> Result<(BytesMut, b
         bail!("unsupported {api:?} v{version}");
     }
     let header = RequestHeader::decode(&mut frame, api.request_header_version(version)).context("request header")?;
-    let (resp, keep) = match RequestKind::decode(api, &mut frame, version).context("request body")? {
-        RequestKind::SaslHandshake(r) => {
+    let request = RequestKind::decode(api, &mut frame, version);
+    let (resp, keep) = match request {
+        // SaslServerAuthenticator: once the header is known we can send an auth
+        // error for a malformed token envelope without exposing decoder errors.
+        _ if sess.oauth_exchange() && api == ApiKey::SaslAuthenticate && (request.is_err() || !frame.is_empty()) => {
+            let (r, keep) = sess.authenticate(SaslAuthenticateRequest::default(), version).await;
+            (ResponseKind::SaslAuthenticate(r), keep)
+        }
+        Err(e) => return Err(e).context("request body"),
+        Ok(RequestKind::SaslHandshake(r)) => {
             let (r, keep) = sess.handshake(r);
             (ResponseKind::SaslHandshake(r), keep)
         }
-        RequestKind::SaslAuthenticate(r) => {
+        Ok(RequestKind::SaslAuthenticate(r)) => {
             let (r, keep) = sess.authenticate(r, version).await;
             (ResponseKind::SaslAuthenticate(r), keep)
         }
@@ -1234,6 +1263,96 @@ mod tests {
         let wrong = client::Security { tls: None, sasl: Some(("SCRAM-SHA-512".into(), "alice".into(), "nope".into())) };
         assert!(Conn::connect_with(&addr, &wrong).await.is_err());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// SaslServerAuthenticator/KafkaChannel: incomplete and expired sessions cannot dispatch requests.
+    #[tokio::test(start_paused = true)]
+    async fn oauthbearer_listener_bounds_authentication_and_reauth() {
+        use crate::auth::oauthbearer::{MECHANISM, tests};
+        use std::time::Duration;
+
+        let (broker, dir) = test_broker("oauth-wire");
+        let (validator, sign) = tests::signed().await;
+        let cfg = auth::Config {
+            mechanisms: vec![MECHANISM.into()],
+            oauthbearer: Some(validator),
+            reauth_ms: 0,
+            ..Default::default()
+        };
+        let sec = Arc::new(Security::open(&dir, cfg).unwrap());
+        let connect = || {
+            let (sock, server) = tokio::io::duplex(4096);
+            let (rd, wr) = tokio::io::split(server);
+            let sess =
+                auth::Session::new(sec.clone(), "User:ANONYMOUS".into(), "127.0.0.1".parse().unwrap(), 9092, true);
+            (sock, tokio::spawn(serve(broker.clone(), rd, wr, sess)))
+        };
+        let jwt = sign("alice", auth::oauthbearer::unix_ms() / 1000 + 60);
+        let handshake =
+            frame(SaslHandshakeRequest::default().with_mechanism(StrBytes::from_static_str(MECHANISM)), 1, 1);
+        let token = frame(
+            SaslAuthenticateRequest::default().with_auth_bytes(format!("n,,\x01auth=Bearer {jwt}\x01\x01").into()),
+            2,
+            2,
+        );
+        let metadata = frame(MetadataRequest::default().with_topics(None), 12, 3);
+        for reauth in [false, true] {
+            let (mut sock, server) = connect();
+            sock.write_all(&handshake).await.unwrap();
+            assert_eq!(response(&mut sock).await.unwrap().0, 1);
+            sock.write_all(&token).await.unwrap();
+            let (cid, mut body) = response(&mut sock).await.unwrap();
+            assert_eq!(cid, 2);
+            ResponseHeader::decode(&mut body, 1).unwrap();
+            let lifetime = SaslAuthenticateResponse::decode(&mut body, 2).unwrap().session_lifetime_ms;
+            assert!((1..=60_000).contains(&lifetime));
+            if reauth {
+                sock.write_all(&handshake).await.unwrap();
+                assert_eq!(response(&mut sock).await.unwrap().0, 1);
+            } else {
+                tokio::time::advance(Duration::from_millis(lifetime as u64)).await;
+            }
+            sock.write_all(&metadata).await.unwrap();
+            assert!(response(&mut sock).await.is_none());
+            let error = server.await.unwrap().unwrap_err().to_string();
+            let expected = if reauth { "before authentication completed for" } else { "session expired for" };
+            assert!(error.contains(expected) && error.contains("User:alice"), "{error}");
+        }
+
+        // Truncated and trailing bytes in an otherwise valid SaslAuthenticate body.
+        for delta in [-1, 1] {
+            let (mut sock, server) = connect();
+            sock.write_all(&handshake).await.unwrap();
+            assert_eq!(response(&mut sock).await.unwrap().0, 1);
+            let mut bad = token[4..].to_vec();
+            bad.resize((bad.len() as i32 + delta) as usize, 0);
+            sock.write_i32(bad.len() as i32).await.unwrap();
+            sock.write_all(&bad).await.unwrap();
+            let (_, mut body) = response(&mut sock).await.unwrap();
+            ResponseHeader::decode(&mut body, 1).unwrap();
+            assert_eq!(
+                SaslAuthenticateResponse::decode(&mut body, 2).unwrap().error_code,
+                auth::SASL_AUTHENTICATION_FAILED
+            );
+            assert!(response(&mut sock).await.is_none());
+            server.await.unwrap().unwrap();
+        }
+        let (mut sock, server) = connect();
+        sock.write_all(&handshake).await.unwrap();
+        assert_eq!(response(&mut sock).await.unwrap().0, 1);
+        assert!(server.await.unwrap().unwrap_err().to_string().contains("SASL exchange timed out"));
+
+        let (mut sock, server) = connect();
+        sock.write_i32((MAX_PRE_AUTH_FRAME + 1) as i32).await.unwrap();
+        assert!(server.await.unwrap().unwrap_err().to_string().contains("exceeds limit"));
+
+        let (mut sock, server) = connect();
+        sock.write_all(&handshake).await.unwrap();
+        assert_eq!(response(&mut sock).await.unwrap().0, 1);
+        sock.write_i32(100).await.unwrap();
+        sock.write_all(b"partial").await.unwrap();
+        assert!(server.await.unwrap().unwrap_err().to_string().contains("SASL exchange timed out"));
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     fn test_broker(name: &str) -> (Arc<Broker>, std::path::PathBuf) {

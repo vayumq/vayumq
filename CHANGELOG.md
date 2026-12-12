@@ -19,6 +19,10 @@ All notable changes to VayuMQ are listed here. The format follows
 - `tests/jepsen/`: runs Jepsen's Kafka test suite (jepsen-io/redpanda) against a 5-node cluster in
   Docker. The queue workload is valid under partitions, kill, pause, transactions and crashing
   clients ([results](tests/jepsen/README.md)).
+- SASL/OAUTHBEARER on Kafka client listeners, with RS256 and ES256 JWTs, HTTPS JWKS refresh,
+  configurable principals, issuer and audience checks, and KIP-368 re-authentication. Signed
+  tokens require a key ID and sessions end at token expiry. Loopback HTTP and unsigned tokens
+  each require a separate development flag. [Setup](docs/security.md)
 
 ### Fixed
 

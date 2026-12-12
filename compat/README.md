@@ -41,6 +41,22 @@ Each client uses its own topic `compat-<client>-<timestamp>`.
 
 kafkajs has no assign API, so its `d-consume` uses a group consumer too.
 
+## OAUTHBEARER
+
+Run `cargo test --bin vayu oauthbearer` for the in-memory broker tests. The RS256 test uses
+the `openssl` command to generate an ephemeral RSA key. The broker uses ring for verification.
+
+Run `KAFKA_LIBS=/path/to/kafka_2.13-4.3.1/libs compat/oauthbearer.sh` with a JDK 21 or newer.
+`KAFKA_LIBS` can also point to a directory with `kafka-clients-4.3.1.jar` and `slf4j-api-1.7.36.jar`.
+The script builds the broker by default. Set `VAYU_BIN` to use a previously built binary.
+
+The Java client generates local RS256 and ES256 keys and publishes them through a loopback JWKS
+server. The harness sets `--oauthbearer-allow-http-jwks` for this test. It checks
+re-authentication on an existing connection, the `invalid_token` error, ACLs
+based on a custom principal claim, key rotation, and producing across a partition leader kill
+and restart. The brokers and JWKS server use ephemeral loopback ports and the script removes its
+temporary data after the run.
+
 ## Transactions
 
 The scenarios above cover idempotent producers only. Transactions and exactly-once are checked

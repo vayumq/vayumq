@@ -1,0 +1,82 @@
+# SASL/OAUTHBEARER for Kafka clients
+
+VayuMQ validates JWT access tokens on `SASL_SSL` and `SASL_PLAINTEXT` listeners. Use `SASL_SSL`
+for deployed brokers so clients send their bearer tokens over TLS. Each broker in a cluster
+needs the OAuth settings for its client listeners. [KIP-255](https://cwiki.apache.org/confluence/spaces/KAFKA/pages/75968876/KIP-255%2BOAuth%2BAuthentication%2Bvia%2BSASL%2BOAUTHBEARER) · [KIP-768](https://cwiki.apache.org/confluence/spaces/KAFKA/pages/186877575/KIP-768%2BExtend%2BSASL%2BOAUTHBEARER%2Bwith%2BSupport%2Bfor%2BOIDC)
+
+## OIDC setup
+
+Use the provider's JWKS URL, issuer, and audience for your Kafka cluster. The issuer and at
+least one audience are required in signed mode. Issuer and audience values are matched exactly.
+
+```sh
+vayu start --listen SASL_SSL://0.0.0.0:9093 \
+  --advertised-host broker.example.com \
+  --ssl-cert broker-chain.pem --ssl-key broker-key.pem \
+  --sasl-enabled-mechanisms OAUTHBEARER \
+  --oauthbearer-jwks-url https://login.example.com/tenant/keys \
+  --oauthbearer-expected-issuer https://login.example.com/tenant \
+  --oauthbearer-expected-audience kafka-prod \
+  --authorizer --super-users User:kafka-admin
+```
+
+Configure each Kafka client with `security.protocol=SASL_SSL` and `sasl.mechanism=OAUTHBEARER`.
+Configure its OAuth callback or token provider to obtain JWT access tokens for this audience.
+Apache Kafka's Java client supports `OAuthBearerLoginModule` with
+`org.apache.kafka.common.security.oauthbearer.OAuthBearerLoginCallbackHandler` for client
+credentials. The broker verifies the signature with keys from the configured JWKS URL and
+accepts RS256 or ES256. The signed JWT header must contain a nonblank `kid` that identifies
+one verification key for that algorithm. Signed tokens require `exp`, `iat`, `iss`, `aud`, and
+the configured principal claim. Duplicate claim names are rejected. An `aud` array must
+contain only strings and match at least
+one configured audience. [Kafka client configuration](https://kafka.apache.org/43/security/authentication-using-sasl/)
+
+The principal is `User:<claim>`. For example, a `sub` of `alice` maps to `User:alice` in ACLs
+and `--super-users`. Choose a stable, issuer-controlled claim. The broker rejects non-string
+values, empty strings, control characters, and leading or trailing whitespace. Existing SCRAM
+and PLAIN mechanisms can share these listeners through `--sasl-enabled-mechanisms`.
+
+The encoded JWT can be up to 16 KiB and the SASL initial response up to 32 KiB including
+extensions. Duplicate fields and malformed extensions fail authentication. Login failures log
+the peer IP, current principal and reason. Clients with an invalid JWT receive the
+`{"status":"invalid_token"}` challenge and must acknowledge it with byte `0x01`.
+
+| `vayu start` option | Environment variable | Behavior |
+|---|---|---|
+| `--oauthbearer-jwks-url` | `VAYUMQ_OAUTHBEARER_JWKS_URL` | HTTPS JWKS URL. The broker uses bundled public CA roots and rejects redirects. |
+| `--oauthbearer-allow-http-jwks` | `VAYUMQ_OAUTHBEARER_ALLOW_HTTP_JWKS` | Allow HTTP on literal `127.0.0.1` or `[::1]` for local tests. Signature checks still apply. |
+| `--oauthbearer-jwks-refresh-ms` | `VAYUMQ_OAUTHBEARER_JWKS_REFRESH_MS` | Periodic refresh interval, default `3600000` (one hour). |
+| `--oauthbearer-expected-issuer` | `VAYUMQ_OAUTHBEARER_EXPECTED_ISSUER` | Expected `iss`. |
+| `--oauthbearer-expected-audience` | `VAYUMQ_OAUTHBEARER_EXPECTED_AUDIENCE` | Comma-separated accepted `aud` values. |
+| `--oauthbearer-principal-claim` | `VAYUMQ_OAUTHBEARER_PRINCIPAL_CLAIM` | Principal claim, default `sub`. |
+| `--oauthbearer-clock-skew-seconds` | `VAYUMQ_OAUTHBEARER_CLOCK_SKEW_SECONDS` | Maximum clock skew for `iat` and `nbf`, from 0 to 300 seconds. Defaults to `30` in signed mode and `0` in unsecured mode. |
+| `--oauthbearer-allow-unsecured` | `VAYUMQ_OAUTHBEARER_ALLOW_UNSECURED` | Enable unsigned tokens for local development. |
+| `--connections-max-reauth-ms` | `VAYUMQ_CONNECTIONS_MAX_REAUTH_MS` | Broker session limit. `0` leaves the OAuth session capped at token expiry. |
+
+Each broker loads JWKS before opening the listener and needs at least one supported key with
+a key ID at startup. An unknown `kid` can trigger an immediate refresh, limited to one such
+fetch per second per broker. The endpoint must respond within five seconds and the response
+body may be up to 1 MiB. A successful refresh replaces the entire key set, including when the
+new set is empty. A failed fetch leaves cached keys in use until the next successful refresh
+or restart. Publish old and new signing keys together with distinct IDs while clients rotate.
+
+A session ends at the earlier of token expiry and a positive `--connections-max-reauth-ms`.
+Both `iat` and any `nbf` must precede `exp`. Clock skew never extends `exp`. Compatible clients
+receive the session lifetime and can re-authenticate as the same principal. After expiry, the
+broker closes the connection on the next non-SASL request before dispatching it.
+[KIP-368](https://cwiki.apache.org/confluence/spaces/KAFKA/pages/89068981/KIP-368%2BAllow%2BSASL%2BConnections%2Bto%2BPeriodically%2BRe-Authenticate)
+
+## Unsecured development mode
+
+`--oauthbearer-allow-unsecured` accepts JWTs with `alg: none` and an empty signature. Anyone who
+can reach the listener can impersonate any principal in this mode. Use a loopback listener for
+isolated tests. The broker prints a startup warning. The flag is mutually exclusive with the JWKS
+URL, HTTP test flag, expected issuer, and expected audience.
+
+```sh
+vayu start --listen SASL_PLAINTEXT://127.0.0.1:9093 \
+  --sasl-enabled-mechanisms OAUTHBEARER --oauthbearer-allow-unsecured
+```
+
+For example, Kafka's default local `OAuthBearerLoginModule` can generate a test token with
+`unsecuredLoginStringClaim_sub="alice"` in `sasl.jaas.config`.
