@@ -8,6 +8,7 @@
 //! code map (file -> responsibility -> Kafka class).
 
 mod admin;
+mod audit;
 mod auth;
 mod banner_art;
 mod bench;
@@ -209,6 +210,12 @@ struct Start {
     /// Consumer protocol heartbeat interval (Kafka's group.consumer.heartbeat.interval.ms)
     #[arg(long, env = "VAYUMQ_GROUP_CONSUMER_HEARTBEAT_INTERVAL_MS", default_value_t = 5_000)]
     group_consumer_heartbeat_interval_ms: i32,
+    /// Append broker audit events as JSON lines (off by default)
+    #[arg(long, value_name = "FILE", env = "VAYUMQ_AUDIT_LOG", conflicts_with = "audit_topic")]
+    audit_log: Option<std::path::PathBuf>,
+    /// Write broker audit events to the internal __vayu_audit topic
+    #[arg(long, env = "VAYUMQ_AUDIT_TOPIC")]
+    audit_topic: bool,
     /// Also serve MCP (Streamable HTTP) at http://ADDR/mcp; loopback only
     #[arg(long, value_name = "ADDR", num_args = 0..=1, default_missing_value = "127.0.0.1:9093")]
     mcp: Option<String>,
@@ -481,7 +488,8 @@ async fn start(s: Start) -> anyhow::Result<()> {
         data::PRODUCER_ID_EXPIRATION_CHECK_MS.store(s.producer_id_expiration_check_interval_ms, Relaxed);
         txn::TRANSACTION_VERSION.store(s.transaction_version, Relaxed);
     }
-    let store = data::Store::open(s.data_dir.as_ref())?;
+    let mut store = data::Store::open(s.data_dir.as_ref())?;
+    store.audit_topic = s.audit_topic;
     data::disk::spawn(s.data_dir.as_ref(), s.min_free_disk_bytes);
     let (cluster, internal) = match (&s.peers, s.node_id) {
         (Some(peers), Some(me)) => {
@@ -520,6 +528,14 @@ async fn start(s: Start) -> anyhow::Result<()> {
         default_partitions: s.default_partitions,
         cluster,
     });
+    let audit = if s.audit_topic {
+        Some(audit::Audit::topic(broker.clone())?)
+    } else {
+        s.audit_log.as_deref().map(audit::Audit::file).transpose()?
+    };
+    if let Some(audit) = audit {
+        let _ = sec.audit.set(Arc::new(audit));
+    }
     share::spawn(broker.clone());
     match internal {
         Some(l) => {
@@ -544,7 +560,10 @@ async fn start(s: Start) -> anyhow::Result<()> {
         match (&s.mcp, mcp_listener) {
             (Some(addr), Some((bootstrap, sasl))) => {
                 let config = s.console_config.clone().unwrap_or_else(console::default_config_path);
-                let opts = mcp::Opts::new(s.mcp_allow_writes, s.mcp_audit_log.as_deref(), &config)?;
+                let mut opts = mcp::Opts::new(s.mcp_allow_writes, s.mcp_audit_log.as_deref(), &config)?;
+                if opts.audit.is_none() {
+                    opts.audit = sec.audit.get().cloned();
+                }
                 mcp::serve_http(addr, bootstrap, opts, sec.clone(), sasl).await
             }
             _ => std::future::pending().await,
@@ -621,4 +640,26 @@ async fn console_cmd(c: ConsoleCmd, bootstrap: &[String], security: &client::Sec
         ext: None,
     };
     console::serve(None, opts).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn audit_flags() {
+        let parse = |args: &[&str]| {
+            let cli = Cli::try_parse_from(["vayu", "start"].into_iter().chain(args.iter().copied()))?;
+            let Cmd::Start(start) = cli.cmd else { unreachable!() };
+            Ok::<_, clap::Error>(start)
+        };
+        let off = parse(&[]).unwrap();
+        assert!(!off.audit_topic && off.audit_log.is_none());
+        let file = parse(&["--audit-log", "events.jsonl"]).unwrap();
+        assert_eq!(file.audit_log.unwrap(), std::path::Path::new("events.jsonl"));
+        let topic = parse(&["--audit-topic", "--mcp", "--mcp-audit-log", "mcp.jsonl"]).unwrap();
+        assert!(topic.audit_topic && topic.mcp_audit_log.is_some());
+        assert!(parse(&["--audit-log", "events", "--audit-topic"]).is_err());
+        assert!(parse(&["--audit-log"]).is_err());
+    }
 }

@@ -226,7 +226,29 @@ pub async fn describe_configs(b: &Broker, mut r: DescribeConfigsRequest, _v: i16
     DescribeConfigsResponse::default().with_results(results)
 }
 
-pub async fn incremental_alter_configs(
+/// Both AlterConfigs versions and local console changes share this completion path.
+pub async fn apply_configs(
+    b: &Broker,
+    az: &crate::auth::Authz,
+    r: IncrementalAlterConfigsRequest,
+    v: i16,
+) -> IncrementalAlterConfigsResponse {
+    let apply = !r.validate_only;
+    let resp = incremental_alter_configs(b, r, v).await;
+    if apply && az.sec.audit.get().is_some() {
+        for res in resp.responses.iter().filter(|r| r.error_code == 0) {
+            let kind = match res.resource_type {
+                TOPIC => "TOPIC",
+                GROUP => "GROUP",
+                _ => "BROKER",
+            };
+            az.changed("alter_configs", &format!("{kind}:{}", res.resource_name));
+        }
+    }
+    resp
+}
+
+async fn incremental_alter_configs(
     b: &Broker,
     r: IncrementalAlterConfigsRequest,
     _v: i16,

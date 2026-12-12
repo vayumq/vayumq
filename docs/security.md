@@ -80,3 +80,59 @@ vayu start --listen SASL_PLAINTEXT://127.0.0.1:9093 \
 
 For example, Kafka's default local `OAuthBearerLoginModule` can generate a test token with
 `unsecuredLoginStringClaim_sub="alice"` in `sasl.jaas.config`.
+
+## Audit events
+
+Auditing is off by default. Choose one destination per broker. For example, run one of
+these commands in a directory the broker can write to.
+
+```sh
+vayu start --audit-log events.jsonl
+vayu start --audit-topic
+```
+
+| Option on `vayu start` | Environment variable | Destination |
+|---|---|---|
+| `--audit-log FILE` | `VAYUMQ_AUDIT_LOG` | Append one JSON object per line. New files use mode 0600 on Unix. Existing files keep their permissions. |
+| `--audit-topic` | `VAYUMQ_AUDIT_TOPIC=true` | One JSON object per record value on `__vayu_audit`, partition 0. |
+
+Enable topic auditing on **every broker** in a cluster. The first event creates the topic
+with the default replication factor and normal topic retention. The writer resolves its
+leader for each event. Reserve the topic name for auditing. Clients cannot produce to it
+directly or schedule deliveries to it while the option is enabled. Reads, configuration
+changes and deletion are subject to normal ACLs. Restrict access to the topic, the internal
+broker ports and any audit files. On a broker without ACL enforcement, anyone with Kafka
+access can read the events.
+
+A denied permission check produces a line like this one.
+
+```json
+{"ts_ms":1775030400000,"principal":"User:alice","client_address":"192.0.2.17","action":"WRITE","resource":"TOPIC:orders","outcome":"denied","reason":"authorization"}
+```
+
+- `ts_ms` is Unix time in milliseconds. The address is the peer IP as seen by the broker,
+  which can be loopback for forwarded requests. Standalone MCP uses `stdio`.
+- `sasl_login` records success or failure, including reauthentication. The resource is
+  the negotiated mechanism or `unknown`. Failures use the established principal
+  (`User:ANONYMOUS` before login) and a broker-defined reason. SASL credentials, proofs
+  and bearer tokens are excluded.
+- A denial names the Kafka operation and resource. A request can check several permissions.
+  For example, a denied cluster CREATE check can be followed by an allowed topic CREATE.
+- Successful admin operations use `create_topic` (including automatic creation), `delete_topic`,
+  `alter_configs`, `create_acl`, `delete_acl`, `alter_user` or `alter_quota`. Validation-only
+  requests and failed resources produce no change event. Configuration and credential
+  values are omitted. Offline edits to a stopped broker are outside this stream.
+
+Built-in MCP tool calls use the broker destination unless `--mcp-audit-log FILE`
+(`VAYUMQ_MCP_AUDIT_LOG`) selects a separate file for them. Standalone `vayu mcp` keeps
+`--audit-log FILE` (`VAYU_MCP_AUDIT_LOG`). Tool events have `reason` set to `mcp` and keep
+`tool`, `transport`, `args`, `ok`, `error`, `ms` and `result_bytes`. Produce keys, values
+and header values are replaced by sizes. Other tool arguments, including search text,
+are logged. A tool call can also cause a broker change or permission check.
+
+Delivery is best effort. Each destination has a 1,024-event queue and a background writer.
+Requests never wait for space or storage. A full queue or write failure increments
+`vayu_audit_events_dropped_total` on the broker's console `/metrics` endpoint. The broker
+logs at most one drop warning per minute. The topic sink drops JSON events over 1 MiB.
+A leader change can lose an in-flight event.
+The file writer does not fsync. A crash can lose the file tail and queued events.

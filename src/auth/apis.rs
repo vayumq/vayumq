@@ -572,6 +572,24 @@ fn opt(v: &Option<StrBytes>) -> Option<String> {
     v.as_ref().map(|x| x.to_string())
 }
 
+fn audit_acl(az: &Authz, action: &'static str, a: &Acl) {
+    if az.sec.audit.get().is_some() {
+        az.changed(
+            action,
+            &format!(
+                "{}:{} {} {} {} {} from {}",
+                acl::type_name(a.resource_type),
+                a.name,
+                if a.pattern == acl::PREFIXED { "PREFIXED" } else { "LITERAL" },
+                if a.permission == acl::ALLOW { "ALLOW" } else { "DENY" },
+                acl::op_name(a.operation),
+                a.principal,
+                a.host
+            ),
+        );
+    }
+}
+
 pub async fn create_acls(az: &Authz, r: CreateAclsRequest) -> CreateAclsResponse {
     let fail = |code, msg: &str| AclCreationResult::default().with_error_code(code).with_error_message(Some(s(msg)));
     let results = if !az.cluster(acl::ALTER) {
@@ -600,7 +618,10 @@ pub async fn create_acls(az: &Authz, r: CreateAclsRequest) -> CreateAclsResponse
             .map(|a| match (a, &saved) {
                 (Err(e), _) => fail(INVALID_REQUEST, e),
                 (Ok(_), Err(e)) => fail(-1, &format!("{e:#}")),
-                (Ok(_), Ok(())) => AclCreationResult::default().with_error_message(None),
+                (Ok(a), Ok(())) => {
+                    audit_acl(az, "create_acl", a);
+                    AclCreationResult::default().with_error_message(None)
+                }
             })
             .collect()
     };
@@ -704,6 +725,7 @@ pub async fn delete_acls(az: &Authz, r: DeleteAclsRequest) -> DeleteAclsResponse
                 DeleteAclsFilterResult::default().with_error_message(None).with_matching_acls(
                     acls.into_iter()
                         .map(|a| {
+                            audit_acl(az, "delete_acl", &a);
                             DeleteAclsMatchingAcl::default()
                                 .with_error_message(None)
                                 .with_resource_type(a.resource_type)
@@ -798,6 +820,9 @@ pub async fn alter_scram(az: &Authz, r: AlterUserScramCredentialsRequest) -> Alt
         for n in users.drain(..) {
             errors.insert(n, (-1, format!("{e:#}")));
         }
+    }
+    for user in &users {
+        az.changed("alter_user", user);
     }
     let mut results: Vec<_> = users
         .into_iter()

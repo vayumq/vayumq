@@ -8,6 +8,10 @@ All notable changes to VayuMQ are listed here. The format follows
 
 ### Added
 
+- Optional [audit events](docs/security.md#audit-events) for SASL logins, denied permissions,
+  topic and configuration changes, ACLs, users, quotas and MCP calls. Choose `--audit-log FILE`
+  or `--audit-topic` on startup. MCP audit files now use the same bounded queue and include
+  the shared event fields. Prometheus reports `vayu_audit_events_dropped_total`.
 - Scheduled topics in cluster mode. Schedule partition leaders use replicated delivery intents
   and producer sequences to resume delivery after failover without losing or duplicating records
   within the producer-id expiration window. `tests/schedule-cluster.sh` checks broker pauses,

@@ -126,6 +126,8 @@ type Topics = RwLock<HashMap<String, Arc<Topic>>>;
 
 /// Every topic and its partitions (Kafka's LogManager role), plus the producer id counter.
 pub struct Store {
+    /// Reserve __vayu_audit for internal writes only when topic auditing is enabled.
+    pub audit_topic: bool,
     dir: PathBuf,
     topics: Arc<Topics>,
     next_pid: Mutex<i64>,
@@ -181,6 +183,7 @@ impl Store {
             rt.spawn(compact::cleaner(Arc::downgrade(&topics)));
         }
         Ok(Store {
+            audit_topic: false,
             dir: dir.to_path_buf(),
             topics,
             next_pid: Mutex::new(stored.max(max_pid + 1)),
@@ -188,6 +191,10 @@ impl Store {
             saved_hw: Mutex::new(load_hws(dir)),
             cluster_node: Mutex::new(None),
         })
+    }
+
+    pub fn is_audit_topic(&self, name: &str) -> bool {
+        self.audit_topic && name == crate::audit::TOPIC
     }
 
     /// All topics, sorted by name.

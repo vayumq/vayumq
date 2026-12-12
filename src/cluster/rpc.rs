@@ -58,6 +58,8 @@ pub const CDC: u8 = 17;
 pub const CDC_OWNER: u8 = 18;
 /// Bounded reads of leader high watermarks for the group coordinator's `/metrics` scrape.
 pub const LAG_ENDS: u8 = 19;
+/// One JSON audit event for the leader of __vayu_audit-0.
+pub const AUDIT: u8 = 20;
 
 /// Snapshots and fetch replies fit well below this.
 const MAX_FRAME: usize = 256 << 20;

@@ -426,7 +426,13 @@ pub(crate) async fn handle(b: &Arc<Broker>, sess: &auth::Session, conn: u64, mut
         RequestKind::CreateTopics(mut r) => {
             let denied = apis::create_topics(&az, &mut r);
             Box::pin(async move {
+                let apply = !r.validate_only;
                 let mut resp = create_topics(&b, r).await;
+                if apply {
+                    for t in resp.topics.iter().filter(|t| t.error_code == 0) {
+                        az.changed("create_topic", &t.name);
+                    }
+                }
                 resp.topics.extend(denied);
                 done(ResponseKind::CreateTopics(resp))
             })
@@ -625,7 +631,7 @@ pub(crate) async fn handle(b: &Arc<Broker>, sess: &auth::Session, conn: u64, mut
         RequestKind::IncrementalAlterConfigs(mut r) => {
             let denied = apis::incremental_alter_configs(&az, &mut r);
             Box::pin(async move {
-                let mut resp = admin::incremental_alter_configs(&b, r, version).await;
+                let mut resp = admin::apply_configs(&b, &az, r, version).await;
                 resp.responses.extend(denied);
                 done(ResponseKind::IncrementalAlterConfigs(resp))
             })
@@ -634,7 +640,7 @@ pub(crate) async fn handle(b: &Arc<Broker>, sess: &auth::Session, conn: u64, mut
             let (mut inc, refused) = admin::legacy_alter_configs(&b, r);
             let denied = apis::incremental_alter_configs(&az, &mut inc);
             Box::pin(async move {
-                let mut resp = admin::incremental_alter_configs(&b, inc, version).await;
+                let mut resp = admin::apply_configs(&b, &az, inc, version).await;
                 resp.responses.extend(denied);
                 done(ResponseKind::AlterConfigs(admin::legacy_alter_configs_response(resp.responses, refused)))
             })
@@ -643,6 +649,9 @@ pub(crate) async fn handle(b: &Arc<Broker>, sess: &auth::Session, conn: u64, mut
             let denied = apis::delete_topics(&b, &az, &mut r);
             Box::pin(async move {
                 let mut resp = admin::delete_topics(&b, r, version).await;
+                for name in resp.responses.iter().filter(|t| t.error_code == 0).filter_map(|t| t.name.as_ref()) {
+                    az.changed("delete_topic", name);
+                }
                 resp.responses.extend(denied);
                 done(ResponseKind::DeleteTopics(resp))
             })
@@ -724,6 +733,19 @@ pub(crate) async fn handle(b: &Arc<Broker>, sess: &auth::Session, conn: u64, mut
                 && let Err(e) = az.sec.alter_quotas(ops).await
             {
                 fail(&mut entries, UNKNOWN_SERVER_ERROR, e.to_string());
+            }
+            if !r.validate_only && az.sec.audit.get().is_some() {
+                for (entry, result) in r.entries.iter().zip(&entries) {
+                    if result.error_code == 0 && !entry.ops.is_empty() {
+                        let target = entry
+                            .entity
+                            .iter()
+                            .map(|e| format!("{}={}", e.entity_type, e.entity_name.as_deref().unwrap_or("<default>")))
+                            .collect::<Vec<_>>()
+                            .join(",");
+                        az.changed("alter_quota", &target);
+                    }
+                }
             }
             done(ResponseKind::AlterClientQuotas(AlterClientQuotasResponse::default().with_entries(entries)))
         }),
@@ -867,6 +889,7 @@ fn topic_metadata(b: &Broker, t: &data::TopicInfo, cm: Option<&cluster::Meta>) -
     MetadataResponseTopic::default()
         .with_name(Some(TopicName(StrBytes::from_string(t.name.clone()))))
         .with_topic_id(t.id)
+        .with_is_internal(b.store.is_audit_topic(&t.name))
         .with_partitions(partitions)
 }
 
@@ -986,6 +1009,8 @@ async fn metadata(b: &Broker, req: MetadataRequest, az: &auth::Authz, port: i32)
                     };
                     if let Err(e) = res {
                         tracing::warn!("auto-create {name}: {e:#}");
+                    } else {
+                        az.changed("create_topic", &name);
                     }
                 }
                 let cm = b.cluster.as_ref().map(|c| c.meta());
@@ -1405,6 +1430,211 @@ mod tests {
         assert_eq!(sample(r#"vayu_request_latency_seconds_count{api="ApiVersions"} "#), n);
         assert_eq!(sample(r#"vayu_request_latency_seconds_bucket{api="ApiVersions",le="+Inf"} "#), n);
         assert!(!text.contains("client_id="));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// ControllerApis / KafkaApis: report successful resources in mixed batches only,
+    /// using the requesting principal. Walk the wire dispatch without a socket.
+    #[tokio::test]
+    async fn audit_admin_changes() {
+        use alter_client_quotas_request::{EntityData, EntryData, OpData};
+        use auth::s;
+        use incremental_alter_configs_request::{AlterConfigsResource, AlterableConfig};
+        let (b, dir) = test_broker("audit-admin");
+        let path = dir.join("events");
+        let cfg = auth::Config { authorizer: true, super_users: vec!["User:root".into()], ..Default::default() };
+        let sec = Arc::new(Security::open(&dir, cfg).unwrap());
+        let audit = Arc::new(crate::audit::Audit::file(&path).unwrap());
+        assert!(sec.audit.set(audit.clone()).is_ok());
+        let sess = auth::Session::new(sec, "User:root".into(), "::1".parse().unwrap(), 9092, false);
+        let send = |bytes: Vec<u8>| async {
+            handle(&b, &sess, 1, Bytes::from(bytes).slice(4..)).await.unwrap().await.unwrap();
+        };
+        let topic = |name| TopicName(s(name));
+        let create = |name| {
+            create_topics_request::CreatableTopic::default()
+                .with_name(topic(name))
+                .with_replication_factor(1)
+                .with_num_partitions(1)
+        };
+        let req = CreateTopicsRequest::default().with_topics(vec![create("orders"), create("..")]);
+        send(frame(req.clone().with_validate_only(true), 6, 1)).await;
+        send(frame(req, 6, 2)).await;
+        let config = AlterableConfig::default().with_name(s("retention.ms")).with_value(Some(s("10000")));
+        let res = AlterConfigsResource::default()
+            .with_resource_type(2)
+            .with_resource_name(s("orders"))
+            .with_configs(vec![config]);
+        let req = IncrementalAlterConfigsRequest::default().with_resources(vec![res]);
+        send(frame(req.clone().with_validate_only(true), 1, 3)).await;
+        send(frame(req, 1, 4)).await;
+        let legacy = alter_configs_request::AlterConfigsResource::default()
+            .with_resource_type(2)
+            .with_resource_name(s("orders"));
+        send(frame(AlterConfigsRequest::default().with_resources(vec![legacy]), 2, 5)).await;
+
+        let allow = create_acls_request::AclCreation::default()
+            .with_resource_type(acl::TOPIC)
+            .with_resource_name(s("orders"))
+            .with_resource_pattern_type(acl::LITERAL)
+            .with_principal(s("User:alice"))
+            .with_host(s("*"))
+            .with_operation(acl::READ)
+            .with_permission_type(acl::ALLOW);
+        let deny = allow.clone().with_resource_pattern_type(acl::PREFIXED).with_permission_type(acl::DENY);
+        send(frame(CreateAclsRequest::default().with_creations(vec![allow, deny]), 3, 6)).await;
+        let filter = delete_acls_request::DeleteAclsFilter::default()
+            .with_resource_type_filter(acl::TOPIC)
+            .with_pattern_type_filter(acl::ANY)
+            .with_resource_name_filter(None)
+            .with_host_filter(None)
+            .with_principal_filter(None)
+            .with_operation(acl::ANY)
+            .with_permission_type(acl::ANY);
+        let req = DeleteAclsRequest::default().with_filters(vec![filter]);
+        send(frame(req.clone(), 3, 7)).await;
+        send(frame(req, 3, 8)).await;
+        let user = alter_user_scram_credentials_request::ScramCredentialUpsertion::default()
+            .with_name(s("alice"))
+            .with_mechanism(1)
+            .with_iterations(4096)
+            .with_salt(Bytes::from_static(b"private-salt"))
+            .with_salted_password(Bytes::from_static(b"private-hash"));
+        send(frame(AlterUserScramCredentialsRequest::default().with_upsertions(vec![user]), 0, 9)).await;
+        let del = alter_user_scram_credentials_request::ScramCredentialDeletion::default()
+            .with_name(s("alice"))
+            .with_mechanism(1);
+        send(frame(AlterUserScramCredentialsRequest::default().with_deletions(vec![del]), 0, 10)).await;
+        let e = EntryData::default()
+            .with_entity(vec![EntityData::default().with_entity_type(s("user")).with_entity_name(Some(s("alice")))])
+            .with_ops(vec![OpData::default().with_key(s(quota::PRODUCER_BYTE_RATE)).with_value(10.)]);
+        let req = AlterClientQuotasRequest::default().with_entries(vec![EntryData::default(), e]);
+        send(frame(req.clone().with_validate_only(true), 1, 11)).await;
+        send(frame(req, 1, 12)).await;
+        let id = b.topic_info("orders").unwrap().id;
+        let del = delete_topics_request::DeleteTopicState::default().with_name(None).with_topic_id(id);
+        send(frame(DeleteTopicsRequest::default().with_topics(vec![del]), 6, 13)).await;
+        let req = metadata_request::MetadataRequestTopic::default().with_name(Some(topic("auto")));
+        send(frame(
+            MetadataRequest::default().with_topics(Some(vec![req])).with_allow_auto_topic_creation(true),
+            12,
+            14,
+        ))
+        .await;
+        drop(sess);
+        Arc::into_inner(audit).unwrap().finish();
+        let text = std::fs::read_to_string(path).unwrap();
+        assert!(!text.contains("private-"));
+        let entries: Vec<serde_json::Value> = text.lines().map(|s| serde_json::from_str(s).unwrap()).collect();
+        let actions: Vec<_> = entries
+            .iter()
+            .map(|e| {
+                assert_eq!(e["principal"], "User:root");
+                assert_eq!(e["client_address"], "::1");
+                assert_eq!(e["outcome"], "success");
+                (e["action"].as_str().unwrap(), e["resource"].as_str().unwrap())
+            })
+            .collect();
+        let allow = "TOPIC:orders LITERAL ALLOW READ User:alice from *";
+        let deny = "TOPIC:orders PREFIXED DENY READ User:alice from *";
+        assert_eq!(
+            actions,
+            [
+                ("create_topic", "orders"),
+                ("alter_configs", "TOPIC:orders"),
+                ("alter_configs", "TOPIC:orders"),
+                ("create_acl", allow),
+                ("create_acl", deny),
+                ("delete_acl", allow),
+                ("delete_acl", deny),
+                ("alter_user", "alice"),
+                ("alter_user", "alice"),
+                ("alter_quota", "user=alice"),
+                ("delete_topic", "orders"),
+                ("create_topic", "auto"),
+            ]
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn audit_topic_follows_replica_role() {
+        use crate::audit::{TOPIC, append};
+        let (mut b, dir) = test_broker("audit-leader");
+        Arc::get_mut(&mut b).unwrap().store.audit_topic = true;
+        b.store.enter_cluster_mode(0).unwrap();
+        b.store.create_topic(TOPIC, 1).unwrap();
+        let event = br#"{"action":"create_topic","resource":"orders"}"#;
+        let set_role = |role, epoch| {
+            let st = data::ReplicaState {
+                role,
+                leader_epoch: epoch,
+                partition_epoch: epoch,
+                replicas: vec![0, 1],
+                isr: vec![if role == data::Role::Leader { 0 } else { 1 }],
+            };
+            b.store.set_replica_state(TOPIC, 0, 0, &st).unwrap();
+        };
+        // The controller publishes the topic before reconcile installs the leader locally.
+        let (result, ()) = tokio::join!(append(&b, event.to_vec()), async {
+            tokio::task::yield_now().await;
+            set_role(data::Role::Leader, 1);
+        });
+        result.unwrap();
+        set_role(data::Role::Follower(1), 2);
+        assert!(append(&b, event.to_vec()).await.is_err());
+        set_role(data::Role::Leader, 3);
+        append(&b, event.to_vec()).await.unwrap();
+        let records = b.store.read_all(TOPIC, 0).unwrap().into_iter().flat_map(|b| client::decode(b).unwrap()).count();
+        assert_eq!(records, 2);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn audit_topic_is_internal_and_reopens() {
+        use crate::audit::{Audit, TOPIC};
+        let (mut b, dir) = test_broker("audit-topic");
+        assert!(crate::audit::append(&b, vec![]).await.is_err());
+        Arc::get_mut(&mut b).unwrap().store.audit_topic = true;
+        for invalid in [Vec::new(), b"bad".to_vec(), vec![b' '; (1 << 20) + 1]] {
+            assert!(crate::audit::receive(&b, invalid).await.is_err());
+        }
+        let sink = Audit::topic(b.clone()).unwrap();
+        for name in ["a", "b"] {
+            sink.emit("User:test", "h", "create_topic", name, "success", "applied");
+        }
+        tokio::task::spawn_blocking(move || sink.finish()).await.unwrap();
+        assert!(topic_metadata(&b, &b.topic_info(TOPIC).unwrap(), None).is_internal);
+        let az =
+            auth::Authz { sec: Arc::new(Security::disabled()), principal: "User:anonymous".into(), host: "h".into() };
+        let topics =
+            cluster::apis::describe_topic_partitions(&b, &az, DescribeTopicPartitionsRequest::default()).unwrap();
+        assert!(topics.topics[0].is_internal);
+        let batch = client::encode_batch([(None, Some(Bytes::from_static(b"fake")))], client::now_ms()).unwrap();
+        let mut r = client::produce_request(TOPIC, vec![(0, batch)], -1);
+        assert_eq!(schedule::reject_invalid(&b, &mut r)[0].1.error_code, INVALID_TOPIC_EXCEPTION);
+        let batch = client::encode_batch_headers(
+            [(None, Some(Bytes::from_static(b"fake")))],
+            client::now_ms(),
+            &[(schedule::H_TARGET, TOPIC.to_string()), (schedule::H_AFTER, "1".into())],
+        )
+        .unwrap();
+        let mut r = client::produce_request(schedule::TOPIC, vec![(0, batch)], -1);
+        assert!(schedule::reject_invalid(&b, &mut r)[0].1.error_message.as_ref().unwrap().contains(TOPIC));
+        crate::audit::receive(&b, br#"{"action":"WRITE","resource":"c"}"#.to_vec()).await.unwrap();
+        drop(b);
+        let store = data::Store::open(&dir).unwrap();
+        let rows: Vec<serde_json::Value> = store
+            .read_all(TOPIC, 0)
+            .unwrap()
+            .into_iter()
+            .flat_map(|bytes| client::decode(bytes).unwrap())
+            .map(|r| serde_json::from_slice(&r.value.unwrap()).unwrap())
+            .collect();
+        assert_eq!(rows.len(), 3);
+        assert_eq!(rows[2]["resource"], "c");
+        assert_eq!(rows[0]["resource"], "a");
+        assert_eq!(rows[1]["resource"], "b");
         std::fs::remove_dir_all(dir).unwrap();
     }
 

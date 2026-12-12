@@ -394,7 +394,7 @@ pub fn describe_topic_partitions(
                     DescribeTopicPartitionsResponseTopic::default()
                         .with_name(Some(TopicName(s(&name))))
                         .with_error_code(code)
-                        .with_is_internal(name == super::OFFSETS_TOPIC),
+                        .with_is_internal(name == super::OFFSETS_TOPIC || b.store.is_audit_topic(&name)),
                 );
             }
             continue;
@@ -430,7 +430,7 @@ pub fn describe_topic_partitions(
             DescribeTopicPartitionsResponseTopic::default()
                 .with_name(Some(TopicName(s(&name))))
                 .with_topic_id(info.id)
-                .with_is_internal(name == super::OFFSETS_TOPIC)
+                .with_is_internal(name == super::OFFSETS_TOPIC || b.store.is_audit_topic(&name))
                 .with_partitions(parts),
         );
         if end < info.partitions {

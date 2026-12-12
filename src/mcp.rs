@@ -33,10 +33,10 @@ use rmcp::{ServerHandler, ServiceExt, schemars, tool, tool_handler, tool_router}
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
+use crate::audit::{Audit, ToolCall};
 use crate::client;
 use crate::console::remote::{Meta, PartMeta, Remote, TopicMeta};
 use crate::console::settings::{ClusterCfg, Masker};
-use audit::Audit;
 
 const CALL_TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_RECORDS: usize = 500;
@@ -75,10 +75,10 @@ pub struct Opts {
 impl Opts {
     /// `config`: the console settings file (missing = no masking rules).
     pub fn new(allow_writes: bool, audit_log: Option<&Path>, config: &Path) -> Result<Opts> {
-        let audit = audit_log.map(Audit::open).transpose()?.map(Arc::new);
+        let audit = audit_log.map(Audit::file).transpose()?.map(Arc::new);
         let mask = Masker::new(&crate::console::settings::load(config)?.masks)?;
-        if let Some(a) = &audit {
-            tracing::info!("MCP audit log: {}", a.path().display());
+        if let Some(path) = audit_log {
+            tracing::info!("MCP audit log: {}", path.display());
         }
         Ok(Opts { allow_writes, audit, mask })
     }
@@ -93,6 +93,9 @@ pub async fn run(bootstrap: &str, a: Mcp) -> Result<()> {
     let who = sec.sasl.as_ref().map_or_else(|| "ANONYMOUS".to_string(), |s| format!("User:{}", s.1));
     let service = Vayu::new(bootstrap, &opts, sec, &who, "stdio").serve(rmcp::transport::stdio()).await?;
     service.waiting().await?;
+    if let Some(audit) = opts.audit.and_then(Arc::into_inner) {
+        audit.finish();
+    }
     Ok(())
 }
 
@@ -159,7 +162,8 @@ pub async fn serve_http(
         };
         let (sec, anon, per_user, make, bootstrap, opts) =
             (sec.clone(), anon.clone(), per_user.clone(), make.clone(), bootstrap.clone(), opts.clone());
-        let svc = hyper::service::service_fn(move |req: hyper::Request<hyper::body::Incoming>| {
+        let svc = hyper::service::service_fn(move |mut req: hyper::Request<hyper::body::Incoming>| {
+            req.extensions_mut().insert(peer.ip());
             let (sec, anon, per_user, make, bootstrap, opts) =
                 (sec.clone(), anon.clone(), per_user.clone(), make.clone(), bootstrap.clone(), opts.clone());
             async move {
@@ -222,6 +226,7 @@ pub struct Vayu {
     /// Who the calls run as, for the audit log: `User:<name>` or `ANONYMOUS`.
     who: Arc<str>,
     transport: &'static str,
+    client_address: String,
     tool_router: ToolRouter<Vayu>,
 }
 
@@ -247,6 +252,7 @@ impl Vayu {
             audit: opts.audit.clone(),
             who: who.into(),
             transport,
+            client_address: transport.into(),
             tool_router,
         }
     }
@@ -254,21 +260,26 @@ impl Vayu {
     /// Run one tool call and write its audit entry (when an audit log is configured).
     async fn audited(
         &self,
-        tool: &str,
+        tool: &'static str,
         args: Value,
         call: impl Future<Output = Result<String, String>>,
     ) -> Result<String, String> {
         let t0 = Instant::now();
         let res = call.await;
         if let Some(a) = &self.audit {
-            let entry = json!({
-                "ts_ms": client::now_ms(), "principal": &*self.who, "transport": self.transport, "tool": tool,
-                "args": audit::redact(tool, args), "ok": res.is_ok(), "error": res.as_ref().err(),
-                "ms": t0.elapsed().as_millis() as u64, "result_bytes": res.as_ref().map_or(0, String::len),
-            });
-            if let Err(e) = a.write(&entry) {
-                tracing::error!("MCP audit log {}: {e}", a.path().display());
-            }
+            a.tool(
+                &self.who,
+                &self.client_address,
+                ToolCall {
+                    transport: self.transport,
+                    tool,
+                    args: audit::redact(tool, args),
+                    ok: res.is_ok(),
+                    error: res.as_ref().err().cloned(),
+                    ms: t0.elapsed().as_millis() as u64,
+                    result_bytes: res.as_ref().map_or(0, String::len),
+                },
+            );
         }
         res
     }
@@ -699,6 +710,21 @@ impl Vayu {
 
 #[tool_handler(router = self.tool_router)]
 impl ServerHandler for Vayu {
+    async fn call_tool(
+        &self,
+        request: rmcp::model::CallToolRequestParams,
+        context: rmcp::service::RequestContext<rmcp::RoleServer>,
+    ) -> Result<rmcp::model::CallToolResponse, rmcp::ErrorData> {
+        // HTTP sessions can span connections. Only take the peer IP from the request, never headers.
+        let mut server = self.clone();
+        if let Some(ip) =
+            context.extensions.get::<hyper::http::request::Parts>().and_then(|p| p.extensions.get::<std::net::IpAddr>())
+        {
+            server.client_address = ip.to_string();
+        }
+        self.tool_router.call(rmcp::handler::server::tool::ToolCallContext::new(&server, request, context)).await
+    }
+
     fn get_info(&self) -> ServerConfig {
         let mode = if self.allow_writes {
             "Write tools are enabled."
@@ -1005,6 +1031,33 @@ mod tests {
         assert_eq!(render("héllo".as_bytes(), 2), json!({"text": "h", "truncated_from_bytes": 6}));
         assert_eq!(render(&[0xff, 0x00, 0x01], 10), json!({"base64": "/wAB"}));
         assert_eq!(render(&[0xff; 9], 3), json!({"base64": "////", "truncated_from_bytes": 9}));
+    }
+
+    #[tokio::test]
+    async fn audit_success_keeps_sizes_and_omits_results() {
+        let dir = std::env::temp_dir().join(format!("vayu-mcp-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("events");
+        let opts = Opts::new(false, Some(&path), &dir.join("config")).unwrap();
+        let mut server = Vayu::new("localhost:9092", &opts, client::Security::default(), "User:test", "http");
+        server.client_address = "::1".into();
+        for (tool, args) in [("list_topics", json!({})), ("describe_group", json!({"group":"g"}))] {
+            server.audited(tool, args, async { Ok("sensitive".into()) }).await.unwrap();
+        }
+        drop(server);
+        Arc::into_inner(opts.audit.unwrap()).unwrap().finish();
+        let text = std::fs::read_to_string(path).unwrap();
+        assert!(!text.contains("sensitive"));
+        let events: Vec<Value> = text.lines().map(|s| serde_json::from_str(s).unwrap()).collect();
+        assert_eq!(events[0]["resource"], "kafka-cluster");
+        assert_eq!(events[1]["resource"], "g");
+        for e in events {
+            assert_eq!(e["client_address"], "::1");
+            assert_eq!(e["result_bytes"], 9);
+            assert_eq!(e["outcome"], "success");
+            assert_eq!(e["ok"], true);
+        }
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

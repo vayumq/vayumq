@@ -11,6 +11,9 @@
 //! In a cluster the replicated metadata (`cluster::meta`) is the source of truth: changes are
 //! proposed through Raft, every node applies them, and the files become a local cache. Each
 //! node merges the files it had before joining once, when it first catches up.
+//!
+//! Enterprise seam: Kafka's org.apache.kafka.server.authorizer.Authorizer has one community
+//! implementation, selected when Security opens. All permission checks go through it.
 
 pub mod acl;
 pub mod apis;
@@ -81,10 +84,18 @@ pub struct Config {
     pub oauthbearer: Option<Arc<oauthbearer::Validator>>,
 }
 
+/// Synchronous, local decision. No name means Kafka's authorizeByResourceType.
+/// No principal means the console is operating without login.
+pub trait Authorizer: Send + Sync {
+    fn authorize(&self, principal: Option<&str>, host: &str, op: i8, resource_type: i8, name: Option<&str>) -> bool;
+}
+
 pub struct Security {
+    authorizer: Box<dyn Authorizer>,
+    pub audit: OnceLock<Arc<crate::audit::Audit>>,
     dir: PathBuf,
     users: RwLock<Users>,
-    acls: RwLock<Vec<Acl>>,
+    acls: Arc<RwLock<Vec<Acl>>>,
     quotas: RwLock<Vec<crate::quota::Quota>>,
     pub cfg: Config,
     failures: Mutex<HashMap<IpAddr, (u32, Instant)>>,
@@ -153,13 +164,19 @@ fn users_diff(cur: &Users, next: &Users) -> Vec<(String, Mechanism, Option<Crede
 
 impl Security {
     pub fn open(dir: &Path, cfg: Config) -> Result<Security> {
+        Self::open_with_authorizer(dir, cfg, None)
+    }
+
+    pub fn open_with_authorizer(dir: &Path, cfg: Config, authorizer: Option<Box<dyn Authorizer>>) -> Result<Security> {
         let users = load_users(dir)?;
-        let acls: Vec<Acl> = load(dir, ACLS_FILE)?;
+        let acls = Arc::new(RwLock::new(load(dir, ACLS_FILE)?));
         let quotas = load(dir, QUOTAS_FILE)?;
         Ok(Security {
             dir: dir.to_path_buf(),
             users: RwLock::new(users),
-            acls: RwLock::new(acls),
+            authorizer: authorizer.unwrap_or_else(|| Box::new(acl::StandardAuthorizer::new(&cfg, acls.clone()))),
+            acls,
+            audit: OnceLock::new(),
             quotas: RwLock::new(quotas),
             cfg,
             failures: Mutex::default(),
@@ -170,12 +187,16 @@ impl Security {
 
     #[cfg(test)]
     pub fn disabled() -> Security {
+        let cfg = Config::default();
+        let acls = Arc::default();
         Security {
             dir: PathBuf::new(),
             users: RwLock::default(),
-            acls: RwLock::default(),
+            authorizer: Box::new(acl::StandardAuthorizer::new(&cfg, Arc::clone(&acls))),
+            acls,
+            audit: OnceLock::new(),
             quotas: RwLock::default(),
-            cfg: Config::default(),
+            cfg,
             failures: Mutex::default(),
             cluster: OnceLock::new(),
             sync_lock: Mutex::default(),
@@ -344,30 +365,26 @@ impl Security {
     }
 
     pub fn allowed(&self, principal: &str, host: &str, op: i8, resource_type: i8, name: &str) -> bool {
-        !self.cfg.authorizer
-            || self.cfg.super_users.iter().any(|u| u == principal)
-            || acl::authorize(
-                &self.acls.read().unwrap(),
-                principal,
-                host,
-                op,
-                resource_type,
-                name,
-                self.cfg.allow_if_no_acl,
-            )
+        self.check(Some(principal), host, op, resource_type, Some(name))
     }
 
     pub fn allowed_any(&self, principal: &str, host: &str, op: i8, resource_type: i8) -> bool {
-        !self.cfg.authorizer
-            || self.cfg.super_users.iter().any(|u| u == principal)
-            || acl::authorize_any(
-                &self.acls.read().unwrap(),
-                principal,
+        self.check(Some(principal), host, op, resource_type, None)
+    }
+
+    pub fn check(&self, principal: Option<&str>, host: &str, op: i8, resource_type: i8, name: Option<&str>) -> bool {
+        let allowed = self.authorizer.authorize(principal, host, op, resource_type, name);
+        if !allowed && let Some(audit) = self.audit.get() {
+            audit.emit(
+                principal.unwrap_or("ANONYMOUS"),
                 host,
-                op,
-                resource_type,
-                self.cfg.allow_if_no_acl,
-            )
+                acl::op_name(op),
+                &format!("{}:{}", acl::type_name(resource_type), name.unwrap_or("*")),
+                "denied",
+                "authorization",
+            );
+        }
+        allowed
     }
 
     /// True if this IP failed too often recently (brute-force brake).
@@ -410,6 +427,18 @@ pub struct Authz {
 }
 
 impl Authz {
+    pub fn changed(&self, action: &'static str, resource: &str) {
+        if let Some(audit) = self.sec.audit.get() {
+            audit.emit(&self.principal, &self.host, action, resource, "success", "applied");
+        }
+    }
+
+    fn login_event(&self, mechanism: &str, outcome: &'static str, reason: &'static str) {
+        if let Some(audit) = self.sec.audit.get() {
+            audit.emit(&self.principal, &self.host, "sasl_login", mechanism, outcome, reason);
+        }
+    }
+
     pub fn ok(&self, op: i8, resource_type: i8, name: &str) -> bool {
         self.sec.allowed(&self.principal, &self.host, op, resource_type, name)
     }
@@ -484,6 +513,7 @@ impl Session {
 
     // Only broker-defined reasons and the established identity belong in diagnostics.
     pub fn log_failure(&self, reason: &'static str) {
+        self.az.login_event(self.mechanism.as_deref().unwrap_or("unknown"), "failure", reason);
         tracing::info!(peer = %self.ip, principal = ?self.az.principal, mechanism = self.mechanism.as_deref().unwrap_or("unknown"), %reason, "SASL authentication failed");
     }
 
@@ -624,6 +654,7 @@ impl Session {
                 self.token_expires_ms = token_expires_ms;
                 let now = tokio::time::Instant::now();
                 self.expires = (life > 0).then(|| now.checked_add(Duration::from_millis(life as u64)).unwrap_or(now));
+                self.az.login_event(&mech, "success", phase);
                 tracing::debug!(ip = %self.ip, principal = ?self.az.principal, mechanism = %mech, %phase, "SASL authentication completed");
                 (resp.with_auth_bytes(reply).with_session_lifetime_ms(if version >= 1 { life } else { 0 }), true)
             }
@@ -934,6 +965,112 @@ mod tests {
             assert!(logs.contains(expected), "missing {expected}");
         }
         assert!(!logs.contains("sensitive-claim") && !logs.contains(&jwt) && !logs.contains(&expired));
+    }
+
+    /// StandardAuthorizerTest: both named and by-type checks use the selected implementation.
+    #[test]
+    fn authorizer_selection() {
+        struct OnlyByType;
+        impl Authorizer for OnlyByType {
+            fn authorize(&self, principal: Option<&str>, host: &str, op: i8, rt: i8, name: Option<&str>) -> bool {
+                assert_eq!((principal, host, op, rt), (Some("User:root"), "h", acl::WRITE, acl::TOPIC));
+                name.is_none()
+            }
+        }
+        let cfg = Config { authorizer: true, super_users: vec!["User:root".into()], ..Config::default() };
+        let sec = Security::open(&tmp("selection"), cfg.clone()).unwrap();
+        assert!(sec.allowed("User:root", "h", acl::WRITE, acl::TOPIC, "t"));
+        assert!(sec.check(None, "h", acl::WRITE, acl::TOPIC, Some("t")));
+        assert!(!sec.allowed_any("User:ANONYMOUS", "h", acl::WRITE, acl::TOPIC));
+        let sec = Security::open_with_authorizer(&tmp("custom"), cfg, Some(Box::new(OnlyByType))).unwrap();
+        let az = Authz { sec: Arc::new(sec), principal: "User:root".into(), host: "h".into() };
+        assert!(!az.topic(acl::WRITE, "t"));
+        assert!(az.sec.allowed_any(&az.principal, &az.host, acl::WRITE, acl::TOPIC));
+    }
+
+    /// SaslServerAuthenticator / OAuthBearerSaslServerTest: only the established identity
+    /// and a server-supplied reason may reach the audit stream.
+    #[tokio::test(start_paused = true)]
+    async fn audit_sasl_and_denials_exclude_credentials() {
+        let d = tmp("login-audit");
+        std::fs::create_dir(&d).unwrap();
+        let path = d.join("events");
+        let (validator, sign) = oauthbearer::tests::signed().await;
+        let cfg = Config {
+            mechanisms: vec!["PLAIN".into(), "OAUTHBEARER".into(), "SCRAM-SHA-256".into()],
+            oauthbearer: Some(validator),
+            authorizer: true,
+            ..Config::default()
+        };
+        let sec = Arc::new(Security::open(&d, cfg).unwrap());
+        let password = "sensitive-password";
+        sec.alter_users(|u| {
+            u.entry("alice".into())
+                .or_default()
+                .insert(Mechanism::Sha256, scram::new_credential(Mechanism::Sha256, password, 4096));
+        })
+        .await
+        .unwrap();
+        let audit = Arc::new(crate::audit::Audit::file(&path).unwrap());
+        assert!(sec.audit.set(audit.clone()).is_ok());
+        let session = |mechanism: &str| {
+            let mut ss = Session::new(sec.clone(), "User:ANONYMOUS".into(), "10.2.3.4".parse().unwrap(), 9092, true);
+            assert!(ss.handshake(SaslHandshakeRequest::default().with_mechanism(s(mechanism))).1);
+            ss
+        };
+        let now = oauthbearer::unix_ms() / 1000;
+        let token = sign("alice", now + 120);
+        let expired = sign("private-claim", now - 120);
+        for (mechanism, input, success) in [
+            ("PLAIN", format!("\0alice\0{password}"), true),
+            ("PLAIN", "\0alice\0wrong-secret".into(), false),
+            ("PLAIN", String::new(), false),
+            ("OAUTHBEARER", format!("n,,\x01auth=Bearer {token}\x01\x01"), true),
+            ("OAUTHBEARER", format!("n,,\x01auth=Bearer {expired}\x01\x01"), false),
+        ] {
+            let mut ss = session(mechanism);
+            ss.authenticate(SaslAuthenticateRequest::default().with_auth_bytes(input.into()), 2).await;
+            assert_eq!(ss.authenticated(), success);
+        }
+        let mut ss = session("SCRAM-SHA-256");
+        let (mut client, first) = scram::ScramClient::new(Mechanism::Sha256, "alice", password);
+        let (res, _) = ss.authenticate(SaslAuthenticateRequest::default().with_auth_bytes(first.into()), 2).await;
+        let proof = client.final_message(&res.auth_bytes).unwrap();
+        ss.authenticate(SaslAuthenticateRequest::default().with_auth_bytes(proof.clone().into()), 2).await;
+        assert!(ss.authenticated());
+        assert!(!ss.az.topic(acl::WRITE, "orders"));
+        assert!(!sec.allowed_any(&ss.az.principal, &ss.az.host, acl::WRITE, acl::TOPIC));
+        drop(ss);
+        drop(sec);
+        Arc::into_inner(audit).unwrap().finish();
+        let text = std::fs::read_to_string(path).unwrap();
+        for secret in
+            [password, "wrong-secret", &token, &expired, "private-claim", std::str::from_utf8(&proof).unwrap()]
+        {
+            assert!(!text.contains(secret));
+        }
+        let events: Vec<serde_json::Value> = text.lines().map(|s| serde_json::from_str(s).unwrap()).collect();
+        assert_eq!(events.len(), 8);
+        for (i, e) in events.iter().enumerate() {
+            assert_eq!(e["client_address"], "10.2.3.4");
+            assert!(e["ts_ms"].as_i64().unwrap() > 0 && !e["reason"].as_str().unwrap().is_empty());
+            let failure = matches!(i, 1 | 2 | 4);
+            assert_eq!(e["principal"], if failure { "User:ANONYMOUS" } else { "User:alice" });
+            assert_eq!(e["action"], if i < 6 { "sasl_login" } else { "WRITE" });
+            assert_eq!(
+                e["outcome"],
+                if failure {
+                    "failure"
+                } else if i < 6 {
+                    "success"
+                } else {
+                    "denied"
+                }
+            );
+        }
+        assert_eq!(events[6]["resource"], "TOPIC:orders");
+        assert_eq!(events[7]["resource"], "TOPIC:*");
+        std::fs::remove_dir_all(d).unwrap();
     }
 
     #[test]

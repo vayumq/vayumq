@@ -59,6 +59,7 @@ impl Rates {
     }
 }
 
+pub static AUDIT_EVENTS_DROPPED_TOTAL: AtomicU64 = AtomicU64::new(0);
 pub static TOTAL: Rates = Rates::new();
 pub static CONNECTIONS: AtomicI64 = AtomicI64::new(0);
 pub static CONNECTIONS_TOTAL: AtomicU64 = AtomicU64::new(0);
@@ -530,6 +531,13 @@ fn write_broker(s: &mut String, b: &Broker, uptime: Duration, data_dir_bytes: u6
         "counter",
         "Kafka client connections accepted.",
         vec![(String::new(), CONNECTIONS_TOTAL.load(Relaxed).to_string())],
+    );
+    family(
+        s,
+        "vayu_audit_events_dropped_total",
+        "counter",
+        "Audit events lost to queue pressure or sink errors.",
+        vec![(String::new(), AUDIT_EVENTS_DROPPED_TOTAL.load(Relaxed).to_string())],
     );
     let (c, sum) = PRODUCE_LATENCY.snapshot();
     let mut rows = vec![];

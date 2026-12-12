@@ -6,7 +6,11 @@
 //! reference/kafka/metadata/src/main/java/org/apache/kafka/metadata/authorizer/ and
 //! clients/src/main/java/org/apache/kafka/common/{acl,resource}/.
 
+use std::sync::{Arc, RwLock};
+
 use serde::{Deserialize, Serialize};
+
+use super::{Authorizer, Config};
 
 // org.apache.kafka.common.resource.ResourceType
 pub const ANY: i8 = 1;
@@ -81,12 +85,46 @@ impl Acl {
     }
 }
 
+/// StandardAuthorizerData: the same live ACL image that admin requests and Raft update.
+pub(super) struct StandardAuthorizer {
+    enabled: bool,
+    super_users: Vec<String>,
+    allow_if_no_acl: bool,
+    acls: Arc<RwLock<Vec<Acl>>>,
+}
+
+impl StandardAuthorizer {
+    pub(super) fn new(cfg: &Config, acls: Arc<RwLock<Vec<Acl>>>) -> Self {
+        Self {
+            enabled: cfg.authorizer,
+            super_users: cfg.super_users.clone(),
+            allow_if_no_acl: cfg.allow_if_no_acl,
+            acls,
+        }
+    }
+}
+
+impl Authorizer for StandardAuthorizer {
+    fn authorize(&self, principal: Option<&str>, host: &str, op: i8, resource_type: i8, name: Option<&str>) -> bool {
+        // The console's no-login mode predates ACLs. Kafka anonymous sessions have a named principal.
+        let Some(principal) = principal else { return true };
+        if !self.enabled || self.super_users.iter().any(|u| u == principal) {
+            return true;
+        }
+        let acls = self.acls.read().unwrap();
+        match name {
+            Some(name) => authorize(&acls, principal, host, op, resource_type, name, self.allow_if_no_acl),
+            None => authorize_any(&acls, principal, host, op, resource_type, self.allow_if_no_acl),
+        }
+    }
+}
+
 /// Is `principal` from `host` allowed `op` on (resource_type, name)? Super users are
 /// handled by the caller. DENY wins; with no ACL at all on the resource the answer is
 /// `allow_if_no_acl` (allow.everyone.if.no.acl.found), otherwise deny.
 // Limit: linear scan over all ACLs per check (Kafka keeps a sorted index); fine for
 // thousands of ACLs, index by (type, name) if ACL counts grow large.
-pub fn authorize(
+fn authorize(
     acls: &[Acl],
     principal: &str,
     host: &str,
@@ -112,14 +150,7 @@ pub fn authorize(
 /// `op` on any resource of the type that is not cancelled by a DENY on the wildcard.
 // Limit: ignores DENY on prefixes/literals (Kafka subtracts those); only used for the
 // idempotent-producer fallback (InitProducerId without IDEMPOTENT_WRITE).
-pub fn authorize_any(
-    acls: &[Acl],
-    principal: &str,
-    host: &str,
-    op: i8,
-    resource_type: i8,
-    allow_if_no_acl: bool,
-) -> bool {
+fn authorize_any(acls: &[Acl], principal: &str, host: &str, op: i8, resource_type: i8, allow_if_no_acl: bool) -> bool {
     let of_type: Vec<&Acl> = acls.iter().filter(|a| a.resource_type == resource_type).collect();
     if of_type.is_empty() {
         return allow_if_no_acl;

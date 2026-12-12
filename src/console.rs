@@ -590,7 +590,10 @@ impl Console {
             return err(StatusCode::UNSUPPORTED_MEDIA_TYPE, "send Content-Type: application/json");
         }
         // ACLs of the logged-in principal on the built-in broker (no login = everything allowed).
-        let may = |op: i8, rt: i8, name: &str| who.as_ref().is_none_or(|w| w.ok(op, rt, name));
+        let host = ip.to_string();
+        let may = |op: i8, rt: i8, name: &str| {
+            self.opts.sec.check(who.as_ref().map(|w| &*w.principal), &host, op, rt, Some(name))
+        };
         if segs.first() == Some(&"api") && segs.get(1) == Some(&"settings") {
             return self
                 .settings_route(
@@ -651,7 +654,7 @@ impl Console {
                 Some(r) if !matches!(segs.as_slice(), ["metrics"] | ["api", "schedule"]) => {
                     self.remote_route(r, req, method, &segs, &query).await
                 }
-                _ => self.local_route(l, req, method, &segs, &query, who.as_ref(), &may).await,
+                _ => self.local_route(l, req, method, &segs, &query, who.as_ref(), &host, &may).await,
             },
             Cluster::Remote(r) => self.remote_route(r, req, method, &segs, &query).await,
         };
@@ -669,6 +672,7 @@ impl Console {
         segs: &[&str],
         query: &HashMap<String, String>,
         who: Option<&Authz>,
+        host: &str,
         may: &(dyn Fn(i8, i8, &str) -> bool + Sync),
     ) -> Response<Body> {
         let forbidden = || err(StatusCode::FORBIDDEN, "not authorized (ACL)");
@@ -688,6 +692,14 @@ impl Console {
             _ => {}
         }
         let az = || l.az(who);
+        // Direct create/delete run under the HTTP identity, even in no-login mode.
+        let caller = || {
+            who.cloned().unwrap_or_else(|| Authz {
+                sec: l.sec.clone(),
+                principal: "User:ANONYMOUS".into(),
+                host: host.into(),
+            })
+        };
         let mask = self.masker.read().unwrap().clone();
         match (method, segs) {
             (Method::GET, ["api", "overview"]) => ok(l.overview()),
@@ -733,9 +745,9 @@ impl Console {
                 {
                     return forbidden();
                 }
-                res(l.create(v).await)
+                res(l.create(v, &caller()).await)
             }
-            (Method::DELETE, ["api", "topics", t]) => res(l.delete(t.to_string()).await),
+            (Method::DELETE, ["api", "topics", t]) => res(l.delete(t.to_string(), &caller()).await),
             (Method::DELETE, ["api", "groups", g]) => res(l.delete_group(g, &az()).await),
             (Method::POST, rest) => {
                 let v = match json_body(req).await {

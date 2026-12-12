@@ -82,6 +82,10 @@ works too; there are examples for Python, Go, Node and Java in [`examples/`](exa
   session length alongside token expiry. Reserve `--oauthbearer-allow-http-jwks` (loopback HTTP)
   and `--oauthbearer-allow-unsecured` (unsigned tokens) for separate local tests.
   [OAUTHBEARER setup and flags](docs/security.md) · [Security guide](https://vayumq.github.io/guides/security/)
+- **[Audit events](docs/security.md#audit-events).** Off by default. Use `vayu start --audit-log events.jsonl`
+  to append JSON lines or `vayu start --audit-topic` for the internal `__vayu_audit` topic.
+  Both record SASL login results, denied permissions, admin changes and built-in MCP calls.
+  Monitor `vayu_audit_events_dropped_total` for delivery failures.
 - **MCP.** `vayu mcp` lets AI agents inspect any Kafka-compatible cluster. It is read-only unless
   you allow writes. [Guide](https://vayumq.github.io/guides/mcp/)
 - **Monitoring.** The built-in console serves Prometheus `/metrics`. The Grafana 11+ overview

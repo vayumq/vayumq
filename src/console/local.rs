@@ -520,7 +520,7 @@ impl Local {
     pub async fn alter_configs(&self, resource_type: i8, name: &str, v: &Value, az: &Authz) -> Result<Value> {
         let mut r = ops::alter_configs_request(resource_type, name, v)?;
         let denied = apis::incremental_alter_configs(az, &mut r);
-        let mut resp = admin::incremental_alter_configs(&self.b, r, 1).await;
+        let mut resp = admin::apply_configs(&self.b, az, r, 1).await;
         resp.responses.extend(denied);
         let out = ops::alter_configs_result(resp)?;
         tracing::info!("console: altered configs of {name}");
@@ -624,7 +624,7 @@ impl Local {
         metrics::prometheus(&self.b, self.started.elapsed(), disk).await
     }
 
-    pub async fn create(&self, v: Value) -> Result<Value> {
+    pub async fn create(&self, v: Value, az: &Authz) -> Result<Value> {
         let name = v["name"].as_str().context("name is required")?.to_string();
         let parts = v["partitions"].as_i64().unwrap_or(self.b.default_partitions as i64);
         let parts = i32::try_from(parts).ok().filter(|p| *p >= 1).context("partitions must be at least 1")?;
@@ -646,20 +646,22 @@ impl Local {
                 .map_err(|(code, msg)| anyhow::anyhow!("create {name}: error {code}: {msg}"))?,
             None => tokio::task::spawn_blocking(move || b.store.create_topic(&n, parts)).await?.map(drop)?,
         }
+        az.changed("create_topic", &name);
         if !configs.is_empty() {
             let set: serde_json::Map<String, Value> = configs.into_iter().map(|(k, x)| (k, json!(x))).collect();
             let req = ops::alter_configs_request(2, &name, &json!({"set": set}))?;
-            ops::alter_configs_result(admin::incremental_alter_configs(&self.b, req, 1).await)?;
+            ops::alter_configs_result(admin::apply_configs(&self.b, az, req, 1).await)?;
         }
         tracing::info!("console: created topic {name} ({parts} partitions)");
         Ok(json!({"created": name, "partitions": parts}))
     }
 
-    pub async fn delete(&self, name: String) -> Result<Value> {
+    pub async fn delete(&self, name: String, az: &Authz) -> Result<Value> {
         if name == schedule::TOPIC || name == schedule::STATE_TOPIC {
             anyhow::bail!("{name} holds scheduled messages; the console won't delete it");
         }
         admin::delete_topic(&self.b, &name).await?; // also drops the topic's committed offsets
+        az.changed("delete_topic", &name);
         tracing::info!("console: deleted topic {name}");
         Ok(json!({"deleted": name}))
     }
@@ -777,4 +779,50 @@ fn dir_size(dir: &std::path::Path) -> u64 {
             Err(_) => 0,
         })
         .sum()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn audit_local_admin_and_metrics() {
+        let dir = std::env::temp_dir().join(format!("vayu-console-{}", uuid::Uuid::new_v4()));
+        let b = Arc::new(Broker {
+            store: data::Store::open(&dir).unwrap(),
+            groups: group::Coordinator::open(&dir).unwrap(),
+            txn: crate::txn::Coordinator::open(&dir).unwrap(),
+            node_id: 0,
+            host: "localhost".into(),
+            port: 0,
+            default_partitions: 1,
+            cluster: None,
+        });
+        let path = dir.join("events");
+        let sec = Arc::new(Security::disabled());
+        let audit = Arc::new(crate::audit::Audit::file(&path).unwrap());
+        assert!(sec.audit.set(audit).is_ok());
+        let local = Local::start(b, true, None, sec.clone());
+        let az = Authz { sec, principal: "User:alice".into(), host: "::1".into() };
+        local.create(json!({"name":"orders","configs":{"retention.ms":10000}}), &az).await.unwrap();
+        local.alter_configs(2, "orders", &json!({"delete":["retention.ms"]}), &az).await.unwrap();
+        local.delete("orders".into(), &az).await.unwrap();
+        assert!(local.prometheus().contains("# TYPE vayu_audit_events_dropped_total counter"));
+        tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                let lines = std::fs::read_to_string(&path).unwrap();
+                if lines.matches('\n').count() >= 4 {
+                    let events: Vec<Value> = lines.lines().map(|line| serde_json::from_str(line).unwrap()).collect();
+                    assert!(events.iter().all(|e| e["principal"] == "User:alice" && e["client_address"] == "::1"));
+                    let actions: Vec<_> = events.iter().map(|e| e["action"].as_str().unwrap()).collect();
+                    assert_eq!(actions, ["create_topic", "alter_configs", "alter_configs", "delete_topic"]);
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 }

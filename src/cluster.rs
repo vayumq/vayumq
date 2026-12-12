@@ -1173,6 +1173,10 @@ async fn handle(b: &Arc<Broker>, c: &Arc<Cluster>, kind: u8, body: Vec<u8>) -> i
             out.extend_from_slice(&r.records);
             out
         }
+        rpc::AUDIT => {
+            crate::audit::receive(b, body).await.map_err(io::Error::other)?;
+            Vec::new()
+        }
         rpc::SHARE => crate::share::serve_rpc(b, &body).await?,
         rpc::SCHEDULE => crate::schedule::serve_rpc(b, &body).await?,
         rpc::SCHEDULE_METADATA => {
