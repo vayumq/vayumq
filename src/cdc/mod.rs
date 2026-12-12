@@ -195,7 +195,10 @@ impl Sink {
     }
 
     pub fn status(&self, f: impl FnOnce(&mut Status)) {
-        f(STATUS.lock().unwrap().entry(self.name.clone()).or_default());
+        // A final update from an aborted stream must not recreate a cleared sample.
+        if let Some(status) = STATUS.lock().unwrap().get_mut(&self.name) {
+            f(status);
+        }
     }
 
     pub async fn load_state(&self) -> Result<Option<serde_json::Value>> {
@@ -423,7 +426,12 @@ async fn supervise(b: Arc<Broker>, cfg: Config, state: Option<Arc<cluster::State
     loop {
         let started = std::time::Instant::now();
         let mut sink = Sink::new(b.clone(), &cfg.name, state.clone());
-        sink.status(|s| s.state = "starting".into());
+        {
+            let mut statuses = STATUS.lock().unwrap();
+            let s = statuses.entry(cfg.name.clone()).or_default();
+            s.state = "starting".into();
+            s.lag_bytes = None;
+        }
         let result = async {
             let src = source(&cfg)?;
             if let Some(state) = &state {
@@ -457,9 +465,7 @@ async fn cleanup(b: Arc<Broker>, cfg: Config, state: Option<Arc<cluster::StateLo
         write_state(&b, state.as_deref(), &cfg.name, None).await?;
         tracing::info!("cdc {}: removed from {STATE}-0 and dropped Postgres replication slot", cfg.name);
     }
-    write_state(&b, state.as_deref(), &format!("status:{}", cfg.name), None).await?;
-    STATUS.lock().unwrap().remove(&cfg.name);
-    Ok(())
+    write_state(&b, state.as_deref(), &format!("status:{}", cfg.name), None).await
 }
 
 // Dropping the leadership session cancels every worker, including ones in startup or backoff.
@@ -501,6 +507,8 @@ async fn run_supervisor(b: Arc<Broker>, state: Option<Arc<cluster::StateLog>>) {
                         h.0.abort();
                         let _ = (&mut h.0).await;
                     }
+                    // Forget the last sample after the worker stops, even if cleanup needs retries.
+                    STATUS.lock().unwrap().remove(&name);
                     saved.remove(&name);
                     let prev = cleanups.remove(&name);
                     let state = state.clone();
@@ -537,9 +545,7 @@ async fn run_supervisor(b: Arc<Broker>, state: Option<Arc<cluster::StateLog>>) {
                             }));
                             running.insert(name, (c, h));
                         }
-                        None => {
-                            STATUS.lock().unwrap().remove(&name);
-                        }
+                        None => {}
                     }
                 }
             }

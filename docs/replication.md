@@ -339,6 +339,13 @@ that principal (Kafka's EnvelopeRequest, KIP-590). So every broker applies the u
 the console needs no client credentials or listener of its own. It trusts the internal port the
 same way Raft and metadata proposals do: with cluster certificates only brokers can connect.
 
+Scrape every broker for [Prometheus metrics](../deploy/grafana/README.md). The active controller
+reports partition health, and each broker reports its own traffic and leader count. The loaded
+consumer group coordinator reports lag from committed offsets and batches high-watermark lookups
+to the relevant leaders on the internal ports. The calls share a one-second deadline.
+Lag requires a commit with the current topic ID. Older commits remain readable through
+OffsetFetch and start reporting lag on the next commit.
+
 ## Guarantees (what the tests prove)
 
 - `tests/cluster.sh`: 3 nodes form a cluster; Metadata lists 3 brokers and the same leaders,

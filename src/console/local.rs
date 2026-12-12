@@ -105,7 +105,7 @@ impl Local {
         let Some(c) = &self.b.cluster else { return (1, 0, 0) };
         let m = c.meta();
         let parts = || m.topics.values().flat_map(|t| &t.parts);
-        let under = parts().filter(|p| p.isr.len() < p.replicas.len()).count();
+        let under = parts().filter(|p| p.under_replicated()).count();
         let offline = parts().filter(|p| p.leader == crate::cluster::NO_LEADER).count();
         (m.live().len(), under, offline)
     }
@@ -619,133 +619,9 @@ impl Local {
         })
     }
 
-    pub fn prometheus(&self) -> String {
-        use std::fmt::Write;
-        let mut s = String::new();
-        let mut family = |name: &str, kind: &str, help: &str, rows: Vec<(String, String)>| {
-            let _ = writeln!(s, "# HELP {name} {help}\n# TYPE {name} {kind}");
-            for (labels, v) in rows {
-                let _ = writeln!(s, "{name}{labels} {v}");
-            }
-        };
-        let t = metrics::TOTAL.get();
-        let ld = std::sync::atomic::Ordering::Relaxed;
-        family(
-            "vayu_up",
-            "gauge",
-            "1 while the broker runs.",
-            vec![(format!("{{version=\"{}\"}}", env!("CARGO_PKG_VERSION")), "1".into())],
-        );
-        family(
-            "vayu_uptime_seconds",
-            "gauge",
-            "Seconds since the broker started.",
-            vec![(String::new(), self.started.elapsed().as_secs().to_string())],
-        );
-        for (i, (name, help)) in [
-            ("vayu_messages_in_total", "Records appended by produce requests."),
-            ("vayu_bytes_in_total", "Record batch bytes appended by produce requests."),
-            ("vayu_messages_out_total", "Records sent in fetch responses to clients."),
-            ("vayu_bytes_out_total", "Record batch bytes sent in fetch responses to clients."),
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            family(name, "counter", help, vec![(String::new(), t[i].to_string())]);
-        }
-        let mut traffic = self.b.store.traffic();
-        traffic.sort();
-        for (i, (name, help)) in [
-            ("vayu_topic_messages_in_total", "Records appended, per topic (resets when a topic is recreated)."),
-            ("vayu_topic_bytes_in_total", "Bytes appended, per topic."),
-            ("vayu_topic_messages_out_total", "Records fetched by clients, per topic."),
-            ("vayu_topic_bytes_out_total", "Bytes fetched by clients, per topic."),
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            family(
-                name,
-                "counter",
-                help,
-                traffic.iter().map(|(t, r)| (format!("{{topic=\"{t}\"}}"), r[i].to_string())).collect(),
-            );
-        }
-        let topics = self.b.store.topics();
-        let sizes = topics.iter().map(|t| {
-            let st = self.b.store.partition_stats(&t.name).unwrap_or_default();
-            (t.name.clone(), st.iter().map(|p| p.bytes).sum::<u64>(), st.iter().map(|p| p.end - p.start).sum::<i64>())
-        });
-        let sizes: Vec<_> = sizes.collect();
-        family(
-            "vayu_topic_partitions",
-            "gauge",
-            "Partitions per topic.",
-            topics.iter().map(|t| (format!("{{topic=\"{}\"}}", t.name), t.partitions.to_string())).collect(),
-        );
-        family(
-            "vayu_topic_log_bytes",
-            "gauge",
-            "Log segment bytes per topic.",
-            sizes.iter().map(|(t, b, _)| (format!("{{topic=\"{t}\"}}"), b.to_string())).collect(),
-        );
-        family(
-            "vayu_topic_messages",
-            "gauge",
-            "Retained records per topic (high watermark - log start).",
-            sizes.iter().map(|(t, _, m)| (format!("{{topic=\"{t}\"}}"), m.to_string())).collect(),
-        );
-        family(
-            "vayu_connections",
-            "gauge",
-            "Open Kafka client connections.",
-            vec![(String::new(), metrics::CONNECTIONS.load(ld).to_string())],
-        );
-        family(
-            "vayu_connections_total",
-            "counter",
-            "Kafka client connections accepted.",
-            vec![(String::new(), metrics::CONNECTIONS_TOTAL.load(ld).to_string())],
-        );
-        let (c, sum) = metrics::PRODUCE_LATENCY.snapshot();
-        let mut rows = vec![];
-        let mut cum = 0;
-        for (i, k) in c.iter().enumerate() {
-            cum += k;
-            // Report every power of two (each 4th fine bucket ends on one).
-            if i % 4 == 3 && i < metrics::BUCKETS - 1 {
-                rows.push((format!("_bucket{{le=\"{}\"}}", metrics::upper(i) as f64 / 1e6), cum.to_string()));
-            }
-        }
-        rows.push(("_bucket{le=\"+Inf\"}".into(), cum.to_string()));
-        rows.push(("_sum".into(), (sum as f64 / 1e6).to_string()));
-        rows.push(("_count".into(), cum.to_string()));
-        family(
-            "vayu_produce_latency_seconds",
-            "histogram",
-            "Produce request time from decode to durable (fsynced) response.",
-            rows,
-        );
-        let pending: usize = schedule::STATS.lock().unwrap().values().map(|s| s.0).sum();
-        family(
-            "vayu_schedule_pending",
-            "gauge",
-            "Scheduled records waiting in the in-memory index.",
-            vec![(String::new(), pending.to_string())],
-        );
-        family(
-            "vayu_schedule_delivered_total",
-            "counter",
-            "Scheduled records delivered to their target topic.",
-            vec![(String::new(), schedule::DELIVERED.load(ld).to_string())],
-        );
-        family(
-            "vayu_data_dir_bytes",
-            "gauge",
-            "Bytes under the data directory (refreshed every 10 s).",
-            vec![(String::new(), self.disk.lock().unwrap().to_string())],
-        );
-        s
+    pub async fn prometheus(&self) -> std::io::Result<String> {
+        let disk = *self.disk.lock().unwrap();
+        metrics::prometheus(&self.b, self.started.elapsed(), disk).await
     }
 
     pub async fn create(&self, v: Value) -> Result<Value> {

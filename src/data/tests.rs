@@ -1081,6 +1081,213 @@ fn broker(dir: &Path) -> Arc<Broker> {
     })
 }
 
+/// Kafka's ConsumerGroupCommandTest reports lag for committed groups using ListOffsets.
+#[tokio::test]
+async fn standalone_metrics_report_lag_health_and_available_cdc() {
+    use crate::cdc::{STATUS, Status};
+    use crate::group::offsets::Committed;
+    use crate::metrics::prometheus;
+
+    let dir = tmpdir("standalone-metrics");
+    let b = broker(&dir);
+    let sample = |s: &str, line: &str| assert!(s.lines().any(|actual| actual == line), "missing {line}");
+    let empty = prometheus(&b, Duration::ZERO, 0).await.unwrap();
+    sample(&empty, "vayu_leader_partitions{node_id=\"0\"} 0");
+    sample(&empty, "vayu_offline_partitions 0");
+    sample(&empty, "vayu_under_replicated_partitions 0");
+    sample(&empty, "vayu_consumer_group_lag_truncated 0");
+    assert!(!empty.contains("vayu_consumer_group_lag{"));
+    assert!(empty.lines().any(|line| line.starts_with("vayu_disk_free_bytes ")));
+
+    let id = b.store.create_topic("metrics-test", 3).unwrap().id;
+    let p = b.store.partition("metrics-test", 0).unwrap();
+    append(&p, &batch(-1, -1, -1, 5, 1)).await.unwrap();
+    let offline = b.store.partition("metrics-test", 2).unwrap();
+    offline.log.lock().unwrap().offline = true;
+    let commit = |topic: &str, p, offset| {
+        (topic.to_string(), p, Committed { offset, leader_epoch: -1, metadata: String::new(), topic_id: Some(id) })
+    };
+    b.groups
+        .offsets()
+        .commit(
+            "odd\"\\\ngroup",
+            vec![
+                commit("metrics-test", 0, 1),
+                commit("metrics-test", 1, 4),
+                commit("metrics-test", 2, 0),
+                commit("metrics-test", 3, 0),
+                commit("missing", 0, 0),
+            ],
+        )
+        .await
+        .unwrap();
+    b.groups.offsets().txn_commit(12, "pending", vec![commit("metrics-test", 0, 1)]).await.unwrap();
+    {
+        let mut statuses = STATUS.lock().unwrap();
+        statuses.insert(
+            "metrics-live".into(),
+            Status { state: "streaming".into(), lag_bytes: Some(42), ..Default::default() },
+        );
+        statuses.insert(
+            "metrics-pg-error".into(),
+            Status { state: "error".into(), lag_bytes: Some(42), ..Default::default() },
+        );
+        statuses.insert("metrics-pg-starting".into(), Status { state: "streaming".into(), ..Default::default() });
+    }
+    drop(crate::metrics::RequestTimer::start(ApiKey::Produce as i16));
+    let running = prometheus(&b, Duration::from_secs(5), 123).await.unwrap();
+    {
+        let mut statuses = STATUS.lock().unwrap();
+        for name in ["metrics-live", "metrics-pg-error", "metrics-pg-starting"] {
+            statuses.remove(name);
+        }
+    }
+    check_dashboard(&running);
+    sample(&running, "vayu_cdc_lag_bytes{connector=\"metrics-live\"} 42");
+    assert!(!running.contains("metrics-pg-error") && !running.contains("metrics-pg-starting"));
+    sample(&running, "vayu_leader_partitions{node_id=\"0\"} 2");
+    sample(&running, "vayu_partition_offline{topic=\"metrics-test\",partition=\"2\"} 1");
+    sample(&running, "vayu_partition_under_replicated{topic=\"metrics-test\",partition=\"0\"} 0");
+    sample(&running, "vayu_offline_partitions 1");
+    sample(&running, "vayu_uptime_seconds 5");
+    sample(&running, "vayu_data_dir_bytes 123");
+    sample(&running, r#"vayu_consumer_group_lag{group="odd\"\\\ngroup",topic="metrics-test",partition="0"} 4"#);
+    sample(&running, r#"vayu_consumer_group_lag{group="odd\"\\\ngroup",topic="metrics-test",partition="1"} 0"#);
+    assert_eq!(running.lines().filter(|line| line.starts_with("vayu_consumer_group_lag{")).count(), 2);
+    drop((p, offline, b));
+
+    let restarted = broker(&dir);
+    let after = prometheus(&restarted, Duration::ZERO, 123).await.unwrap();
+    sample(&after, "vayu_offline_partitions 0");
+    sample(&after, "vayu_leader_partitions{node_id=\"0\"} 3");
+    sample(&after, r#"vayu_consumer_group_lag{group="odd\"\\\ngroup",topic="metrics-test",partition="0"} 4"#);
+    assert!(!after.contains("metrics-live"));
+    fs::remove_dir_all(&dir).unwrap();
+    assert!(
+        !prometheus(&restarted, Duration::ZERO, 0)
+            .await
+            .unwrap()
+            .lines()
+            .any(|line| line.starts_with("vayu_disk_free_bytes "))
+    );
+}
+
+/// Verify the dashboard against the same exposition consumed by Prometheus. Only up,
+/// instance and job come from Prometheus itself.
+fn check_dashboard(scrape: &str) {
+    use std::collections::BTreeSet;
+    let mut help = BTreeSet::new();
+    let mut types = BTreeMap::new();
+    let mut samples = BTreeSet::new();
+    let mut labels = BTreeMap::new();
+    for line in scrape.lines() {
+        if let Some(doc) = line.strip_prefix("# HELP ") {
+            let (name, text) = doc.split_once(' ').unwrap();
+            assert!(!text.is_empty() && help.insert(name));
+        } else if let Some(ty) = line.strip_prefix("# TYPE ") {
+            let (name, kind) = ty.split_once(' ').unwrap();
+            assert!(name.starts_with("vayu_") && help.contains(name));
+            assert_eq!(name.ends_with("_total"), kind == "counter", "{name}");
+            assert!(types.insert(name, kind).is_none());
+        } else {
+            let (series, value) = line.rsplit_once(' ').unwrap();
+            assert!(samples.insert(series), "duplicate {series}");
+            assert!(value.parse::<f64>().unwrap().is_finite());
+            let (name, keys) = series.split_once('{').unwrap_or((series, ""));
+            if !types.contains_key(name) {
+                let (base, suffix) = name.rsplit_once('_').unwrap();
+                assert!(matches!(suffix, "bucket" | "sum" | "count"));
+                assert_eq!(types[base], "histogram");
+                assert!(base.ends_with("_seconds"));
+            }
+            let keys: BTreeSet<_> = keys.split(',').filter_map(|kv| kv.split_once('=').map(|(k, _)| k)).collect();
+            assert!(keys.is_disjoint(&BTreeSet::from(["client_id", "offset", "principal"])));
+            assert_eq!(labels.entry(name).or_insert(keys.clone()), &keys);
+        }
+    }
+    assert_eq!(help.len(), types.len());
+    let dashboard: serde_json::Value =
+        serde_json::from_str(include_str!("../../deploy/grafana/vayumq-overview.json")).unwrap();
+    let variables = &dashboard["templating"]["list"];
+    assert_eq!(variables[0]["type"], "datasource");
+    assert_eq!(variables[0]["query"], "prometheus");
+    assert_eq!(variables[0]["name"], "prometheus");
+    let ds = serde_json::json!({"type": "prometheus", "uid": "${prometheus}"});
+    assert_eq!(variables[1]["datasource"], ds);
+    assert_eq!(variables[1]["query"]["query"], "label_values(vayu_up, job)");
+    assert!(labels.contains_key("vayu_up"));
+    let panels = dashboard["panels"].as_array().unwrap();
+    assert!(!panels.is_empty());
+    let mut ids = BTreeSet::new();
+    for panel in panels {
+        assert!(ids.insert(panel["id"].as_u64().unwrap()));
+        assert_eq!(panel["datasource"], ds);
+        let targets = panel["targets"].as_array().unwrap();
+        assert!(!targets.is_empty());
+        for target in targets {
+            assert_eq!(target["datasource"], ds);
+            let expr = target["expr"].as_str().unwrap();
+            let (prefix, selector) = expr.split_once('{').unwrap();
+            assert!(selector.starts_with(r#"job="$job"}"#), "{expr}");
+            let name = prefix.rsplit('(').next().unwrap();
+            if name == "up" {
+                continue;
+            }
+            let keys = labels.get(name).unwrap_or_else(|| panic!("missing metric in {expr}"));
+            let counter = name.ends_with("_bucket") || types[name] == "counter";
+            assert_eq!(expr.contains(&format!("rate({name}{{")), counter, "{expr}");
+            assert_eq!(expr.contains("[$__rate_interval]"), counter, "{expr}");
+            for group in expr.split("by (").skip(1) {
+                for key in group.split_once(')').unwrap().0.split(',') {
+                    assert!(keys.contains(key.trim()), "missing {key} in {expr}");
+                }
+            }
+            for part in target["legendFormat"].as_str().unwrap().split("{{").skip(1) {
+                let key = part.split_once("}}").unwrap().0;
+                assert!(key == "instance" || keys.contains(key), "{key} in {expr}");
+            }
+        }
+    }
+}
+
+/// Kafka ReplicaManagerTest: topic removal drops all partition metrics. Interrupt deletion
+/// before the offsets tombstone, as can happen after SIGKILL or with replicated offsets.
+#[tokio::test]
+async fn recreated_topic_never_reuses_lag_or_counters() {
+    use crate::group::offsets::Committed;
+    use crate::metrics::prometheus;
+    let dir = tmpdir("recreate-metrics");
+    let b = broker(&dir);
+    let old = b.store.create_topic("gone", 2).unwrap().id;
+    let entry =
+        |id| ("gone".into(), 0, Committed { offset: 0, leader_epoch: -1, metadata: String::new(), topic_id: Some(id) });
+    b.groups.offsets().commit("g", vec![entry(old)]).await.unwrap();
+    let req = crate::client::produce_request("gone", vec![(0, Bytes::from(batch(-1, -1, -1, 3, 1)))], -1);
+    assert_eq!(produce(&b, req, 9).await.responses[0].partition_responses[0].error_code, 0);
+    let before = prometheus(&b, Duration::ZERO, 0).await.unwrap();
+    let count = |id, n| format!(r#"vayu_topic_messages_in_total{{topic="gone",topic_id="{id}"}} {n}"#);
+    assert!(before.contains(&count(old, 3)));
+    assert!(before.contains(r#"vayu_consumer_group_lag{group="g",topic="gone",partition="0"} 3"#));
+    b.store.add_partitions("gone", 3).unwrap();
+    assert!(prometheus(&b, Duration::ZERO, 0).await.unwrap().contains(&count(old, 3)));
+    b.store.delete_topic("gone").unwrap();
+    let deleted = prometheus(&b, Duration::ZERO, 0).await.unwrap();
+    assert!(!deleted.contains("gone"));
+    assert!(deleted.contains("vayu_leader_partitions{node_id=\"0\"} 0"));
+    drop(b);
+    let b = broker(&dir);
+    let new = b.store.create_topic("gone", 1).unwrap().id;
+    let recreated = prometheus(&b, Duration::ZERO, 0).await.unwrap();
+    assert!(!recreated.contains(&old.to_string()));
+    assert!(!recreated.contains("vayu_consumer_group_lag{"));
+    assert!(recreated.contains(&count(new, 0)));
+    b.groups.offsets().commit("g", vec![entry(new)]).await.unwrap();
+    assert!(prometheus(&b, Duration::ZERO, 0).await.unwrap().contains("vayu_consumer_group_lag{"));
+    b.groups.offsets().delete_group("g").await.unwrap();
+    assert!(!prometheus(&b, Duration::ZERO, 0).await.unwrap().contains("vayu_consumer_group_lag{"));
+    fs::remove_dir_all(dir).unwrap();
+}
+
 /// A client that disconnects right after sending a produce drops its reply future; the append
 /// must still become durable and visible (Kafka's appends don't depend on the connection).
 #[tokio::test]
@@ -1117,6 +1324,43 @@ fn run_child(name: &str, dir: &Path, prelude: &str) -> std::process::Output {
         .env("VAYU_CHILD_DIR", dir)
         .output()
         .unwrap()
+}
+
+/// LogLoaderTest / OffsetMetadataManagerTest.testReplay: a fresh process must recover
+/// committed lag and omit the topic deleted immediately before a hard stop.
+#[tokio::test]
+async fn metrics_after_sigkill() {
+    use std::os::unix::process::ExitStatusExt;
+    let dir = tmpdir("metrics-kill");
+    let out = run_child("data::tests::child_metrics_kill", &dir, ":");
+    assert_eq!(out.status.signal(), Some(9), "{}", String::from_utf8_lossy(&out.stderr));
+    let b = broker(&dir);
+    let text = crate::metrics::prometheus(&b, Duration::ZERO, 0).await.unwrap();
+    assert!(text.contains(r#"vayu_consumer_group_lag{group="g",topic="kept",partition="0"} 2"#));
+    assert!(text.contains(r#"vayu_leader_partitions{node_id="0"} 1"#));
+    assert!(!text.contains(r#"topic="gone""#));
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
+#[ignore = "child process of metrics_after_sigkill"]
+async fn child_metrics_kill() {
+    let Some(dir) = child_mode("data::tests::child_metrics_kill") else { return };
+    let b = broker(&dir);
+    for topic in ["kept", "gone"] {
+        let id = b.store.create_topic(topic, 1).unwrap().id;
+        append(&b.store.partition(topic, 0).unwrap(), &batch(-1, -1, -1, 3, 1)).await.unwrap();
+        let commit = crate::group::offsets::Committed {
+            offset: 1,
+            leader_epoch: -1,
+            metadata: String::new(),
+            topic_id: Some(id),
+        };
+        b.groups.offsets().commit("g", vec![(topic.into(), 0, commit)]).await.unwrap();
+    }
+    b.store.delete_topic("gone").unwrap();
+    std::process::Command::new("kill").arg("-KILL").arg(std::process::id().to_string()).status().unwrap();
+    panic!("child survived SIGKILL");
 }
 
 /// Disk full (RLIMIT_FSIZE, so writes fail with EFBIG like ENOSPC): the produce fails with
@@ -1515,16 +1759,26 @@ mod replication {
         let l = part("repl-kip207-old", "2");
         l.set_state(1, &st(Role::Leader, 0, 0, &[1, 2, 3]), None).unwrap();
         lead(&l, 3).await;
-        let f = part("repl-kip207-new", "2");
+        let dir = tmpdir("repl-kip207-new");
+        let store = Store::open(&dir).unwrap();
+        store.enter_cluster_mode(2).unwrap();
+        let topic = store.create_topic("t", 1).unwrap();
+        let f = store.partition("t", 0).unwrap();
         f.set_state(2, &st(Role::Follower(1), 0, 0, &[1, 2, 3]), None).unwrap();
         replicate(&l, &f, 0).await;
-        assert!(!f.hw_behind_epoch_start(), "followers never answer ListOffsets");
+        assert!(!f.log.lock().unwrap().hw_behind_epoch_start(), "followers never answer ListOffsets");
+        assert_eq!(store.lag_end("t", 0, topic.id, Some(0)), None);
         f.set_state(2, &st(Role::Leader, 1, 1, &[2, 3]), None).unwrap();
         assert!(hw(&f) < 3);
-        assert!(f.hw_behind_epoch_start(), "epoch 1 starts at 3, committed is unknown");
+        assert!(f.log.lock().unwrap().hw_behind_epoch_start(), "epoch 1 starts at 3, committed is unknown");
+        assert_eq!(store.lag_end("t", 0, topic.id, Some(1)), None);
         assert_eq!(f.note_fetch(&fetch(3, 1, 3, 0)), Ok(true));
         assert_eq!(hw(&f), 3);
-        assert!(!f.hw_behind_epoch_start());
+        assert!(!f.log.lock().unwrap().hw_behind_epoch_start());
+        assert_eq!(store.lag_end("t", 0, topic.id, Some(1)), Some(3));
+        assert_eq!(store.lag_end("t", 0, topic.id, Some(0)), None);
+        assert_eq!(store.lag_end("t", 0, Uuid::new_v4(), Some(1)), None);
+        fs::remove_dir_all(dir).unwrap();
     }
 
     /// PartitionTest.testAppendRecordsAsLeaderWithMinIsr / testHighWatermarkNotAdvancedUnderMinIsr

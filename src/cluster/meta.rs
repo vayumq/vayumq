@@ -101,6 +101,29 @@ pub struct Meta {
     /// Client quotas (Kafka's ClientQuotaRecord), the same on every node.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub quotas: Vec<crate::quota::Quota>,
+    /// ISR transitions applied to the metadata image, carried across controller failover.
+    #[serde(default, skip_serializing_if = "IsrChanges::is_empty")]
+    pub isr_changes: IsrChanges,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct IsrChanges {
+    pub shrinks: u64,
+    pub expands: u64,
+}
+
+impl IsrChanges {
+    fn is_empty(&self) -> bool {
+        self.shrinks == 0 && self.expands == 0
+    }
+
+    /// Kafka's ReplicaManager ISR meters count changes, one event per partition and direction.
+    fn record(&mut self, before: &Part, after: &Part) {
+        if before.isr != after.isr {
+            self.shrinks = self.shrinks.saturating_add(u64::from(before.isr.iter().any(|r| !after.isr.contains(r))));
+            self.expands = self.expands.saturating_add(u64::from(after.isr.iter().any(|r| !before.isr.contains(r))));
+        }
+    }
 }
 
 fn is_zero(v: &u32) -> bool {
@@ -140,6 +163,11 @@ pub struct Part {
 }
 
 impl Part {
+    /// Kafka Partition.isUnderReplicated uses the original replication factor during a move.
+    pub fn under_replicated(&self) -> bool {
+        self.leader != NO_LEADER && self.isr.len() < self.replicas.len() - self.adding.len()
+    }
+
     pub fn reassigning(&self) -> bool {
         !self.adding.is_empty() || !self.removing.is_empty()
     }
@@ -393,6 +421,7 @@ impl Meta {
                 p.isr = isr.clone();
                 // A reassignment completes once its new replicas joined the ISR.
                 settle(p, &before, &live, Election::Online);
+                self.isr_changes.record(&before, p);
                 Ok(())
             }
             Cmd::AlterUsers { ops } => {
@@ -435,19 +464,20 @@ impl Meta {
             Cmd::Reassign { topic, partition, target, allow_rf_change } => {
                 let registered: BTreeSet<i32> = self.brokers.keys().copied().collect();
                 let live: BTreeSet<i32> = self.live().into_iter().collect();
-                let p = self.part_mut(topic, *partition)?;
+                let p = Self::part_mut(&mut self.topics, topic, *partition)?;
                 let mut n = p.clone();
                 match target {
                     None => revert(&mut n)?,
                     Some(t) => reassign(&mut n, t, *allow_rf_change, &registered)?,
                 }
                 settle(&mut n, p, &live, Election::Online);
+                self.isr_changes.record(p, &n);
                 *p = n;
                 Ok(())
             }
             Cmd::Elect { topic, partition, election } => {
                 let live: BTreeSet<i32> = self.live().into_iter().collect();
-                let p = self.part_mut(topic, *partition)?;
+                let p = Self::part_mut(&mut self.topics, topic, *partition)?;
                 // ReplicationControlManager.electLeader
                 let needed = match election {
                     Election::Preferred => p.leader != p.replicas[0],
@@ -472,6 +502,7 @@ impl Meta {
                         ),
                     };
                 }
+                self.isr_changes.record(p, &n);
                 *p = n;
                 Ok(())
             }
@@ -529,8 +560,12 @@ impl Meta {
         }
     }
 
-    fn part_mut(&mut self, topic: &str, partition: i32) -> Result<&mut Part, (i16, String)> {
-        self.topics
+    fn part_mut<'a>(
+        topics: &'a mut BTreeMap<String, Topic>,
+        topic: &str,
+        partition: i32,
+    ) -> Result<&'a mut Part, (i16, String)> {
+        topics
             .get_mut(topic)
             .and_then(|t| t.parts.get_mut(usize::try_from(partition).ok()?))
             .ok_or_else(|| (UNKNOWN_TOPIC_OR_PARTITION, format!("Unable to find partition {topic}:{partition}.")))
@@ -540,10 +575,11 @@ impl Meta {
     /// state (fencing) affects.
     fn settle_all(&mut self, change: impl Fn(&mut Part)) {
         let live: BTreeSet<i32> = self.live().into_iter().collect();
-        for p in self.parts_mut() {
+        for p in self.topics.values_mut().flat_map(|t| &mut t.parts) {
             let before = p.clone();
             change(p);
             settle(p, &before, &live, Election::Online);
+            self.isr_changes.record(&before, p);
         }
     }
 
@@ -560,10 +596,6 @@ impl Meta {
             cmd.level(),
             self.version
         )
-    }
-
-    fn parts_mut(&mut self) -> impl Iterator<Item = &mut Part> {
-        self.topics.values_mut().flat_map(|t| t.parts.iter_mut())
     }
 
     /// `count` new partitions numbered from `first`, replicas striped over the live brokers: the
@@ -907,11 +939,15 @@ mod tests {
         let mut m = cluster(3);
         create(&mut m, "t", 1, 3).unwrap();
         let p0 = part(&m, "t", 0);
+        assert!(!p0.under_replicated());
+        assert_eq!(m.isr_changes, IsrChanges::default());
         let [a, b, c] = [p0.replicas[0], p0.replicas[1], p0.replicas[2]];
         m.apply(&Cmd::Fence { node: a }).unwrap();
         let p = part(&m, "t", 0);
         assert_eq!((p.leader, p.leader_epoch, p.epoch), (b, 1, 1));
         assert_eq!(p.isr, [b, c]);
+        assert!(p.under_replicated());
+        assert_eq!(m.isr_changes, IsrChanges { shrinks: 1, expands: 0 });
         // A follower fenced: out of the ISR, leader epoch unchanged.
         m.apply(&Cmd::Fence { node: c }).unwrap();
         let p = part(&m, "t", 0);
@@ -920,6 +956,8 @@ mod tests {
         m.apply(&Cmd::Fence { node: b }).unwrap();
         let p = part(&m, "t", 0);
         assert_eq!((p.leader, p.isr.clone()), (NO_LEADER, vec![b]));
+        assert!(!p.under_replicated(), "Kafka counts only leader partitions");
+        assert_eq!(m.isr_changes, IsrChanges { shrinks: 2, expands: 0 });
         // A, which is not in the ISR, coming back elects nothing.
         m.apply(&Cmd::BrokerUp { node: a, host: "h".into(), port: 1 }).unwrap();
         assert_eq!(part(&m, "t", 0).leader, NO_LEADER);
@@ -927,6 +965,12 @@ mod tests {
         m.apply(&Cmd::BrokerUp { node: b, host: "h".into(), port: 1 }).unwrap();
         let p = part(&m, "t", 0);
         assert_eq!((p.leader, p.leader_epoch), (b, 3));
+        assert!(p.under_replicated());
+        let restored: Meta = serde_json::from_slice(&serde_json::to_vec(&m).unwrap()).unwrap();
+        assert_eq!(restored.isr_changes, IsrChanges { shrinks: 2, expands: 0 });
+        let mut old = serde_json::to_value(&m).unwrap();
+        old.as_object_mut().unwrap().remove("isr_changes");
+        assert_eq!(serde_json::from_value::<Meta>(old).unwrap().isr_changes, IsrChanges::default());
         // Fencing an unknown broker is a no-op.
         let before = m.clone();
         m.apply(&Cmd::Fence { node: 99 }).unwrap();
@@ -977,6 +1021,7 @@ mod tests {
             .0,
             UNKNOWN_TOPIC_OR_PARTITION
         );
+        assert_eq!(m.isr_changes, IsrChanges { shrinks: 1, expands: 1 });
     }
 
     fn upgraded(n: i32) -> Meta {
@@ -1030,6 +1075,7 @@ mod tests {
         assert_eq!((p.replicas.clone(), p.adding.clone(), p.removing.clone()), (vec![1, 2, 4, 3], vec![4], vec![3]));
         assert_eq!((p.leader, p.leader_epoch, p.epoch), (1, p0.leader_epoch, p0.epoch + 1), "no leader change yet");
         assert_eq!((p.original(), p.target()), (vec![1, 2, 3], vec![1, 2, 4]));
+        assert!(!p.under_replicated(), "a new replica catching up does not increase replication factor");
         // 3 leaving the ISR is not enough: 4 must be in sync first.
         set_isr(&mut m, "t", vec![1, 2]).unwrap();
         assert!(part(&m, "t", 0).reassigning());
@@ -1052,6 +1098,7 @@ mod tests {
         let p = part(&m, "t", 0);
         assert_eq!((p.replicas.clone(), p.isr.clone(), p.leader), (vec![4, 2, 3], vec![2, 3, 4], 4));
         assert_eq!(p.leader_epoch, 1);
+        assert_eq!(m.isr_changes, IsrChanges { shrinks: 1, expands: 1 }, "same-size ISR replacement");
     }
 
     /// A pure reorder completes at once; shrinking the replica count waits for every target
@@ -1087,6 +1134,7 @@ mod tests {
         let p = part(&m, "t", 0);
         assert_eq!((p.replicas.clone(), p.isr.clone(), p.reassigning()), (vec![1, 2, 3], vec![1, 2, 3], false));
         assert_eq!(p.leader_epoch, before.leader_epoch + 1, "replicas 4 and 5 left: fenced by the epoch");
+        assert_eq!(m.isr_changes, IsrChanges { shrinks: 1, expands: 1 });
         // Only adding replicas in sync: reverting would be unclean.
         m.apply(&reassign_cmd("t", Some(vec![4, 5, 1]))).unwrap();
         set_isr(&mut m, "t", vec![1, 4, 5]).unwrap(); // completes: [4, 5, 1]

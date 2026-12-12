@@ -676,7 +676,7 @@ pub async fn list_offsets(b: &Broker, req: ListOffsetsRequest, _version: i16) ->
                             let (ts, off) = part.offset_for_isolation(p.timestamp, committed);
                             // Latest, or a time lookup that found nothing below the bound.
                             let past_bound = p.timestamp == -1 || ((p.timestamp >= 0 || p.timestamp == -3) && off < 0);
-                            if past_bound && part.hw_behind_epoch_start() {
+                            if past_bound && part.log.lock().unwrap().hw_behind_epoch_start() {
                                 r.with_error_code(OFFSET_NOT_AVAILABLE).with_timestamp(-1).with_offset(-1)
                             } else {
                                 r.with_timestamp(ts).with_offset(off)
@@ -797,6 +797,7 @@ pub struct PartStats {
     pub end: i64,
     pub bytes: u64,
     pub segments: usize,
+    pub offline: bool,
     /// [in msgs, in bytes, out msgs, out bytes] since start.
     pub rates: [u64; 4],
 }
@@ -804,17 +805,39 @@ pub struct PartStats {
 impl Store {
     /// Offsets, size and traffic per partition of `topic` (console).
     pub fn partition_stats(&self, topic: &str) -> Option<Vec<PartStats>> {
+        self.topic_stats(topic).map(|(_, stats)| stats)
+    }
+
+    /// Identity and counters from the same topic, even if deleted and recreated mid-scrape.
+    pub fn topic_stats(&self, topic: &str) -> Option<(TopicInfo, Vec<PartStats>)> {
         let t = self.get(topic)?;
-        Some(
+        Some((
+            t.info.clone(),
             t.parts
                 .iter()
                 .map(|p| {
                     let log = p.log.lock().unwrap();
                     let bytes = log.segs.iter().map(|s| s.size).sum();
-                    PartStats { start: log.start, end: log.hw, bytes, segments: log.segs.len(), rates: p.rates.get() }
+                    PartStats {
+                        start: log.start,
+                        end: log.hw,
+                        bytes,
+                        segments: log.segs.len(),
+                        offline: log.offline || log.deleted,
+                        rates: p.rates.get(),
+                    }
                 })
                 .collect(),
-        )
+        ))
+    }
+
+    /// The consumer-visible end offset used by ListOffsets (latest, READ_UNCOMMITTED).
+    /// In a cluster, a stale leader or a partition recreated with a new ID must not answer.
+    pub fn lag_end(&self, topic: &str, partition: i32, id: Uuid, expected: Option<i32>) -> Option<i64> {
+        let t = self.get(topic)?;
+        let log = t.parts.get(usize::try_from(partition).ok()?)?.log.lock().unwrap();
+        let epoch = log.leader_check(false).ok()?;
+        (id == t.info.id && expected == epoch && !log.hw_behind_epoch_start()).then_some(log.hw)
     }
 
     /// Per partition: segment base offsets (empty above 200 segments) and, for compacted logs,
@@ -835,10 +858,10 @@ impl Store {
 
     /// Traffic counters of every topic (atomics only, no log locks), summed over partitions.
     pub fn traffic(&self) -> Vec<(String, [u64; 4])> {
-        let topics = self.topics.read().unwrap();
+        let topics: Vec<_> = self.topics.read().unwrap().values().cloned().collect();
         let sum =
             |t: &Topic| t.parts.iter().map(|p| p.rates.get()).fold([0; 4], |a, r| std::array::from_fn(|i| a[i] + r[i]));
-        topics.values().map(|t| (t.info.name.clone(), sum(t))).collect()
+        topics.iter().map(|t| (t.info.name.clone(), sum(t))).collect()
     }
 
     /// Counts a fetch response sent to a client (called by server.rs, so the scheduler's and

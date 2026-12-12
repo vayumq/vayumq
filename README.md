@@ -82,6 +82,10 @@ works too; there are examples for Python, Go, Node and Java in [`examples/`](exa
   [OAUTHBEARER setup and flags](docs/security.md) · [Security guide](https://vayumq.github.io/guides/security/)
 - **MCP.** `vayu mcp` lets AI agents inspect any Kafka-compatible cluster. It is read-only unless
   you allow writes. [Guide](https://vayumq.github.io/guides/mcp/)
+- **Monitoring.** The built-in console serves Prometheus `/metrics`. The Grafana 11+ overview
+  covers cluster health, traffic, request latency, consumer lag and replication.
+  Scrape each broker under the same Prometheus job.
+  [Dashboard and metric reference](deploy/grafana/README.md)
 
 ## Testing
 

@@ -56,6 +56,8 @@ pub const SCHEDULE_METADATA: u8 = 16;
 pub const CDC: u8 = 17;
 /// Linearizable read of the CDC state and destination partition leaders at the controller.
 pub const CDC_OWNER: u8 = 18;
+/// Bounded reads of leader high watermarks for the group coordinator's `/metrics` scrape.
+pub const LAG_ENDS: u8 = 19;
 
 /// Snapshots and fetch replies fit well below this.
 const MAX_FRAME: usize = 256 << 20;

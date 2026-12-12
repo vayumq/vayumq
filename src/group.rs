@@ -694,7 +694,12 @@ pub async fn offset_commit(b: &Broker, r: OffsetCommitRequest, v: i16) -> Offset
                     OFFSET_METADATA_TOO_LARGE
                 } else {
                     let metadata = p.committed_metadata.as_deref().unwrap_or("").to_string();
-                    let c = Committed { offset: p.committed_offset, leader_epoch: p.committed_leader_epoch, metadata };
+                    let c = Committed {
+                        offset: p.committed_offset,
+                        leader_epoch: p.committed_leader_epoch,
+                        metadata,
+                        topic_id: info.as_ref().map(|i| i.id),
+                    };
                     entries.push((t.name.to_string(), p.partition_index, c));
                     0
                 };
@@ -784,7 +789,12 @@ pub async fn txn_offset_commit(b: &Arc<Broker>, r: TxnOffsetCommitRequest, v: i1
                     OFFSET_METADATA_TOO_LARGE
                 } else {
                     let metadata = p.committed_metadata.as_deref().unwrap_or("").to_string();
-                    let c = Committed { offset: p.committed_offset, leader_epoch: p.committed_leader_epoch, metadata };
+                    let c = Committed {
+                        offset: p.committed_offset,
+                        leader_epoch: p.committed_leader_epoch,
+                        metadata,
+                        topic_id: info.as_ref().map(|i| i.id),
+                    };
                     entries.push((t.name.to_string(), p.partition_index, c));
                     0
                 };

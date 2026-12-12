@@ -241,20 +241,21 @@ pub(super) fn truncation_offset(follower: &Log, (epoch, end): (i32, i64)) -> i64
     }
 }
 
-impl Partition {
-    /// Clients may only fetch from, and list offsets of, the leader; a client that names a leader
-    /// epoch must name the current one (KafkaApis / Partition.getLeaderEpoch checks).
+impl Log {
     /// A new leader whose high watermark is still below the start of its epoch does not yet know
     /// what is committed: ListOffsets answers OFFSET_NOT_AVAILABLE (retriable) instead of a stale
     /// end offset (KIP-207, Partition.fetchOffsetForTimestamp).
     pub(super) fn hw_behind_epoch_start(&self) -> bool {
-        let log = self.log.lock().unwrap();
-        log.repl
+        self.repl
             .as_ref()
             .filter(|r| r.role == Role::Leader)
-            .is_some_and(|r| log.epochs.iter().find(|e| e.0 == r.leader_epoch).is_some_and(|e| e.1 > log.hw))
+            .is_some_and(|r| self.epochs.iter().find(|e| e.0 == r.leader_epoch).is_some_and(|e| e.1 > self.hw))
     }
+}
 
+impl Partition {
+    /// Clients may only fetch from, and list offsets of, the leader; a client that names a leader
+    /// epoch must name the current one (KafkaApis / Partition.getLeaderEpoch checks).
     pub(super) fn check_leader(&self, client_epoch: i32) -> Result<(), i16> {
         let log = self.log.lock().unwrap();
         match &log.repl {

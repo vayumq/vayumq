@@ -1077,7 +1077,7 @@ impl Sched {
             }
         }
         self.delivered += n as u64;
-        DELIVERED.fetch_add(n as u64, std::sync::atomic::Ordering::Relaxed);
+        crate::metrics::add(&DELIVERED, n as u64);
         Ok(n)
     }
 
@@ -1097,6 +1097,11 @@ fn rec_size(r: &Record) -> usize {
     r.key.as_ref().map_or(0, Bytes::len)
         + r.value.as_ref().map_or(0, Bytes::len)
         + r.headers.iter().map(|(k, v)| k.len() + v.as_ref().map_or(0, Bytes::len)).sum::<usize>()
+}
+
+fn clear_stats(p: i32) {
+    STATS.lock().unwrap().remove(&p);
+    UPCOMING.lock().unwrap().remove(&p);
 }
 
 async fn run(b: Arc<Broker>, p: i32, owner: Option<Owner>) -> Result<()> {
@@ -1200,6 +1205,7 @@ pub fn spawn(b: Arc<Broker>) -> Result<()> {
                         tokio::spawn(async move {
                             loop {
                                 if let Err(e) = run(b.clone(), p, None).await {
+                                    clear_stats(p);
                                     tracing::error!("{TOPIC}-{p}: {e:#}; restarting from durable state");
                                 }
                                 tokio::time::sleep(Duration::from_secs(1)).await;
@@ -1285,15 +1291,14 @@ pub fn spawn_cluster(b: Arc<Broker>) {
         let mut running: HashMap<i32, (Owner, tokio::task::JoinHandle<()>)> = HashMap::new();
         loop {
             let count = c.topic_info(TOPIC).map_or(0, |(_, n)| n);
-            running.retain(|&p, (owner, task)| {
-                if p < count && local_leader(&b, p) == Some(*owner) && !task.is_finished() {
-                    return true;
-                }
+            for (p, (_, task)) in running
+                .extract_if(|&p, (owner, task)| p >= count || local_leader(&b, p) != Some(*owner) || task.is_finished())
+            {
                 task.abort();
-                STATS.lock().unwrap().remove(&p);
-                UPCOMING.lock().unwrap().remove(&p);
-                false
-            });
+                // An aborted worker can still publish a final sample before its next await.
+                let _ = task.await;
+                clear_stats(p);
+            }
             let count = count.min(c.topic_info(STATE_TOPIC).map_or(0, |(_, n)| n));
             for p in 0..count {
                 if let Some(owner) = local_leader(&b, p) {
@@ -1304,6 +1309,7 @@ pub fn spawn_cluster(b: Arc<Broker>) {
                             loop {
                                 let started = Instant::now();
                                 if let Err(e) = run(b.clone(), p, Some(owner)).await {
+                                    clear_stats(p);
                                     if started.elapsed() >= Duration::from_secs(30) {
                                         backoff = LEADERSHIP_TICK;
                                     }
@@ -1326,6 +1332,15 @@ pub fn spawn_cluster(b: Arc<Broker>) {
 mod tests {
     use super::*;
     use std::path::PathBuf;
+
+    #[test]
+    fn failed_worker_drops_pending_until_recovery() {
+        STATS.lock().unwrap().insert(42, (5, true, Some(10)));
+        UPCOMING.lock().unwrap().insert(42, vec![10]);
+        clear_stats(42);
+        assert!(!STATS.lock().unwrap().contains_key(&42));
+        assert!(!UPCOMING.lock().unwrap().contains_key(&42));
+    }
 
     fn tmpdir(name: &str) -> PathBuf {
         let d = std::env::temp_dir().join(format!("vayumq-sched-{name}-{}", std::process::id()));

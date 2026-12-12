@@ -113,6 +113,9 @@ pub struct Cluster {
     raft: raft::Raft,
     meta: Arc<Mutex<Meta>>,
     changed: watch::Receiver<u64>,
+    /// Reuse the immutable copy reconcile already takes. A scrape must never scan partitions
+    /// or build labels under the metadata mutex used by Kafka requests and Raft.
+    metrics_image: Mutex<Option<(u64, Arc<Meta>)>>,
     /// Controller only: when each broker last heartbeated.
     seen: Mutex<HashMap<i32, Instant>>,
     /// Brokers with a BrokerUp/Fence proposal in flight (so heartbeats don't pile them up).
@@ -145,7 +148,7 @@ pub struct ScheduleDestination {
     pub topic: Option<(Uuid, i32)>,
 }
 
-fn partition_leader(m: &Meta, topic: &str, p: i32) -> Option<PartitionLeader> {
+pub(crate) fn partition_leader(m: &Meta, topic: &str, p: i32) -> Option<PartitionLeader> {
     let t = m.topics.get(topic)?;
     let part = t.parts.get(usize::try_from(p).ok()?)?;
     m.brokers.get(&part.leader).filter(|b| !b.fenced)?;
@@ -219,6 +222,7 @@ impl Cluster {
             raft,
             meta,
             changed,
+            metrics_image: Mutex::new(None),
             seen: Mutex::new(HashMap::new()),
             inflight: Mutex::new(HashSet::new()),
             levels: Mutex::new(HashMap::new()),
@@ -246,6 +250,27 @@ impl Cluster {
             self.ready.store(true, SeqCst);
         }
         ok
+    }
+
+    /// Unlike the startup latch, a scrape needs a current controller and applied metadata
+    /// even after a node has served traffic (e.g. following a leadership change).
+    pub fn metrics_image(&self) -> Option<(i32, Arc<Meta>)> {
+        use openraft::Instant as _;
+        let metrics = self.raft.metrics();
+        let m = metrics.borrow_watched();
+        let leader = m.current_leader? as i32;
+        let contact = if leader == self.me { &m.last_quorum_acked } else { &m.last_leader_contact };
+        // A lone voter has no follower to acknowledge a heartbeat.
+        let age = if leader == self.me && m.membership_config.voter_ids().eq([self.me as u64]) {
+            Duration::ZERO
+        } else {
+            contact.as_ref()?.elapsed()
+        };
+        let applied = m.last_applied.as_ref()?.index;
+        let committed = m.cluster_committed.as_ref()?.index;
+        drop(m);
+        let (revision, image) = self.metrics_image.lock().unwrap().clone()?;
+        metrics_current(age, applied, committed, revision, *self.changed.borrow()).then_some((leader, image))
     }
 
     /// A copy of the current metadata as this node has applied it.
@@ -1144,6 +1169,10 @@ async fn handle(b: &Arc<Broker>, c: &Arc<Cluster>, kind: u8, body: Vec<u8>) -> i
             let topic = std::str::from_utf8(&body).map_err(io::Error::other)?;
             json(&c.read_cdc_leaders(topic).await.map_err(io::Error::other)?)
         }
+        rpc::LAG_ENDS => {
+            let b = b.clone();
+            tokio::task::spawn_blocking(move || crate::metrics::serve_lag_ends(&b, &body)).await??
+        }
         k => return Err(io::Error::other(format!("unknown internal request kind {k}"))),
     })
 }
@@ -1201,6 +1230,10 @@ fn json<T: serde::Serialize>(v: &T) -> Vec<u8> {
     serde_json::to_vec(v).expect("invariant: replies serialize")
 }
 
+fn metrics_current(age: Duration, applied: u64, committed: u64, revision: u64, current: u64) -> bool {
+    age < SESSION_TIMEOUT && applied >= committed && revision == current
+}
+
 /// Makes local partitions match the metadata: creates, grows, reconfigures and deletes topics,
 /// sets each partition's role, and starts a fetcher for every partition this node follows.
 fn reconcile(
@@ -1211,7 +1244,9 @@ fn reconcile(
     if !c.caught_up() {
         return Ok(());
     }
-    let m = c.meta();
+    let revision = *c.changed.borrow();
+    let m = Arc::new(c.meta());
+    *c.metrics_image.lock().unwrap() = Some((revision, m.clone()));
     c.update_throttle(&m);
     for (name, t) in &m.topics {
         // One topic failing (a disk error, a bad config) must not keep every topic after it
@@ -1397,6 +1432,16 @@ fn decode_fetched(out: &[u8]) -> Option<ReplicaFetched> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// ReplicaManager.applyDelta: withhold stale leadership after replay, a new
+    /// metadata batch awaiting reconciliation, or a controller losing quorum contact.
+    #[test]
+    fn stale_metrics_images_are_withheld() {
+        assert!(metrics_current(Duration::ZERO, 5, 5, 2, 2));
+        assert!(!metrics_current(Duration::ZERO, 4, 5, 2, 2));
+        assert!(!metrics_current(Duration::ZERO, 5, 5, 1, 2));
+        assert!(!metrics_current(SESSION_TIMEOUT, 5, 5, 2, 2));
+    }
 
     /// QuotaConfigs.ThrottledReplicaListValidator values, as one broker reads them.
     #[test]

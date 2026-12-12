@@ -174,7 +174,7 @@ pub async fn run(
                 }
                 let (broker, sec, acceptor) = (broker.clone(), sec.clone(), acceptor.clone());
                 let (port, sasl) = (l.advertised_port, l.protocol.sasl());
-                metrics::CONNECTIONS_TOTAL.fetch_add(1, Relaxed);
+                metrics::add(&metrics::CONNECTIONS_TOTAL, 1);
                 metrics::CONNECTIONS.fetch_add(1, Relaxed);
                 tokio::spawn(async move {
                     let anon = || "User:ANONYMOUS".to_string();
@@ -234,12 +234,12 @@ where
 {
     let mut rd = BufReader::new(rd);
     let conn = share::next_conn_id();
-    let (tx, mut rx) = tokio::sync::mpsc::channel::<Reply>(MAX_IN_FLIGHT);
+    let (tx, mut rx) = tokio::sync::mpsc::channel::<(Reply, Option<metrics::RequestTimer>)>(MAX_IN_FLIGHT);
     let writer = tokio::spawn(async move {
         let mut wr = wr;
         // Each reply goes out as soon as it's ready (like Kafka's one send per response);
         // buffering until the queue drained held finished acks behind slower replies.
-        while let Some(reply) = rx.recv().await {
+        while let Some((reply, _timer)) = rx.recv().await {
             wr.write_all(&reply.await?).await?;
         }
         anyhow::Ok(())
@@ -280,6 +280,7 @@ where
                 body.await?;
             }
             let key = if len >= 2 { i16::from_be_bytes([frame[0], frame[1]]) } else { -1 };
+            let timer = metrics::RequestTimer::start(key);
             let is_sasl = key == ApiKey::SaslHandshake as i16 || key == ApiKey::SaslAuthenticate as i16;
             if sess.sasl && (is_sasl || authenticating || (!authed && key != ApiKey::ApiVersions as i16)) {
                 if !is_sasl {
@@ -294,7 +295,7 @@ where
                 if authed && !authenticating && sess.oauth_exchange() {
                     deadline = tokio::time::Instant::now() + PRE_AUTH_TIMEOUT;
                 }
-                if tx.send(ready(Ok(reply))).await.is_err() || !keep {
+                if tx.send((ready(Ok(reply)), timer)).await.is_err() || !keep {
                     return Ok(());
                 }
                 continue;
@@ -303,7 +304,10 @@ where
             if sess.expired() {
                 bail!("SASL session expired for {:?} without re-authentication", sess.az.principal);
             }
-            if tx.send(handle(&broker, &sess, conn, Bytes::from(frame)).await?).await.is_err() {
+            let reply = handle(&broker, &sess, conn, Bytes::from(frame))
+                .await
+                .with_context(|| format!("Kafka request from {:?} failed", sess.az.principal))?;
+            if tx.send((reply, timer)).await.is_err() {
                 return Ok(()); // writer died; its error is reported below
             }
         }
@@ -1262,6 +1266,12 @@ mod tests {
         assert!(c.fetch("secret", &[(0, 0)], 0).await.unwrap_err().to_string().contains("TOPIC_AUTHORIZATION_FAILED"));
         let wrong = client::Security { tls: None, sasl: Some(("SCRAM-SHA-512".into(), "alice".into(), "nope".into())) };
         assert!(Conn::connect_with(&addr, &wrong).await.is_err());
+        let exported = metrics::prometheus(&b, std::time::Duration::ZERO, 0).await.unwrap();
+        for api in ["SaslHandshake", "SaslAuthenticate"] {
+            let prefix = format!("vayu_requests_total{{api=\"{api}\"}} ");
+            let count = exported.lines().find_map(|line| line.strip_prefix(&prefix)).unwrap().parse::<u64>().unwrap();
+            assert!(count >= 3, "expected SASL requests in {api}, saw {count}");
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1369,6 +1379,33 @@ mod tests {
             cluster: None,
         });
         (b, dir)
+    }
+
+    /// SocketServerTest.testClientDisconnectionUpdatesRequestMetrics, using in-memory frames.
+    #[tokio::test]
+    async fn request_metrics_record_success_and_decode_failure() {
+        let (b, dir) = test_broker("metrics");
+        let session = || {
+            auth::Session::new(
+                Arc::new(Security::disabled()),
+                "User:ANONYMOUS".into(),
+                std::net::Ipv4Addr::LOCALHOST.into(),
+                0,
+                false,
+            )
+        };
+        let ok = frame(ApiVersionsRequest::default(), 3, 1);
+        serve(b.clone(), ok.as_slice(), tokio::io::sink(), session()).await.unwrap();
+        let bad = [0, 0, 0, 2, 0, ApiKey::ApiVersions as u8];
+        assert!(serve(b.clone(), bad.as_slice(), tokio::io::sink(), session()).await.is_err());
+        let text = metrics::prometheus(&b, std::time::Duration::ZERO, 0).await.unwrap();
+        let sample = |prefix: &str| text.lines().find_map(|l| l.strip_prefix(prefix)).unwrap().parse::<u64>().unwrap();
+        let n = sample(r#"vayu_requests_total{api="ApiVersions"} "#);
+        assert!(n >= 2);
+        assert_eq!(sample(r#"vayu_request_latency_seconds_count{api="ApiVersions"} "#), n);
+        assert_eq!(sample(r#"vayu_request_latency_seconds_bucket{api="ApiVersions",le="+Inf"} "#), n);
+        assert!(!text.contains("client_id="));
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     /// Starts `run` on a free port with no security; returns the address.

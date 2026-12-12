@@ -17,6 +17,10 @@ All notable changes to VayuMQ are listed here. The format follows
   resumes from the Postgres replication slot. `tests/cdc-cluster.sh` checks leader death and
   fencing of a resumed broker against Postgres 17.
 - Helm chart for single-node and clustered VayuMQ on Kubernetes (`deploy/helm/vayumq/`).
+- The built-in `/metrics` endpoint exposes partition health, ISR changes, broker leader counts,
+  bounded consumer group lag, request rates and latency by Kafka API, filesystem free space,
+  and streaming Postgres CDC lag. An [overview dashboard and metric reference](deploy/grafana/README.md)
+  are available for Grafana 11 or later.
 - `tests/jepsen/`: runs Jepsen's Kafka test suite (jepsen-io/redpanda) against a 5-node cluster in
   Docker. The queue workload is valid under partitions, kill, pause, transactions and crashing
   clients ([results](tests/jepsen/README.md)).
@@ -25,9 +29,15 @@ All notable changes to VayuMQ are listed here. The format follows
   tokens require a key ID and sessions end at token expiry. Loopback HTTP and unsigned tokens
   each require a separate development flag. [Setup](docs/security.md)
 
-### Fixed
-- Broker logs no longer contain terminal color codes when written to a file or pipe.
+### Changed
 
+- Per-topic traffic counters now include `topic_id` so a recreated topic starts a separate
+  series. New offset commits carry the topic ID for lag reporting. Existing offsets remain
+  readable and report lag after the group commits again.
+
+### Fixed
+
+- Broker logs no longer contain terminal color codes when written to a file or pipe.
 - `vayu consume` exits promptly on Ctrl-C even when stdout is blocked by a full pipe.
   If the reader closes the pipe first, the consumer exits quietly with status 0.
 - Scheduled delivery and follower replication switch to the new partition leader when metadata

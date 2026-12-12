@@ -718,7 +718,10 @@ impl Console {
                 Ok(id) => l.broker_configs(id).await,
                 Err(_) => Err(anyhow::anyhow!("broker id must be a number")),
             }),
-            (Method::GET, ["metrics"]) => full(StatusCode::OK, "text/plain; version=0.0.4", l.prometheus()),
+            (Method::GET, ["metrics"]) => match l.prometheus().await {
+                Ok(body) => full(StatusCode::OK, "text/plain; version=0.0.4; charset=utf-8", body),
+                Err(e) => err(StatusCode::INTERNAL_SERVER_ERROR, e),
+            },
             (Method::POST, ["api", "topics"]) => {
                 let v = match json_body(req).await {
                     Ok(v) => v,

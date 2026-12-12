@@ -7,19 +7,21 @@
 //! GroupMetadataManager.java `replay`).
 //!
 //! Frame: `len u32 | crc32c u32 | payload`, payload:
-//!   `0 | group | topic | partition i32 | offset i64 | leader_epoch i32 | metadata`  (commit)
+//!   `0 | group | topic | partition i32 | offset i64 | leader_epoch i32 | metadata | topic_id?`  (commit)
 //!   `1 | group`                                                     (delete group: offsets and metadata)
 //!   `2 | topic`              (topic deleted: drop its offsets in every group, OffsetMetadataManager.onPartitionsDeleted)
 //!   `3 | group | generation i32 | protocol_type | protocol? | leader? | n u32 | n x member`
 //!      member = `id | instance_id? | session_ms i32 | rebalance_ms i32 | subscription | assignment`
 //!      (Kafka's GroupMetadataValue; the latest generation wins on replay)
-//!   `4 | producer_id i64 | group | topic | partition i32 | offset i64 | leader_epoch i32 | metadata`
+//!   `4 | producer_id i64 | group | topic | partition i32 | offset i64 | leader_epoch i32 | metadata | topic_id?`
 //!      (a transactional commit, pending until its transaction ends: TxnOffsetCommit)
 //!   `5 | producer_id i64 | committed u8`  (the transaction ended: its pending commits apply or go,
 //!      OffsetMetadataManager.replayEndTransactionMarker)
 //!   `10 | share record`      share groups and share-partition state (`share/state.rs`)
 //!   `6 | group | snapshot`  a consumer-protocol (KIP-848) group, whole: epochs, members, target and
 //!      current assignments (`consumer.rs`, JSON; Kafka's ConsumerGroup*Value records in one)
+//! The optional trailing topic UUID (16 bytes) ties lag to the committed topic incarnation.
+//! Older readers stop after metadata. Older commits still serve OffsetFetch unchanged.
 //! A group is classic or consumer: a record of one type replaces a stored group of the other type
 //! (online upgrade). Metadata records are written in the order their snapshots were taken
 //! (`store_with` snapshots under the log lock), so the last one of a group wins.
@@ -34,6 +36,8 @@ use std::os::unix::fs::FileExt;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
+use uuid::Uuid;
+
 const FILE: &str = "consumer_offsets.log";
 
 #[derive(Clone, Debug, PartialEq)]
@@ -41,6 +45,7 @@ pub struct Committed {
     pub offset: i64,
     pub leader_epoch: i32,
     pub metadata: String,
+    pub topic_id: Option<Uuid>,
 }
 
 type GroupOffsets = BTreeMap<(String, i32), Committed>;
@@ -102,7 +107,8 @@ pub struct Offsets {
 
 #[derive(Default)]
 struct Mem {
-    offsets: HashMap<String, GroupOffsets>,
+    // Ordered so a capped metrics scrape picks the same groups between scrapes and on failover.
+    offsets: BTreeMap<String, GroupOffsets>,
     groups: HashMap<String, GroupMeta>,
     /// Transactional commits by producer id, until their transaction ends.
     pending: HashMap<i64, Vec<(String, String, i32, Committed)>>,
@@ -149,6 +155,9 @@ fn frame(out: &mut Vec<u8>, rec: &Rec) {
             p.extend_from_slice(&c.offset.to_be_bytes());
             p.extend_from_slice(&c.leader_epoch.to_be_bytes());
             put_str(&mut p, &c.metadata);
+            if let Some(id) = c.topic_id {
+                p.extend_from_slice(id.as_bytes());
+            }
         }
         Rec::Delete(g) => {
             p.push(1);
@@ -184,6 +193,9 @@ fn frame(out: &mut Vec<u8>, rec: &Rec) {
             p.extend_from_slice(&c.offset.to_be_bytes());
             p.extend_from_slice(&c.leader_epoch.to_be_bytes());
             put_str(&mut p, &c.metadata);
+            if let Some(id) = c.topic_id {
+                p.extend_from_slice(id.as_bytes());
+            }
         }
         Rec::TxnEnd(pid, commit) => {
             p.push(5);
@@ -235,12 +247,18 @@ impl Reader<'_> {
     }
 }
 
+fn read_commit(r: &mut Reader<'_>) -> Option<Committed> {
+    let (offset, leader_epoch, metadata) = (r.i64()?, r.i32()?, r.str()?);
+    let topic_id = if r.0.is_empty() { None } else { Some(Uuid::from_slice(r.0).ok()?) };
+    Some(Committed { offset, leader_epoch, metadata, topic_id })
+}
+
 fn parse(p: &[u8]) -> Option<Rec> {
     let mut r = Reader(p);
     match r.take(1)?[0] {
         0 => {
             let (g, t, part) = (r.str()?, r.str()?, r.i32()?);
-            let c = Committed { offset: r.i64()?, leader_epoch: r.i32()?, metadata: r.str()? };
+            let c = read_commit(&mut r)?;
             Some(Rec::Commit(g, t, part, c))
         }
         1 => Some(Rec::Delete(r.str()?)),
@@ -264,7 +282,7 @@ fn parse(p: &[u8]) -> Option<Rec> {
         }
         4 => {
             let (pid, g, t, part) = (r.i64()?, r.str()?, r.str()?, r.i32()?);
-            let c = Committed { offset: r.i64()?, leader_epoch: r.i32()?, metadata: r.str()? };
+            let c = read_commit(&mut r)?;
             Some(Rec::TxnCommit(pid, g, t, part, c))
         }
         5 => Some(Rec::TxnEnd(r.i64()?, r.take(1)?[0] != 0)),
@@ -281,6 +299,9 @@ fn apply(map: &mut Mem, rec: Rec) {
         Rec::Commit(g, t, p, c) if c.offset < 0 => {
             if let Some(offsets) = map.offsets.get_mut(&g) {
                 offsets.remove(&(t.clone(), p));
+                if offsets.is_empty() {
+                    map.offsets.remove(&g);
+                }
             }
             for pending in map.pending.values_mut() {
                 pending.retain(|(pg, pt, pp, _)| !(*pg == g && *pt == t && *pp == p));
@@ -296,9 +317,10 @@ fn apply(map: &mut Mem, rec: Rec) {
             map.consumer.remove(&g);
         }
         Rec::DeleteTopic(t) => {
-            for offsets in map.offsets.values_mut() {
+            map.offsets.retain(|_, offsets| {
                 offsets.retain(|(topic, _), _| *topic != t);
-            }
+                !offsets.is_empty()
+            });
         }
         // Generations only grow (a deleted group starts again from 0 after its Delete record).
         Rec::Group(g, m) => {
@@ -475,6 +497,59 @@ impl Offsets {
         map.offsets.get(group).map_or(vec![], |g| g.iter().map(|((t, p), c)| (t.clone(), *p, c.clone())).collect())
     }
 
+    /// Copies only the fields used by Kafka's ConsumerGroupCommand lag calculation.
+    pub fn lag_offsets(&self) -> (Vec<crate::metrics::LagOffset>, bool) {
+        use crate::metrics::{LAG_LIMIT, LagOffset};
+        use std::ops::Bound::{Excluded, Included, Unbounded};
+        // Copy short pages, releasing the coordinator mutex between them. Resume strictly
+        // after the last key, even if a concurrent delete removed that group or partition.
+        const PAGE: usize = 64;
+        let mut cursor: Option<(String, (String, i32))> = None;
+        let mut rows = Vec::new();
+        let mut truncated = false;
+        let mut examined = 0usize;
+        loop {
+            let map = self.map.lock().unwrap();
+            let start = cursor.as_ref().map_or(Unbounded, |(g, _)| Included(g));
+            let mut next = None;
+            'page: for (group, offsets) in map.offsets.range::<String, _>((start, Unbounded)) {
+                let after = cursor.as_ref().filter(|(g, _)| g == group).map_or(Unbounded, |(_, k)| Excluded(k));
+                for (key, committed) in offsets.range::<(String, i32), _>((after, Unbounded)) {
+                    if examined == LAG_LIMIT {
+                        return (rows, true);
+                    }
+                    examined += 1;
+                    let (topic, partition) = key;
+                    // Limit: longer IDs remain usable via Kafka. Legacy records have no
+                    // topic identity and cannot safely be attributed after name reuse.
+                    match committed.topic_id {
+                        Some(id) if group.len() <= 255 && topic.len() <= 249 => {
+                            if *partition >= 0 && committed.offset >= 0 {
+                                rows.push(LagOffset {
+                                    group: group.clone(),
+                                    topic: topic.clone(),
+                                    partition: *partition,
+                                    id,
+                                    committed: committed.offset,
+                                });
+                            }
+                        }
+                        _ => truncated = true,
+                    }
+                    if examined.is_multiple_of(PAGE) {
+                        next = Some((group.clone(), key.clone()));
+                        break 'page;
+                    }
+                }
+            }
+            drop(map);
+            if next.is_none() {
+                return (rows, truncated);
+            }
+            cursor = next;
+        }
+    }
+
     /// Durably records the commits; they become visible once fsynced.
     pub async fn commit(&self, group: &str, entries: Vec<(String, i32, Committed)>) -> io::Result<()> {
         let recs = entries.into_iter().map(|(t, p, c)| Rec::Commit(group.to_string(), t, p, c)).collect();
@@ -538,7 +613,7 @@ impl Offsets {
                 .into_iter()
                 .filter(|(t, p)| has(t, *p))
                 .map(|(t, p)| {
-                    let tombstone = Committed { offset: -1, leader_epoch: -1, metadata: String::new() };
+                    let tombstone = Committed { offset: -1, leader_epoch: -1, metadata: String::new(), topic_id: None };
                     Rec::Commit(group.to_string(), t, p, tombstone)
                 })
                 .collect::<Vec<_>>()
@@ -631,7 +706,7 @@ mod tests {
     }
 
     fn c(offset: i64) -> Committed {
-        Committed { offset, leader_epoch: -1, metadata: String::new() }
+        Committed { offset, leader_epoch: -1, metadata: String::new(), topic_id: Some(Uuid::nil()) }
     }
 
     async fn store(o: &Offsets, g: &str, m: GroupMeta) {
@@ -641,6 +716,69 @@ mod tests {
     async fn store_consumer(o: &Offsets, g: &str, snapshot: &'static [u8]) {
         let snapshot = bytes::Bytes::from_static(snapshot);
         assert!(o.store_with(|| Some((g.into(), Meta::Consumer(snapshot)))).await.unwrap());
+    }
+
+    /// OffsetMetadataManagerTest.testReplay: old records have no UUID. Both types survive
+    /// replay and compaction, but only a known topic identity can be used for lag.
+    #[tokio::test]
+    async fn lag_requires_a_complete_commit_identity() {
+        let dir = tmpdir("lag-compat");
+        let o = Offsets::open(&dir).unwrap();
+        let legacy = Committed { topic_id: None, ..c(3) };
+        let mut bytes = Vec::new();
+        frame(&mut bytes, &Rec::Commit("a".into(), "t".into(), 0, legacy.clone()));
+        o.reload(&bytes);
+        assert_eq!(o.get("a", "t", 0), Some(legacy.clone()));
+        assert!(matches!(o.lag_offsets(), (rows, true) if rows.is_empty()));
+        bytes.push(1);
+        assert!(parse(&bytes[8..]).is_none());
+        o.commit("a", vec![("t".into(), 0, legacy.clone())]).await.unwrap();
+        o.txn_commit(3, "b", vec![("t".into(), 2, c(7))]).await.unwrap();
+        o.end_txn(3, true).await.unwrap();
+        drop(o);
+        for _ in 0..2 {
+            let o = Offsets::open(&dir).unwrap();
+            assert_eq!(o.get("a", "t", 0), Some(legacy.clone()));
+            let (rows, truncated) = o.lag_offsets();
+            assert!(truncated);
+            assert_eq!(rows.len(), 1);
+            assert_eq!((rows[0].id, rows[0].committed), (Uuid::nil(), 7));
+        }
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// ConsumerGroupCommandTest uses committed offsets, including those from inactive groups.
+    #[tokio::test]
+    async fn lag_snapshot_is_bounded_ordered_and_replayed() {
+        use crate::metrics::LAG_LIMIT;
+        let dir = tmpdir("lag-limit");
+        let o = Offsets::open(&dir).unwrap();
+        assert!(matches!(o.lag_offsets(), (rows, false) if rows.is_empty()));
+        o.commit("z", (0..LAG_LIMIT as i32).rev().map(|p| ("t".into(), p, c(i64::from(p)))).collect()).await.unwrap();
+        let (at_cap, truncated) = o.lag_offsets();
+        assert_eq!(at_cap.len(), LAG_LIMIT);
+        assert!(!truncated);
+        o.commit("a", vec![("t".into(), 0, c(23))]).await.unwrap();
+        drop(o);
+        let o = Offsets::open(&dir).unwrap();
+        let (over_cap, truncated) = o.lag_offsets();
+        assert!(truncated);
+        assert_eq!(over_cap.len(), LAG_LIMIT);
+        assert_eq!((&*over_cap[0].group, over_cap[0].committed), ("a", 23));
+        assert_eq!((&*over_cap[1].group, over_cap[1].partition), ("z", 0));
+        assert_eq!(over_cap.last().unwrap().partition, LAG_LIMIT as i32 - 2);
+        o.delete_group("z").await.unwrap();
+        o.delete_offsets("a", vec![("t".into(), 0)]).await.unwrap();
+        o.commit(&"x".repeat(256), vec![("t".into(), 0, c(0))]).await.unwrap();
+        o.commit("bad-partition", vec![("t".into(), -1, c(0))]).await.unwrap();
+        o.txn_commit(13, "bad-offset", vec![("t".into(), 0, c(-92))]).await.unwrap();
+        assert!(matches!(o.lag_offsets(), (rows, true) if rows.is_empty()));
+        o.end_txn(13, true).await.unwrap();
+        assert!(matches!(o.lag_offsets(), (rows, true) if rows.is_empty()));
+        o.delete_group(&"x".repeat(256)).await.unwrap();
+        o.commit(&"y".repeat(255), vec![("t".into(), 0, c(0))]).await.unwrap();
+        assert!(matches!(o.lag_offsets(), (rows, false) if rows.len() == 1));
+        fs::remove_dir_all(dir).unwrap();
     }
 
     /// Online upgrade/downgrade: a group's record of one type replaces its stored group of the
