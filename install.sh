@@ -3,7 +3,7 @@
 # Copyright (c) 2026 VayuMQ authors
 #
 # Install `vayu`.
-#   curl -fsSL https://raw.githubusercontent.com/vayumq/vayumq/main/install.sh | sh
+#   curl -fsSL https://vayumq.com/install.sh | sh
 #       downloads the prebuilt binary for this OS/CPU from the latest GitHub release,
 #       checks its SHA-256 and installs it to ~/.local/bin (no Rust needed).
 #   ./install.sh                  run inside a source checkout: builds from source with cargo

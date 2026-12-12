@@ -22,7 +22,7 @@ before it is acknowledged.
 ## Install
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/vayumq/vayumq/main/install.sh | sh
+curl -fsSL https://vayumq.com/install.sh | sh
 ```
 
 Linux and macOS, x86_64 and ARM. The script downloads a release binary, checks its checksum and
