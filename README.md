@@ -71,7 +71,9 @@ works too; there are examples for Python, Go, Node and Java in [`examples/`](exa
 - **Console.** Topics, a message browser, consumer lag, offset resets and ACLs. It also runs
   standalone against Apache Kafka and Redpanda. [Guide](https://vayumq.github.io/guides/console/)
 - **Clustering.** A Raft metadata quorum with Kafka-style replication, mutual TLS between nodes,
-  and adding or removing nodes online. [Guide](https://vayumq.github.io/guides/cluster/)
+  and adding or removing nodes online. Initial [coordinator discovery](docs/replication.md#consumer-groups)
+  waits for enough brokers to replicate the coordinator topic.
+  [Guide](https://vayumq.github.io/guides/cluster/)
 - **Security.** TLS, SASL PLAIN, SCRAM and OAUTHBEARER, and ACLs. Use SASL_SSL for bearer tokens.
   Configure OIDC with an HTTPS key endpoint and exact issuer and audience checks using
   `--oauthbearer-jwks-url`, `--oauthbearer-expected-issuer` and `--oauthbearer-expected-audience`.

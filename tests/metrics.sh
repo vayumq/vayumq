@@ -20,6 +20,8 @@ cleanup() {
   local status=$?
   for i in 1 2 3 4; do kill_node "$i"; done
   if [ "$status" -ne 0 ]; then
+    # KEEP_LOGS=dir keeps every node's full log of a failed run.
+    if [ -n "${KEEP_LOGS:-}" ]; then mkdir -p "$KEEP_LOGS" && cp "$WORK"/node-*.log "$KEEP_LOGS"/; fi
     for log in "$WORK"/node-*.log; do
       if [ -f "$log" ]; then tail -60 "$log" >&2; fi
     done
@@ -167,14 +169,38 @@ for i in $NODES; do eventually value_is "$i" "vayu_leader_partitions{node_id=\"$
 eventually has_cluster_sample vayu_offline_partitions 0
 wire rpc-limits 1
 
+leader_total() {
+  local i value total=0
+  for i in $NODES; do
+    value=$(sample "$i" "vayu_leader_partitions{node_id=\"$i\"}") || return 1
+    total=$((total + ${value:-0}))
+  done
+  echo "$total"
+}
+# Internal topics also have leaders: scheduler and CDC state (created in the background at
+# startup) and group offsets (created by FindCoordinator). Count them before the test topics,
+# once the total holds still for 3 s.
+leader_total_settled() {
+  local a b c
+  a=$(leader_total) && sleep 1.5 && b=$(leader_total) && sleep 1.5 && c=$(leader_total) &&
+    [ "$a" = "$b" ] && [ "$b" = "$c" ] && [ "$a" -gt 0 ] && BASE=$a
+}
+# FindCoordinator creates the group offsets topic: look it up first.
+eventually wire coordinator 1 >/dev/null
+coordinator=$(wire coordinator 1)
+offsets_replicated() {
+  "$VAYU" topic describe __consumer_offsets -b "$(bootstrap "$coordinator")" |
+    awk -F'\t' '$3 == "Partition: 0" && $5 ~ /^Replicas: [0-9]+,[0-9]+,[0-9]+$/ && $6 ~ /^Isr: [0-9]+,[0-9]+,[0-9]+$/ { ok=1 } END { exit !ok }'
+}
+eventually offsets_replicated
+eventually leader_total_settled
+echo "internal partition leaders: $BASE"
 TOPIC=metrics-rf3
 SINGLE=metrics-rf1
 eventually "$VAYU" -b "$(bootstrap 1)" topic create "$TOPIC" --partitions 3 --replication-factor 3 --if-not-exists
 eventually "$VAYU" -b "$(bootstrap 1)" topic create "$SINGLE" --partitions 3 --replication-factor 1 --if-not-exists
-eventually wire coordinator 1 >/dev/null
-coordinator=$(wire coordinator 1)
 eventually value_is "$coordinator" vayu_consumer_group_lag_truncated 0
-eventually leader_total_is 7
+eventually leader_total_is "$((BASE + 6))"
 
 remote=-1 local_part=-1
 for p in 0 1 2; do
@@ -215,7 +241,7 @@ kill_node "$victim"
 eventually value_is "$coordinator" "$lag_single" ""
 eventually has_cluster_sample "$offline" 1
 eventually has_cluster_sample "$under_replicated" 1
-eventually leader_total_is 6
+eventually leader_total_is "$((BASE + 5))"
 new_leader=$(leader_of "$TOPIC" "$remote")
 [ "$new_leader" != "$victim" ] || fail "leader did not move for $TOPIC-$remote"
 eventually value_is "$coordinator" "$lag_remote" 2
@@ -226,11 +252,14 @@ echo "PASS: killed leader $victim, $TOPIC-$remote moved to $new_leader, and $SIN
 start_cluster_node "$victim"
 eventually has_cluster_sample "$offline" 0
 eventually has_cluster_sample "$under_replicated" 0
-eventually leader_total_is 7
+eventually leader_total_is "$((BASE + 6))"
 eventually value_over "$coordinator" vayu_isr_expands_total "$expands"
 eventually value_over "$victim" vayu_isr_shrinks_total "$((shrunk - 1))"
 eventually value_is "$coordinator" "$lag_single" 0
 
+# The data partition and __consumer_offsets-0 rejoin independently. As in failover.sh,
+# restore the full ISR before testing the next single-broker failure.
+eventually offsets_replicated
 kill_node "$coordinator"
 coordinator_moved() {
   current=$(wire coordinator "$victim") && [ "$current" != "$coordinator" ]
@@ -249,10 +278,10 @@ absent() {
   local body
   body=$(scrape "$1") && [[ $body != *"topic=\"$TOPIC\""* ]]
 }
-eventually leader_total_is 4
+eventually leader_total_is "$((BASE + 3))"
 for i in $NODES; do eventually absent "$i"; done
 eventually "$VAYU" -b "$(bootstrap "$current")" topic create "$TOPIC" --partitions 3 --replication-factor 3 --if-not-exists
-eventually leader_total_is 7
+eventually leader_total_is "$((BASE + 6))"
 eventually value_is "$current" vayu_consumer_group_lag_truncated 0
 value_is "$current" "$lag_remote" "" || fail "stale lag after recreating $TOPIC-$remote"
 

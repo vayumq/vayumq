@@ -184,10 +184,22 @@ impl Cluster {
         rebalance: Rebalance,
     ) -> Result<(Arc<Cluster>, tokio::net::TcpListener)> {
         let addr = peers.get(&me).with_context(|| format!("--node-id {me} is not in --peers"))?.clone();
-        let bind = listen.unwrap_or_else(|| addr.clone());
+        let bind = listen.unwrap_or(addr);
         let listener = tokio::net::TcpListener::bind(&bind)
             .await
             .with_context(|| format!("cannot listen on {bind} for cluster traffic (node {me})"))?;
+        let c = Self::open_raft(me, peers, data_dir, default_rf, join, rebalance).await?;
+        Ok((c, listener))
+    }
+
+    async fn open_raft(
+        me: i32,
+        peers: BTreeMap<i32, String>,
+        data_dir: &std::path::Path,
+        default_rf: i32,
+        join: bool,
+        rebalance: Rebalance,
+    ) -> Result<Arc<Cluster>> {
         let dir = data_dir.join("raft");
         let log = raft::LogStore::open(&dir)?;
         let (sm, changed) = raft::StateMachine::open(&dir)?;
@@ -207,6 +219,7 @@ impl Cluster {
             // Never bootstrap a membership of our own next to a running cluster: two logs would
             // share index 0 with different contents.
             if fresh {
+                let addr = &peers[&me]; // checked before binding the listener
                 tracing::info!("cluster: --join: waiting to be added (`vayu cluster add-node {me} {addr}`)");
             }
         } else {
@@ -231,7 +244,7 @@ impl Cluster {
             rebalance,
             ready: std::sync::atomic::AtomicBool::new(false),
         });
-        Ok((c, listener))
+        Ok(c)
     }
 
     /// See `ready`; latches once true.
@@ -1046,7 +1059,9 @@ pub fn run(b: Arc<Broker>, listener: tokio::net::TcpListener, sec: Arc<crate::au
             match b2.store.replica_role(OFFSETS_TOPIC, 0) {
                 Some((Role::Leader, e)) if b2.groups.loaded_epoch() != Some(e) => match load_groups(&b2) {
                     Ok(frames) => b2.groups.load(&frames, e),
-                    Err(code) => tracing::warn!("loading consumer groups: error {code}"),
+                    Err(code) => {
+                        tracing::warn!("loading groups from {OFFSETS_TOPIC}-0 in epoch {e} failed: error {code}")
+                    }
                 },
                 Some((Role::Leader, _)) => {}
                 _ => b2.groups.unload(),
@@ -1432,6 +1447,135 @@ fn decode_fetched(out: &[u8]) -> Option<ReplicaFetched> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn broker(dir: &std::path::Path) -> Broker {
+        let store = crate::data::Store::open(dir).unwrap();
+        store.enter_cluster_mode(2).unwrap();
+        Broker {
+            store,
+            groups: crate::group::Coordinator::open(dir).unwrap(),
+            txn: crate::txn::Coordinator::open(dir).unwrap(),
+            node_id: 2,
+            host: "h".into(),
+            port: 9002,
+            default_partitions: 1,
+            cluster: None,
+        }
+    }
+
+    /// KafkaApisTest.testFindCoordinatorNotEnoughBrokersForOffsetTopic and
+    /// testFindCoordinatorNotEnoughBrokersForTxnTopic, followed by a coordinator kill.
+    #[tokio::test(start_paused = true)]
+    async fn coordinator_topics_wait_for_the_configured_replication_factor() {
+        use kafka_protocol::messages::FindCoordinatorRequest;
+
+        // One Raft voter, no sockets. Register the brokers in the order seen in tests/metrics.sh.
+        let dir = std::env::temp_dir().join(format!("vayu-coordinator-{}", Uuid::new_v4()));
+        let peers = BTreeMap::from([(2, "localhost:0".into())]);
+        let rebalance = Rebalance { enable: false, interval: Duration::ZERO, imbalance_pct: 0 };
+        let c = Cluster::open_raft(2, peers, &dir, 3, false, rebalance).await.unwrap();
+        c.raft.wait(None).current_leader(2, "single voter").await.unwrap();
+        let b = Broker { cluster: Some(c.clone()), ..broker(&dir) };
+        let find = |kind| crate::group::find_coordinator(&b, FindCoordinatorRequest::default().with_key_type(kind), 1);
+        let up = |node| Cmd::BrokerUp { node, host: "h".into(), port: 9000 + node };
+        assert_eq!(find(-1).await.error_code, INVALID_REQUEST);
+        // An early lookup used to leave a permanent RF=1 or RF=2 assignment.
+        for (node, kind, name) in [(2, 1, crate::txn::TXN_TOPIC), (3, 0, OFFSETS_TOPIC)] {
+            c.propose(up(node)).await.unwrap();
+            let r = find(kind).await;
+            assert_eq!((r.error_code, r.node_id.0), (15, -1)); // COORDINATOR_NOT_AVAILABLE
+            c.wait_for(|m| m.topics.contains_key(name)).await;
+        }
+        assert!(c.meta().topics.is_empty(), "premature assignments: {:?}", c.meta().topics);
+        c.propose(up(1)).await.unwrap();
+        for (kind, name) in [(0, OFFSETS_TOPIC), (1, crate::txn::TXN_TOPIC)] {
+            assert_eq!(find(kind).await.error_code, 15);
+            assert_eq!(find(kind).await.error_code, 15); // creation still in flight
+            c.wait_for(|m| m.topics.contains_key(name)).await;
+            let m = c.meta();
+            let t = &m.topics[name];
+            assert_eq!(t.parts.len(), 1);
+            assert_eq!(t.parts[0].replicas.len(), 3);
+            assert_eq!(t.configs["min.insync.replicas"], "2");
+            assert_eq!(t.configs["retention.ms"], "-1");
+            let r = find(kind).await;
+            assert_eq!((r.error_code, r.node_id.0), (0, t.parts[0].leader));
+        }
+        let leader = find(0).await.node_id.0;
+        c.propose(Cmd::Fence { node: leader }).await.unwrap();
+        let next = find(0).await;
+        let m = c.meta();
+        let p = &m.topics[OFFSETS_TOPIC].parts[0];
+        assert_eq!((next.error_code, next.node_id.0), (0, p.leader));
+        assert_ne!(p.leader, leader);
+        assert_eq!(p.isr.len(), 2);
+        assert!(!p.isr.contains(&leader));
+        c.raft.shutdown().await.unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// GroupMetadataManager.loadGroupsAndOffsets and PartitionTest.testHighWatermarkNotAdvancedUnderMinIsr.
+    /// A restarted follower may be elected before it receives the fetch reply carrying the HW.
+    #[tokio::test]
+    async fn coordinator_replay_precedes_high_watermark_recovery() {
+        use crate::group::offsets::{Committed, Offsets};
+
+        let dir = std::env::temp_dir().join(format!("vayu-replay-{}", Uuid::new_v4()));
+        let b = broker(&dir);
+        let topic =
+            b.store.create_topic_with_configs(OFFSETS_TOPIC, 1, &[("min.insync.replicas".into(), "2".into())]).unwrap();
+        let mut state = ReplicaState {
+            role: Role::Follower(3),
+            leader_epoch: 0,
+            partition_epoch: 0,
+            replicas: vec![3, 2, 1],
+            isr: vec![3, 2, 1],
+        };
+        b.store.set_replica_state(OFFSETS_TOPIC, 0, 2, &state).unwrap();
+        let old = dir.join("old");
+        let value = Committed { offset: 1, leader_epoch: -1, metadata: String::new(), topic_id: Some(Uuid::new_v4()) };
+        Offsets::open(&old)
+            .unwrap()
+            .commit("metrics-group", vec![("metrics-rf3".into(), 2, value.clone())])
+            .await
+            .unwrap();
+        let frames = std::fs::read(old.join("consumer_offsets.log")).unwrap();
+        let records = crate::client::encode_batch([(None, Some(frames.into()))], 0).unwrap();
+        let fetch = ReplicaFetched { records, hw: 0, leo: 1, ..Default::default() };
+        b.store.follower_append(OFFSETS_TOPIC, 0, &fetch).await.unwrap();
+        drop(b); // SIGKILL before a high watermark checkpoint
+
+        let b = broker(&dir);
+        state.role = Role::Leader;
+        state.leader_epoch = 1;
+        state.partition_epoch = 1;
+        state.isr = vec![2];
+        b.store.set_replica_state(OFFSETS_TOPIC, 0, 2, &state).unwrap();
+        b.groups.load(&load_groups(&b).unwrap(), 1);
+        assert_eq!(b.groups.offsets().get("metrics-group", "metrics-rf3", 2), Some(value));
+        let end = || b.store.lag_end(OFFSETS_TOPIC, 0, topic.id, Some(1));
+        assert_eq!(end(), None);
+        // One other live replica can confirm the end. Until it is in the ISR, even
+        // a fetch at the end of the log cannot advance the high watermark.
+        let request = ReplicaFetch {
+            topic: OFFSETS_TOPIC.into(),
+            partition: 0,
+            replica: 1,
+            leader_epoch: 1,
+            offset: 1,
+            last_epoch: -1,
+            max_bytes: FETCH_MAX_BYTES,
+            log_start: 0,
+        };
+        let reply = b.store.serve_replica_fetch(&request, Duration::ZERO).await;
+        assert_eq!((reply.error, reply.hw), (0, 0));
+        assert_eq!(end(), None);
+        state.isr.push(1);
+        state.partition_epoch += 1;
+        b.store.set_replica_state(OFFSETS_TOPIC, 0, 2, &state).unwrap();
+        assert_eq!(end(), Some(1));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     /// ReplicaManager.applyDelta: withhold stale leadership after replay, a new
     /// metadata batch awaiting reconciliation, or a controller losing quorum contact.

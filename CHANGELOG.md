@@ -37,6 +37,9 @@ All notable changes to VayuMQ are listed here. The format follows
 
 ### Fixed
 
+- In a cluster, FindCoordinator waits for enough live brokers to create `__consumer_offsets`
+  and `__transaction_state` at the configured replication factor. Early lookups during startup
+  could leave too few replicas for coordinator failover and lag reporting.
 - Broker logs no longer contain terminal color codes when written to a file or pipe.
 - `vayu consume` exits promptly on Ctrl-C even when stdout is blocked by a full pipe.
   If the reader closes the pipe first, the consumer exits quietly with status 0.

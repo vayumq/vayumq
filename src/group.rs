@@ -3,7 +3,8 @@
 
 //! Consumer group coordinator: FindCoordinator, the classic protocol (Join/Sync/Heartbeat/Leave),
 //! the consumer protocol (KIP-848: ConsumerGroupHeartbeat, ConsumerGroupDescribe),
-//! OffsetCommit/OffsetFetch, List/Describe/DeleteGroups. This node coordinates every group.
+//! OffsetCommit/OffsetFetch, List/Describe/DeleteGroups. In a cluster the leader of
+//! `__consumer_offsets-0` coordinates every group.
 //!
 //! The state machine follows Apache Kafka's classic group coordinator
 //! (group-coordinator/.../GroupMetadataManager.java `classicGroup*`, classic/ClassicGroup.java,
@@ -270,7 +271,7 @@ impl Coordinator {
         let mut groups = self.groups.lock().unwrap();
         *groups = restore(&self.offsets, self.cfg(), Instant::now());
         let n = groups.classic.len() + groups.consumer.len();
-        tracing::info!("group coordinator: loaded {n} groups (leader epoch {epoch})");
+        tracing::info!("group coordinator: loaded {n} groups from __consumer_offsets-0 (leader epoch {epoch})");
         *self.loaded.lock().unwrap() = Some(epoch);
     }
 
@@ -499,19 +500,28 @@ pub async fn find_coordinator(b: &Broker, r: FindCoordinatorRequest, v: i16) -> 
 }
 
 /// Creates an internal topic (`__consumer_offsets`, `__transaction_state`: 1 partition, the
-/// cluster's default replication factor) once.
+/// cluster's default replication factor) on the first lookup with enough live brokers.
 pub(crate) fn ensure_topic(c: &Arc<crate::cluster::Cluster>, topic: &'static str) {
     static STARTED: Mutex<Vec<&str>> = Mutex::new(vec![]);
-    if c.meta().topics.contains_key(topic) || STARTED.lock().unwrap().contains(&topic) {
+    // Kafka's DefaultAutoTopicCreationManager.creatableTopic uses the configured factor.
+    // Wait locally to avoid repeated proposals during startup. Pass the factor explicitly
+    // too: if a broker is fenced before placement, the controller must reject the create.
+    if c.topic_info(topic).is_some() || !c.default_rf_available() {
         return;
     }
-    STARTED.lock().unwrap().push(topic);
+    {
+        let mut started = STARTED.lock().unwrap();
+        if started.contains(&topic) {
+            return;
+        }
+        started.push(topic);
+    }
     let c = c.clone();
     tokio::spawn(async move {
         // Limit: kept forever, not compacted (records carry no keys); compact when it grows large
         let cfg = [("retention.ms".to_string(), "-1".to_string())].into();
-        if let Err((code, msg)) = c.create_topic(topic, 1, -1, cfg).await {
-            tracing::warn!("creating {topic}: {code} {msg}");
+        if let Err((code, msg)) = c.create_topic(topic, 1, c.default_rf, cfg).await {
+            tracing::warn!("creating {topic}-0 with replication factor {} failed: {code} {msg}", c.default_rf);
         }
         STARTED.lock().unwrap().retain(|t| *t != topic);
     });
