@@ -52,7 +52,7 @@ run() {
   local rc=$?
   echo "$OUT" >> "$LOG"
   [ "$rc" = "$want" ] && return 0
-  WHY="$1 ${2:-} ${3:-} ${4:-}: exit $rc, expected $want: $(echo "$OUT" | grep -m2 -E 'Error|Exception|rror:' | cut -c1-240 | tr '\n' ' ')"
+  WHY="$1 ${2:-} ${3:-} ${4:-}: exit $rc, expected $want: $(echo "$OUT" | grep -m2 -E 'Error|Exception|error:' | cut -c1-240 | tr '\n' ' ')"
   return 1
 }
 has() { echo "$OUT" | grep -qE -- "$1" && return 0; WHY="no /$1/ in: $(echo "$OUT" | head -c 600 | tr '\n' '|')"; return 1; }
