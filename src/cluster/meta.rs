@@ -11,10 +11,11 @@
 //! only when asked), `PartitionReassignmentReplicas.java` / `PartitionReassignmentRevert.java` and
 //! `StripedReplicaPlacer.java` (replicas spread round-robin over live brokers).
 //!
-//! Rolling upgrades (Kafka's metadata.version): `Meta::version` is the finalized metadata level.
+//! Rolling upgrades (Kafka's MetadataVersion and FinalizedFeatures): `Meta::version` is the
+//! finalized metadata level. Level 4 gates both client lease checks and controller handoffs.
 //! A command newer than it is refused before it reaches the log (`Cmd::level`), so a node running
 //! an older binary never meets a command or field it can't read; the controller raises the level
-//! only once every node reports it supports it (`cluster.rs` `maybe_finalize`). New fields are
+//! only once every node reports it supports it (`cluster.rs` `can_finalize`). New fields are
 //! skipped when empty, so the JSON stays what older binaries wrote.
 //!
 //! No I/O here. `Meta::apply` runs with the same commands in the same order on every node, so
@@ -38,7 +39,9 @@ pub const NO_LEADER: i32 = -1;
 /// The newest metadata level this binary reads and writes. Level 1: partition reassignment,
 /// leader elections, broker removal, dynamic broker configs (replication throttles). Level 2:
 /// client quotas. Level 3: manual replica assignment in CreateTopic and AddPartitions.
-pub const LEVEL: u32 = 3;
+/// Level 4: leader leases.
+pub const LEVEL: u32 = 4;
+pub(super) const LEASE_LEVEL: u32 = 4;
 
 /// Protect the input and the intent from ordinary topic retention and compaction.
 pub(crate) fn check_schedule_configs(name: &str, configs: &BTreeMap<String, String>) -> Reply {
@@ -330,6 +333,10 @@ impl Meta {
         m
     }
 
+    pub(super) fn leases_enabled(&self) -> bool {
+        self.version >= LEASE_LEVEL
+    }
+
     /// Unfenced brokers, by id.
     pub fn live(&self) -> Vec<i32> {
         self.brokers.iter().filter(|(_, b)| !b.fenced).map(|(id, _)| *id).collect()
@@ -340,6 +347,9 @@ impl Meta {
     /// Ordinary ISR shrink must retain the leader. Fence has its own session barrier.
     /// BrokerUp can only fill vacancies, and RemoveBroker requires an empty assignment.
     pub(super) fn retiring(&self, cmd: &Cmd) -> BTreeSet<i32> {
+        if !self.leases_enabled() {
+            return BTreeSet::new();
+        }
         let (name, index) = match cmd {
             Cmd::DeleteTopic { name } => {
                 return self
@@ -593,6 +603,9 @@ impl Meta {
                         UNSUPPORTED_VERSION,
                         format!("metadata level {} can't go down to {level}", self.version),
                     );
+                }
+                if !self.leases_enabled() && *level >= LEASE_LEVEL {
+                    tracing::info!("cluster: leader leases enabled at metadata level {level}");
                 }
                 self.version = *level;
                 Ok(())

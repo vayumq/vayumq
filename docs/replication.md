@@ -159,12 +159,17 @@ empty (no ELR).
 
 ## Rolling upgrades (metadata level)
 
-Kafka refuses to let an old broker join a cluster whose `metadata.version` it doesn't support,
-and new record types are only written once the version is finalized. Here:
+Kafka's `MetadataVersion` and `FinalizedFeatures` distinguish what a binary supports from
+what the cluster has enabled. `QuorumController.updateFeatures` delegates the support
+check to `FeatureControlManager.reasonNotSupported`, which checks the ranges in
+`BrokerRegistration.supportedFeatures` before writing a `FeatureLevelRecord`.
+`ClusterControlManager.processRegistrationFeature` refuses incompatible registrations.
+VayuMQ uses one range per broker, from zero to its advertised maximum.
 
-- `meta::LEVEL` is the newest metadata level a binary reads and writes (3: level 1 brought
+- `meta::LEVEL` is the newest metadata level a binary reads and writes (4: level 1 brought
   reassignment fields, the commands above and dynamic broker configs; level 2 client quotas;
-  level 3 client-chosen replicas in `CreateTopic` and `AddPartitions`). `Meta::version` is the
+  level 3 client-chosen replicas in `CreateTopic` and `AddPartitions`; level 4 enables leader
+  leases). `Meta::version` is the
   cluster's finalized level, 0 for clusters made before levels existed.
 - A command above the finalized level is refused before it reaches the log (`Cluster::propose`
   and the controller both check, `UNSUPPORTED_VERSION`), so a node still on the old binary never
@@ -172,13 +177,15 @@ and new record types are only written once the version is finalized. Here:
   exactly like the old format until the new features are used.
 - Every new heartbeat carries the node's supported level. A controller on an older
   binary can still track liveness via the previous heartbeat RPC. The controller finalizes
-  the next level (`Cmd::SetVersion`) once every voter, learner and registered broker reports
-  it. Upgrading the last node turns the features on.
-  Levels never go down.
+  the next level (`Cmd::SetVersion`) once every voter, learner and registered broker has
+  reported support in the current controller term. A missing broker delays finalization.
+  The Raft log and snapshots preserve the finalized level across restarts. Levels never go down.
 - A node whose binary is older than the cluster's level stops instead of corrupting state: a
   checksummed Raft log entry it can't parse is an error at startup (never cut off as a torn
   tail), and a snapshot or an applied `SetVersion` above its `LEVEL` exits the process.
-  `add-node` refuses a node that reports a lower level than the cluster's.
+  `add-node` refuses a node that reports a lower level than the cluster's. After level 3
+  the controller also logs and rejects legacy heartbeats before registration or session
+  refresh. A 0.2 broker must be upgraded before it can rejoin.
 
 ## Disk-full guard
 
@@ -216,6 +223,13 @@ the topic name, so leaders spread evenly (`StripedReplicaPlacer`). A replication
 number of live brokers is refused with `INVALID_REPLICATION_FACTOR`.
 
 ### Client read and write leases
+
+During a 0.2 to 0.3 roll, Produce, Fetch and ListOffsets continue without lease checks
+until the local broker applies level 3. The controller uses the 0.2 session timeout
+and moves live leadership without asking for `RESIGN`. Upgraded brokers can already
+renew with an upgraded controller. Only `LEASE_HEARTBEAT` counts as lease support.
+Check each broker's log for `leader leases enabled at metadata level 3` before relying
+on lease protection. The expiry counter exists even before the feature is enabled.
 
 In cluster mode a broker records a monotonic timestamp **before** sending each heartbeat,
 including heartbeats to itself. A positive reply grants a lease until `send + 3500 ms`.
@@ -500,8 +514,7 @@ OffsetFetch and start reporting lag on the next commit.
   1-2 s. A leader failover takes about 5-9 s in the tests (fencing), Kafka's default is ~9 s.
 - Deterministic simulation and an independent Jepsen analysis are not done; the proof today is the
   tests above (one machine: loopback with three nodes, Docker with five) and the unit tests.
-- Lease safety requires upgraded controllers and brokers. Legacy heartbeats track
-  liveness only. An upgraded broker cannot renew through a legacy controller. A host
+- Lease safety requires every broker to have applied metadata level 3. A host
   suspend that stops the monotonic clock violates the drift bound. TCP and scheduling
   can delay delivery after the final check.
 - Clock skew and disk faults (fsync errors, torn writes beyond the tail) are not injected.

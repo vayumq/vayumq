@@ -21,6 +21,7 @@ BASE = int(os.getenv("PORT_BASE", "26710"))
 NODES = range(1, 4)
 TOPIC = "lease"
 os.environ["TOKIO_WORKER_THREADS"] = "2"
+os.environ["RUST_LOG"] = "warn,vayu::cluster=info"
 
 
 def addr(node):
@@ -133,6 +134,9 @@ with tempfile.TemporaryDirectory(prefix="vayu-lease-") as work:
                     [VAYU, "start", "--listen", addr(i), "--advertised-host", "127.0.0.1",
                      "--data-dir", f"{work}/n{i}", "--node-id", str(i), "--peers", peers],
                     stdout=log, stderr=log)
+        # Brokers serve during negotiation too. Pause only after every node enforces leases.
+        wait_for(lambda: all("leader leases enabled at metadata level" in (Path(work) / f"n{i}.log").read_text()
+                             for i in NODES))
         test(nodes)
     except Exception:
         for path in Path(work).glob("*.log"):

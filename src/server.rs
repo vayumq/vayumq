@@ -1673,6 +1673,31 @@ mod tests {
         (p.error_code, p.offset)
     }
 
+    /// FeatureControlManagerTest.testUpdateFeatures: until finalization a 0.2
+    /// controller's liveness-only reply suffices, including at socket write time.
+    #[tokio::test(start_paused = true)]
+    async fn mixed_cluster_serves_without_a_lease() {
+        let dir = std::env::temp_dir().join(format!("vayu-rolling-{}", uuid::Uuid::new_v4()));
+        let b = cluster::tests::mixed_broker(&dir).await;
+        let batch = client::encode_batch([(None, Some(Bytes::from_static(b"a")))], client::now_ms()).unwrap();
+        let req = frame(client::produce_request("t", vec![(0, batch)], -1), 3, 30);
+        let ack = client_reply(&b, req).await;
+        tokio::time::advance(cluster::SESSION_TIMEOUT * 2).await;
+        let bytes = ack.forwarded(&b).unwrap();
+        let r = ProduceResponse::decode(&mut &bytes[8..], 3).unwrap();
+        assert_eq!(r.responses[0].partition_responses[0].error_code, 0);
+        assert_eq!(end(&client_reply(&b, latest()).await.forwarded(&b).unwrap()), (0, 1));
+        let p = fetch_request::FetchPartition::default().with_partition(0).with_partition_max_bytes(1024);
+        let t = fetch_request::FetchTopic::default().with_topic(client::topic_name("t")).with_partitions(vec![p]);
+        let req = frame(FetchRequest::default().with_topics(vec![t]).with_max_bytes(1024), 4, 32);
+        let bytes = client_reply(&b, req).await.forwarded(&b).unwrap();
+        let r = FetchResponse::decode(&mut &bytes[8..], 4).unwrap();
+        let p = &r.responses[0].partitions[0];
+        assert_eq!((p.error_code, p.high_watermark), (0, 1));
+        assert!(p.records.as_ref().is_some_and(|records| !records.is_empty()));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     /// SocketServerTest: a stalled write must revalidate even an already encoded reply.
     #[tokio::test(start_paused = true)]
     async fn lease_rechecked_on_socket_wakeup_and_before_read() {

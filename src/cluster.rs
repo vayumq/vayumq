@@ -18,7 +18,7 @@
 //! - Liveness: each broker heartbeats the controller every `HEARTBEAT_EVERY`; one silent for
 //!   `SESSION_TIMEOUT` is fenced, which moves its partition leaderships to other ISR members
 //!   (Kafka's BrokerHeartbeatManager + ReplicationControlManager.handleBrokerFenced).
-//!   Client operations need a shorter heartbeat lease (lease.rs). The controller serializes
+//!   From metadata level 4 client operations need a shorter heartbeat lease (lease.rs). The controller serializes
 //!   grants with fencing and requires acknowledged resignation for live transfers.
 //! - Data: each node reconciles its local partitions with the metadata (`reconcile`, Kafka's
 //!   ReplicaManager.applyDelta): leader, follower or nothing; a follower runs a fetcher task
@@ -125,8 +125,6 @@ pub struct Cluster {
     lease: Mutex<lease::Lease>,
     /// Brokers with a BrokerUp/Fence proposal in flight (so heartbeats don't pile them up).
     inflight: Mutex<HashSet<i32>>,
-    /// Controller only: the metadata level each node said it supports in its last heartbeat.
-    levels: Mutex<HashMap<i32, u32>>,
     /// One membership change at a time through this controller.
     changing: tokio::sync::Mutex<()>,
     throttle: Mutex<Throttle>,
@@ -245,7 +243,6 @@ impl Cluster {
             grants: Arc::default(),
             lease: Mutex::new(lease::Lease::new(SESSION_TIMEOUT)),
             inflight: Mutex::new(HashSet::new()),
-            levels: Mutex::new(HashMap::new()),
             changing: tokio::sync::Mutex::new(()),
             throttle: Mutex::new(Throttle::default()),
             rebalance,
@@ -529,19 +526,33 @@ impl Cluster {
         if !voters.contains(&node) && !learners.contains(&node) {
             return None;
         }
-        self.levels.lock().unwrap().insert(node, level);
-        {
-            let mut sessions = self.sessions.lock().unwrap();
-            sessions.enter(read.committed_leader_id().term);
-            sessions.seen.insert(node, Instant::now());
-        }
         let needs_up = {
             let m = self.meta.lock().unwrap();
+            // ClusterControlManager.processRegistrationFeature: an incompatible broker
+            // may neither register nor keep its previous session alive.
+            if m.leases_enabled() && level < m.version {
+                tracing::warn!(
+                    "controller: refusing broker {node}: supports metadata level {level}, finalized level {} requires leader leases",
+                    m.version
+                );
+                return None;
+            }
             if m.removed.contains(&node) {
                 return None;
             }
             m.brokers.get(&node).is_none_or(|b| b.fenced || b.host != host || b.port != port)
         };
+        {
+            let mut sessions = self.sessions.lock().unwrap();
+            sessions.enter(read.committed_leader_id().term);
+            sessions.seen.insert(node, Instant::now());
+            // Wait for a grant after registration before switching on lease checks.
+            if needs_up {
+                sessions.levels.remove(&node);
+            } else {
+                sessions.levels.insert(node, level);
+            }
+        }
         if needs_up {
             self.spawn_broker_cmd(node, Cmd::BrokerUp { node, host, port });
             return None;
@@ -564,7 +575,7 @@ impl Cluster {
     }
 
     /// Controller duty, every tick: fence brokers whose session expired.
-    fn check_sessions(self: &Arc<Self>) {
+    async fn check_sessions(self: &Arc<Self>) {
         let metrics = self.raft.metrics().borrow_watched().clone();
         if metrics.current_leader != Some(self.me as u64) {
             return;
@@ -581,27 +592,24 @@ impl Cluster {
             tracing::warn!("controller: broker {node} missed heartbeats for {SESSION_TIMEOUT:?}; fencing it");
             self.spawn_broker_cmd(node, Cmd::Fence { node });
         }
-        self.maybe_finalize();
+        // Only this controller knows which brokers have heartbeated in this term.
+        // Never forward a queued upgrade to a legacy controller after an election.
+        if self.can_finalize(LEVEL, metrics.current_term)
+            && let Err(e) = self.controller_write(Cmd::SetVersion { level: LEVEL }).await
+        {
+            tracing::debug!("controller: metadata upgrade deferred: {e}");
+        }
     }
 
-    /// Controller: raise the metadata level once every member and registered broker supports
-    /// it (Kafka finalizes metadata.version with kafka-features.sh; here it is automatic, and
-    /// only upward, so a rolling upgrade needs no extra step).
-    fn maybe_finalize(self: &Arc<Self>) {
+    /// QuorumController.updateFeatures / FeatureControlManager.reasonNotSupported.
+    /// Include learners and fenced registrations. Missing reports block an upgrade.
+    fn can_finalize(&self, level: u32, term: u64) -> bool {
         let (voters, learners) = self.members();
-        let ok = {
-            let m = self.meta.lock().unwrap();
-            let levels = self.levels.lock().unwrap();
-            m.version < LEVEL
-                && voters
-                    .iter()
-                    .chain(&learners)
-                    .chain(m.brokers.keys())
-                    .all(|n| levels.get(n).is_some_and(|l| *l >= LEVEL))
-        };
-        if ok {
-            self.spawn_broker_cmd(i32::MIN, Cmd::SetVersion { level: LEVEL });
-        }
+        let m = self.meta.lock().unwrap();
+        let sessions = self.sessions.lock().unwrap();
+        let now = Instant::now();
+        m.version < level
+            && voters.iter().chain(&learners).chain(m.brokers.keys()).all(|n| sessions.supports(term, n, level, now))
     }
 
     /// Adds or removes a node through the controller (forwarding to it when it is another node).
@@ -741,7 +749,7 @@ impl Cluster {
         } else if learners.contains(&node) {
             self.membership(openraft::ChangeMembers::RemoveNodes(id)).await?;
         }
-        self.levels.lock().unwrap().remove(&node);
+        self.sessions.lock().unwrap().levels.remove(&node);
         Ok(())
     }
 
@@ -1011,13 +1019,14 @@ pub fn run(b: Arc<Broker>, listener: tokio::net::TcpListener, sec: Arc<crate::au
                         let conn = conns.entry(l).or_insert_with(|| rpc::Conn::new(addr));
                         match conn.call(rpc::LEASE_HEARTBEAT, &body, HEARTBEAT_EVERY * 2).await {
                             Ok(out) => serde_json::from_slice(&out).ok().flatten(),
-                            Err(_) => {
+                            Err(_) if !c2.meta.lock().unwrap().leases_enabled() => {
                                 // Legacy controllers can track liveness but cannot grant a safe lease.
                                 if conn.call(rpc::HEARTBEAT_LEVEL, &body, HEARTBEAT_EVERY * 2).await.is_err() {
                                     let _ = conn.call(rpc::HEARTBEAT, &legacy, HEARTBEAT_EVERY * 2).await;
                                 }
                                 None
                             }
+                            Err(_) => None,
                         }
                     }
                     None => None,
@@ -1033,7 +1042,7 @@ pub fn run(b: Arc<Broker>, listener: tokio::net::TcpListener, sec: Arc<crate::au
     let c2 = c.clone();
     tokio::spawn(async move {
         loop {
-            c2.check_sessions();
+            c2.check_sessions().await;
             tokio::time::sleep(Duration::from_millis(250)).await;
         }
     });
@@ -1169,6 +1178,8 @@ async fn handle(b: &Arc<Broker>, c: &Arc<Cluster>, kind: u8, body: Vec<u8>) -> i
         rpc::LEASE_HEARTBEAT | rpc::HEARTBEAT_LEVEL => {
             let (node, host, port, level): (i32, String, i32, u32) =
                 serde_json::from_slice(&body).map_err(io::Error::other)?;
+            // Only the lease RPC can carry a grant back to this broker.
+            let level = if kind == rpc::LEASE_HEARTBEAT { level } else { level.min(meta::LEASE_LEVEL - 1) };
             let ack = c.on_heartbeat(node, host, port, level).await;
             if kind == rpc::LEASE_HEARTBEAT { json(&ack) } else { json(&ack.is_some()) }
         }
@@ -1498,21 +1509,102 @@ pub(crate) mod tests {
         }
     }
 
-    /// Single Raft voter exercising the real controller heartbeat without TCP.
-    pub(crate) async fn leased_broker(dir: &std::path::Path) -> Arc<Broker> {
+    async fn single_voter(dir: &std::path::Path) -> Arc<Cluster> {
         let peers = BTreeMap::from([(2, "localhost:0".into())]);
         let rebalance = Rebalance { enable: false, interval: Duration::ZERO, imbalance_pct: 0 };
         let c = Cluster::open_raft(2, peers, dir, 1, false, rebalance).await.unwrap();
         c.raft.wait(None).current_leader(2, "single voter").await.unwrap();
+        c
+    }
+
+    /// Exercise both ends of a 0.2 heartbeat without TCP. No lease grant reaches the leader.
+    pub(crate) async fn mixed_broker(dir: &std::path::Path) -> Arc<Broker> {
+        let c = single_voter(dir).await;
         let b = Arc::new(Broker { cluster: Some(c.clone()), ..broker(dir) });
         c.propose(Cmd::BrokerUp { node: 2, host: "h".into(), port: 9002 }).await.unwrap();
+        let legacy = json(&(2, "h", 9002, 2));
+        assert_eq!(handle(&b, &c, rpc::HEARTBEAT_LEVEL, legacy).await.unwrap(), b"true");
+        c.propose(Cmd::SetVersion { level: 2 }).await.unwrap();
         c.create_topic("t", 1, 1, BTreeMap::new()).await.unwrap();
+        c.check_sessions().await;
+        assert_eq!(c.meta().version, 2);
+        reconcile(&b, &c, &mut HashMap::new()).unwrap();
+        b
+    }
+
+    pub(crate) async fn leased_broker(dir: &std::path::Path) -> Arc<Broker> {
+        let b = mixed_broker(dir).await;
+        let c = b.cluster.as_ref().unwrap();
         let sent = tokio::time::Instant::now();
         let ack = c.on_heartbeat(2, "h".into(), 9002, LEVEL).await;
         c.renew(0, sent, ack);
+        c.check_sessions().await;
+        assert!(c.meta().leases_enabled());
         assert!(c.valid_lease(0));
-        reconcile(&b, &c, &mut HashMap::new()).unwrap();
         b
+    }
+
+    /// FeatureControlManagerTest.testUpdateFeaturesErrorCases: even a registration
+    /// outside the current voter set must support the level before it can be committed.
+    #[tokio::test(start_paused = true)]
+    async fn missing_broker_blocks_leases_but_not_legacy_handoffs() {
+        let dir = std::env::temp_dir().join(format!("vayu-mixed-{}", Uuid::new_v4()));
+        let b = mixed_broker(&dir).await;
+        let c = b.cluster.as_ref().unwrap();
+        c.propose(Cmd::BrokerUp { node: 3, host: "h".into(), port: 9003 }).await.unwrap();
+        c.on_heartbeat(2, "h".into(), 9002, LEVEL).await.unwrap();
+        c.check_sessions().await;
+        assert_eq!(c.propose(Cmd::SetVersion { level: LEVEL }).await.unwrap_err().0, UNSUPPORTED_VERSION);
+        assert!(!c.meta().leases_enabled());
+        c.create_topic("legacy", 2, 1, BTreeMap::new()).await.unwrap();
+        // One partition is on broker 3, which has no RESIGN endpoint.
+        c.propose(Cmd::DeleteTopic { name: "legacy".into() }).await.unwrap();
+        c.raft.shutdown().await.unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// FeatureControlManagerTest.testApplyMetadataVersionChangeRecord and
+    /// ClusterControlManagerTest.testRegistrationWithUnsupportedMetadataVersion.
+    #[tokio::test(start_paused = true)]
+    async fn leases_finalize_once_and_reject_legacy_brokers_after_restart() {
+        use openraft::storage::{RaftLogStorage, RaftStateMachine};
+        use openraft::{RaftLogReader, RaftSnapshotBuilder};
+
+        let dir = std::env::temp_dir().join(format!("vayu-upgrade-{}", Uuid::new_v4()));
+        let b = leased_broker(&dir).await;
+        let c = b.cluster.as_ref().unwrap();
+        let committed = c.quorum().committed;
+        c.check_sessions().await;
+        assert_eq!(c.quorum().committed, committed);
+        c.raft.shutdown().await.unwrap();
+
+        // Apply the controller's actual log to two followers, then reopen their snapshots.
+        let mut log = raft::LogStore::open(&dir.join("raft")).unwrap();
+        let entries = log.get_log_reader().await.try_get_log_entries(..).await.unwrap();
+        for id in [1, 3] {
+            let path = dir.join(format!("follower-{id}"));
+            std::fs::create_dir(&path).unwrap();
+            let (mut sm, _) = raft::StateMachine::open(&path).unwrap();
+            sm.apply(futures_util::stream::iter(entries.iter().cloned().map(|e| Ok((e, None))))).await.unwrap();
+            sm.build_snapshot().await.unwrap();
+            let (restored, _) = raft::StateMachine::open(&path).unwrap();
+            assert_eq!(*restored.meta.lock().unwrap(), c.meta());
+        }
+
+        let restarted = single_voter(&dir).await;
+        restarted.wait_for(Meta::leases_enabled).await;
+        assert!(restarted.meta().leases_enabled());
+        assert!(!restarted.valid_lease(0));
+        for (kind, body) in
+            [(rpc::HEARTBEAT, json(&(2, "old", 9002))), (rpc::HEARTBEAT_LEVEL, json(&(2, "old", 9002, 2)))]
+        {
+            assert_eq!(handle(&b, &restarted, kind, body).await.unwrap(), b"false");
+        }
+        assert!(restarted.sessions.lock().unwrap().seen.is_empty());
+        assert_eq!(restarted.meta().brokers[&2].host, "h");
+        assert!(restarted.meta().leases_enabled());
+        restarted.raft.shutdown().await.unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     /// ReplicationControlManagerTest.testReassignPartitions: the final ISR join
@@ -1523,7 +1615,6 @@ pub(crate) mod tests {
         let dir = std::env::temp_dir().join(format!("vayu-handoff-{}", Uuid::new_v4()));
         let b = leased_broker(&dir).await;
         let c = b.cluster.as_ref().unwrap();
-        c.propose(Cmd::SetVersion { level: LEVEL }).await.unwrap();
         c.propose(Cmd::BrokerUp { node: 3, host: "h".into(), port: 9003 }).await.unwrap();
         c.propose(Cmd::Reassign { topic: "t".into(), partition: 0, target: Some(vec![3]), allow_rf_change: false })
             .await

@@ -7,6 +7,9 @@
 //! the lease, the controller fences a broker only after its session outlives any lease it
 //! could hold. Transfer otherwise requires resignation. Only heartbeats pay for a quorum
 //! ReadIndex, never client reads. See docs/replication.md.
+//!
+//! Brokers can renew ahead of finalization so the switch need not interrupt traffic.
+//! Only the applied metadata level gates enforcement, including for queued replies.
 
 use super::*;
 use crate::metrics;
@@ -57,6 +60,8 @@ impl Lease {
 pub(super) struct Sessions {
     term: Option<u64>,
     pub(super) seen: HashMap<i32, Instant>,
+    /// Kafka BrokerRegistration.supportedFeatures, here a range from zero to this level.
+    pub(super) levels: HashMap<i32, u32>,
 }
 
 impl Sessions {
@@ -65,11 +70,18 @@ impl Sessions {
         if self.term != Some(term) {
             self.term = Some(term);
             self.seen.clear();
+            self.levels.clear();
         }
     }
 
     pub(super) fn expired(&mut self, node: i32, now: Instant) -> bool {
         now.duration_since(*self.seen.entry(node).or_insert(now)) >= SESSION_TIMEOUT
+    }
+
+    pub(super) fn supports(&self, term: u64, node: &i32, level: u32, now: Instant) -> bool {
+        self.term == Some(term)
+            && self.levels.get(node).is_some_and(|max| *max >= level)
+            && self.seen.get(node).is_some_and(|last| now.duration_since(*last) < SESSION_TIMEOUT)
     }
 }
 
@@ -79,7 +91,7 @@ impl Cluster {
     }
 
     pub(crate) fn valid_lease(&self, generation: u64) -> bool {
-        self.lease.lock().unwrap().valid(generation, LeaseTime::now())
+        self.lease.lock().unwrap().valid(generation, LeaseTime::now()) || !self.meta.lock().unwrap().leases_enabled()
     }
 
     pub(crate) fn refused(&self, topic: &str, partition: i32, epoch: i32) {
@@ -108,8 +120,16 @@ impl Cluster {
     /// current term's barrier first. A stale controller cannot grant itself a lease, nor
     /// carry a fence or handoff decision into another term (openraft WriteRequest::with_leader).
     pub(super) async fn controller_write(&self, cmd: Cmd) -> Result<Reply> {
+        // Defer finalization during admission without delaying fencing for a slow learner.
+        let _membership = if matches!(cmd, Cmd::SetVersion { .. }) { Some(self.changing.try_lock()?) } else { None };
         let guard = self.grants.clone().write_owned().await;
         let read = self.raft.ensure_linearizable(openraft::ReadPolicy::ReadIndex).await?;
+        if let Cmd::SetVersion { level } = cmd {
+            // Recheck after any intervening election, registration or legacy heartbeat.
+            if level > LEVEL || !self.can_finalize(level, read.committed_leader_id().term) {
+                return Ok(Err((UNSUPPORTED_VERSION, format!("cannot finalize metadata level {level}"))));
+            }
+        }
         if let Cmd::Fence { node } = cmd {
             let mut sessions = self.sessions.lock().unwrap();
             sessions.enter(read.committed_leader_id().term);
@@ -187,13 +207,17 @@ mod tests {
         assert!(!sessions.expired(2, t));
         let last = t + HEARTBEAT_EVERY;
         sessions.seen.insert(2, last);
+        sessions.levels.insert(2, LEVEL);
+        assert!(sessions.supports(1, &2, LEVEL, last));
         assert!(!sessions.expired(2, last + LEASE));
         let deadline = last + SESSION_TIMEOUT;
         assert!(!sessions.expired(2, deadline - Duration::from_nanos(1)));
         assert!(sessions.expired(2, deadline));
+        assert!(!sessions.supports(1, &2, LEVEL, deadline));
         sessions.seen.insert(2, deadline);
         assert!(!sessions.expired(2, deadline));
         sessions.enter(3);
         assert!(!sessions.expired(2, deadline + SESSION_TIMEOUT));
+        assert!(!sessions.supports(3, &2, LEVEL, deadline + SESSION_TIMEOUT));
     }
 }

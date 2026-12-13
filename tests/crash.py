@@ -40,11 +40,15 @@ def produce(bootstrap, topic, work):
         })
 
     acked, errors, fatal = [], {}, []
+    upgrade = os.environ.get("UPGRADE") == "1"
+    last_ack = [-1] * PARTITIONS
 
     def on_delivery(err, msg):
         if err is None:
             off = msg.offset()  # None when the broker's ack carried no valid offset
             acked.append(f"{msg.partition()} {-1 if off is None else off} {msg.value().decode()}")
+            if upgrade:
+                last_ack[msg.partition()] = int(msg.value())
         else:
             errors[str(err.name())] = errors.get(str(err.name()), 0) + 1
 
@@ -78,8 +82,10 @@ def produce(bootstrap, topic, work):
             p = on_fatal(e, p)
         if time.time() - last > 1:
             last = time.time()
-            with open(f"{work}/progress", "w") as f:
-                f.write(f"{seq} {len(acked)}\n")
+            # A growing total alone can hide an outage on one upgraded leader.
+            with open(f"{work}/progress.tmp", "w") as f:
+                f.write(f"{seq} {len(acked)}" + (f" {min(last_ack)}" if upgrade else "") + "\n")
+            os.rename(f"{work}/progress.tmp", f"{work}/progress")
     while True:
         try:
             left = p.flush(300)
@@ -93,6 +99,9 @@ def produce(bootstrap, topic, work):
         f.write(summary + "\n")
     os.rename(f"{work}/produced.tmp", f"{work}/produced")
     print(f"producer: {summary}", flush=True)
+    # librdkafka retries retriable requests internally. Any final delivery error fails the roll.
+    if upgrade and (not seq or seq != len(acked) or left or errors or fatal):
+        sys.exit(1)
 
 
 def verify(bootstrap, topic, work):
