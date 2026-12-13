@@ -126,7 +126,7 @@ below is a script you can run yourself.
 | [`tests/crash.sh`](tests/crash.sh) | `kill -9` a single node under load, 5 times | 340,216 acked, 0 lost, 0 duplicated |
 | [`tests/failover.sh`](tests/failover.sh) | `kill -9` the partition leader of a 3-node cluster, 10 times | 799,358 acked, 0 lost, 0 duplicated |
 | [`tests/partition.sh`](tests/partition.sh) | Cut, slow and pause network links between nodes, 82 rounds | 6,536,860 acked, 0 lost, 0 duplicated |
-| [`tests/jepsen/`](tests/jepsen/) | Jepsen's Kafka test suite, 5 nodes: partitions, kill, pause, transactions | 0.3.0 release: queue {{JEPSEN_FINAL_QUEUE}}; transactions {{JEPSEN_FINAL_TXN}}; list-append {{JEPSEN_FINAL_LIST_APPEND}} |
+| [`tests/jepsen/`](tests/jepsen/) | Jepsen's Kafka test suite, 5 nodes: partitions, kill, pause, transactions | 0.3.0 release: queue valid: 99,928 ok operations; 35 kills, 27 pauses, 60 partitions; transactions valid: 33,833 ok operations; 26 kills, 31 pauses, 64 partitions; list-append valid (Elle, strict serializable): 27,180 ok operations; 16 kills, 16 pauses, 30 partitions |
 | [`tests/transactions.sh`](tests/transactions.sh) | `kill -9` the transaction coordinator and leaders | 6,000 of 6,000 read exactly once |
 | [`compat/run.sh`](compat/) | 25 scenarios across 5 Kafka clients, plus a perf test | 26 of 26 pass |
 | [`tests/fuzz.rs`](tests/fuzz.rs) | 25,000 malformed requests | no crash, no hang |
@@ -148,8 +148,8 @@ machine. This is not an independent Jepsen analysis.
   by a high-watermark guard on ListOffsets and the second by leader leases.
   [Analysis](tests/jepsen/stale-read.md)
 - With leases, list-append was valid in 2 of 2 15-minute runs. The runs on the release commit:
-  queue {{JEPSEN_FINAL_QUEUE}}, transactions {{JEPSEN_FINAL_TXN}}, list-append
-  {{JEPSEN_FINAL_LIST_APPEND}}.
+  queue valid: 99,928 ok operations; 35 kills, 27 pauses, 60 partitions, transactions valid: 33,833 ok operations; 26 kills, 31 pauses, 64 partitions, list-append
+  valid (Elle, strict serializable): 27,180 ok operations; 16 kills, 16 pauses, 30 partitions.
 
 ## Status
 

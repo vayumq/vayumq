@@ -6,7 +6,7 @@ All notable changes to VayuMQ are listed here. The format follows
 
 ## [Unreleased]
 
-## [0.3.0] - {{RELEASE_DATE}}
+## [0.3.0] - 2026-12-13
 
 Scheduled topics and built-in Postgres CDC now run in a cluster, client reads and writes are
 guarded by leader leases, and there is a Helm chart, a Grafana dashboard, OAUTHBEARER logins,

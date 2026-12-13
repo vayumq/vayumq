@@ -22,14 +22,14 @@ All with `-s`, `--nemesis partition,kill,pause`.
 
 | Workload | Commit | Length | Result |
 |---|---|---|---|
-| queue, `--rate 200 --concurrency 20` | dev `7120eb7` | 1800 s | valid: 73,196 ok operations; 61 kills, 71 pauses, 116 partitions |
+| queue, `--rate 200 --concurrency 20` | dev `7120eb7` | 1800 s | valid: 73,196 ok operations; 29 kills, 34 pauses, 57 partitions |
 | queue, transactions, `--rate 100 --concurrency 20` | dev `7120eb7` | 1800 s | valid: 36,189 ok operations |
 | list-append, `--rate 100 --concurrency 20` | dev `7120eb7` | 900 s | invalid: stale reads after a restart in the same leader epoch ([analysis](stale-read.md)) |
 | list-append | `aec8921` (restart guard) | | invalid: sub-second reads from a deposed leader |
 | list-append | `a099cff` (leader leases) | 900 s, 2 runs | valid, 2 of 2 |
-| queue | release `{{JEPSEN_FINAL_COMMIT}}` | {{JEPSEN_FINAL_DATE}} | {{JEPSEN_FINAL_QUEUE}} |
-| queue, transactions | release `{{JEPSEN_FINAL_COMMIT}}` | {{JEPSEN_FINAL_DATE}} | {{JEPSEN_FINAL_TXN}} |
-| list-append | release `{{JEPSEN_FINAL_COMMIT}}` | {{JEPSEN_FINAL_DATE}} | {{JEPSEN_FINAL_LIST_APPEND}} |
+| queue | release `e6f5fc0` | 2026-12-13 | valid: 99,928 ok operations; 35 kills, 27 pauses, 60 partitions |
+| queue, transactions | release `e6f5fc0` | 2026-12-13 | valid: 33,833 ok operations; 26 kills, 31 pauses, 64 partitions |
+| list-append | release `e6f5fc0` | 2026-12-13 | valid (Elle, strict serializable): 27,180 ok operations; 16 kills, 16 pauses, 30 partitions |
 
 ## Results for 0.2 (2026-12-08, one machine, 5 containers)
 
