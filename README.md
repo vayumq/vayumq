@@ -17,7 +17,7 @@ before it is acknowledged.
 [Documentation](https://vayumq.github.io) · [Quickstart](https://vayumq.github.io/quickstart/) ·
 [Live demo](https://vayumq.github.io/demo/)
 
-[![Watch the 2-minute demo: install, live orders, Postgres CDC, Claude Code and Codex over MCP, load test and kill -9](docs/demo.jpg)](https://vayumq.com/#demo)
+[![Watch the 3-minute demo: install, live orders, Postgres CDC, Claude Code and Codex over MCP, load test and kill -9, three-node cluster failover](docs/demo.jpg)](https://vayumq.com/#demo)
 
 ## Install
 
@@ -129,6 +129,8 @@ below is a script you can run yourself.
 | [`tests/jepsen/`](tests/jepsen/) | Jepsen's Kafka test suite, 5 nodes: partitions, kill, pause, transactions | 0.3.0 release: queue valid: 99,928 ok operations; 35 kills, 27 pauses, 60 partitions; transactions valid: 33,833 ok operations; 26 kills, 31 pauses, 64 partitions; list-append valid (Elle, strict serializable): 27,180 ok operations; 16 kills, 16 pauses, 30 partitions |
 | [`tests/transactions.sh`](tests/transactions.sh) | `kill -9` the transaction coordinator and leaders | 6,000 of 6,000 read exactly once |
 | [`compat/run.sh`](compat/) | 25 scenarios across 5 Kafka clients, plus a perf test | 26 of 26 pass |
+| [`compat/admin-scripts.sh`](compat/README.md#admin-scripts) | Apache Kafka 4.3.1 admin tools against a 3-node cluster, output checked | 18 of 18 scenarios pass |
+| [`tests/upgrade.sh`](tests/upgrade.sh) | Rolling upgrade 0.2.0 → 0.3.0 under load | 60,334 acked, 0 lost, 0 duplicated |
 | [`tests/fuzz.rs`](tests/fuzz.rs) | 25,000 malformed requests | no crash, no hang |
 
 Raw output for these runs is in [`docs/proof/raw/`](docs/proof/raw/). How the tests work is
@@ -147,9 +149,10 @@ machine. This is not an independent Jepsen analysis.
   writes, and a deposed leader could serve reads for under a second. Both are fixed in 0.3.0, the first
   by a high-watermark guard on ListOffsets and the second by leader leases.
   [Analysis](tests/jepsen/stale-read.md)
-- With leases, list-append was valid in 2 of 2 15-minute runs. The runs on the release commit:
-  queue valid: 99,928 ok operations; 35 kills, 27 pauses, 60 partitions, transactions valid: 33,833 ok operations; 26 kills, 31 pauses, 64 partitions, list-append
-  valid (Elle, strict serializable): 27,180 ok operations; 16 kills, 16 pauses, 30 partitions.
+- With leases, list-append was valid in 2 of 2 15-minute runs.
+- On the release commit all three workloads were valid: queue (30 min) 99,928 ok operations,
+  transactions (30 min) 33,833, list-append (15 min, Elle, strict serializable) 27,180, under
+  77 kills, 74 pauses and 154 network partitions in total.
 
 ## Status
 
@@ -157,8 +160,9 @@ VayuMQ is early. Use it for development, CI and internal tools, but not for crit
 yet.
 
 - A single node is the most tested setup.
-- Clustering is new. It has been tested with crashes, network faults and Jepsen's test suite on
-  one machine, but not by an independent Jepsen analysis. [Design and limits](docs/replication.md)
+- Clustering is new. It has been tested with crashes, network faults, a rolling upgrade and
+  Jepsen's test suite, all on one machine: not yet across separate servers, and not by an
+  independent Jepsen analysis. [Design and limits](docs/replication.md)
 - Scheduled delivery and built-in Postgres CDC both run on a single node or a cluster.
   In a cluster, the CDC state partition leader runs the connectors. A new leader takes over
   on failover. [CDC guide](docs/cdc.md)
