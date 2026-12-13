@@ -231,10 +231,10 @@ number of live brokers is refused with `INVALID_REPLICATION_FACTOR`.
 ### Client read and write leases
 
 During a 0.2 to 0.3 roll, Produce, Fetch and ListOffsets continue without lease checks
-until the local broker applies level 3. The controller uses the 0.2 session timeout
+until the local broker applies level 4. The controller uses the 0.2 session timeout
 and moves live leadership without asking for `RESIGN`. Upgraded brokers can already
 renew with an upgraded controller. Only `LEASE_HEARTBEAT` counts as lease support.
-Check each broker's log for `leader leases enabled at metadata level 3` before relying
+Check each broker's log for `leader leases enabled at metadata level 4` before relying
 on lease protection. The expiry counter exists even before the feature is enabled.
 
 In cluster mode a broker records a monotonic timestamp **before** sending each heartbeat,
@@ -523,7 +523,7 @@ OffsetFetch and start reporting lag on the next commit.
   1-2 s. A leader failover takes about 5-9 s in the tests (fencing), Kafka's default is ~9 s.
 - Deterministic simulation and an independent Jepsen analysis are not done; the proof today is the
   tests above (one machine: loopback with three nodes, Docker with five) and the unit tests.
-- Lease safety requires every broker to have applied metadata level 3. A host
+- Lease safety requires every broker to have applied metadata level 4. A host
   suspend that stops the monotonic clock violates the drift bound. TCP and scheduling
   can delay delivery after the final check.
 - Clock skew and disk faults (fsync errors, torn writes beyond the tail) are not injected.
