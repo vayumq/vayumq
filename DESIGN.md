@@ -74,7 +74,7 @@ Storage modes (later, chosen per topic): **fast** (local disk + Raft) and **chea
 | **Now** | Partitioned `__consumer_offsets` and `__transaction_state`; Kafka Connect, MirrorMaker 2 and Kafka Streams end to end; rack awareness and follower fetching; rolling upgrade 0.2 -> 0.3 -> 0.4 tested; deterministic simulation testing |
 | **Next** | Tiered storage on S3; scheduled delivery for share groups; MCP over OAuth for remote agents |
 | **Then** | Schema Registry (Confluent-compatible REST API) with broker-side validation; request-time and controller mutation quotas; Iceberg topics; migration tool; Kubernetes operator; MySQL CDC; large payloads (claim-check to S3); an independent Jepsen analysis (we run Jepsen's test suite ourselves: [results](tests/jepsen/README.md)) |
-| **Enterprise** | SSO + RBAC, audit logs, migration tool with offset preservation, multi-region replication, BYOC control plane, Indian compliance pack (RBI/SEBI), **Oracle / SQL Server / DB2 CDC** |
+| **Enterprise** | SSO + RBAC, audit search with SIEM export and long retention (audit events are Community), migration tool with offset preservation, multi-region replication, BYOC control plane, Indian compliance pack (RBI/SEBI), **Oracle / SQL Server / DB2 CDC** |
 
 ## New features beyond Kafka
 
