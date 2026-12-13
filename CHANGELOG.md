@@ -12,6 +12,19 @@ All notable changes to VayuMQ are listed here. The format follows
   topic and configuration changes, ACLs, users, quotas and MCP calls. Choose `--audit-log FILE`
   or `--audit-topic` on startup. MCP audit files now use the same bounded queue and include
   the shared event fields. Prometheus reports `vayu_audit_events_dropped_total`.
+- Connection limits as in Kafka's `ConnectionQuotas`: `--max-connections`, `--max-connections-per-ip`
+  and `--max-connections-per-ip-overrides`. The `connection_creation_rate` quota can apply to one IP
+  or to the default IP, through AlterClientQuotas and DescribeClientQuotas or `kafka-configs.sh
+  --entity-type ips` (KIP-612). Before, IP entities returned `UNSUPPORTED_VERSION`. A connection
+  over a count limit is closed. A connection over its creation rate is held for its throttle time,
+  then closed. The accept loop never waits, and per-IP state is bounded.
+  [Docs](docs/security.md#connection-limits)
+- ACLs on `DELEGATION_TOKEN` and `USER` resources, the `CREATE_TOKENS`, `DESCRIBE_TOKENS` and
+  `TWO_PHASE_COMMIT` operations, and CIDR hosts such as `10.0.0.0/8` (KIP-1276). `vayu acl` takes
+  `--delegation-token` and `--user-principal`. `tests/acl-quota.sh` checks them with Kafka 4.3.1's
+  `kafka-acls.sh`, `kafka-configs.sh` and verifiable producer.
+- Authorized operations in Metadata, DescribeCluster, DescribeGroups and ConsumerGroupDescribe
+  when the client asks for them.
 - Scheduled topics in cluster mode. Schedule partition leaders use replicated delivery intents
   and producer sequences to resume delivery after failover without losing or duplicating records
   within the producer-id expiration window. `tests/schedule-cluster.sh` checks broker pauses,
@@ -41,6 +54,18 @@ All notable changes to VayuMQ are listed here. The format follows
 
 ### Fixed
 
+- ACL checks now match Kafka in these cases:
+  - DescribeConfigs and IncrementalAlterConfigs on `BROKER_LOGGER` and `CLIENT_METRICS`
+    resources require `DESCRIBE_CONFIGS` or `ALTER_CONFIGS` on the cluster. Before, they had no check.
+  - The idempotent producer's "WRITE on some topic" check now subtracts literal and prefix DENYs
+    and honors `--allow-everyone-if-no-acl-found` (`authorizeByResourceType`).
+  - Produce checks the transactional ID only for transactional records. It refuses transactional
+    records sent without an ID.
+  - FindCoordinator for a share coordinator needs `CLUSTER_ACTION`.
+  - CreateTopics returns a topic's configs and counts only with `DESCRIBE_CONFIGS` on it.
+  - DescribeAcls and DeleteAcls reject filters with unknown codes with `INVALID_REQUEST`.
+  - CreateAcls validates the host pattern and accepts any principal with a colon.
+  - An IPv4 client on an IPv6 socket matches ACLs by its IPv4 address.
 - In a cluster, FindCoordinator waits for enough live brokers to create `__consumer_offsets`
   and `__transaction_state` at the configured replication factor. Early lookups during startup
   could leave too few replicas for coordinator failover and lag reporting.

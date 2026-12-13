@@ -9,12 +9,23 @@
 //! is capped at one second of its quota and still delivered when it puts the client over; the
 //! throttle that follows keeps the rate (Kafka answers a fetch that is over quota empty, which
 //! needs its larger window to avoid starving).
-// Limits: no `request_percentage`, `controller_mutation_rate` or IP (connection rate) quotas; the
-// rate is a token bucket holding one second of quota, not Kafka's 11 one-second samples (the same
-// long-run rate, smaller bursts); quotas are per broker, as in Kafka.
+//!
+//! Connection quotas (ConnectionQuotas in SocketServer.scala, KIP-402, KIP-612): `--max-connections`
+//! (max.connections), `--max-connections-per-ip` and its overrides (max.connections.per.ip,
+//! max.connections.per.ip.overrides), and `connection_creation_rate` per IP or for the default IP,
+//! set with AlterClientQuotas. A connection over a count limit is closed at once; one over its IP's
+//! creation rate is held, unread, for its throttle time and then closed, as Kafka's Acceptor does.
+//! The accept loop never waits: Kafka's acceptor blocks while the broker is at max.connections,
+//! VayuMQ closes the new connection instead.
+// Limits: no `request_percentage` or `controller_mutation_rate` quotas, no broker-wide
+// max.connection.creation.rate; rates are token buckets holding one second of quota, not Kafka's
+// 11 one-second samples (the same long-run rate, smaller bursts); quotas are per broker, as in
+// Kafka. IP quota entities must be addresses (Kafka also resolves host names).
 
 use std::collections::{BTreeMap, HashMap};
-use std::sync::{LazyLock, Mutex};
+use std::net::IpAddr;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
 use kafka_protocol::messages::alter_client_quotas_response::{EntityData, EntryData as AlterClientQuotasEntryResponse};
@@ -25,6 +36,7 @@ use serde::{Deserialize, Serialize};
 
 pub const PRODUCER_BYTE_RATE: &str = "producer_byte_rate";
 pub const CONSUMER_BYTE_RATE: &str = "consumer_byte_rate";
+pub const CONNECTION_CREATION_RATE: &str = "connection_creation_rate";
 const USER: &str = "user";
 const CLIENT_ID: &str = "client-id";
 const IP: &str = "ip";
@@ -81,10 +93,7 @@ fn validate(e: &alter_client_quotas_request::EntryData) -> Result<Vec<Op>, (i16,
         if entity.contains_key(&t) {
             return bad(format!("Invalid client quota entity, duplicate entity entry {t}"));
         }
-        if t == IP {
-            return Err((UNSUPPORTED_VERSION, "IP (connection rate) quotas are not supported".into()));
-        }
-        if t != USER && t != CLIENT_ID {
+        if t != USER && t != CLIENT_ID && t != IP {
             return bad(format!("Unhandled client quota entity type: {t}"));
         }
         if c.entity_name.as_deref() == Some("") {
@@ -92,6 +101,17 @@ fn validate(e: &alter_client_quotas_request::EntryData) -> Result<Vec<Op>, (i16,
         }
         entity.insert(t, c.entity_name.as_ref().map(|n| n.to_string()));
     }
+    // configKeysForEntityType: an IP stands alone and takes only connection_creation_rate (INT).
+    let ip = entity.contains_key(IP);
+    if ip && entity.len() > 1 {
+        return bad("Invalid quota entity combination, IP entity should not be combined with User or ClientId".into());
+    }
+    if let Some(Some(n)) = entity.get(IP)
+        && n.parse::<IpAddr>().is_err()
+    {
+        return bad(format!("{n} is not a valid IP or resolvable host."));
+    }
+    let keys: &[&str] = if ip { &[CONNECTION_CREATION_RATE] } else { &[PRODUCER_BYTE_RATE, CONSUMER_BYTE_RATE] };
     let mut ops = vec![];
     for op in &e.ops {
         let key = op.key.to_string();
@@ -99,10 +119,8 @@ fn validate(e: &alter_client_quotas_request::EntryData) -> Result<Vec<Op>, (i16,
             ops.push((entity.clone(), key, None));
             continue;
         }
-        if key != PRODUCER_BYTE_RATE && key != CONSUMER_BYTE_RATE {
-            return bad(format!(
-                "Invalid configuration key {key} (supported: {PRODUCER_BYTE_RATE}, {CONSUMER_BYTE_RATE})"
-            ));
+        if !keys.contains(&key.as_str()) {
+            return bad(format!("Invalid configuration key {key} (supported: {})", keys.join(", ")));
         }
         let v = op.value;
         if !v.is_finite() {
@@ -110,6 +128,9 @@ fn validate(e: &alter_client_quotas_request::EntryData) -> Result<Vec<Op>, (i16,
         }
         if v <= 0.0 {
             return bad(format!("Quota {key} must be greater than 0"));
+        }
+        if ip && v > i32::MAX as f64 {
+            return bad(format!("Proposed value for {key} is too large for an INT."));
         }
         if v > i64::MAX as f64 {
             return bad(format!("Proposed value for {key} is too large for a LONG."));
@@ -190,6 +211,13 @@ pub fn describe(quotas: &[Quota], r: &DescribeClientQuotasRequest) -> DescribeCl
             }
             (t, _) => return fail(INVALID_REQUEST, format!("Unknown match type {t}")),
         }
+    }
+    let has = |t: &str| exact.contains_key(t) || typed.iter().any(|x| x == t);
+    if has(IP) && (has(USER) || has(CLIENT_ID)) {
+        return fail(
+            INVALID_REQUEST,
+            "Invalid entity filter component combination. IP filter component should not be used with user or clientId filter component.".into(),
+        );
     }
     let wanted = r.components.len();
     let entries = quotas
@@ -298,6 +326,164 @@ pub fn disconnected(conn: u64) {
     LIMITER.lock().unwrap().muted.remove(&conn);
 }
 
+/// Broker connection limits (Kafka max.connections, max.connections.per.ip,
+/// max.connections.per.ip.overrides). None is no limit (Kafka's Int.MaxValue default).
+#[derive(Clone, Debug, Default)]
+pub struct ConnectionLimits {
+    pub max: Option<u32>,
+    pub per_ip: Option<u32>,
+    pub per_ip_overrides: HashMap<IpAddr, u32>,
+}
+
+/// `max.connections.per.ip.overrides`: `ip:count,ip:count`. The last colon splits, so IPv6
+/// addresses work; host names are not accepted (Kafka resolves them once at startup).
+pub fn parse_ip_overrides(s: &str) -> anyhow::Result<HashMap<IpAddr, u32>> {
+    s.split(',')
+        .map(str::trim)
+        .filter(|e| !e.is_empty())
+        .map(|e| {
+            let (ip, n) = e.rsplit_once(':').ok_or_else(|| anyhow::anyhow!("{e:?}: expected ip:count"))?;
+            let ip: IpAddr = ip.trim_matches(['[', ']']).parse().map_err(|_| anyhow::anyhow!("{ip:?} is not an IP"))?;
+            Ok((ip.to_canonical(), n.parse().map_err(|_| anyhow::anyhow!("{n:?} is not a count"))?))
+        })
+        .collect()
+}
+
+/// IPs whose creation-rate bucket is kept; idle (refilled) buckets are dropped beyond this.
+const MAX_RATE_IPS: usize = 10_000;
+/// Throttled connections held open at once; beyond this they are closed at once.
+const MAX_DELAYED_CLOSE: usize = 1_000;
+
+/// Open connections and creation-rate buckets of one broker's listeners (ConnectionQuotas).
+pub struct Connections {
+    limits: ConnectionLimits,
+    state: Mutex<ConnectionState>,
+    delayed: AtomicUsize,
+}
+
+#[derive(Default)]
+struct ConnectionState {
+    total: u32,
+    per_ip: HashMap<IpAddr, u32>,
+    rates: HashMap<IpAddr, (f64, f64, Instant)>, // (rate, tokens, at)
+}
+
+/// What to do with a new connection.
+pub enum Admission {
+    /// Serve it; the slot is given back when dropped.
+    Accept(Slot),
+    /// Close it now (the named limit is reached).
+    Close(&'static str),
+    /// Hold it unread for this long, then close it (connection_creation_rate).
+    Throttle(Duration),
+}
+
+/// One counted connection (ConnectionQuotas.dec on drop).
+pub struct Slot {
+    conns: Arc<Connections>,
+    ip: IpAddr,
+}
+
+impl Drop for Slot {
+    fn drop(&mut self) {
+        let mut st = self.conns.state.lock().unwrap();
+        st.total -= 1;
+        if let Some(n) = st.per_ip.get_mut(&self.ip) {
+            *n -= 1;
+            if *n == 0 {
+                st.per_ip.remove(&self.ip);
+            }
+        }
+    }
+}
+
+/// The IP's connection_creation_rate: its own entity, else the default IP entity
+/// (ConnectionQuotas.connectionRateForIp). Int.MaxValue means no quota, as in Kafka.
+fn ip_rate(quotas: &[Quota], ip: IpAddr) -> Option<f64> {
+    let ip = ip.to_canonical();
+    // Some(None) is the default IP entity; IP entities stand alone (validate).
+    let ip_of = |q: &Quota| match q.entity.get(IP)? {
+        None => Some(None),
+        Some(n) => n.parse::<IpAddr>().ok().map(|a| Some(a.to_canonical())),
+    };
+    let rate = |want| quotas.iter().find(|q| ip_of(q) == Some(want))?.values.get(CONNECTION_CREATION_RATE).copied();
+    rate(Some(ip)).or_else(|| rate(None)).filter(|r| *r < i32::MAX as f64)
+}
+
+impl Connections {
+    pub fn new(limits: ConnectionLimits) -> Arc<Connections> {
+        Arc::new(Connections { limits, state: Mutex::default(), delayed: AtomicUsize::new(0) })
+    }
+
+    /// ConnectionQuotas.inc, in its order: the broker limit, then the IP's creation rate (a
+    /// throttled connection is not counted in it), then the IP's limit. Never waits.
+    pub fn admit(self: &Arc<Self>, ip: IpAddr, quotas: &[Quota]) -> Admission {
+        let ip = ip.to_canonical();
+        let mut st = self.state.lock().unwrap();
+        if self.limits.max.is_some_and(|m| st.total >= m) {
+            return Admission::Close("max.connections");
+        }
+        if let Some(rate) = ip_rate(quotas, ip) {
+            let wait = st.take(ip, rate, Instant::now());
+            if !wait.is_zero() {
+                return Admission::Throttle(wait);
+            }
+        }
+        let open = st.per_ip.get(&ip).copied().unwrap_or(0);
+        let max = self.limits.per_ip_overrides.get(&ip).copied().or(self.limits.per_ip);
+        if max.is_some_and(|m| open >= m) {
+            return Admission::Close("max.connections.per.ip");
+        }
+        st.total += 1;
+        *st.per_ip.entry(ip).or_default() += 1;
+        Admission::Accept(Slot { conns: self.clone(), ip })
+    }
+
+    /// SocketServer.Acceptor's throttled sockets: keep `conn` open, unread, for `d`, then close it.
+    /// At most MAX_DELAYED_CLOSE at once, so a flood cannot pin file descriptors.
+    pub fn close_later<T: Send + 'static>(self: &Arc<Self>, conn: T, d: Duration) {
+        if self.delayed.fetch_add(1, Ordering::Relaxed) >= MAX_DELAYED_CLOSE {
+            self.delayed.fetch_sub(1, Ordering::Relaxed);
+            return;
+        }
+        let me = self.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(d).await;
+            drop(conn);
+            me.delayed.fetch_sub(1, Ordering::Relaxed);
+        });
+    }
+}
+
+impl ConnectionState {
+    /// Take one connection from the IP's bucket (one second of `rate`); the wait if empty.
+    fn take(&mut self, ip: IpAddr, rate: f64, now: Instant) -> Duration {
+        if self.rates.len() >= MAX_RATE_IPS && !self.rates.contains_key(&ip) {
+            // A refilled bucket is the same as none: drop those.
+            self.rates.retain(|_, (r, tokens, at)| *tokens + (now - *at).as_secs_f64() * *r < *r);
+            if self.rates.len() >= MAX_RATE_IPS {
+                // ponytail: more than MAX_RATE_IPS addresses within one second; forgetting all
+                // buckets bounds memory, an LRU would keep the busiest if this ever matters.
+                self.rates.clear();
+            }
+        }
+        let b = self.rates.entry(ip).or_insert((rate, rate, now));
+        if b.0 != rate {
+            *b = (rate, rate, now);
+        }
+        b.1 = (b.1 + (now - b.2).as_secs_f64() * rate).min(rate);
+        b.2 = now;
+        // The rate is a whole number >= 1 (validate), so the wait is at most one second, Kafka's
+        // cap (the quota window). The epsilon keeps float rounding from refusing a full token.
+        if b.1 >= 1.0 - 1e-9 {
+            b.1 -= 1.0;
+            Duration::ZERO
+        } else {
+            Duration::from_secs_f64((1.0 - b.1) / rate)
+        }
+    }
+}
+
 /// Kafka's quota user: the principal name without its type ("User:alice" -> "alice").
 pub fn user_of(principal: &str) -> &str {
     principal.split_once(':').map_or(principal, |(_, n)| n)
@@ -338,7 +524,18 @@ mod tests {
         assert_eq!(code(entry(&[("user", Some(""))], &[(PRODUCER_BYTE_RATE, 1.0, false)])), INVALID_REQUEST);
         assert_eq!(code(entry(&[("user", Some("a")), ("user", Some("b"))], &[])), INVALID_REQUEST);
         assert_eq!(code(entry(&[("group", Some("g"))], &[])), INVALID_REQUEST);
-        assert_eq!(code(entry(&[("ip", Some("1.2.3.4"))], &[])), UNSUPPORTED_VERSION);
+        // IP entities (configKeysForEntityType): alone, an address, only connection_creation_rate (INT).
+        assert_eq!(code(entry(&[("ip", Some("1.2.3.4"))], &[(CONNECTION_CREATION_RATE, 5.0, false)])), 0);
+        assert_eq!(code(entry(&[("ip", Some("2001:db8::1"))], &[(CONNECTION_CREATION_RATE, 5.0, false)])), 0);
+        assert_eq!(code(entry(&[("ip", None)], &[(CONNECTION_CREATION_RATE, 5.0, false)])), 0);
+        assert_eq!(code(entry(&[("ip", Some("1.2.3.4")), ("user", Some("a"))], &[])), INVALID_REQUEST);
+        assert_eq!(code(entry(&[("ip", Some("not-an-ip"))], &[])), INVALID_REQUEST);
+        assert_eq!(code(entry(&[("ip", Some(""))], &[])), INVALID_REQUEST);
+        assert_eq!(code(entry(&[("ip", None)], &[(PRODUCER_BYTE_RATE, 5.0, false)])), INVALID_REQUEST);
+        assert_eq!(code(entry(&[("user", None)], &[(CONNECTION_CREATION_RATE, 5.0, false)])), INVALID_REQUEST);
+        assert_eq!(code(entry(&[("ip", None)], &[(CONNECTION_CREATION_RATE, 2.5, false)])), INVALID_REQUEST);
+        assert_eq!(code(entry(&[("ip", None)], &[(CONNECTION_CREATION_RATE, 3e9, false)])), INVALID_REQUEST);
+        assert_eq!(code(entry(&[("ip", None)], &[(CONNECTION_CREATION_RATE, 0.0, false)])), INVALID_REQUEST);
         assert_eq!(code(entry(&[("user", None)], &[("request_percentage", 50.0, false)])), INVALID_REQUEST);
         assert_eq!(code(entry(&[("user", None)], &[(CONSUMER_BYTE_RATE, 0.0, false)])), INVALID_REQUEST);
         assert_eq!(code(entry(&[("user", None)], &[(CONSUMER_BYTE_RATE, 1.5, false)])), INVALID_REQUEST);
@@ -374,13 +571,14 @@ mod tests {
     #[test]
     fn describe_filters_like_kafka() {
         let mut q = vec![];
-        for (e, v) in [
-            (ent(&[("user", Some("a"))]), 1.0),
-            (ent(&[("user", None)]), 2.0),
-            (ent(&[("user", Some("a")), ("client-id", Some("c"))]), 3.0),
-            (ent(&[("client-id", Some("c"))]), 4.0),
+        for (e, k, v) in [
+            (ent(&[("user", Some("a"))]), PRODUCER_BYTE_RATE, 1.0),
+            (ent(&[("user", None)]), PRODUCER_BYTE_RATE, 2.0),
+            (ent(&[("user", Some("a")), ("client-id", Some("c"))]), PRODUCER_BYTE_RATE, 3.0),
+            (ent(&[("client-id", Some("c"))]), PRODUCER_BYTE_RATE, 4.0),
+            (ent(&[("ip", Some("10.0.0.1"))]), CONNECTION_CREATION_RATE, 5.0),
         ] {
-            apply(&mut q, &[(e, PRODUCER_BYTE_RATE.into(), Some(v))]);
+            apply(&mut q, &[(e, k.into(), Some(v))]);
         }
         let d = |comps: &[(&str, i8, Option<&str>)], strict: bool| {
             let r = DescribeClientQuotasRequest::default().with_strict(strict).with_components(
@@ -399,7 +597,7 @@ mod tests {
             v.sort();
             v
         };
-        assert_eq!(d(&[], false), vec![1, 2, 3, 4]);
+        assert_eq!(d(&[], false), vec![1, 2, 3, 4, 5]);
         assert_eq!(d(&[], true), Vec::<i64>::new());
         assert_eq!(d(&[("user", MATCH_EXACT, Some("a"))], false), vec![1, 3]);
         assert_eq!(d(&[("user", MATCH_EXACT, Some("a"))], true), vec![1]);
@@ -410,6 +608,14 @@ mod tests {
             d(&[("user", MATCH_EXACT, Some("a")), ("user", MATCH_DEFAULT, None)], false),
             vec![-(INVALID_REQUEST as i64)]
         );
+        // IP filters stand alone.
+        assert_eq!(d(&[("ip", MATCH_SPECIFIED, None)], false), vec![5]);
+        assert_eq!(d(&[("ip", MATCH_EXACT, Some("10.0.0.1"))], true), vec![5]);
+        assert_eq!(
+            d(&[("ip", MATCH_DEFAULT, None), ("user", MATCH_SPECIFIED, None)], false),
+            vec![-(INVALID_REQUEST as i64)]
+        );
+        assert_eq!(d(&[("group", MATCH_SPECIFIED, None)], false), vec![-(UNSUPPORTED_VERSION as i64)]);
     }
 
     #[test]
@@ -420,5 +626,121 @@ mod tests {
         let t = record(&q, PRODUCER_BYTE_RATE, "u", "throttle-test", 500);
         assert!(t > Duration::from_millis(450) && t <= Duration::from_millis(500), "{t:?}");
         assert_eq!(record(&q, PRODUCER_BYTE_RATE, "u", "other", 1 << 30), Duration::ZERO, "no quota, no throttle");
+    }
+
+    fn ip(s: &str) -> IpAddr {
+        s.parse().unwrap()
+    }
+
+    fn rate_quotas(parts: &[(Option<&str>, f64)]) -> Vec<Quota> {
+        let mut q = vec![];
+        for (n, v) in parts {
+            apply(&mut q, &[(ent(&[("ip", *n)]), CONNECTION_CREATION_RATE.into(), Some(*v))]);
+        }
+        q
+    }
+
+    /// ConnectionQuotasTest testMaxConnectionsPerIp / testMaxConnectionsPerIpOverrides /
+    /// testNoConnectionLimitsByDefault / testBrokerConnectionLimit: counts, overrides and release.
+    #[test]
+    fn connection_count_limits() {
+        let none = Connections::new(ConnectionLimits::default());
+        let held: Vec<_> = (0..1000).map(|_| none.admit(ip("10.0.0.1"), &[])).collect();
+        assert!(held.iter().all(|a| matches!(a, Admission::Accept(_))), "no limits by default");
+        drop(held);
+        assert_eq!(none.state.lock().unwrap().total, 0);
+
+        let limits = ConnectionLimits {
+            max: Some(5),
+            per_ip: Some(2),
+            per_ip_overrides: parse_ip_overrides("10.0.0.9:3, [::1]:0").unwrap(),
+        };
+        let c = Connections::new(limits);
+        let accept = |a: Admission| match a {
+            Admission::Accept(s) => Some(s),
+            _ => None,
+        };
+        let a1 = accept(c.admit(ip("10.0.0.1"), &[])).unwrap();
+        let _a2 = accept(c.admit(ip("::ffff:10.0.0.1"), &[])).unwrap(); // the same client
+        assert!(matches!(c.admit(ip("10.0.0.1"), &[]), Admission::Close("max.connections.per.ip")));
+        drop(a1);
+        let _a3 = accept(c.admit(ip("10.0.0.1"), &[])).unwrap(); // a slot came back
+        let o: Vec<_> = (0..3).map(|_| accept(c.admit(ip("10.0.0.9"), &[])).unwrap()).collect();
+        assert!(matches!(c.admit(ip("::1"), &[]), Admission::Close("max.connections"))); // 5 open
+        drop(o);
+        assert!(matches!(c.admit(ip("::1"), &[]), Admission::Close("max.connections.per.ip"))); // override 0
+        let st = c.state.lock().unwrap();
+        assert_eq!((st.total, st.per_ip.len()), (2, 1), "IPs without connections are forgotten");
+    }
+
+    #[test]
+    fn overrides_parse() {
+        let o = parse_ip_overrides("127.0.0.1:200, 2001:db8::1:5,").unwrap();
+        assert_eq!((o[&ip("127.0.0.1")], o[&ip("2001:db8::1")]), (200, 5));
+        assert!(parse_ip_overrides("localhost:5").is_err());
+        assert!(parse_ip_overrides("1.2.3.4").is_err());
+        assert!(parse_ip_overrides("1.2.3.4:-1").is_err());
+        assert!(parse_ip_overrides("").unwrap().is_empty());
+    }
+
+    /// connection_creation_rate (KIP-612): the IP's own quota, else the default IP's; a burst of
+    /// one second, then the rate; a throttled connection is not counted.
+    #[test]
+    fn connection_rate_window() {
+        let q = rate_quotas(&[(None, 2.0), (Some("10.0.0.5"), 1.0), (Some("10.0.0.6"), i32::MAX as f64)]);
+        assert_eq!(ip_rate(&q, ip("10.0.0.1")), Some(2.0));
+        assert_eq!(ip_rate(&q, ip("::ffff:10.0.0.5")), Some(1.0));
+        assert_eq!(ip_rate(&q, ip("10.0.0.6")), None, "Int.MaxValue is no quota");
+        assert_eq!(ip_rate(&[], ip("10.0.0.1")), None);
+
+        let mut st = ConnectionState::default();
+        let t0 = Instant::now();
+        let at = |ms| t0 + Duration::from_millis(ms);
+        let a = ip("10.0.0.1");
+        assert!(st.take(a, 2.0, at(0)).is_zero() && st.take(a, 2.0, at(0)).is_zero());
+        let secs = |d: Duration| d.as_secs_f64();
+        assert!((secs(st.take(a, 2.0, at(0))) - 0.5).abs() < 1e-6);
+        assert!((secs(st.take(a, 2.0, at(100))) - 0.4).abs() < 1e-6, "the throttled one was not counted");
+        assert!(st.take(a, 2.0, at(600)).is_zero());
+        assert!(!st.take(a, 2.0, at(600)).is_zero());
+        // Another IP has its own bucket; at rate 1 the wait is at most the one-second window.
+        assert!(st.take(ip("10.0.0.2"), 2.0, at(600)).is_zero());
+        assert!(st.take(ip("10.0.0.3"), 1.0, at(0)).is_zero());
+        assert!((secs(st.take(ip("10.0.0.3"), 1.0, at(0))) - 1.0).abs() < 1e-6);
+        // A changed quota starts afresh.
+        assert!(st.take(a, 3.0, at(600)).is_zero());
+
+        // Through admit: throttled, then accepted once the bucket refills.
+        let c = Connections::new(ConnectionLimits::default());
+        let q = rate_quotas(&[(Some("10.0.0.7"), 1.0)]);
+        let _s = c.admit(ip("10.0.0.7"), &q);
+        assert!(matches!(c.admit(ip("10.0.0.7"), &q), Admission::Throttle(d) if d > Duration::ZERO));
+        assert!(matches!(c.admit(ip("10.0.0.8"), &q), Admission::Accept(_)), "no quota for this IP");
+    }
+
+    /// Bounded memory under many source addresses: idle buckets go, and a flood of fresh ones
+    /// cannot grow the map past MAX_RATE_IPS.
+    #[test]
+    fn rate_buckets_are_evicted() {
+        let t0 = Instant::now();
+        let t2 = t0 + Duration::from_secs(2);
+        let many = |i: usize| IpAddr::from(std::net::Ipv6Addr::from(0x2001_0db8_u128 << 96 | i as u128));
+        let fill = |st: &mut ConnectionState, ips: std::ops::Range<usize>, now| {
+            for i in ips {
+                assert!(st.take(many(i), 1.0, now).is_zero());
+            }
+        };
+        let mut st = ConnectionState::default();
+        fill(&mut st, 0..MAX_RATE_IPS, t0);
+        assert_eq!(st.rates.len(), MAX_RATE_IPS);
+        // All still refilling: the map is reset instead of growing.
+        st.take(many(MAX_RATE_IPS), 1.0, t0);
+        assert_eq!(st.rates.len(), 1);
+        // Two seconds later the first half is full again (idle) and dropped, the rest kept.
+        let mut st = ConnectionState::default();
+        fill(&mut st, 0..MAX_RATE_IPS / 2, t0);
+        fill(&mut st, MAX_RATE_IPS / 2..MAX_RATE_IPS, t2);
+        st.take(many(MAX_RATE_IPS), 1.0, t2);
+        assert_eq!(st.rates.len(), MAX_RATE_IPS / 2 + 1);
     }
 }

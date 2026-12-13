@@ -144,6 +144,8 @@ pub async fn run(
     tls: Option<Arc<rustls::ServerConfig>>,
 ) -> Result<()> {
     let mut tasks = tokio::task::JoinSet::new();
+    // One count for all client listeners, as Kafka's ConnectionQuotas (cluster traffic has its own port).
+    let conns = quota::Connections::new(sec.cfg.connections.clone());
     for l in listeners {
         let listen = l.addr.clone();
         let listener = TcpListener::bind(&listen).await.with_context(|| {
@@ -155,7 +157,7 @@ pub async fn run(
             (true, Some(c)) => Some(tokio_rustls::TlsAcceptor::from(c.clone())),
             (true, None) => bail!("listener {listen} is {:?} but no --ssl-cert/--ssl-key was given", l.protocol),
         };
-        let (broker, sec) = (broker.clone(), sec.clone());
+        let (broker, sec, conns) = (broker.clone(), sec.clone(), conns.clone());
         tasks.spawn(async move {
             loop {
                 // Kafka's Acceptor never exits on an accept error: out of fds (EMFILE) or a peer
@@ -172,11 +174,25 @@ pub async fn run(
                     tracing::debug!("{peer}: set TCP_NODELAY: {e}");
                     continue;
                 }
+                // ConnectionQuotas.inc, without blocking this loop.
+                let slot = match sec.with_quotas(|q| conns.admit(peer.ip(), q)) {
+                    quota::Admission::Accept(slot) => slot,
+                    quota::Admission::Close(limit) => {
+                        tracing::debug!("{peer}: connection closed, {limit} reached");
+                        continue;
+                    }
+                    quota::Admission::Throttle(d) => {
+                        tracing::debug!("{peer}: connection_creation_rate reached, closing in {d:?}");
+                        conns.close_later(sock, d);
+                        continue;
+                    }
+                };
                 let (broker, sec, acceptor) = (broker.clone(), sec.clone(), acceptor.clone());
                 let (port, sasl) = (l.advertised_port, l.protocol.sasl());
                 metrics::add(&metrics::CONNECTIONS_TOTAL, 1);
                 metrics::CONNECTIONS.fetch_add(1, Relaxed);
                 tokio::spawn(async move {
+                    let _slot = slot;
                     let anon = || "User:ANONYMOUS".to_string();
                     let res = match acceptor {
                         None => {
@@ -433,6 +449,7 @@ pub(crate) async fn handle(b: &Arc<Broker>, sess: &auth::Session, conn: u64, mut
                         az.changed("create_topic", &t.name);
                     }
                 }
+                apis::create_topics_configs(&az, &mut resp);
                 resp.topics.extend(denied);
                 done(ResponseKind::CreateTopics(resp))
             })
@@ -558,9 +575,10 @@ pub(crate) async fn handle(b: &Arc<Broker>, sess: &auth::Session, conn: u64, mut
         },
         RequestKind::ConsumerGroupDescribe(mut r) => {
             let denied = apis::consumer_group_describe(&az, &mut r);
+            let with_ops = r.include_authorized_operations;
             Box::pin(async move {
                 let mut resp = group::consumer_group_describe(&b, r, version).await;
-                apis::consumer_group_describe_topics(&az, &mut resp);
+                apis::consumer_group_describe_topics(&az, with_ops, &mut resp);
                 resp.groups.extend(denied);
                 done(ResponseKind::ConsumerGroupDescribe(resp))
             })
@@ -596,7 +614,9 @@ pub(crate) async fn handle(b: &Arc<Broker>, sess: &auth::Session, conn: u64, mut
             done(ResponseKind::ListGroups(apis::list_groups(&az, group::list_groups(&b, r, version).await)))
         }),
         RequestKind::DescribeGroups(r) => Box::pin(async move {
-            done(ResponseKind::DescribeGroups(apis::describe_groups(&az, group::describe_groups(&b, r, version).await)))
+            let with_ops = version >= 3 && r.include_authorized_operations;
+            let resp = group::describe_groups(&b, r, version).await;
+            done(ResponseKind::DescribeGroups(apis::describe_groups(&az, with_ops, resp)))
         }),
         RequestKind::DeleteGroups(mut r) => {
             let denied = apis::delete_groups(&az, &mut r);
@@ -687,7 +707,13 @@ pub(crate) async fn handle(b: &Arc<Broker>, sess: &auth::Session, conn: u64, mut
             })
         }
         RequestKind::DescribeCluster(r) => Box::pin(async move {
+            // AuthHelper.computeDescribeClusterResponse: operations only with DESCRIBE on the cluster.
+            let with_ops = r.include_cluster_authorized_operations;
             let mut resp = admin::describe_cluster(&b, r, version).await;
+            if with_ops {
+                resp.cluster_authorized_operations =
+                    if az.cluster(acl::DESCRIBE) { az.operations(acl::CLUSTER, acl::CLUSTER_NAME) } else { 0 };
+            }
             for br in resp.brokers.iter_mut().filter(|br| br.broker_id.0 == b.node_id) {
                 br.port = port; // each listener advertises its own port
             }
@@ -953,6 +979,7 @@ async fn metadata(b: &Broker, req: MetadataRequest, az: &auth::Authz, port: i32)
             .with_name(Some(TopicName(StrBytes::from_string(name))))
             .with_error_code(auth::TOPIC_AUTHORIZATION_FAILED)
     };
+    let (topic_ops, cluster_ops) = (req.include_topic_authorized_operations, req.include_cluster_authorized_operations);
     let mut topics = vec![];
     match req.topics {
         None => {
@@ -1033,10 +1060,27 @@ async fn metadata(b: &Broker, req: MetadataRequest, az: &auth::Authz, port: i32)
                 .with_port(port)
         })
         .collect();
+    // KafkaApis.handleTopicMetadataRequest (v8+): authorized operations of the topics it
+    // describes (not of those it refuses), and of the cluster (v8-10) with DESCRIBE on it.
+    if topic_ops {
+        for t in
+            topics.iter_mut().filter(|t| ![auth::TOPIC_AUTHORIZATION_FAILED, UNKNOWN_TOPIC_ID].contains(&t.error_code))
+        {
+            if let Some(name) = &t.name {
+                t.topic_authorized_operations = az.operations(acl::TOPIC, name);
+            }
+        }
+    }
+    let cluster_authorized_operations = match cluster_ops {
+        false => i32::MIN,
+        true if az.cluster(acl::DESCRIBE) => az.operations(acl::CLUSTER, acl::CLUSTER_NAME),
+        true => 0,
+    };
     MetadataResponse::default()
         .with_brokers(brokers)
         .with_cluster_id(Some(StrBytes::from_static_str("vayumq")))
         .with_controller_id(BrokerId(b.controller_id()))
+        .with_cluster_authorized_operations(cluster_authorized_operations)
         .with_topics(topics)
 }
 

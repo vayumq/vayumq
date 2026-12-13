@@ -660,7 +660,8 @@ fn acl_code(v: &Value, k: &str, names: &[(&str, i8)]) -> Result<i8> {
     let s = v[k].as_str().unwrap_or("").to_ascii_lowercase().replace([' ', '_', '-'], "");
     names.iter().find(|(n, _)| *n == s).map(|x| x.1).ok_or_else(|| anyhow::anyhow!("unknown {k} {:?}", v[k]))
 }
-const RES: &[(&str, i8)] = &[("topic", 2), ("group", 3), ("cluster", 4), ("transactionalid", 5)];
+const RES: &[(&str, i8)] =
+    &[("topic", 2), ("group", 3), ("cluster", 4), ("transactionalid", 5), ("delegationtoken", 6), ("user", 7)];
 const PAT: &[(&str, i8)] = &[("literal", 3), ("prefixed", 4)];
 const OPS: &[(&str, i8)] = &[
     ("all", 2),
@@ -674,6 +675,9 @@ const OPS: &[(&str, i8)] = &[
     ("describeconfigs", 10),
     ("alterconfigs", 11),
     ("idempotentwrite", 12),
+    ("createtokens", 13),
+    ("describetokens", 14),
+    ("twophasecommit", 15),
 ];
 const PERM: &[(&str, i8)] = &[("deny", 2), ("allow", 3)];
 

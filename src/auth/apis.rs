@@ -44,6 +44,8 @@ use crate::server::Broker;
 // ConfigResource.Type
 const CONFIG_TOPIC: i8 = 2;
 const CONFIG_BROKER: i8 = 4;
+const CONFIG_BROKER_LOGGER: i8 = 8;
+const CONFIG_CLIENT_METRICS: i8 = 16;
 const CONFIG_GROUP: i8 = 32;
 
 fn ppr(index: i32, code: i16) -> PartitionProduceResponse {
@@ -54,12 +56,32 @@ fn ppr(index: i32, code: i16) -> PartitionProduceResponse {
         .with_log_start_offset(-1)
 }
 
-/// Produce (KafkaApis.handleProduceRequest): WRITE on the transactional id, WRITE per topic.
-/// For `vayu.schedule`, also WRITE on every record's target topic, or scheduling would be a
-/// way to write where the client may not.
+/// RequestUtils.hasTransactionalRecords: some v2 batch has the transactional attribute (bit 4).
+/// Malformed bytes are left for produce validation to answer.
+fn transactional(records: Option<&Bytes>) -> bool {
+    let mut b: &[u8] = records.map_or(&[], |r| &r[..]);
+    // RecordBatch header: baseOffset(8) batchLength(4) partitionLeaderEpoch(4) magic(1) crc(4)
+    // attributes(2), big-endian.
+    while b.len() >= 23 {
+        if b[16] >= 2 && b[22] & 0x10 != 0 {
+            return true;
+        }
+        let next = i32::from_be_bytes([b[8], b[9], b[10], b[11]]);
+        match usize::try_from(next).ok().and_then(|n| n.checked_add(12)) {
+            Some(n) if n <= b.len() => b = &b[n..],
+            _ => break,
+        }
+    }
+    false
+}
+
+/// Produce (KafkaApis.handleProduceRequest): transactional records need WRITE on the
+/// transactional id (and one), then WRITE per topic. For `vayu.schedule`, also WRITE on every
+/// record's target topic, or scheduling would be a way to write where the client may not.
 pub fn produce(az: &Authz, r: &mut ProduceRequest) -> Vec<(TopicName, PartitionProduceResponse)> {
     let mut out = vec![];
-    let txn_denied = r.transactional_id.as_ref().is_some_and(|t| !az.ok(acl::WRITE, acl::TRANSACTIONAL_ID, t));
+    let txn = r.topic_data.iter().flat_map(|t| &t.partition_data).any(|p| transactional(p.records.as_ref()));
+    let txn_denied = txn && r.transactional_id.as_ref().is_none_or(|t| !az.ok(acl::WRITE, acl::TRANSACTIONAL_ID, t));
     for t in &mut r.topic_data {
         let topic_ok = !txn_denied && az.topic(acl::WRITE, &t.name);
         let code = if txn_denied { TRANSACTIONAL_ID_AUTHORIZATION_FAILED } else { TOPIC_AUTHORIZATION_FAILED };
@@ -133,8 +155,9 @@ pub fn list_offsets(az: &Authz, r: &mut ListOffsetsRequest) -> Vec<ListOffsetsTo
     out
 }
 
-/// InitProducerId: WRITE on the transactional id, else IDEMPOTENT_WRITE on the cluster or
-/// WRITE on some topic. Some(response) = denied.
+/// InitProducerId (KafkaApis.handleInitProducerIdRequest): WRITE on the transactional id, else
+/// IDEMPOTENT_WRITE on the cluster or WRITE on some topic (authorizeByResourceType).
+/// Some(response) = denied.
 pub fn init_producer_id(az: &Authz, r: &InitProducerIdRequest) -> Option<InitProducerIdResponse> {
     let code = match &r.transactional_id {
         Some(t) if !az.ok(acl::WRITE, acl::TRANSACTIONAL_ID, t) => TRANSACTIONAL_ID_AUTHORIZATION_FAILED,
@@ -151,6 +174,19 @@ pub fn init_producer_id(az: &Authz, r: &InitProducerIdRequest) -> Option<InitPro
             .with_producer_id(ProducerId(-1))
             .with_producer_epoch(-1),
     )
+}
+
+/// CreateTopics, after the handler (ReplicationControlManager.createTopic): a created topic's
+/// configs, partition count and replication factor are only returned with DESCRIBE_CONFIGS on it
+/// (ControllerApis checks it with logIfDenied false).
+pub fn create_topics_configs(az: &Authz, resp: &mut CreateTopicsResponse) {
+    for t in resp.topics.iter_mut().filter(|t| t.error_code == 0 && !az.may(acl::DESCRIBE_CONFIGS, acl::TOPIC, &t.name))
+    {
+        t.topic_config_error_code = TOPIC_AUTHORIZATION_FAILED;
+        t.num_partitions = -1;
+        t.replication_factor = -1;
+        t.configs = Some(vec![]);
+    }
 }
 
 /// CreateTopics (ControllerApis.createTopics): CREATE on the cluster, or CREATE per topic.
@@ -268,12 +304,15 @@ pub fn offset_delete(az: &Authz, r: &mut OffsetDeleteRequest) -> Result<Vec<Offs
     Ok(out)
 }
 
-/// Config resources (ConfigHelper / ControllerApis.authorizeAlterResource): topics by name,
-/// the broker via the cluster, groups by name. Some(error) = denied.
+/// Config resources (ConfigHelper.handleDescribeConfigsRequest /
+/// ControllerApis.authorizeAlterResource): topics by name, the broker, broker loggers and client
+/// metrics via the cluster, groups by name. Some(error) = denied.
 fn config_denied(az: &Authz, op: i8, resource_type: i8, name: &str) -> Option<i16> {
     match resource_type {
         CONFIG_TOPIC if !az.topic(op, name) => Some(TOPIC_AUTHORIZATION_FAILED),
-        CONFIG_BROKER if !az.cluster(op) => Some(CLUSTER_AUTHORIZATION_FAILED),
+        CONFIG_BROKER | CONFIG_BROKER_LOGGER | CONFIG_CLIENT_METRICS if !az.cluster(op) => {
+            Some(CLUSTER_AUTHORIZATION_FAILED)
+        }
         CONFIG_GROUP if !az.group(op, name) => Some(GROUP_AUTHORIZATION_FAILED),
         _ => None,
     }
@@ -318,7 +357,9 @@ pub fn incremental_alter_configs(
     out
 }
 
-/// FindCoordinator: DESCRIBE on the group (transactional ids: on the id). Applied to the response.
+/// FindCoordinator (KafkaApis.handleFindCoordinatorRequest): DESCRIBE on the group, on the
+/// transactional id, or CLUSTER_ACTION for a share coordinator (brokers only). Applied to the
+/// response.
 pub fn find_coordinator(
     az: &Authz,
     key_type: i8,
@@ -329,6 +370,7 @@ pub fn find_coordinator(
     let denied = |k: &str| match key_type {
         0 => (!az.group(acl::DESCRIBE, k)).then_some(GROUP_AUTHORIZATION_FAILED),
         1 => (!az.ok(acl::DESCRIBE, acl::TRANSACTIONAL_ID, k)).then_some(TRANSACTIONAL_ID_AUTHORIZATION_FAILED),
+        2 => (!az.cluster(acl::CLUSTER_ACTION)).then_some(CLUSTER_AUTHORIZATION_FAILED),
         _ => None,
     };
     if version < 4
@@ -388,9 +430,13 @@ pub fn consumer_group_describe(az: &Authz, r: &mut ConsumerGroupDescribeRequest)
 }
 
 /// ConsumerGroupDescribe: a group whose (target) assignments name a topic the client may not
-/// DESCRIBE is answered TOPIC_AUTHORIZATION_FAILED instead.
-pub fn consumer_group_describe_topics(az: &Authz, resp: &mut ConsumerGroupDescribeResponse) {
+/// DESCRIBE is answered TOPIC_AUTHORIZATION_FAILED instead; the others carry their authorized
+/// operations when asked for.
+pub fn consumer_group_describe_topics(az: &Authz, with_ops: bool, resp: &mut ConsumerGroupDescribeResponse) {
     for g in &mut resp.groups {
+        if with_ops && g.error_code == 0 {
+            g.authorized_operations = az.operations(acl::GROUP, &g.group_id);
+        }
         let hidden = g
             .members
             .iter()
@@ -537,13 +583,17 @@ pub fn list_groups(az: &Authz, mut resp: ListGroupsResponse) -> ListGroupsRespon
     resp
 }
 
-pub fn describe_groups(az: &Authz, mut resp: DescribeGroupsResponse) -> DescribeGroupsResponse {
+/// DescribeGroups (KafkaApis.handleDescribeGroupsRequest): DESCRIBE per group; the authorized
+/// operations of each described group when asked for (v3+).
+pub fn describe_groups(az: &Authz, with_ops: bool, mut resp: DescribeGroupsResponse) -> DescribeGroupsResponse {
     for g in &mut resp.groups {
         if !az.group(acl::DESCRIBE, &g.group_id) {
             *g = DescribedGroup::default()
                 .with_group_id(g.group_id.clone())
                 .with_error_code(GROUP_AUTHORIZATION_FAILED)
                 .with_error_message(None);
+        } else if with_ops && g.error_code == 0 {
+            g.authorized_operations = az.operations(acl::GROUP, &g.group_id);
         }
     }
     resp
@@ -667,6 +717,9 @@ pub fn describe_acls(az: &Authz, r: DescribeAclsRequest) -> DescribeAclsResponse
         r.operation,
         r.permission_type,
     );
+    if let Err(e) = f.validate() {
+        return resp.with_error_code(INVALID_REQUEST).with_error_message(Some(s(e)));
+    }
     let mut grouped: BTreeMap<(i8, String, i8), Vec<AclDescription>> = BTreeMap::new();
     for a in az.sec.acls().into_iter().filter(|a| f.matches(a)) {
         grouped.entry((a.resource_type, a.name.clone(), a.pattern)).or_default().push(
@@ -716,30 +769,40 @@ pub async fn delete_acls(az: &Authz, r: DeleteAclsRequest) -> DeleteAclsResponse
             )
         })
         .collect();
-    let removed = az.sec.delete_acls(filters).await;
+    // AclControlManager.deleteAcls: an invalid filter fails alone; the others still apply.
+    let invalid: Vec<Option<String>> = filters.iter().map(|f| f.validate().err()).collect();
+    let valid = filters.into_iter().zip(&invalid).filter(|(_, e)| e.is_none()).map(|(f, _)| f).collect();
+    let removed = az.sec.delete_acls(valid).await;
     let results = match removed {
         Err(e) => r.filters.iter().map(|_| fail(-1, &format!("{e:#}"))).collect(),
-        Ok(removed) => removed
-            .into_iter()
-            .map(|acls| {
-                DeleteAclsFilterResult::default().with_error_message(None).with_matching_acls(
-                    acls.into_iter()
-                        .map(|a| {
-                            audit_acl(az, "delete_acl", &a);
-                            DeleteAclsMatchingAcl::default()
-                                .with_error_message(None)
-                                .with_resource_type(a.resource_type)
-                                .with_resource_name(s(a.name))
-                                .with_pattern_type(a.pattern)
-                                .with_principal(s(a.principal))
-                                .with_host(s(a.host))
-                                .with_operation(a.operation)
-                                .with_permission_type(a.permission)
-                        })
-                        .collect(),
-                )
-            })
-            .collect(),
+        Ok(removed) => {
+            let mut removed = removed.into_iter();
+            invalid
+                .into_iter()
+                .map(|e| match e {
+                    Some(e) => fail(INVALID_REQUEST, &e),
+                    None => DeleteAclsFilterResult::default().with_error_message(None).with_matching_acls(
+                        removed
+                            .next()
+                            .unwrap_or_default()
+                            .into_iter()
+                            .map(|a| {
+                                audit_acl(az, "delete_acl", &a);
+                                DeleteAclsMatchingAcl::default()
+                                    .with_error_message(None)
+                                    .with_resource_type(a.resource_type)
+                                    .with_resource_name(s(a.name))
+                                    .with_pattern_type(a.pattern)
+                                    .with_principal(s(a.principal))
+                                    .with_host(s(a.host))
+                                    .with_operation(a.operation)
+                                    .with_permission_type(a.permission)
+                            })
+                            .collect(),
+                    ),
+                })
+                .collect()
+        }
     };
     DeleteAclsResponse::default().with_filter_results(results)
 }
@@ -935,6 +998,169 @@ mod tests {
         Acl { permission: acl::DENY, ..allow(rt, name, acl::LITERAL, op) }
     }
 
+    fn deny_prefix(rt: i8, name: &str, op: i8) -> Acl {
+        Acl { permission: acl::DENY, ..allow(rt, name, acl::PREFIXED, op) }
+    }
+
+    /// A v2 batch header (61 bytes, no records), transactional or not.
+    fn batch(transactional: bool) -> Bytes {
+        let mut b = vec![0u8; 61];
+        b[8..12].copy_from_slice(&49i32.to_be_bytes());
+        b[16] = 2;
+        b[22] = if transactional { 0x10 } else { 0 };
+        Bytes::from(b)
+    }
+
+    #[test]
+    fn transactional_records_and_coordinators() {
+        let d = tmp("txn");
+        let az = authz(&d, vec![allow(acl::TOPIC, "t", acl::LITERAL, acl::WRITE)], false);
+        let req = |txn: Option<&str>, records: Bytes| {
+            ProduceRequest::default().with_transactional_id(txn.map(|t| TransactionalId(s(t)))).with_topic_data(vec![
+                TopicProduceData::default()
+                    .with_name(tn("t"))
+                    .with_partition_data(vec![PartitionProduceData::default().with_records(Some(records))]),
+            ])
+        };
+        // KafkaApis.handleProduceRequest: the transactional id is checked only for transactional records.
+        assert!(produce(&az, &mut req(Some("tx"), batch(false))).is_empty());
+        assert_eq!(
+            produce(&az, &mut req(Some("tx"), batch(true)))[0].1.error_code,
+            TRANSACTIONAL_ID_AUTHORIZATION_FAILED
+        );
+        assert_eq!(produce(&az, &mut req(None, batch(true)))[0].1.error_code, TRANSACTIONAL_ID_AUTHORIZATION_FAILED);
+        // The second batch is the transactional one; a bad length stops the scan without panicking.
+        let two = Bytes::from([batch(false), batch(true)].concat());
+        assert!(transactional(Some(&two)));
+        let mut bad = batch(false).to_vec();
+        bad[8..12].copy_from_slice(&i32::MIN.to_be_bytes());
+        assert!(!transactional(Some(&Bytes::from(bad))) && !transactional(Some(&Bytes::from_static(b"short"))));
+        let az = authz(
+            &d,
+            vec![
+                allow(acl::TRANSACTIONAL_ID, "tx", acl::LITERAL, acl::WRITE),
+                allow(acl::TOPIC, "t", acl::LITERAL, acl::WRITE),
+            ],
+            false,
+        );
+        assert!(produce(&az, &mut req(Some("tx"), batch(true))).is_empty());
+        // FindCoordinator for a share coordinator needs CLUSTER_ACTION.
+        let resp = FindCoordinatorResponse::default().with_node_id(BrokerId(0)).with_host(s("h")).with_port(9092);
+        assert_eq!(find_coordinator(&az, 2, resp.clone(), 3, "g:t:0").error_code, CLUSTER_AUTHORIZATION_FAILED);
+        let az = authz(&d, vec![allow(acl::CLUSTER, acl::CLUSTER_NAME, acl::LITERAL, acl::CLUSTER_ACTION)], false);
+        assert_eq!(find_coordinator(&az, 2, resp, 3, "g:t:0").error_code, 0);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn authorized_operations_and_create_topic_configs() {
+        let d = tmp("ops");
+        let az = authz(
+            &d,
+            vec![
+                allow(acl::TOPIC, "t", acl::LITERAL, acl::WRITE),
+                allow(acl::TOPIC, "t", acl::LITERAL, acl::ALTER_CONFIGS),
+                allow(acl::GROUP, "g", acl::LITERAL, acl::ALL),
+                deny(acl::GROUP, "g", acl::DELETE),
+            ],
+            false,
+        );
+        let bits = |ops: &[i8]| ops.iter().fold(0, |b, o| b | 1 << o);
+        // WRITE implies DESCRIBE, ALTER_CONFIGS implies DESCRIBE_CONFIGS (AuthHelper.authorizedOperations).
+        assert_eq!(
+            az.operations(acl::TOPIC, "t"),
+            bits(&[acl::WRITE, acl::DESCRIBE, acl::ALTER_CONFIGS, acl::DESCRIBE_CONFIGS])
+        );
+        assert_eq!(
+            az.operations(acl::GROUP, "g"),
+            bits(&[acl::READ, acl::DESCRIBE, acl::DESCRIBE_CONFIGS, acl::ALTER_CONFIGS])
+        );
+        assert_eq!(az.operations(acl::CLUSTER, acl::CLUSTER_NAME), 0);
+        let dg = || {
+            DescribeGroupsResponse::default()
+                .with_groups(vec![DescribedGroup::default().with_group_id(GroupId(s("g")))])
+        };
+        assert_eq!(describe_groups(&az, true, dg()).groups[0].authorized_operations, az.operations(acl::GROUP, "g"));
+        assert_eq!(describe_groups(&az, false, dg()).groups[0].authorized_operations, i32::MIN);
+        // CreateTopics: no DESCRIBE_CONFIGS, no configs or counts in the answer.
+        let created = |n: &str| {
+            CreatableTopicResult::default().with_name(tn(n)).with_num_partitions(3).with_replication_factor(1)
+        };
+        let mut resp = CreateTopicsResponse::default().with_topics(vec![created("t"), created("u")]);
+        create_topics_configs(&az, &mut resp);
+        assert_eq!((resp.topics[0].topic_config_error_code, resp.topics[0].num_partitions), (0, 3));
+        assert_eq!(
+            (resp.topics[1].topic_config_error_code, resp.topics[1].num_partitions),
+            (TOPIC_AUTHORIZATION_FAILED, -1)
+        );
+        // Broker loggers and client metrics are cluster resources.
+        let res = |t: i8| DescribeConfigsResource::default().with_resource_type(t).with_resource_name(s("x"));
+        let mut r = DescribeConfigsRequest::default()
+            .with_resources(vec![res(CONFIG_BROKER_LOGGER), res(CONFIG_CLIENT_METRICS)]);
+        let codes: Vec<i16> = describe_configs(&az, &mut r).iter().map(|x| x.error_code).collect();
+        assert_eq!(codes, [CLUSTER_AUTHORIZATION_FAILED; 2]);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[tokio::test]
+    async fn acl_apis_reject_unknown_codes() {
+        let d = tmp("aclapi");
+        let az = authz(&d, vec![allow(acl::CLUSTER, acl::CLUSTER_NAME, acl::LITERAL, acl::ALL)], false);
+        let describe = |rt: i8, pattern: i8| {
+            DescribeAclsRequest::default()
+                .with_resource_type_filter(rt)
+                .with_pattern_type_filter(pattern)
+                .with_operation(acl::ANY)
+                .with_permission_type(acl::ANY)
+        };
+        assert_eq!(describe_acls(&az, describe(acl::ANY, acl::ANY)).error_code, 0);
+        assert_eq!(describe_acls(&az, describe(0, acl::ANY)).error_code, INVALID_REQUEST);
+        assert_eq!(describe_acls(&az, describe(acl::ANY, 9)).error_code, INVALID_REQUEST);
+        // DeleteAcls: the bad filter fails alone, the good one still deletes.
+        use kafka_protocol::messages::delete_acls_request::DeleteAclsFilter;
+        let f = |rt: i8| {
+            DeleteAclsFilter::default()
+                .with_resource_type_filter(rt)
+                .with_resource_name_filter(None)
+                .with_principal_filter(None)
+                .with_host_filter(None)
+                .with_pattern_type_filter(acl::ANY)
+                .with_operation(acl::ANY)
+                .with_permission_type(acl::ANY)
+        };
+        let resp = delete_acls(&az, DeleteAclsRequest::default().with_filters(vec![f(0), f(acl::CLUSTER)])).await;
+        let codes: Vec<(i16, usize)> =
+            resp.filter_results.iter().map(|r| (r.error_code, r.matching_acls.len())).collect();
+        assert_eq!(codes, [(INVALID_REQUEST, 0), (0, 1)]);
+        // CreateAcls: every resource type Kafka has, CIDR hosts; a bad CIDR is INVALID_REQUEST.
+        use kafka_protocol::messages::create_acls_request::AclCreation;
+        let c = |rt: i8, name: &str, host: &str, op: i8| {
+            AclCreation::default()
+                .with_resource_type(rt)
+                .with_resource_name(s(name))
+                .with_resource_pattern_type(acl::LITERAL)
+                .with_principal(s("User:bob"))
+                .with_host(s(host))
+                .with_operation(op)
+                .with_permission_type(acl::ALLOW)
+        };
+        let _ = std::fs::remove_file(d.join(crate::auth::ACLS_FILE));
+        let cfg = Config { authorizer: true, super_users: vec!["User:admin".into()], ..Config::default() };
+        let az =
+            Authz { sec: Arc::new(Security::open(&d, cfg).unwrap()), principal: "User:admin".into(), host: "h".into() };
+        let r = CreateAclsRequest::default().with_creations(vec![
+            c(acl::DELEGATION_TOKEN, "tok", "*", acl::DESCRIBE),
+            c(acl::USER, "User:carol", "10.0.0.0/8", acl::CREATE_TOKENS),
+            c(acl::TRANSACTIONAL_ID, "tx", "2001:db8::/32", acl::TWO_PHASE_COMMIT),
+            c(acl::TOPIC, "t", "10.0.0.0/40", acl::READ),
+            c(acl::TOPIC, "t", "", acl::READ),
+        ]);
+        let codes: Vec<i16> = create_acls(&az, r).await.results.iter().map(|r| r.error_code).collect();
+        assert_eq!(codes, [0, 0, 0, INVALID_REQUEST, INVALID_REQUEST]);
+        assert_eq!(az.sec.acls().len(), 3);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
     fn tn(n: &str) -> TopicName {
         TopicName(s(n))
     }
@@ -965,11 +1191,6 @@ mod tests {
                 .iter()
                 .all(|(t, p)| t.as_str() == "no" && p.error_code == TOPIC_AUTHORIZATION_FAILED && p.base_offset == -1)
         );
-        // A transactional id without WRITE fails every partition with its own code.
-        let mut r = ProduceRequest::default()
-            .with_transactional_id(Some(TransactionalId(s("tx"))))
-            .with_topic_data(vec![TopicProduceData::default().with_name(tn("ok")).with_partition_data(vec![part(0)])]);
-        assert_eq!(produce(&az, &mut r)[0].1.error_code, TRANSACTIONAL_ID_AUTHORIZATION_FAILED);
 
         // Fetch: READ; WRITE alone (or a DENY on READ) is not enough; nothing left -> no long poll.
         let mut f = FetchRequest::default()
@@ -1005,6 +1226,13 @@ mod tests {
         );
         assert!(
             init_producer_id(&authz(&d, vec![allow(acl::TOPIC, "x-", acl::PREFIXED, acl::WRITE)], false), &r).is_none()
+        );
+        // A prefix DENY that dominates the only ALLOW leaves no topic to write (Kafka subtracts it).
+        let dominated =
+            vec![allow(acl::TOPIC, "x-1", acl::LITERAL, acl::WRITE), deny_prefix(acl::TOPIC, "x-", acl::WRITE)];
+        assert_eq!(
+            init_producer_id(&authz(&d, dominated, false), &r).unwrap().error_code,
+            CLUSTER_AUTHORIZATION_FAILED
         );
         let tx = InitProducerIdRequest::default().with_transactional_id(Some(TransactionalId(s("t"))));
         assert_eq!(
@@ -1117,7 +1345,7 @@ mod tests {
         let dg = DescribeGroupsResponse::default().with_groups(vec![
             DescribedGroup::default().with_group_id(GroupId(s("other"))).with_group_state(s("Stable")),
         ]);
-        let g = &describe_groups(&az, dg).groups[0];
+        let g = &describe_groups(&az, true, dg).groups[0];
         assert_eq!((g.error_code, g.group_state.as_str()), (GROUP_AUTHORIZATION_FAILED, ""));
         let mut r = DeleteGroupsRequest::default().with_groups_names(vec![GroupId(s("app-1"))]);
         assert_eq!(delete_groups(&az, &mut r).len(), 1, "READ does not imply DELETE");

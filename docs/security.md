@@ -1,4 +1,9 @@
-# SASL/OAUTHBEARER for Kafka clients
+# Security
+
+Sections: [SASL/OAUTHBEARER](#sasloauthbearer), [ACLs](#acls), [Connection limits](#connection-limits),
+[Audit events](#audit-events).
+
+## SASL/OAUTHBEARER
 
 VayuMQ validates JWT access tokens on `SASL_SSL` and `SASL_PLAINTEXT` listeners. Use `SASL_SSL`
 for deployed brokers so clients send their bearer tokens over TLS. Each broker in a cluster
@@ -81,6 +86,77 @@ vayu start --listen SASL_PLAINTEXT://127.0.0.1:9093 \
 For example, Kafka's default local `OAuthBearerLoginModule` can generate a test token with
 `unsecuredLoginStringClaim_sub="alice"` in `sasl.jaas.config`.
 
+## ACLs
+
+`--authorizer` enforces Kafka ACLs, as Kafka's `StandardAuthorizer` does. `--super-users` (Kafka
+`super.users`) bypass them and `--allow-everyone-if-no-acl-found` allows an action on a resource
+that has no ACL at all. Manage ACLs with `kafka-acls.sh`, the Admin API or `vayu acl`.
+
+- Resource types: `TOPIC`, `GROUP`, `CLUSTER` (named `kafka-cluster`), `TRANSACTIONAL_ID`,
+  `DELEGATION_TOKEN` and `USER`. VayuMQ stores and lists bindings for the last two, but it has
+  no delegation-token APIs, so nothing checks them yet.
+- Patterns: `LITERAL` (including `*`) and `PREFIXED`. `MATCH` and `ANY` work in DescribeAcls and
+  DeleteAcls filters.
+- Operations: every Kafka operation, including `CREATE_TOKENS`, `DESCRIBE_TOKENS` and
+  `TWO_PHASE_COMMIT`. An ALLOW of `READ`, `WRITE`, `DELETE` or `ALTER` implies `DESCRIBE`, and an ALLOW
+  of `ALTER_CONFIGS` implies `DESCRIBE_CONFIGS`. A DENY implies nothing. A DENY wins over any ALLOW.
+- Principals: an exact principal or `User:*`.
+- Hosts: `*`, an IP address or a CIDR range such as `10.0.0.0/8` or `2001:db8::/32`
+  (KIP-1276, Kafka 4.4). An IPv4 client on an IPv6 socket matches its IPv4 address. A malformed
+  CIDR is rejected with `INVALID_REQUEST`.
+
+Each API checks the same operations on the same resources as Kafka's `KafkaApis`. For example,
+CreateTopics needs `CREATE` on the cluster or on the topic, Metadata lists only topics the
+client may `DESCRIBE`, and an idempotent producer needs `IDEMPOTENT_WRITE` on the cluster or
+`WRITE` on some topic that no DENY covers. Produce checks `WRITE` on the transactional ID only
+for transactional records. Requests that ask for authorized operations get them: Metadata,
+DescribeCluster, DescribeGroups and ConsumerGroupDescribe.
+
+```sh
+kafka-acls.sh --bootstrap-server localhost:9093 --command-config admin.properties \
+  --add --allow-principal User:alice --allow-host 10.1.0.0/16 --producer --topic orders- \
+  --resource-pattern-type prefixed
+```
+
+Differences from Kafka:
+
+- Kafka compares exact hosts as strings, in Java's long IPv6 form (`0:0:0:0:0:0:0:1`). VayuMQ compares
+  addresses, so `::1` and `0:0:0:0:0:0:0:1` are the same host.
+- Kafka accepts CIDR hosts only once the cluster's metadata version is 4.4. VayuMQ always accepts them.
+
+## Connection limits
+
+Like Kafka's `ConnectionQuotas`:
+
+| Flag | Kafka setting | Over the limit |
+|---|---|---|
+| `--max-connections` | `max.connections` | the new connection is closed |
+| `--max-connections-per-ip` | `max.connections.per.ip` | the new connection is closed |
+| `--max-connections-per-ip-overrides 10.0.0.5:500,::1:0` | `max.connections.per.ip.overrides` | the new connection is closed |
+| `connection_creation_rate` client quota on an IP | KIP-612 IP quota | the connection is held, unread, for its throttle time, then closed |
+
+All limits are unlimited by default. The counts cover client listeners. Node-to-node cluster
+traffic has its own port and does not count. Set or remove the rate for one IP or for every IP
+with the Admin API (DescribeClientQuotas and AlterClientQuotas) or `kafka-configs.sh`. In a cluster
+the quota is replicated, and each broker enforces it for its own connections.
+
+```sh
+kafka-configs.sh --bootstrap-server localhost:9092 --alter --entity-type ips --entity-name 10.0.0.7 \
+  --add-config connection_creation_rate=20
+kafka-configs.sh --bootstrap-server localhost:9092 --alter --entity-type ips --entity-default \
+  --add-config connection_creation_rate=100
+```
+
+Differences from Kafka:
+
+- At `max.connections`, Kafka stops accepting until a connection closes. VayuMQ never stalls its
+  accept loop. It closes the new connection instead.
+- The rate is a token bucket that holds one second of quota. Kafka averages over 11 one-second samples.
+  The long-run rate is the same, and bursts are smaller.
+- IP quota entities must be IP addresses. Kafka also accepts host names and resolves them. There
+  is no broker-wide `max.connection.creation.rate` and no per-listener limit.
+- VayuMQ forgets idle per-IP rate state, so memory stays bounded when many addresses connect.
+
 ## Audit events
 
 Auditing is off by default. Choose one destination per broker. For example, run one of
@@ -118,6 +194,8 @@ A denied permission check produces a line like this one.
   and bearer tokens are excluded.
 - A denial names the Kafka operation and resource. A request can check several permissions.
   For example, a denied cluster CREATE check can be followed by an allowed topic CREATE.
+  Computing authorized operations, and CreateTopics deciding whether to return a new topic's
+  configs, are not attempts and produce no denial, as in Kafka.
 - Successful admin operations use `create_topic` (including automatic creation), `delete_topic`,
   `alter_configs`, `create_acl`, `delete_acl`, `alter_user` or `alter_quota`. Validation-only
   requests and failed resources produce no change event. Configuration and credential

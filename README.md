@@ -74,7 +74,9 @@ works too; there are examples for Python, Go, Node and Java in [`examples/`](exa
   and adding or removing nodes online. Initial [coordinator discovery](docs/replication.md#consumer-groups)
   waits for enough brokers to replicate the coordinator topic.
   [Guide](https://vayumq.github.io/guides/cluster/)
-- **Security.** TLS, SASL PLAIN, SCRAM and OAUTHBEARER, and ACLs. Use SASL_SSL for bearer tokens.
+- **Security.** TLS, SASL PLAIN, SCRAM and OAUTHBEARER, and Kafka ACLs on every resource type, with
+  CIDR hosts. Per-IP and broker connection limits and `connection_creation_rate` quotas.
+  [ACLs and connection limits](docs/security.md#acls). Use SASL_SSL for bearer tokens.
   Configure OIDC with an HTTPS key endpoint and exact issuer and audience checks using
   `--oauthbearer-jwks-url`, `--oauthbearer-expected-issuer` and `--oauthbearer-expected-audience`.
   Use `--oauthbearer-jwks-refresh-ms`, `--oauthbearer-principal-claim` and

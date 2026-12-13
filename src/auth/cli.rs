@@ -213,7 +213,8 @@ pub struct AclArgs {
     #[arg(long)]
     deny_principal: Vec<String>,
     /// Operations: Read, Write, Create, Delete, Alter, Describe, ClusterAction,
-    /// DescribeConfigs, AlterConfigs, IdempotentWrite, All
+    /// DescribeConfigs, AlterConfigs, IdempotentWrite, CreateTokens, DescribeTokens,
+    /// TwoPhaseCommit, All
     #[arg(long, value_delimiter = ',')]
     operation: Vec<String>,
     #[arg(long)]
@@ -225,10 +226,16 @@ pub struct AclArgs {
     /// The cluster resource (kafka-cluster)
     #[arg(long)]
     cluster: bool,
+    /// A delegation token id
+    #[arg(long)]
+    delegation_token: Option<String>,
+    /// A user, for CreateTokens / DescribeTokens, e.g. User:bob
+    #[arg(long)]
+    user_principal: Option<String>,
     /// literal or prefixed (list/remove also: any, match)
     #[arg(long)]
     resource_pattern_type: Option<String>,
-    /// Host the ACL applies to (IP address, or * for any)
+    /// Host the ACL applies to: an IP address, a CIDR range such as 10.0.0.0/8, or * for any
     #[arg(long, default_value = "*")]
     host: String,
     /// list: only ACLs of this principal
@@ -243,12 +250,14 @@ impl AclArgs {
             self.group.clone().map(|g| (acl::GROUP, g)),
             self.transactional_id.clone().map(|t| (acl::TRANSACTIONAL_ID, t)),
             self.cluster.then(|| (acl::CLUSTER, acl::CLUSTER_NAME.to_string())),
+            self.delegation_token.clone().map(|t| (acl::DELEGATION_TOKEN, t)),
+            self.user_principal.clone().map(|u| (acl::USER, u)),
         ]
         .into_iter()
         .flatten()
         .collect();
         if r.len() > 1 {
-            bail!("give one of --topic, --group, --transactional-id, --cluster");
+            bail!("give one of --topic, --group, --transactional-id, --cluster, --delegation-token, --user-principal");
         }
         Ok(r.into_iter().next())
     }

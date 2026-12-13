@@ -123,6 +123,17 @@ struct Start {
     /// connections.max.reauth.ms, KIP-368). 0 = no broker limit, OAuth tokens still expire
     #[arg(long, env = "VAYUMQ_CONNECTIONS_MAX_REAUTH_MS", default_value_t = 0)]
     connections_max_reauth_ms: i64,
+    /// Most client connections open at once; new ones are closed beyond it (Kafka
+    /// max.connections). Default: no limit
+    #[arg(long, env = "VAYUMQ_MAX_CONNECTIONS")]
+    max_connections: Option<u32>,
+    /// Most client connections open at once from one IP (Kafka max.connections.per.ip).
+    /// Default: no limit
+    #[arg(long, env = "VAYUMQ_MAX_CONNECTIONS_PER_IP")]
+    max_connections_per_ip: Option<u32>,
+    /// Per-IP exceptions, e.g. 10.0.0.5:500,::1:0 (Kafka max.connections.per.ip.overrides)
+    #[arg(long, env = "VAYUMQ_MAX_CONNECTIONS_PER_IP_OVERRIDES", default_value = "")]
+    max_connections_per_ip_overrides: String,
     /// Where topics and offsets are stored
     #[arg(long, env = "VAYUMQ_DATA_DIR", default_value = "./data")]
     data_dir: String,
@@ -435,6 +446,12 @@ async fn start(s: Start) -> anyhow::Result<()> {
             mechanisms: s.sasl_enabled_mechanisms.clone(),
             reauth_ms: s.connections_max_reauth_ms.max(0),
             oauthbearer,
+            connections: quota::ConnectionLimits {
+                max: s.max_connections,
+                per_ip: s.max_connections_per_ip,
+                per_ip_overrides: quota::parse_ip_overrides(&s.max_connections_per_ip_overrides)
+                    .map_err(|e| e.context("--max-connections-per-ip-overrides"))?,
+            },
         },
     )?);
     let tls = match (&s.ssl_cert, &s.ssl_key) {

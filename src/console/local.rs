@@ -807,7 +807,7 @@ mod tests {
         local.create(json!({"name":"orders","configs":{"retention.ms":10000}}), &az).await.unwrap();
         local.alter_configs(2, "orders", &json!({"delete":["retention.ms"]}), &az).await.unwrap();
         local.delete("orders".into(), &az).await.unwrap();
-        assert!(local.prometheus().contains("# TYPE vayu_audit_events_dropped_total counter"));
+        assert!(local.prometheus().await.unwrap().contains("# TYPE vayu_audit_events_dropped_total counter"));
         tokio::time::timeout(Duration::from_secs(3), async {
             loop {
                 let lines = std::fs::read_to_string(&path).unwrap();

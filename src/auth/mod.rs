@@ -82,6 +82,8 @@ pub struct Config {
     /// connections.max.reauth.ms (0 = no broker limit, OAuth tokens still expire).
     pub reauth_ms: i64,
     pub oauthbearer: Option<Arc<oauthbearer::Validator>>,
+    /// max.connections, max.connections.per.ip, max.connections.per.ip.overrides
+    pub connections: crate::quota::ConnectionLimits,
 }
 
 /// Synchronous, local decision. No name means Kafka's authorizeByResourceType.
@@ -450,6 +452,19 @@ impl Authz {
     }
     pub fn group(&self, op: i8, name: &str) -> bool {
         self.ok(op, acl::GROUP, name)
+    }
+    /// A check that is not an attempt (Kafka's Action with logIfDenied false), so a denial
+    /// does not reach the audit stream.
+    pub fn may(&self, op: i8, resource_type: i8, name: &str) -> bool {
+        self.sec.authorizer.authorize(Some(&self.principal), &self.host, op, resource_type, Some(name))
+    }
+    /// AuthHelper.authorizedOperations: the resource type's operations this client may do on
+    /// the resource, as a bit field (bit n is AclOperation code n).
+    pub fn operations(&self, resource_type: i8, name: &str) -> i32 {
+        acl::supported_operations(resource_type)
+            .iter()
+            .filter(|op| self.may(**op, resource_type, name))
+            .fold(0, |bits, op| bits | 1 << op)
     }
 }
 
