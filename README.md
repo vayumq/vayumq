@@ -17,7 +17,9 @@ before it is acknowledged.
 [Documentation](https://vayumq.github.io) · [Quickstart](https://vayumq.github.io/quickstart/) ·
 [Live demo](https://vayumq.github.io/demo/)
 
-[![Watch the 3-minute demo: install, live orders, Postgres CDC, Claude Code and Codex over MCP, load test and kill -9, three-node cluster failover](docs/demo.jpg)](https://vayumq.com/#demo)
+[![VayuMQ in 26 seconds: one-line install, orders produced and consumed live, the web console, then the leader of a three-node cluster killed under load with every acknowledged record read back](docs/demo.gif)](https://vayumq.com/#demo)
+
+[Watch the full 3-minute demo](https://vayumq.com/#demo): Postgres CDC, Claude Code and Codex over MCP, a load test and `kill -9`.
 
 ## Install
 
