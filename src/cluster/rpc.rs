@@ -60,6 +60,10 @@ pub const CDC_OWNER: u8 = 18;
 pub const LAG_ENDS: u8 = 19;
 /// One JSON audit event for the leader of __vayu_audit-0.
 pub const AUDIT: u8 = 20;
+/// Quorum-confirmed heartbeat. Reply: required applied Raft index, or null on refusal.
+pub const LEASE_HEARTBEAT: u8 = 21;
+/// Invalidate the lease and outstanding grants before moving live leadership.
+pub const RESIGN: u8 = 22;
 
 /// Snapshots and fetch replies fit well below this.
 const MAX_FRAME: usize = 256 << 20;

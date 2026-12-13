@@ -231,7 +231,7 @@ pub async fn run(
 }
 
 /// A response that may still be waiting (on fsync, or a fetch long-poll).
-pub(crate) type Reply = Pin<Box<dyn Future<Output = Result<BytesMut>> + Send>>;
+pub(crate) type Reply = Pin<Box<dyn Future<Output = Result<Frame>> + Send>>;
 
 /// Requests read but not yet answered, per connection (backpressure bound).
 const MAX_IN_FLIGHT: usize = 64;
@@ -251,12 +251,13 @@ where
     let mut rd = BufReader::new(rd);
     let conn = share::next_conn_id();
     let (tx, mut rx) = tokio::sync::mpsc::channel::<(Reply, Option<metrics::RequestTimer>)>(MAX_IN_FLIGHT);
-    let writer = tokio::spawn(async move {
+    let writer_broker = broker.clone();
+    let mut writer = tokio::spawn(async move {
         let mut wr = wr;
         // Each reply goes out as soon as it's ready (like Kafka's one send per response);
         // buffering until the queue drained held finished acks behind slower replies.
         while let Some((reply, _timer)) = rx.recv().await {
-            wr.write_all(&reply.await?).await?;
+            reply.await?.write(&writer_broker, &mut wr).await?;
         }
         anyhow::Ok(())
     });
@@ -328,11 +329,18 @@ where
             }
         }
     };
-    let res = read.await;
+    // A failed partial send must also drop the TLS read half: its peer may be
+    // waiting for the rest of the frame before sending another request.
+    let (res, writer_done) = tokio::select! {
+        r = read => (r, false),
+        r = &mut writer => (r.map_err(anyhow::Error::from).and_then(|result| result), true),
+    };
     share::disconnected(&broker, conn); // its share sessions end, their records are released
     quota::disconnected(conn);
     drop(tx);
-    writer.await??;
+    if !writer_done {
+        writer.await??;
+    }
     res
 }
 
@@ -346,12 +354,12 @@ async fn throttle(conn: u64, t: std::time::Duration, client_throttles: bool) {
     }
 }
 
-fn ready(r: Result<BytesMut>) -> Reply {
+fn ready(r: Result<Frame>) -> Reply {
     Box::pin(std::future::ready(r))
 }
 
 /// SaslHandshake / SaslAuthenticate on a SASL listener. Returns (response frame, keep connection).
-async fn sasl(sess: &mut auth::Session, mut frame: Bytes) -> Result<(BytesMut, bool)> {
+async fn sasl(sess: &mut auth::Session, mut frame: Bytes) -> Result<(Frame, bool)> {
     if frame.len() < 8 {
         bail!("short frame");
     }
@@ -380,7 +388,7 @@ async fn sasl(sess: &mut auth::Session, mut frame: Bytes) -> Result<(BytesMut, b
         }
         _ => bail!("not a SASL request"),
     };
-    Ok((encode(header.correlation_id, api.response_header_version(version), resp, version)?, keep))
+    Ok((encode(header.correlation_id, api.response_header_version(version), resp, version, None)?, keep))
 }
 
 /// Decode one request frame, do its ordered part now, and return the reply
@@ -399,7 +407,7 @@ pub(crate) async fn handle(b: &Arc<Broker>, sess: &auth::Session, conn: u64, mut
     if api == ApiKey::ApiVersions && supported.is_some_and(|(_, _, max)| version > *max) {
         let correlation_id = i32::from_be_bytes([frame[4], frame[5], frame[6], frame[7]]);
         let resp = api_versions_response().with_error_code(UNSUPPORTED_VERSION);
-        return Ok(ready(encode(correlation_id, 0, ResponseKind::ApiVersions(resp), 0)));
+        return Ok(ready(encode(correlation_id, 0, ResponseKind::ApiVersions(resp), 0, None)));
     }
     match supported {
         Some((_, min, max)) if (*min..=*max).contains(&version) => {}
@@ -411,7 +419,13 @@ pub(crate) async fn handle(b: &Arc<Broker>, sess: &auth::Session, conn: u64, mut
     let req = RequestKind::decode(api, &mut frame, version).context("request body")?;
 
     let (cid, hv) = (header.correlation_id, api.response_header_version(version));
-    let done = move |resp| encode(cid, hv, resp, version);
+    // Capture before any log access. An intervening resignation or gap in renewals
+    // invalidates this response even if the broker holds a fresh lease at send time.
+    let generation = match api {
+        ApiKey::Produce | ApiKey::Fetch | ApiKey::ListOffsets => b.cluster.as_ref().map(|c| c.lease_generation()),
+        _ => None,
+    };
+    let done = move |resp| encode(cid, hv, resp, version, generation);
     let b = b.clone();
     // Authorization (KafkaApis): filter the request, run the handler, merge the denials back.
     let az = sess.az.clone();
@@ -477,7 +491,7 @@ pub(crate) async fn handle(b: &Arc<Broker>, sess: &auth::Session, conn: u64, mut
                 let t = az.sec.with_quotas(|q| quota::record(q, quota::PRODUCER_BYTE_RATE, user, &client, size));
                 resp.throttle_time_ms = t.as_millis().min(i32::MAX as u128) as i32;
                 throttle(conn, t, version >= 6).await;
-                if acks0 { Ok(BytesMut::new()) } else { done(ResponseKind::Produce(resp)) }
+                if acks0 { Ok(Frame::default()) } else { done(ResponseKind::Produce(resp)) }
             })
         }
         RequestKind::Fetch(mut r) => {
@@ -837,14 +851,137 @@ pub(crate) async fn handle(b: &Arc<Broker>, sess: &auth::Session, conn: u64, mut
     })
 }
 
-fn encode(correlation_id: i32, header_version: i16, resp: ResponseKind, version: i16) -> Result<BytesMut> {
+#[derive(Default)]
+pub(crate) struct Frame {
+    bytes: BytesMut,
+    guarded: Option<Box<GuardedReply>>,
+}
+
+struct GuardedReply {
+    generation: u64,
+    correlation_id: i32,
+    header_version: i16,
+    version: i16,
+    response: ResponseKind,
+}
+
+impl Frame {
+    fn recheck(&mut self, b: &Broker, written: usize) -> Result<()> {
+        let (Some(g), Some(c)) = (&self.guarded, &b.cluster) else { return Ok(()) };
+        if c.valid_lease(g.generation) {
+            return Ok(());
+        }
+        let mut g = self.guarded.take().expect("invariant: checked above");
+        refuse_successes(&mut g.response, |name, p| {
+            let epoch = b.store.replica_role(name, p).map_or(-1, |(_, e)| e);
+            c.refused(name, p, epoch);
+        });
+        // A partial Kafka frame can't be replaced. Disconnect so the client retries.
+        anyhow::ensure!(written == 0, "lease expired during response write");
+        *self = encode(g.correlation_id, g.header_version, g.response, g.version, None)?;
+        Ok(())
+    }
+
+    pub(crate) fn forwarded(mut self, b: &Broker) -> Result<Vec<u8>> {
+        self.recheck(b, 0)?;
+        Ok(self.bytes.to_vec())
+    }
+
+    async fn write(mut self, b: &Broker, wr: &mut (impl AsyncWrite + Unpin)) -> Result<()> {
+        if self.guarded.is_none() {
+            wr.write_all(&self.bytes).await?;
+            return Ok(());
+        }
+        let mut written = 0;
+        // Recheck after encoding, quota waits and every wake from socket backpressure.
+        // Limit: userspace cannot atomically check time and enter the kernel. A pause
+        // after this check can delay an already linearized reply, as can TCP itself.
+        std::future::poll_fn(|cx| {
+            while written < self.bytes.len() {
+                self.recheck(b, written)?;
+                let n = std::task::ready!(Pin::new(&mut *wr).poll_write(cx, &self.bytes[written..]))?;
+                if n == 0 {
+                    return std::task::Poll::Ready(Err(anyhow::anyhow!("short Kafka response write")));
+                }
+                written += n;
+            }
+            std::task::Poll::Ready(Ok(()))
+        })
+        .await
+    }
+}
+
+/// Kafka NotLeaderOrFollowerException extends InvalidMetadataException (retriable).
+/// Preserve authorization and validation failures, strip all data from former successes.
+fn refuse_successes(response: &mut ResponseKind, mut refused: impl FnMut(&str, i32)) {
+    let code = data::NOT_LEADER_OR_FOLLOWER;
+    match response {
+        ResponseKind::Fetch(r) => {
+            for t in &mut r.responses {
+                for p in t.partitions.iter_mut().filter(|p| p.error_code == 0) {
+                    refused(&t.topic, p.partition_index);
+                    *p = fetch_response::PartitionData::default()
+                        .with_partition_index(p.partition_index)
+                        .with_error_code(code)
+                        .with_high_watermark(-1)
+                        .with_records(None)
+                        .with_aborted_transactions(None);
+                }
+            }
+        }
+        ResponseKind::ListOffsets(r) => {
+            for t in &mut r.topics {
+                for p in t.partitions.iter_mut().filter(|p| p.error_code == 0) {
+                    refused(&t.name, p.partition_index);
+                    *p = list_offsets_response::ListOffsetsPartitionResponse::default()
+                        .with_partition_index(p.partition_index)
+                        .with_error_code(code)
+                        .with_timestamp(-1)
+                        .with_offset(-1);
+                }
+            }
+        }
+        ResponseKind::Produce(r) => {
+            for t in &mut r.responses {
+                for p in t.partition_responses.iter_mut().filter(|p| p.error_code == 0) {
+                    refused(&t.name, p.index);
+                    *p = produce_response::PartitionProduceResponse::default()
+                        .with_index(p.index)
+                        .with_error_code(code)
+                        .with_base_offset(-1);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+fn encode(
+    correlation_id: i32,
+    header_version: i16,
+    resp: ResponseKind,
+    version: i16,
+    generation: Option<u64>,
+) -> Result<Frame> {
     let mut out = BytesMut::new();
     out.put_i32(0); // length placeholder
     ResponseHeader::default().with_correlation_id(correlation_id).encode(&mut out, header_version)?;
     resp.encode(&mut out, version)?;
     let len = (out.len() - 4) as i32;
     out[..4].copy_from_slice(&len.to_be_bytes());
-    Ok(out)
+    let guarded = generation.map(|generation| {
+        // Keep only what we need to build the error response. Don't pin a second
+        // copy of every batch while a slow client drains the encoded frame.
+        let mut resp = resp;
+        if let ResponseKind::Fetch(r) = &mut resp {
+            for p in r.responses.iter_mut().flat_map(|t| &mut t.partitions) {
+                p.records = None;
+                p.aborted_transactions = None;
+            }
+        }
+        Box::new(GuardedReply { generation, correlation_id, header_version, version, response: resp })
+    });
+    Ok(Frame { bytes: out, guarded })
 }
 
 fn api_versions() -> Vec<ApiVersion> {
@@ -1448,6 +1585,91 @@ mod tests {
             cluster: None,
         });
         (b, dir)
+    }
+
+    async fn client_reply(b: &Arc<Broker>, request: Vec<u8>) -> Frame {
+        let session = auth::Session::new(
+            Arc::new(Security::disabled()),
+            "User:ANONYMOUS".into(),
+            std::net::Ipv4Addr::LOCALHOST.into(),
+            0,
+            false,
+        );
+        handle(b, &session, share::next_conn_id(), Bytes::from(request).slice(4..)).await.unwrap().await.unwrap()
+    }
+
+    fn latest() -> Vec<u8> {
+        let p = list_offsets_request::ListOffsetsPartition::default().with_partition_index(0).with_timestamp(-1);
+        let t = list_offsets_request::ListOffsetsTopic::default()
+            .with_name(client::topic_name("t"))
+            .with_partitions(vec![p]);
+        frame(ListOffsetsRequest::default().with_topics(vec![t]), 1, 31)
+    }
+
+    fn end(bytes: &[u8]) -> (i16, i64) {
+        let r = ListOffsetsResponse::decode(&mut Bytes::copy_from_slice(&bytes[8..]), 1).unwrap();
+        let p = &r.topics[0].partitions[0];
+        (p.error_code, p.offset)
+    }
+
+    /// SocketServerTest: a stalled write must revalidate even an already encoded reply.
+    #[tokio::test(start_paused = true)]
+    async fn lease_rechecked_on_socket_wakeup_and_before_read() {
+        let dir = std::env::temp_dir().join(format!("vayu-lease-{}", uuid::Uuid::new_v4()));
+        let b = cluster::tests::leased_broker(&dir).await;
+        let batch = client::encode_batch([(None, Some(Bytes::from_static(b"a")))], client::now_ms()).unwrap();
+        let produce = frame(client::produce_request("t", vec![(0, batch)], -1), 3, 30);
+        let ack = client_reply(&b, produce.clone()).await;
+        let offsets = client_reply(&b, latest()).await;
+        assert_eq!(end(&offsets.bytes), (0, 1));
+        let p = fetch_request::FetchPartition::default().with_partition(0).with_partition_max_bytes(1024);
+        let t = fetch_request::FetchTopic::default().with_topic(client::topic_name("t")).with_partitions(vec![p]);
+        let request = frame(FetchRequest::default().with_topics(vec![t]).with_max_bytes(1024), 4, 32);
+        let fetch = client_reply(&b, request.clone()).await;
+        let data = FetchResponse::decode(&mut &fetch.bytes[8..], 4).unwrap();
+        assert_eq!(data.responses[0].partitions[0].high_watermark, 1);
+        let (mut writer, mut reader) = tokio::io::duplex(128);
+        writer.write_all(&[0; 128]).await.unwrap();
+        let send = offsets.write(&b, &mut writer);
+        tokio::pin!(send);
+        assert!(futures_util::poll!(&mut send).is_pending());
+        let (mut short, mut peer) = tokio::io::duplex(4);
+        let partial = client_reply(&b, latest()).await.write(&b, &mut short);
+        tokio::pin!(partial);
+        assert!(futures_util::poll!(&mut partial).is_pending());
+        tokio::time::advance(cluster::SESSION_TIMEOUT).await;
+        assert!(peer.read_i32().await.unwrap() > 0);
+        assert!(partial.await.is_err());
+        reader.read_exact(&mut [0; 128]).await.unwrap();
+        send.await.unwrap();
+        let mut bytes = [0; 128];
+        let n = reader.read(&mut bytes).await.unwrap();
+        assert_eq!(end(&bytes[..n]), (6, -1));
+        assert_eq!(end(&client_reply(&b, latest()).await.bytes), (6, -1));
+        for bytes in [fetch.forwarded(&b).unwrap(), client_reply(&b, request).await.bytes.to_vec()] {
+            let r = FetchResponse::decode(&mut &bytes[8..], 4).unwrap();
+            let p = &r.responses[0].partitions[0];
+            assert_eq!((p.error_code, p.high_watermark), (6, -1));
+            assert!(p.records.as_ref().is_none_or(Bytes::is_empty));
+        }
+        for bytes in [ack.forwarded(&b).unwrap(), client_reply(&b, produce).await.bytes.to_vec()] {
+            let r = ProduceResponse::decode(&mut &bytes[8..], 3).unwrap();
+            let p = &r.responses[0].partition_responses[0];
+            assert_eq!((p.error_code, p.base_offset), (6, -1));
+        }
+        let metrics = metrics::prometheus(&b, std::time::Duration::ZERO, 0).await.unwrap();
+        assert!(metrics.contains("vayu_lease_expired_total "));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn single_node_has_no_lease_deadline() {
+        let (b, dir) = test_broker("no-lease");
+        b.store.create_topic("t", 1).unwrap();
+        let reply = client_reply(&b, latest()).await;
+        tokio::time::advance(cluster::SESSION_TIMEOUT * 2).await;
+        assert_eq!(end(&reply.forwarded(&b).unwrap()), (0, 0));
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     /// SocketServerTest.testClientDisconnectionUpdatesRequestMetrics, using in-memory frames.

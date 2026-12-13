@@ -18,6 +18,8 @@
 //! - Liveness: each broker heartbeats the controller every `HEARTBEAT_EVERY`; one silent for
 //!   `SESSION_TIMEOUT` is fenced, which moves its partition leaderships to other ISR members
 //!   (Kafka's BrokerHeartbeatManager + ReplicationControlManager.handleBrokerFenced).
+//!   Client operations need a shorter heartbeat lease (lease.rs). The controller serializes
+//!   grants with fencing and requires acknowledged resignation for live transfers.
 //! - Data: each node reconciles its local partitions with the metadata (`reconcile`, Kafka's
 //!   ReplicaManager.applyDelta): leader, follower or nothing; a follower runs a fetcher task
 //!   (`follow`, Kafka's ReplicaFetcherThread) that pulls from the leader over the internal port.
@@ -31,6 +33,7 @@
 
 pub mod apis;
 pub mod cli;
+mod lease;
 pub mod meta;
 mod raft;
 pub mod rpc;
@@ -117,7 +120,9 @@ pub struct Cluster {
     /// or build labels under the metadata mutex used by Kafka requests and Raft.
     metrics_image: Mutex<Option<(u64, Arc<Meta>)>>,
     /// Controller only: when each broker last heartbeated.
-    seen: Mutex<HashMap<i32, Instant>>,
+    sessions: Mutex<lease::Sessions>,
+    grants: Arc<tokio::sync::RwLock<()>>,
+    lease: Mutex<lease::Lease>,
     /// Brokers with a BrokerUp/Fence proposal in flight (so heartbeats don't pile them up).
     inflight: Mutex<HashSet<i32>>,
     /// Controller only: the metadata level each node said it supports in its last heartbeat.
@@ -236,7 +241,9 @@ impl Cluster {
             meta,
             changed,
             metrics_image: Mutex::new(None),
-            seen: Mutex::new(HashMap::new()),
+            sessions: Mutex::new(lease::Sessions::default()),
+            grants: Arc::default(),
+            lease: Mutex::new(lease::Lease::new(SESSION_TIMEOUT)),
             inflight: Mutex::new(HashSet::new()),
             levels: Mutex::new(HashMap::new()),
             changing: tokio::sync::Mutex::new(()),
@@ -417,7 +424,7 @@ impl Cluster {
                 break Err((REQUEST_TIMED_OUT, "no controller reachable".to_string()));
             }
             let reply: Option<Reply> = match self.controller() {
-                Some(l) if l == self.me => self.raft.client_write(cmd.clone()).await.ok().map(|r| r.data),
+                Some(l) if l == self.me => self.controller_write(cmd.clone()).await.ok(),
                 Some(l) => {
                     let Some(addr) = self.addr_of(l) else {
                         tokio::time::sleep(Duration::from_millis(100)).await;
@@ -499,29 +506,35 @@ impl Cluster {
     }
 
     /// Controller side of a heartbeat: note the time; (re)register the broker if needed.
-    fn on_heartbeat(self: &Arc<Self>, node: i32, host: String, port: i32, level: u32) -> bool {
-        if self.controller() != Some(self.me) {
-            return false;
-        }
-        // Only members of the quorum are brokers; a removed node's heartbeats register nothing.
+    async fn on_heartbeat(self: &Arc<Self>, node: i32, host: String, port: i32, level: u32) -> Option<u64> {
+        let _grant = self.grants.read().await;
+        let read =
+            tokio::time::timeout(HEARTBEAT_EVERY, self.raft.ensure_linearizable(openraft::ReadPolicy::ReadIndex))
+                .await
+                .ok()?
+                .ok()?;
         let (voters, learners) = self.members();
         if !voters.contains(&node) && !learners.contains(&node) {
-            return false;
+            return None;
         }
         self.levels.lock().unwrap().insert(node, level);
-        self.seen.lock().unwrap().insert(node, Instant::now());
+        {
+            let mut sessions = self.sessions.lock().unwrap();
+            sessions.enter(read.committed_leader_id().term);
+            sessions.seen.insert(node, Instant::now());
+        }
         let needs_up = {
             let m = self.meta.lock().unwrap();
-            match m.brokers.get(&node) {
-                _ if m.removed.contains(&node) => false,
-                None => true,
-                Some(b) => b.fenced || b.host != host || b.port != port,
+            if m.removed.contains(&node) {
+                return None;
             }
+            m.brokers.get(&node).is_none_or(|b| b.fenced || b.host != host || b.port != port)
         };
         if needs_up {
             self.spawn_broker_cmd(node, Cmd::BrokerUp { node, host, port });
+            return None;
         }
-        true
+        Some(read.index())
     }
 
     fn spawn_broker_cmd(self: &Arc<Self>, node: i32, cmd: Cmd) {
@@ -539,25 +552,19 @@ impl Cluster {
     }
 
     /// Controller duty, every tick: fence brokers whose session expired.
-    fn check_sessions(self: &Arc<Self>, was_controller: &mut bool) {
-        let now = Instant::now();
-        if self.controller() != Some(self.me) {
-            *was_controller = false;
+    fn check_sessions(self: &Arc<Self>) {
+        let metrics = self.raft.metrics().borrow_watched().clone();
+        if metrics.current_leader != Some(self.me as u64) {
             return;
         }
         let brokers: Vec<i32> =
             self.meta.lock().unwrap().brokers.iter().filter(|(_, b)| !b.fenced).map(|(id, _)| *id).collect();
-        let mut seen = self.seen.lock().unwrap();
-        if !*was_controller {
-            // A new controller gives every broker a full session before judging it.
-            *was_controller = true;
-            for id in &brokers {
-                seen.insert(*id, now);
-            }
-        }
-        let expired: Vec<i32> =
-            brokers.into_iter().filter(|id| seen.get(id).is_none_or(|t| now - *t > SESSION_TIMEOUT)).collect();
-        drop(seen);
+        let expired: Vec<_> = {
+            let mut sessions = self.sessions.lock().unwrap();
+            sessions.enter(metrics.current_term);
+            let now = Instant::now();
+            brokers.into_iter().filter(|id| sessions.expired(*id, now)).collect()
+        };
         for node in expired {
             tracing::warn!("controller: broker {node} missed heartbeats for {SESSION_TIMEOUT:?}; fencing it");
             self.spawn_broker_cmd(node, Cmd::Fence { node });
@@ -691,7 +698,7 @@ impl Cluster {
         if voters.contains(&node) {
             let rest: Vec<i32> = voters.iter().copied().filter(|v| *v != node).collect();
             let now = Instant::now();
-            let seen = self.seen.lock().unwrap().clone();
+            let seen = self.sessions.lock().unwrap().seen.clone();
             let alive = rest
                 .iter()
                 .filter(|v| **v == self.me || seen.get(v).is_some_and(|t| now - *t < SESSION_TIMEOUT))
@@ -983,21 +990,29 @@ pub fn run(b: Arc<Broker>, listener: tokio::net::TcpListener, sec: Arc<crate::au
         let body = serde_json::to_vec(&(c2.me, &host, port, LEVEL)).expect("invariant: serializes");
         let legacy = serde_json::to_vec(&(c2.me, &host, port)).expect("invariant: serializes");
         loop {
-            match c2.controller().filter(|_| c2.caught_up()) {
-                Some(l) if l == c2.me => {
-                    c2.on_heartbeat(c2.me, host.clone(), port, LEVEL);
-                }
-                Some(l) => {
-                    if let Some(addr) = c2.addr_of(l) {
+            let generation = c2.lease_generation();
+            let sent = tokio::time::Instant::now();
+            let ack = match c2.controller().filter(|_| c2.caught_up()) {
+                Some(l) if l == c2.me => c2.on_heartbeat(c2.me, host.clone(), port, LEVEL).await,
+                Some(l) => match c2.addr_of(l) {
+                    Some(addr) => {
                         let conn = conns.entry(l).or_insert_with(|| rpc::Conn::new(addr));
-                        // A controller still on an older binary doesn't know HEARTBEAT_LEVEL.
-                        if conn.call(rpc::HEARTBEAT_LEVEL, &body, HEARTBEAT_EVERY * 2).await.is_err() {
-                            let _ = conn.call(rpc::HEARTBEAT, &legacy, HEARTBEAT_EVERY * 2).await;
+                        match conn.call(rpc::LEASE_HEARTBEAT, &body, HEARTBEAT_EVERY * 2).await {
+                            Ok(out) => serde_json::from_slice(&out).ok().flatten(),
+                            Err(_) => {
+                                // Legacy controllers can track liveness but cannot grant a safe lease.
+                                if conn.call(rpc::HEARTBEAT_LEVEL, &body, HEARTBEAT_EVERY * 2).await.is_err() {
+                                    let _ = conn.call(rpc::HEARTBEAT, &legacy, HEARTBEAT_EVERY * 2).await;
+                                }
+                                None
+                            }
                         }
                     }
-                }
-                None => {}
-            }
+                    None => None,
+                },
+                None => None,
+            };
+            c2.renew(generation, sent, ack);
             tokio::time::sleep(HEARTBEAT_EVERY).await;
         }
     });
@@ -1005,9 +1020,8 @@ pub fn run(b: Arc<Broker>, listener: tokio::net::TcpListener, sec: Arc<crate::au
     // Controller: session expiry.
     let c2 = c.clone();
     tokio::spawn(async move {
-        let mut was_controller = false;
         loop {
-            c2.check_sessions(&mut was_controller);
+            c2.check_sessions();
             tokio::time::sleep(Duration::from_millis(250)).await;
         }
     });
@@ -1125,7 +1139,7 @@ async fn handle(b: &Arc<Broker>, c: &Arc<Cluster>, kind: u8, body: Vec<u8>) -> i
             let r: Result<Reply, String> = if let Err(e) = c.check_level(&cmd) {
                 Ok(Err(e))
             } else if c.controller() == Some(c.me) {
-                c.raft.client_write(cmd).await.map(|r| r.data).map_err(|e| e.to_string())
+                c.controller_write(cmd).await.map_err(|e| e.to_string())
             } else {
                 Err("not the controller".into())
             };
@@ -1133,13 +1147,18 @@ async fn handle(b: &Arc<Broker>, c: &Arc<Cluster>, kind: u8, body: Vec<u8>) -> i
         }
         rpc::HEARTBEAT => {
             let (node, host, port): (i32, String, i32) = serde_json::from_slice(&body).map_err(io::Error::other)?;
-            json(&c.on_heartbeat(node, host, port, 0))
+            json(&c.on_heartbeat(node, host, port, 0).await.is_some())
         }
         rpc::TXN => crate::txn::handle_rpc(b, &body).await?,
-        rpc::HEARTBEAT_LEVEL => {
+        rpc::RESIGN => {
+            c.resign();
+            json(&c.me)
+        }
+        rpc::LEASE_HEARTBEAT | rpc::HEARTBEAT_LEVEL => {
             let (node, host, port, level): (i32, String, i32, u32) =
                 serde_json::from_slice(&body).map_err(io::Error::other)?;
-            json(&c.on_heartbeat(node, host, port, level))
+            let ack = c.on_heartbeat(node, host, port, level).await;
+            if kind == rpc::LEASE_HEARTBEAT { json(&ack) } else { json(&ack.is_some()) }
         }
         rpc::NODE_INFO => {
             let m = c.raft.metrics().borrow_watched().clone();
@@ -1209,7 +1228,7 @@ async fn forwarded(b: &Arc<Broker>, sec: Arc<crate::auth::Security>, body: Vec<u
     let frame = bytes::Bytes::from(body).slice(4 + n..);
     let sess = crate::auth::Session::new(sec, h.principal, std::net::Ipv4Addr::LOCALHOST.into(), b.port, false);
     let reply = crate::server::handle(b, &sess, crate::share::next_conn_id(), frame).await.map_err(io::Error::other)?;
-    Ok(reply.await.map_err(io::Error::other)?.to_vec())
+    reply.await.and_then(|frame| frame.forwarded(b)).map_err(io::Error::other)
 }
 
 /// A Kafka-protocol connection to node `id` that runs every request there as `principal`, over
@@ -1449,7 +1468,7 @@ fn decode_fetched(out: &[u8]) -> Option<ReplicaFetched> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     fn broker(dir: &std::path::Path) -> Broker {
@@ -1465,6 +1484,68 @@ mod tests {
             default_partitions: 1,
             cluster: None,
         }
+    }
+
+    /// Single Raft voter exercising the real controller heartbeat without TCP.
+    pub(crate) async fn leased_broker(dir: &std::path::Path) -> Arc<Broker> {
+        let peers = BTreeMap::from([(2, "localhost:0".into())]);
+        let rebalance = Rebalance { enable: false, interval: Duration::ZERO, imbalance_pct: 0 };
+        let c = Cluster::open_raft(2, peers, dir, 1, false, rebalance).await.unwrap();
+        c.raft.wait(None).current_leader(2, "single voter").await.unwrap();
+        let b = Arc::new(Broker { cluster: Some(c.clone()), ..broker(dir) });
+        c.propose(Cmd::BrokerUp { node: 2, host: "h".into(), port: 9002 }).await.unwrap();
+        c.create_topic("t", 1, 1, BTreeMap::new()).await.unwrap();
+        let sent = tokio::time::Instant::now();
+        let ack = c.on_heartbeat(2, "h".into(), 9002, LEVEL).await;
+        c.renew(0, sent, ack);
+        assert!(c.valid_lease(0));
+        reconcile(&b, &c, &mut HashMap::new()).unwrap();
+        b
+    }
+
+    /// ReplicationControlManagerTest.testReassignPartitions: the final ISR join
+    /// moves leadership. Deliberately leave the old log unreconciled through renewal.
+    #[tokio::test(start_paused = true)]
+    async fn lease_handoff_invalidates_pending_grant_and_stale_replica() {
+        use kafka_protocol::messages::{ListOffsetsRequest, list_offsets_request::*};
+        let dir = std::env::temp_dir().join(format!("vayu-handoff-{}", Uuid::new_v4()));
+        let b = leased_broker(&dir).await;
+        let c = b.cluster.as_ref().unwrap();
+        c.propose(Cmd::SetVersion { level: LEVEL }).await.unwrap();
+        c.propose(Cmd::BrokerUp { node: 3, host: "h".into(), port: 9003 }).await.unwrap();
+        c.propose(Cmd::Reassign { topic: "t".into(), partition: 0, target: Some(vec![3]), allow_rf_change: false })
+            .await
+            .unwrap();
+        let sent = tokio::time::Instant::now();
+        let ack = c.on_heartbeat(2, "h".into(), 9002, LEVEL).await;
+        let p = c.meta().topics["t"].parts[0].clone();
+        c.propose(Cmd::AlterIsr {
+            topic: "t".into(),
+            partition: 0,
+            leader: 2,
+            leader_epoch: p.leader_epoch,
+            epoch: p.epoch,
+            isr: vec![2, 3],
+        })
+        .await
+        .unwrap();
+        assert_eq!(c.partition_leader("t", 0).unwrap().1, 3);
+        c.renew(0, sent, ack);
+        assert!(!c.valid_lease(c.lease_generation()));
+        let sent = tokio::time::Instant::now();
+        let ack = c.on_heartbeat(2, "h".into(), 9002, LEVEL).await;
+        c.renew(1, sent, Some(u64::MAX));
+        assert!(!c.valid_lease(1));
+        c.renew(1, sent, ack);
+        assert!(c.valid_lease(1));
+        assert_eq!(b.store.replica_role("t", 0), Some((Role::Leader, p.leader_epoch)));
+        let part = ListOffsetsPartition::default().with_partition_index(0).with_timestamp(-1);
+        let topic = ListOffsetsTopic::default().with_name(crate::client::topic_name("t")).with_partitions(vec![part]);
+        let req = ListOffsetsRequest::default().with_topics(vec![topic]);
+        let reply = crate::data::list_offsets(&b, req, 1).await;
+        assert_eq!(reply.topics[0].partitions[0].error_code, crate::data::NOT_LEADER_OR_FOLLOWER);
+        c.raft.shutdown().await.unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     /// KafkaApisTest.testFindCoordinatorNotEnoughBrokersForOffsetTopic and
@@ -1506,6 +1587,8 @@ mod tests {
             assert_eq!((r.error_code, r.node_id.0), (0, t.parts[0].leader));
         }
         let leader = find(0).await.node_id.0;
+        assert!(c.propose(Cmd::Fence { node: leader }).await.is_err());
+        c.sessions.lock().unwrap().seen.insert(leader, Instant::now() - SESSION_TIMEOUT);
         c.propose(Cmd::Fence { node: leader }).await.unwrap();
         let next = find(0).await;
         let m = c.meta();

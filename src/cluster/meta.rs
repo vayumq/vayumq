@@ -321,6 +321,40 @@ impl Meta {
         self.brokers.iter().filter(|(_, b)| !b.fenced).map(|(id, _)| *id).collect()
     }
 
+    /// Live leaders that must resign before this command. Run the same settlement
+    /// rules as apply, including immediate completion, cancellation and the final ISR join.
+    /// Ordinary ISR shrink must retain the leader. Fence has its own session barrier.
+    /// BrokerUp can only fill vacancies, and RemoveBroker requires an empty assignment.
+    pub(super) fn retiring(&self, cmd: &Cmd) -> BTreeSet<i32> {
+        let (name, index) = match cmd {
+            Cmd::DeleteTopic { name } => {
+                return self
+                    .topics
+                    .get(name)
+                    .into_iter()
+                    .flat_map(|t| &t.parts)
+                    .map(|p| p.leader)
+                    .filter(|l| *l != NO_LEADER)
+                    .collect();
+            }
+            Cmd::Elect { topic, partition, .. }
+            | Cmd::Reassign { topic, partition, .. }
+            | Cmd::AlterIsr { topic, partition, .. } => (topic, *partition as usize),
+            _ => return BTreeSet::new(),
+        };
+        let Some(p) = self.topics.get(name).and_then(|t| t.parts.get(index)) else {
+            return BTreeSet::new();
+        };
+        if p.leader == NO_LEADER || (matches!(cmd, Cmd::AlterIsr { .. }) && !p.reassigning()) {
+            return BTreeSet::new();
+        }
+        let mut next = self.clone();
+        if next.apply(cmd).is_ok() && next.topics[name].parts[index].leader != p.leader {
+            return BTreeSet::from([p.leader]);
+        }
+        BTreeSet::new()
+    }
+
     pub fn apply(&mut self, cmd: &Cmd) -> Reply {
         if cmd.level() > self.version {
             return err(UNSUPPORTED_VERSION, self.level_error(cmd));
@@ -1060,6 +1094,34 @@ mod tests {
 
     fn code(r: Reply) -> i16 {
         r.unwrap_err().0
+    }
+
+    /// PartitionChangeBuilderTest.testElectLeader: a live incumbent must resign even
+    /// when a reassignment moves it indirectly on the final ISR change.
+    #[test]
+    fn lease_handoffs_cover_live_leader_changes() {
+        let mut m = upgraded(4);
+        on_123(&mut m);
+        let old = BTreeSet::from([1]);
+        assert_eq!(m.retiring(&Cmd::DeleteTopic { name: "t".into() }), old);
+        assert_eq!(m.retiring(&reassign_cmd("t", Some(vec![2, 3]))), old);
+        m.apply(&reassign_cmd("t", Some(vec![2, 1, 3]))).unwrap();
+        assert_eq!(m.retiring(&elect("t", Election::Preferred)), old);
+        assert!(m.retiring(&elect("t", Election::Unclean)).is_empty());
+        let start = reassign_cmd("t", Some(vec![4, 2, 3]));
+        assert!(m.retiring(&start).is_empty());
+        m.apply(&start).unwrap();
+        let p = part(&m, "t", 0);
+        let alter = |isr| Cmd::AlterIsr {
+            topic: "t".into(),
+            partition: 0,
+            leader: 1,
+            leader_epoch: p.leader_epoch,
+            epoch: p.epoch,
+            isr,
+        };
+        assert!(m.retiring(&alter(vec![1, 2])).is_empty());
+        assert_eq!(m.retiring(&alter(vec![1, 2, 3, 4])), old);
     }
 
     /// ReplicationControlManagerTest.testReassignPartitions, PartitionReassignmentReplicasTest:

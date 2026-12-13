@@ -72,7 +72,7 @@ use replica::*;
 use segment::*;
 
 pub use producer_state::{PRODUCER_ID_EXPIRATION_CHECK_MS, PRODUCER_ID_EXPIRATION_MS};
-pub use replica::{FENCED_LEADER_EPOCH, ReplicaFetch, ReplicaFetched, ReplicaState, Role};
+pub use replica::{FENCED_LEADER_EPOCH, NOT_LEADER_OR_FOLLOWER, ReplicaFetch, ReplicaFetched, ReplicaState, Role};
 
 /// Per partition of a transactional produce: the verification guard to append with, or the
 /// error to answer (see `Store::start_verification`).
@@ -499,6 +499,28 @@ fn write_atomic(dir: &Path, name: &str, data: &[u8]) -> io::Result<()> {
 // ---------------------------------------------------------------------------
 // APIs
 
+/// A lease covers only leaderships in the applied metadata. A resumed broker can
+/// have applied its fence and renewed already while reconcile still has the old log.
+/// Check the topic incarnation too, in case its name was reused. Replica fetches use
+/// Store::serve_replica_fetch and never pass through this client check.
+fn client_partition(b: &Broker, name: &str, index: i32) -> Result<Arc<Partition>, i16> {
+    let topic = b.store.get(name).ok_or(UNKNOWN_TOPIC_OR_PARTITION)?;
+    let part = topic.parts.get(index as usize).ok_or(UNKNOWN_TOPIC_OR_PARTITION)?.clone();
+    if let Some(c) = &b.cluster {
+        let generation = c.lease_generation();
+        let epoch = part.log.lock().unwrap().leader_check(false)?.ok_or(NOT_LEADER_OR_FOLLOWER)?;
+        let leader = c.partition_leader(name, index);
+        if !c.valid_lease(generation) {
+            c.refused(name, index, epoch);
+            return Err(NOT_LEADER_OR_FOLLOWER);
+        }
+        if leader != Some((topic.info.id, b.node_id, epoch)) {
+            return Err(NOT_LEADER_OR_FOLLOWER);
+        }
+    }
+    Ok(part)
+}
+
 /// Appends synchronously (so pipelined requests keep their order), then returns a
 /// future that resolves once everything appended is fsynced.
 pub fn produce(
@@ -540,9 +562,9 @@ pub fn produce_txn(
             } else if disk::full() {
                 Err(KAFKA_STORAGE_ERROR) // retriable: the client backs off until space frees
             } else {
-                match b.store.partition(&t.name, p.index) {
-                    None => Err(UNKNOWN_TOPIC_OR_PARTITION),
-                    Some(part) => {
+                match client_partition(b, &t.name, p.index) {
+                    Err(code) => Err(code),
+                    Ok(part) => {
                         let records = p.records.as_deref().unwrap_or_default();
                         validate::request(version, records)
                             .and_then(|_| part.append_as_leader(records, acks_all, guard.ok().flatten()))
@@ -625,9 +647,9 @@ fn fetch_once(b: &Broker, req: &FetchRequest) -> (FetchResponse, usize, bool) {
             let remaining = (req.max_bytes.max(0) as usize).saturating_sub(total);
             let limit = remaining.min(p.partition_max_bytes.max(0) as usize);
             let committed = req.isolation_level == 1;
-            let result = match b.store.partition(&t.topic, p.partition) {
-                None => Err(UNKNOWN_TOPIC_OR_PARTITION),
-                Some(part) => part
+            let result = match client_partition(b, &t.topic, p.partition) {
+                Err(code) => Err(code),
+                Ok(part) => part
                     .check_leader(p.current_leader_epoch)
                     .and_then(|_| part.fetch(p.fetch_offset, limit, total == 0, committed))
                     .map(|r| (r, part.log_start())),
@@ -675,8 +697,9 @@ pub async fn list_offsets(b: &Broker, req: ListOffsetsRequest, version: i16) -> 
                 .iter()
                 .map(|p| {
                     let r = ListOffsetsPartitionResponse::default().with_partition_index(p.partition_index);
-                    let Some(part) = b.store.partition(&t.name, p.partition_index) else {
-                        return r.with_error_code(UNKNOWN_TOPIC_OR_PARTITION).with_timestamp(-1).with_offset(-1);
+                    let part = match client_partition(b, &t.name, p.partition_index) {
+                        Ok(part) => part,
+                        Err(code) => return r.with_error_code(code).with_timestamp(-1).with_offset(-1),
                     };
                     // Take one snapshot: HW can catch up between choosing the bound and checking it.
                     let log = part.log.lock().unwrap();

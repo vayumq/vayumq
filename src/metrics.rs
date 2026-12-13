@@ -63,6 +63,7 @@ pub static AUDIT_EVENTS_DROPPED_TOTAL: AtomicU64 = AtomicU64::new(0);
 pub static TOTAL: Rates = Rates::new();
 pub static CONNECTIONS: AtomicI64 = AtomicI64::new(0);
 pub static CONNECTIONS_TOTAL: AtomicU64 = AtomicU64::new(0);
+pub static LEASE_EXPIRED: AtomicU64 = AtomicU64::new(0);
 pub static PRODUCE_LATENCY: Histogram = Histogram::new();
 
 // RequestMetrics.TotalTimeMs: from receipt of a full frame through response send (or error).
@@ -538,6 +539,13 @@ fn write_broker(s: &mut String, b: &Broker, uptime: Duration, data_dir_bytes: u6
         "counter",
         "Audit events lost to queue pressure or sink errors.",
         vec![(String::new(), AUDIT_EVENTS_DROPPED_TOTAL.load(Relaxed).to_string())],
+    );
+    family(
+        s,
+        "vayu_lease_expired_total",
+        "counter",
+        "Client partition operations refused because the leader lease expired or was revoked.",
+        vec![(String::new(), LEASE_EXPIRED.load(Relaxed).to_string())],
     );
     let (c, sum) = PRODUCE_LATENCY.snapshot();
     let mut rows = vec![];

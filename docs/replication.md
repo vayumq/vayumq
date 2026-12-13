@@ -169,10 +169,10 @@ and new record types are only written once the version is finalized. Here:
   and the controller both check, `UNSUPPORTED_VERSION`), so a node still on the old binary never
   meets a command it can't parse. New fields are omitted from JSON while empty, so snapshots look
   exactly like the old format until the new features are used.
-- Every heartbeat carries the node's supported level (a new RPC kind; a controller still on the
-  old binary closes the connection and the node falls back to the old heartbeat, counted as
-  level 0). The controller finalizes the next level (`Cmd::SetVersion`) once every voter,
-  learner and registered broker reports it: upgrading the last node turns the features on.
+- Every new heartbeat carries the node's supported level. A controller on an older
+  binary can still track liveness via the previous heartbeat RPC. The controller finalizes
+  the next level (`Cmd::SetVersion`) once every voter, learner and registered broker reports
+  it. Upgrading the last node turns the features on.
   Levels never go down.
 - A node whose binary is older than the cluster's level stops instead of corrupting state: a
   checksummed Raft log entry it can't parse is an error at startup (never cut off as a torn
@@ -206,13 +206,49 @@ the last member) and, for partitions it led, elects a new leader: the first repl
 order that is in the ISR and not fenced (`PartitionChangeBuilder.electLeader`). The leader epoch
 is bumped. A new controller gives every broker a full session before judging it.
 
-No unclean election, ever: if the last ISR member is fenced the partition has no leader (`-1`,
+Automatic elections are clean. If the last ISR member is fenced the partition has no leader (`-1`,
 clients get `LEADER_NOT_AVAILABLE`) and the member stays in the ISR, so when it comes back
 (`BrokerUp`) it leads again (KIP-966's "last known leader").
 
 Placement: replicas striped round-robin over unfenced brokers, starting at an offset derived from
 the topic name, so leaders spread evenly (`StripedReplicaPlacer`). A replication factor above the
 number of live brokers is refused with `INVALID_REPLICATION_FACTOR`.
+
+### Client read and write leases
+
+In cluster mode a broker records a monotonic timestamp **before** sending each heartbeat,
+including heartbeats to itself. A positive reply grants a lease until `send + 3500 ms`.
+The startup assertion requires `lease_ms < session_ms - drift_margin_ms`, here
+`3500 < 5000 - 1000`. Even with the broker clock 10% slow and controller clock 10%
+fast, `3500 / 0.90 < 5000 / 1.10` in real milliseconds. Heartbeat latency consumes
+lease time. Wall clock offsets do not enter the calculation. The bound assumes both
+monotonic clocks keep advancing during pauses, as on Linux with SIGSTOP.
+
+The controller confirms its term with openraft ReadIndex before granting a heartbeat.
+The broker must have applied at least the returned log index. A local replica must match
+the applied topic id, leader and epoch even if reconciliation is behind. Each new controller
+term starts with a full session of grace. A proposed fence rechecks the session under
+the same lock that excludes grants until the metadata change is applied. Raft rejects a
+proposal if the controller term has changed.
+
+Ordinary ISR shrink retains the leader. Preferred elections (manual and automatic),
+reassignment (including ISR completion or cancellation) and topic deletion require
+acknowledged resignation from any live leader being displaced. Resignation invalidates
+the broker's lease, including outstanding heartbeats and client replies. Other partitions
+on that broker may have to retry until the next heartbeat. An unreachable leader blocks
+a planned handoff until normal fencing. Explicit unclean elections only fill a vacancy.
+There is no early controlled-shutdown election. Removal requires draining all replicas.
+
+Fetch, ListOffsets and Produce check before accessing a partition and again on each
+socket write. Expiry returns [Kafka error 6](https://kafka.apache.org/41/javadoc/org/apache/kafka/common/errors/NotLeaderOrFollowerException.html)
+so clients can refresh metadata and retry. A partial frame forces disconnect. The counter
+`vayu_lease_expired_total` counts refused partition operations. Internal follower fetches
+and standalone brokers do not require a lease. The SIGSTOP regression in
+`tests/leader-lease.py` uses a prebuilt binary (`VAYU_BIN`) and direct Kafka requests.
+
+References include [etcd Raft's ReadOnlyLeaseBased](https://github.com/etcd-io/raft/blob/main/raft.go),
+[TiKV Lease Read](https://tikv.org/blog/lease-read/) for the send-time bound, and
+[CockroachDB leader leases and transfers](https://www.cockroachlabs.com/docs/stable/architecture/replication-layer).
 
 ## Data replication
 
@@ -391,7 +427,7 @@ OffsetFetch and start reporting lag on the next commit.
   including transactions, crashing clients and faults on every node at once: the queue workload is
   valid in all 11 configurations (no acked message lost, duplicated or reordered). Its list-append
   workload found a stale end offset after leader changes (fixed: OFFSET_NOT_AVAILABLE, KIP-207);
-  one stale read from a just-resumed deposed leader remains, as in Kafka (no leader leases).
+  the deposed-leader case motivated the heartbeat lease above. The Jepsen rerun is pending.
 - `tests/transactions.sh`: a Java exactly-once consume-transform-produce loop runs while the
   transaction coordinator and partition leaders are killed with `kill -9` in turns; a
   `read_committed` consumer then sees **every input exactly once and no aborted record**, a
@@ -463,9 +499,11 @@ OffsetFetch and start reporting lag on the next commit.
   1-2 s. A leader failover takes about 5-9 s in the tests (fencing), Kafka's default is ~9 s.
 - Deterministic simulation and an independent Jepsen analysis are not done; the proof today is the
   tests above (one machine: loopback with three nodes, Docker with five) and the unit tests.
-- No leader leases: a deposed leader that was paused or cut off can serve stale reads until it
-  learns of the new leader (as in Kafka). Acked writes are not lost.
-  Clock skew and disk faults (fsync errors, torn writes beyond the tail) are not injected.
+- Lease safety requires upgraded controllers and brokers. Legacy heartbeats track
+  liveness only. An upgraded broker cannot renew through a legacy controller. A host
+  suspend that stops the monotonic clock violates the drift bound. TCP and scheduling
+  can delay delivery after the final check.
+- Clock skew and disk faults (fsync errors, torn writes beyond the tail) are not injected.
 
 ## Dependencies added
 
