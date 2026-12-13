@@ -6,6 +6,21 @@ All notable changes to VayuMQ are listed here. The format follows
 
 ## [Unreleased]
 
+## [0.3.1] - 2026-12-13
+
+Dependency update. No behaviour or wire-format change.
+
+### Changed
+
+- openraft 0.10.1 → 0.10.2 (metadata quorum): replication backs off when a stream fails to
+  open, heartbeats and votes stay in flight past their timeouts, and linearizable reads no
+  longer wait on an old log index after a leader change. VayuMQ's transport already times out
+  every Raft RPC at openraft's `hard_ttl`, which this release requires of custom transports.
+- rustls 0.23.46 → 0.23.49, hyper 1.13.0 → 1.13.1, rmcp and rmcp-macros 3.12.0 → 3.13.0
+  (the pair moves together; Dependabot's split update did not compile).
+- TLS configs name the ring crypto provider explicitly; rustls 0.23.49 deprecates the implicit
+  builders. TLS 1.2 and 1.3 as before.
+
 ## [0.3.0] - 2026-12-13
 
 Scheduled topics and built-in Postgres CDC now run in a cluster, client reads and writes are
@@ -293,7 +308,8 @@ First public release.
   directory per broker; rebalancing counts partitions, not load. Do not run critical production workloads on it yet.
 - Share groups have no scheduled (delayed) delivery yet.
 
-[Unreleased]: https://github.com/vayumq/vayumq/compare/v0.3.0...HEAD
+[Unreleased]: https://github.com/vayumq/vayumq/compare/v0.3.1...HEAD
+[0.3.1]: https://github.com/vayumq/vayumq/compare/v0.3.0...v0.3.1
 [0.3.0]: https://github.com/vayumq/vayumq/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/vayumq/vayumq/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/vayumq/vayumq/releases/tag/v0.1.0

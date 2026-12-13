@@ -46,18 +46,26 @@ pub enum ClientAuth {
     Required,
 }
 
+/// ring, the only provider compiled in (Cargo.toml rustls features); TLS 1.2 and 1.3.
+// ponytail: rustls 0.23.49 deprecates ring for lacking post-quantum key exchange; move to aws-lc-rs
+// when PQ matters, at the cost of a C toolchain in every cross-compiled release build.
+#[allow(deprecated)]
+fn provider() -> Arc<rustls::crypto::CryptoProvider> {
+    Arc::new(rustls::crypto::ring::default_provider())
+}
+
 pub fn server_config(
     cert: &str,
     key_path: &str,
     ca: Option<&str>,
     client_auth: ClientAuth,
 ) -> Result<Arc<rustls::ServerConfig>> {
-    let b = rustls::ServerConfig::builder();
+    let b = rustls::ServerConfig::builder_with_provider(provider()).with_safe_default_protocol_versions()?;
     let b = match (client_auth, ca) {
         (ClientAuth::None, _) => b.with_no_client_auth(),
         (_, None) => bail!("--ssl-client-auth needs --ssl-ca (the CA that signs client certificates)"),
         (auth, Some(ca)) => {
-            let v = WebPkiClientVerifier::builder(roots(ca)?);
+            let v = WebPkiClientVerifier::builder_with_provider(roots(ca)?, provider());
             let v = if auth == ClientAuth::Requested { v.allow_unauthenticated() } else { v };
             b.with_client_cert_verifier(v.build()?)
         }
@@ -70,7 +78,9 @@ pub fn server_config(
 /// Client config: trust `ca` (required: no system trust store is bundled), optional client cert.
 // Limit: no OS trust store, so --ca is required; add rustls-native-certs if brokers with public CAs matter.
 pub fn client_config(ca: &str, cert: Option<&str>, key_path: Option<&str>) -> Result<Arc<rustls::ClientConfig>> {
-    let b = rustls::ClientConfig::builder().with_root_certificates(roots(ca)?);
+    let b = rustls::ClientConfig::builder_with_provider(provider())
+        .with_safe_default_protocol_versions()?
+        .with_root_certificates(roots(ca)?);
     Ok(Arc::new(match (cert, key_path) {
         (Some(c), Some(k)) => b.with_client_auth_cert(certs(c)?, key(k)?)?,
         (None, None) => b.with_no_client_auth(),
