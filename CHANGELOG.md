@@ -6,8 +6,35 @@ All notable changes to VayuMQ are listed here. The format follows
 
 ## [Unreleased]
 
+## [0.3.0] - {{RELEASE_DATE}}
+
+Scheduled topics and built-in Postgres CDC now run in a cluster, client reads and writes are
+guarded by leader leases, and there is a Helm chart, a Grafana dashboard, OAUTHBEARER logins,
+audit events, Kafka's ACL semantics on every resource type and connection limits.
+
 ### Added
 
+- **Leader leases.** In cluster mode a broker serves Produce, Fetch and ListOffsets for the
+  partitions it leads only while it holds a heartbeat lease from the controller: 3.5 s from
+  the moment the heartbeat was sent. The controller fences a broker only after its 5 s session
+  has expired, so a deposed or paused leader stops answering before a new leader is elected.
+  Startup asserts `lease < session - drift margin` (3500 ms < 5000 ms - 1000 ms). Planned
+  leadership moves (preferred elections, reassignment, topic deletion) first get the old
+  leader to resign. An expired lease returns `NOT_LEADER_OR_FOLLOWER` (error 6), which clients
+  retry after a metadata refresh; `vayu_lease_expired_total` counts refusals. Found by Jepsen's
+  list-append workload. [Design and limits](docs/replication.md#client-read-and-write-leases)
+- Scheduled topics in cluster mode. Schedule partition leaders use replicated delivery intents
+  and producer sequences to resume delivery after failover without losing or duplicating records
+  within the producer-id expiration window. `tests/schedule-cluster.sh` checks broker pauses,
+  stale writes, target recreation and due-to-visible delivery latency.
+- Built-in Postgres CDC in cluster mode. Connectors run on the leader of
+  `__vayu_cdc_state-0`. On failover, the new leader replays pending batches idempotently and
+  resumes from the Postgres replication slot. `tests/cdc-cluster.sh` checks leader death and
+  fencing of a resumed broker against Postgres 17.
+- SASL/OAUTHBEARER on Kafka client listeners, with RS256 and ES256 JWTs, HTTPS JWKS refresh,
+  configurable principals, issuer and audience checks, and KIP-368 re-authentication. Signed
+  tokens require a key ID and sessions end at token expiry. Loopback HTTP and unsigned tokens
+  each require a separate development flag. [Setup](docs/security.md#sasloauthbearer)
 - Optional [audit events](docs/security.md#audit-events) for SASL logins, denied permissions,
   topic and configuration changes, ACLs, users, quotas and MCP calls. Choose `--audit-log FILE`
   or `--audit-topic` on startup. MCP audit files now use the same bounded queue and include
@@ -25,14 +52,6 @@ All notable changes to VayuMQ are listed here. The format follows
   `kafka-acls.sh`, `kafka-configs.sh` and verifiable producer.
 - Authorized operations in Metadata, DescribeCluster, DescribeGroups and ConsumerGroupDescribe
   when the client asks for them.
-- Scheduled topics in cluster mode. Schedule partition leaders use replicated delivery intents
-  and producer sequences to resume delivery after failover without losing or duplicating records
-  within the producer-id expiration window. `tests/schedule-cluster.sh` checks broker pauses,
-  stale writes, target recreation and due-to-visible delivery latency.
-- Built-in Postgres CDC in cluster mode. Connectors run on the leader of
-  `__vayu_cdc_state-0`. On failover, the new leader replays pending batches idempotently and
-  resumes from the Postgres replication slot. `tests/cdc-cluster.sh` checks leader death and
-  fencing of a resumed broker against Postgres 17.
 - Helm chart for single-node and clustered VayuMQ on Kubernetes (`deploy/helm/vayumq/`).
 - The built-in `/metrics` endpoint exposes partition health, ISR changes, broker leader counts,
   bounded consumer group lag, request rates and latency by Kafka API, filesystem free space,
@@ -58,9 +77,20 @@ All notable changes to VayuMQ are listed here. The format follows
 - Per-topic traffic counters now include `topic_id` so a recreated topic starts a separate
   series. New offset commits carry the topic ID for lag reporting. Existing offsets remain
   readable and report lag after the group commits again.
+- The install command is `curl -fsSL https://vayumq.com/install.sh | sh`. It serves the same
+  script as before, and the GitHub URL keeps working.
 
 ### Fixed
 
+- **Stale reads after a restart in the same leader epoch.** A leader restarted with a high
+  watermark checkpoint older than its acknowledged log end could answer ListOffsets with an end
+  offset that hid acknowledged writes for tens of seconds. ListOffsets now waits (with a
+  retriable error) until the high watermark reaches the log end recorded when leadership became
+  active, as Kafka's `Partition.leaderEpochStartOffsetOpt` does. Found by Jepsen's list-append
+  workload ([analysis](tests/jepsen/stale-read.md)).
+- A new leader whose high watermark has not yet reached the start of its epoch answers ListOffsets
+  with OFFSET_NOT_AVAILABLE instead of an end offset older than acknowledged writes (KIP-207).
+  Found by Jepsen's list-append workload.
 - ACL checks now match Kafka in these cases:
   - DescribeConfigs and IncrementalAlterConfigs on `BROKER_LOGGER` and `CLIENT_METRICS`
     resources require `DESCRIBE_CONFIGS` or `ALTER_CONFIGS` on the cluster. Before, they had no check.
@@ -76,6 +106,8 @@ All notable changes to VayuMQ are listed here. The format follows
 - In a cluster, FindCoordinator waits for enough live brokers to create `__consumer_offsets`
   and `__transaction_state` at the configured replication factor. Early lookups during startup
   could leave too few replicas for coordinator failover and lag reporting.
+- Scheduled delivery and follower replication switch to the new partition leader when metadata
+  changes, even if an RPC to a paused broker is still waiting for a reply.
 - Broker logs no longer contain terminal color codes when written to a file or pipe.
 - `vayu consume` exits promptly on Ctrl-C even when stdout is blocked by a full pipe.
   If the reader closes the pipe first, the consumer exits quietly with status 0.
@@ -97,6 +129,32 @@ All notable changes to VayuMQ are listed here. The format follows
   --to-datetime`).
 - AlterReplicaLogDirs to a directory the broker does not have returns LOG_DIR_NOT_FOUND, as in
   Kafka, instead of KAFKA_STORAGE_ERROR.
+- serde 1.0.230 (1.0.229 was yanked).
+
+### Upgrading from 0.2
+
+- Replace the binary and restart, one node at a time, in any order. Data directories are
+  unchanged. Clients keep producing and consuming throughout: while any node still runs 0.2,
+  brokers serve as 0.2 did, without leader leases.
+- Once every voter, learner and broker runs 0.3.0, the controller finalizes metadata level 4
+  (level 3: manual replica assignment; level 4: leader leases) and logs
+  `cluster: leader leases enabled at metadata level 4` on every node. The level never goes back
+  down: after that a 0.2 broker is refused, with a log line naming it. Until the level is
+  finalized, the stale-read protection from leases is not active.
+- Scheduled delivery in a cluster can pause until the controller and the schedule, state and
+  target partition leaders all run 0.3.0.
+- New `vayu start` flags, all off or unlimited by default: `--audit-log FILE`, `--audit-topic`,
+  `--max-connections`, `--max-connections-per-ip`, `--max-connections-per-ip-overrides`,
+  `--oauthbearer-jwks-url`, `--oauthbearer-expected-issuer`, `--oauthbearer-expected-audience`,
+  `--oauthbearer-jwks-refresh-ms`, `--oauthbearer-principal-claim`,
+  `--oauthbearer-clock-skew-seconds`, `--oauthbearer-allow-http-jwks` and
+  `--oauthbearer-allow-unsecured`. OAUTHBEARER is offered only when listed in
+  `--sasl-enabled-mechanisms`.
+- Existing ACLs keep their meaning. Some requests that had no check or a looser check now
+  need the permission Kafka requires (see Fixed); check denials after upgrading with
+  `--authorizer`, for example with `--audit-log`.
+- Dashboards that sum per-topic counters by all labels now see a `topic_id` label.
+- Existing single-node data directories still cannot be converted to a cluster.
 
 ## [0.2.0] - 2026-12-07
 
@@ -235,6 +293,7 @@ First public release.
   directory per broker; rebalancing counts partitions, not load. Do not run critical production workloads on it yet.
 - Share groups have no scheduled (delayed) delivery yet.
 
-[Unreleased]: https://github.com/vayumq/vayumq/compare/v0.2.0...HEAD
+[Unreleased]: https://github.com/vayumq/vayumq/compare/v0.3.0...HEAD
+[0.3.0]: https://github.com/vayumq/vayumq/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/vayumq/vayumq/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/vayumq/vayumq/releases/tag/v0.1.0

@@ -183,9 +183,15 @@ VayuMQ uses one range per broker, from zero to its advertised maximum.
 - A node whose binary is older than the cluster's level stops instead of corrupting state: a
   checksummed Raft log entry it can't parse is an error at startup (never cut off as a torn
   tail), and a snapshot or an applied `SetVersion` above its `LEVEL` exits the process.
-  `add-node` refuses a node that reports a lower level than the cluster's. After level 3
+  `add-node` refuses a node that reports a lower level than the cluster's. After level 4
   the controller also logs and rejects legacy heartbeats before registration or session
   refresh. A 0.2 broker must be upgraded before it can rejoin.
+
+Leader leases are gated by level 4. While any node still runs 0.2 the cluster stays below it
+and brokers serve Produce, Fetch and ListOffsets without lease checks, as 0.2 did, so a rolling
+upgrade in any order keeps serving. Once every voter, learner and broker supports level 4 the
+controller finalizes it, every node logs `cluster: leader leases enabled at metadata level 4`,
+and the lease rules above apply from then on.
 
 ## Disk-full guard
 
@@ -441,8 +447,11 @@ OffsetFetch and start reporting lag on the next commit.
   (jepsen-io/redpanda), run by us against 5 nodes in Docker with partitions, kill -9 and SIGSTOP,
   including transactions, crashing clients and faults on every node at once: the queue workload is
   valid in all 11 configurations (no acked message lost, duplicated or reordered). Its list-append
-  workload found a stale end offset after leader changes (fixed: OFFSET_NOT_AVAILABLE, KIP-207);
-  the deposed-leader case motivated the heartbeat lease above. The Jepsen rerun is pending.
+  workload found a stale end offset after leader changes (fixed: OFFSET_NOT_AVAILABLE, KIP-207),
+  stale reads after a restart in the same leader epoch (fixed: the activation-offset guard) and
+  sub-second reads from a deposed leader (fixed: the heartbeat lease above). With leases,
+  list-append was valid in 2 of 2 15-minute runs; on the release commit:
+  {{JEPSEN_FINAL_LIST_APPEND}}.
 - `tests/transactions.sh`: a Java exactly-once consume-transform-produce loop runs while the
   transaction coordinator and partition leaders are killed with `kill -9` in turns; a
   `read_committed` consumer then sees **every input exactly once and no aborted record**, a

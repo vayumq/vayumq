@@ -29,3 +29,4 @@ pn = "pn"         # short local names (protocol name, x/y in drawing code)
 iy = "iy"
 fo = "fo"
 abd = "abd"       # test data
+edn = "edn"       # Clojure data files (Jepsen history.edn)

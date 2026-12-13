@@ -81,7 +81,7 @@ Keep the release name, namespace and cluster DNS stable. Preserve each pod's PVC
 For example, use your install values file with the new image tag:
 
 ```sh
-helm upgrade vayumq ./deploy/helm/vayumq -n streaming -f values-production.yaml --set-string image.tag=0.2.0 --wait
+helm upgrade vayumq ./deploy/helm/vayumq -n streaming -f values-production.yaml --set-string image.tag=v0.3.0 --wait
 ```
 
 The OrderedReady StatefulSet rolls from the highest ordinal down, one pod at a time.
@@ -93,7 +93,8 @@ StorageClass that supports expansion. The StatefulSet claim template is immutabl
 
 ## Cluster membership and limits
 
-Scheduled topics (`vayu.schedule`) and built-in Postgres CDC require single-node mode.
+Scheduled topics (`vayu.schedule`) and built-in Postgres CDC run in both modes. In a
+cluster, the leaders of their internal state partitions run delivery and connectors.
 Converting an existing single-node data directory to cluster mode is unsupported.
 Start a new cluster on empty volumes.
 

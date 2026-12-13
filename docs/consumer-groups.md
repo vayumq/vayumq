@@ -115,4 +115,3 @@ and members keep their partitions. Session timeouts restart on load.
 - Downgrade of a non-empty consumer group to classic (when its last consumer-protocol member
   leaves) is not done: the remaining classic members keep being served by the consumer group.
 - OffsetCommit/OffsetFetch v10 (topic ids) are not advertised; clients use v9.
-- `IncludeAuthorizedOperations` of ConsumerGroupDescribe is not filled in.

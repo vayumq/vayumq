@@ -82,6 +82,7 @@ to counters for rates, and aggregate request histogram buckets by
 | `vayu_topic_messages` | Gauge | `topic` | Sum of local high watermark minus log start across the topic's partitions, in offsets. |
 | `vayu_connections` | Gauge | | Open Kafka client connections. |
 | `vayu_connections_total` | Counter | | Kafka client connections accepted. |
+| `vayu_lease_expired_total` | Counter | | Client Produce, Fetch and ListOffsets partition operations refused because this broker's leader lease expired or was revoked. Cluster mode only. See [leader leases](../../docs/replication.md#client-read-and-write-leases). |
 | `vayu_produce_latency_seconds` | Histogram | `le` on buckets | Existing produce timing from decode to the durable result, before quota delay and response send. |
 | `vayu_requests_total` | Counter | `api` | Completed or dropped Kafka listener request frames with a recognized API key. Includes SASL and no-ack Produce. |
 | `vayu_request_latency_seconds` | Histogram | `api`, `le` on buckets | Time from full frame receipt through response send or drop. Includes handler waits, throttling, and response queue time. API series appear after the first observation. |

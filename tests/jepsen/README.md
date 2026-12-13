@@ -16,7 +16,22 @@ tests/jepsen/run.sh -s --workload list-append --nemesis partition,kill,pause --t
 factor 3. Needs Docker and about 3 GB of free memory. Results go to `/var/tmp/vayu-jepsen/store`.
 Clock faults are not run: the containers share the host clock.
 
-## Results (2026-12-08, one laptop, 5 containers)
+## Results for 0.3.0 (one machine, 5 containers)
+
+All with `-s`, `--nemesis partition,kill,pause`.
+
+| Workload | Commit | Length | Result |
+|---|---|---|---|
+| queue, `--rate 200 --concurrency 20` | dev `7120eb7` | 1800 s | valid: 73,196 ok operations; 61 kills, 71 pauses, 116 partitions |
+| queue, transactions, `--rate 100 --concurrency 20` | dev `7120eb7` | 1800 s | valid: 36,189 ok operations |
+| list-append, `--rate 100 --concurrency 20` | dev `7120eb7` | 900 s | invalid: stale reads after a restart in the same leader epoch ([analysis](stale-read.md)) |
+| list-append | `aec8921` (restart guard) | | invalid: sub-second reads from a deposed leader |
+| list-append | `a099cff` (leader leases) | 900 s, 2 runs | valid, 2 of 2 |
+| queue | release `{{JEPSEN_FINAL_COMMIT}}` | {{JEPSEN_FINAL_DATE}} | {{JEPSEN_FINAL_QUEUE}} |
+| queue, transactions | release `{{JEPSEN_FINAL_COMMIT}}` | {{JEPSEN_FINAL_DATE}} | {{JEPSEN_FINAL_TXN}} |
+| list-append | release `{{JEPSEN_FINAL_COMMIT}}` | {{JEPSEN_FINAL_DATE}} | {{JEPSEN_FINAL_LIST_APPEND}} |
+
+## Results for 0.2 (2026-12-08, one machine, 5 containers)
 
 Queue workload (every acked message must be read, in order, with no duplicates). All valid:
 
@@ -44,7 +59,11 @@ Queue workload (every acked message must be read, in order, with no duplicates).
   Kafka has the same window: it has no leader leases.
 - The [2026-12-12 run](stale-read.md) also exposed a restart in the same leader epoch.
   ListOffsets now waits for the high watermark to reach the log end at leadership activation
-  by returning a retriable error. The deposed-leader window above remains.
+  by returning a retriable error.
+- 0.3.0 closes the deposed-leader window with
+  [leader leases](../../docs/replication.md#client-read-and-write-leases): a leader serves
+  clients only within 3.5 s of a heartbeat the controller acknowledged, and the controller
+  elects a replacement only after the 5 s session has expired. Kafka has no such lease.
 
 **abort** is invalid for every Kafka-compatible broker. The workload expects a consumer to rewind
 after an aborted transaction, but the suite's client never rewinds (the seek is commented out in

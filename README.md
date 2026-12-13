@@ -35,11 +35,6 @@ docker run -d -p 9092:9092 -v vayu-data:/data ghcr.io/vayumq/vayumq
 
 To build from source, run `cargo install --locked --git https://github.com/vayumq/vayumq`.
 
-## Kubernetes
-
-From the repo root, run `helm install vayumq ./deploy/helm/vayumq`.
-See the [chart README](deploy/helm/vayumq/README.md) for a three-node install and configuration.
-
 ## Get started
 
 ```sh
@@ -50,6 +45,30 @@ vayu consume demo --from-beginning --max-messages 1
 
 The broker listens on `localhost:9092` and the console on <http://127.0.0.1:9080>. Any Kafka client
 works too; there are examples for Python, Go, Node and Java in [`examples/`](examples/).
+
+### A three-node cluster
+
+On one machine, each node gets its own client port, internal port and data directory:
+
+```sh
+PEERS=1@127.0.0.1:9193,2@127.0.0.1:9293,3@127.0.0.1:9393
+vayu start --node-id 1 --peers $PEERS --listen 0.0.0.0:9092 --data-dir n1 > n1.log 2>&1 &
+vayu start --node-id 2 --peers $PEERS --listen 0.0.0.0:9192 --data-dir n2 > n2.log 2>&1 &
+vayu start --node-id 3 --peers $PEERS --listen 0.0.0.0:9292 --data-dir n3 > n3.log 2>&1 &
+vayu cluster status
+vayu topic create orders --partitions 3 --replication-factor 3
+vayu topic describe orders
+```
+
+On separate hosts, use the same `--peers` list with each host's address and add
+`--advertised-host`. See the [cluster guide](https://vayumq.github.io/guides/cluster/) and
+[replication design](docs/replication.md).
+
+### Kubernetes
+
+From the repo root, `helm install vayumq ./deploy/helm/vayumq --set replicas=3` starts a
+three-node cluster. See the [chart README](deploy/helm/vayumq/README.md) for TLS, SASL,
+metrics and upgrades.
 
 <a href="https://vayumq.github.io/demo/"><img src="docs/screenshots/overview-desktop-dark.png" alt="The VayuMQ console: messages flowing from producers through topics to consumer groups" width="860"></a>
 
@@ -71,9 +90,11 @@ works too; there are examples for Python, Go, Node and Java in [`examples/`](exa
 - **Console.** Topics, a message browser, consumer lag, offset resets and ACLs. It also runs
   standalone against Apache Kafka and Redpanda. [Guide](https://vayumq.github.io/guides/console/)
 - **Clustering.** A Raft metadata quorum with Kafka-style replication, mutual TLS between nodes,
-  and adding or removing nodes online. Initial [coordinator discovery](docs/replication.md#consumer-groups)
-  waits for enough brokers to replicate the coordinator topic.
-  [Guide](https://vayumq.github.io/guides/cluster/)
+  and adding or removing nodes online. Leaders serve clients only while they hold a
+  [heartbeat lease](docs/replication.md#client-read-and-write-leases), so a paused or cut-off
+  leader stops answering before another is elected. Initial
+  [coordinator discovery](docs/replication.md#consumer-groups) waits for enough brokers to
+  replicate the coordinator topic. [Guide](https://vayumq.github.io/guides/cluster/)
 - **Security.** TLS, SASL PLAIN, SCRAM and OAUTHBEARER, and Kafka ACLs on every resource type, with
   CIDR hosts. Per-IP and broker connection limits and `connection_creation_rate` quotas.
   [ACLs and connection limits](docs/security.md#acls). Use SASL_SSL for bearer tokens.
@@ -105,13 +126,30 @@ below is a script you can run yourself.
 | [`tests/crash.sh`](tests/crash.sh) | `kill -9` a single node under load, 5 times | 340,216 acked, 0 lost, 0 duplicated |
 | [`tests/failover.sh`](tests/failover.sh) | `kill -9` the partition leader of a 3-node cluster, 10 times | 799,358 acked, 0 lost, 0 duplicated |
 | [`tests/partition.sh`](tests/partition.sh) | Cut, slow and pause network links between nodes, 82 rounds | 6,536,860 acked, 0 lost, 0 duplicated |
-| [`tests/jepsen/`](tests/jepsen/) | Jepsen's Kafka test suite, 5 nodes: partitions, kill, pause, transactions | queue workload valid in 11 of 11 runs |
+| [`tests/jepsen/`](tests/jepsen/) | Jepsen's Kafka test suite, 5 nodes: partitions, kill, pause, transactions | 0.3.0 release: queue {{JEPSEN_FINAL_QUEUE}}; transactions {{JEPSEN_FINAL_TXN}}; list-append {{JEPSEN_FINAL_LIST_APPEND}} |
 | [`tests/transactions.sh`](tests/transactions.sh) | `kill -9` the transaction coordinator and leaders | 6,000 of 6,000 read exactly once |
-| [`compat/run.sh`](compat/) | 25 scenarios across 5 Kafka clients | 25 of 25 pass |
+| [`compat/run.sh`](compat/) | 25 scenarios across 5 Kafka clients, plus a perf test | 26 of 26 pass |
 | [`tests/fuzz.rs`](tests/fuzz.rs) | 25,000 malformed requests | no crash, no hang |
 
 Raw output for these runs is in [`docs/proof/raw/`](docs/proof/raw/). How the tests work is
 explained in [DESIGN.md](DESIGN.md#testing-proof-not-promises).
+
+### Jepsen
+
+We run [Jepsen's Kafka test suite](tests/jepsen/) ourselves against 5 nodes in Docker on one
+machine. This is not an independent Jepsen analysis.
+
+- On the 0.3.0 development branch the queue workload (30 min, network partitions, kill -9 and
+  SIGSTOP) and the transactional workload (30 min) were valid: 73,196 and 36,189 successful
+  operations.
+- The stricter list-append workload, which checks strict serializability, found stale reads:
+  a leader restarted in the same epoch could report an end offset older than acknowledged
+  writes, and a deposed leader could serve reads for under a second. Both are fixed in 0.3.0, the first
+  by a high-watermark guard on ListOffsets and the second by leader leases.
+  [Analysis](tests/jepsen/stale-read.md)
+- With leases, list-append was valid in 2 of 2 15-minute runs. The runs on the release commit:
+  queue {{JEPSEN_FINAL_QUEUE}}, transactions {{JEPSEN_FINAL_TXN}}, list-append
+  {{JEPSEN_FINAL_LIST_APPEND}}.
 
 ## Status
 
@@ -124,7 +162,10 @@ yet.
 - Scheduled delivery and built-in Postgres CDC both run on a single node or a cluster.
   In a cluster, the CDC state partition leader runs the connectors. A new leader takes over
   on failover. [CDC guide](docs/cdc.md)
-- Not supported yet: delegation tokens, Kafka Streams groups (KIP-1071) and request-rate quotas.
+- Not supported yet: Kerberos (GSSAPI), delegation tokens, Kafka Streams groups (KIP-1071),
+  tiered storage, rack awareness and follower fetching, eligible leader replicas (KIP-966),
+  `request_percentage` and `controller_mutation_rate` quotas. `__consumer_offsets` and
+  `__transaction_state` have one partition each. [Full list](docs/replication.md#not-done-yet-honest-list)
 
 The roadmap is in [DESIGN.md](DESIGN.md#roadmap).
 

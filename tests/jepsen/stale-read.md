@@ -95,7 +95,8 @@ saw through 230 at 21.678. n5 still proposed ISR changes as epoch 0 leader at 22
 then truncated from 187 to 170 at 22.593. n1 reported leadership in epoch 1 at 22.815.
 A client and deposed leader can agree on an obsolete epoch. The restart guard cannot
 fence that pair. The later [heartbeat lease](../../docs/replication.md#client-read-and-write-leases)
-addresses this separate case. A strict-serializability rerun is pending.
+addresses this separate case. With it, list-append was valid in 2 of 2 15-minute runs
+(commit `a099cff`).
 
 Queue and transactional consumers share Fetch and ListOffsets. Polling can return a
 short or empty result and later catch up. A stale latest reset can replay records, and
