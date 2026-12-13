@@ -69,6 +69,7 @@ all_acking
 sleep 10
 echo "load running on $OLD_VERSION: sent/acked/slowest partition sequence $(progress)"
 
+case $OLD_VERSION in 0.1.* | 0.2.*) PRE_LEASE=true ;; *) PRE_LEASE=false ;; esac
 # Leave the old controller up while the first two upgraded leaders serve traffic.
 controller=$("$NEW" cluster status -b "$BOOTSTRAP" | awk '/^controller: / {print $2}')
 [[ $controller =~ ^[123]$ ]] || fail "unknown controller: $controller"
@@ -91,7 +92,8 @@ for i in "${order[@]}" "$controller"; do
   sleep 5
   all_acking
   echo "node $i upgraded, ISR full; sent/acked/slowest partition sequence $(progress), consumed $(consumed)"
-  if [ "$i" != "$controller" ] && grep -Eq 'leader leases enabled|leader lease expired' "$WORK"/n*.log; then
+  # Only an old version without leases (before 0.3.0) must keep them off until every node is new.
+  if $PRE_LEASE && [ "$i" != "$controller" ] && grep -Eq 'leader leases enabled|leader lease expired' "$WORK"/n*.log; then
     fail "leases enforced during mixed-version operation"
   fi
 done
