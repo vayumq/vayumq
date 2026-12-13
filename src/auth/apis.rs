@@ -829,7 +829,8 @@ pub async fn alter_scram(az: &Authz, r: AlterUserScramCredentialsRequest) -> Alt
             err(UNACCEPTABLE_CREDENTIAL, "Username must not be empty")
         } else if m.is_none() {
             err(UNSUPPORTED_SASL_MECHANISM, "Unknown SCRAM mechanism")
-        } else if !seen.insert((name.clone(), mech)) {
+        } else if !seen.insert(name.clone()) {
+            // Per user, whatever the mechanism (ScramControlManager.alterCredentials).
             err(DUPLICATE_RESOURCE, "A user credential cannot be altered twice in the same request")
         } else {
             match up {
@@ -1362,6 +1363,33 @@ mod tests {
         assert!(!az.topic(acl::READ, "bobs"));
         let az = authz(&d, vec![], false);
         assert!(!az.topic(acl::READ, "free"));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// ScramControlManager.alterCredentials: one change per user and request, across mechanisms
+    /// (kafka-configs.sh --add-config 'SCRAM-SHA-256=[..],SCRAM-SHA-512=[..]' fails as in Kafka);
+    /// separate requests are fine.
+    #[tokio::test]
+    async fn scram_one_change_per_user() {
+        use kafka_protocol::messages::alter_user_scram_credentials_request::ScramCredentialUpsertion;
+        let d = tmp("scram-dup");
+        let az = authz(&d, vec![], true);
+        let up = |user: &str, m: Mechanism| {
+            ScramCredentialUpsertion::default()
+                .with_name(s(user))
+                .with_mechanism(m.wire())
+                .with_iterations(scram::MIN_ITERATIONS as i32)
+                .with_salt(bytes::Bytes::from_static(b"salt"))
+                .with_salted_password(bytes::Bytes::from_static(b"salted"))
+        };
+        let req = |ups| AlterUserScramCredentialsRequest::default().with_upsertions(ups);
+        let codes = |r: AlterUserScramCredentialsResponse| -> Vec<(String, i16)> {
+            r.results.iter().map(|x| (x.user.to_string(), x.error_code)).collect()
+        };
+        let both = vec![up("alice", Mechanism::Sha256), up("alice", Mechanism::Sha512), up("bob", Mechanism::Sha256)];
+        assert_eq!(codes(alter_scram(&az, req(both)).await), [("bob".into(), 0), ("alice".into(), DUPLICATE_RESOURCE)]);
+        assert!(!az.sec.users().contains_key("alice"), "neither of alice's changes applied");
+        assert_eq!(codes(alter_scram(&az, req(vec![up("alice", Mechanism::Sha512)])).await), [("alice".into(), 0)]);
         let _ = std::fs::remove_dir_all(&d);
     }
 }

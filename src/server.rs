@@ -597,7 +597,10 @@ pub(crate) async fn handle(b: &Arc<Broker>, sess: &auth::Session, conn: u64, mut
                 done(ResponseKind::ConsumerGroupDescribe(resp))
             })
         }
-        RequestKind::JoinGroup(r) => call!(JoinGroup, group::join_group, r),
+        RequestKind::JoinGroup(r) => {
+            let client = (header.client_id.as_deref().unwrap_or("").to_string(), format!("/{}", az.host));
+            Box::pin(async move { done(ResponseKind::JoinGroup(group::join_group(&b, r, version, client).await)) })
+        }
         RequestKind::SyncGroup(r) => call!(SyncGroup, group::sync_group, r),
         RequestKind::Heartbeat(r) => call!(Heartbeat, group::heartbeat, r),
         RequestKind::LeaveGroup(r) => call!(LeaveGroup, group::leave_group, r),
@@ -1052,8 +1055,14 @@ fn topic_metadata(b: &Broker, t: &data::TopicInfo, cm: Option<&cluster::Meta>) -
     MetadataResponseTopic::default()
         .with_name(Some(TopicName(StrBytes::from_string(t.name.clone()))))
         .with_topic_id(t.id)
-        .with_is_internal(b.store.is_audit_topic(&t.name))
+        .with_is_internal(internal_topic(b, &t.name))
         .with_partitions(partitions)
+}
+
+/// Kafka's Topic.isInternal: the coordinator topics, which `kafka-topics.sh --exclude-internal`
+/// hides and Admin.listTopics leaves out unless asked; also the audit topic when enabled.
+pub fn internal_topic(b: &Broker, name: &str) -> bool {
+    name == cluster::OFFSETS_TOPIC || name == txn::TXN_TOPIC || b.store.is_audit_topic(name)
 }
 
 /// Authorization as KafkaApis.handleTopicMetadataRequest: topics the client may not DESCRIBE are
@@ -1262,7 +1271,14 @@ async fn create_topics(b: &Broker, req: CreateTopicsRequest) -> CreateTopicsResp
     for t in req.topics {
         {
             let name = t.name.0.to_string();
-            let n = if t.num_partitions == -1 { b.default_partitions } else { t.num_partitions };
+            // Each partition's replicas, when the client chose them (then they give the counts).
+            let manual = (!t.assignments.is_empty()).then(|| manual_assignment(&t, cm.as_ref(), b.node_id));
+            let assignment = manual.clone().and_then(Result::ok).unwrap_or_default();
+            let n = match assignment.len() {
+                0 if t.num_partitions == -1 => b.default_partitions,
+                0 => t.num_partitions,
+                len => len as i32,
+            };
             // A null value means "use the default", as in Kafka.
             let configs: Vec<(String, String)> =
                 t.configs.iter().filter_map(|c| Some((c.name.to_string(), c.value.as_ref()?.to_string()))).collect();
@@ -1277,16 +1293,16 @@ async fn create_topics(b: &Broker, req: CreateTopicsRequest) -> CreateTopicsResp
                 (TOPIC_ALREADY_EXISTS, Some(format!("Topic '{name}' already exists.")))
             } else if let Some(other) = collides(&name) {
                 (INVALID_TOPIC_EXCEPTION, Some(format!("Topic '{name}' collides with existing topic: {other}")))
-            } else if !t.assignments.is_empty() {
-                (INVALID_REQUEST, Some("manual replica assignment is not supported yet".to_string()))
-            } else if n < 1 {
+            } else if let Some(Err((code, msg))) = manual {
+                (code, Some(msg))
+            } else if assignment.is_empty() && n < 1 {
                 (INVALID_PARTITIONS, Some("Number of partitions was set to an invalid non-positive value.".to_string()))
-            } else if t.replication_factor == 0 || t.replication_factor < -1 {
+            } else if assignment.is_empty() && (t.replication_factor == 0 || t.replication_factor < -1) {
                 (
                     INVALID_REPLICATION_FACTOR,
                     Some("Replication factor must be larger than 0, or -1 to use the default value.".to_string()),
                 )
-            } else if t.replication_factor > live {
+            } else if assignment.is_empty() && t.replication_factor > live {
                 let msg = format!(
                     "Unable to replicate the partition {} time(s): The target replication factor of {} cannot be reached because only {live} broker(s) are registered.",
                     t.replication_factor, t.replication_factor
@@ -1298,7 +1314,7 @@ async fn create_topics(b: &Broker, req: CreateTopicsRequest) -> CreateTopicsResp
                 (0, None)
             } else if let Some(c) = &b.cluster {
                 let cfg = configs.iter().cloned().collect();
-                match c.create_topic(&name, n, t.replication_factor as i32, cfg).await {
+                match c.create_topic_with(&name, n, t.replication_factor as i32, cfg, assignment.clone()).await {
                     Ok(()) => (0, None),
                     Err((code, msg)) => (code, Some(msg)),
                 }
@@ -1312,7 +1328,11 @@ async fn create_topics(b: &Broker, req: CreateTopicsRequest) -> CreateTopicsResp
                     }
                 }
             };
-            let rf = if t.replication_factor == -1 { default_rf } else { t.replication_factor };
+            let rf = match assignment.first() {
+                Some(replicas) => replicas.len() as i16,
+                None if t.replication_factor == -1 => default_rf,
+                None => t.replication_factor,
+            };
             topics.push(
                 CreatableTopicResult::default()
                     .with_name(t.name)
@@ -1325,6 +1345,47 @@ async fn create_topics(b: &Broker, req: CreateTopicsRequest) -> CreateTopicsResp
         }
     }
     CreateTopicsResponse::default().with_topics(topics)
+}
+
+/// CreateTopics with each partition's replicas given (ReplicationControlManager.createTopic):
+/// partition count and replication factor must be -1, each partition index given once and the
+/// indexes 0..n. The replica lists are checked as the controller will apply them
+/// (`Meta::assign`); a single node is the only broker there is.
+fn manual_assignment(
+    t: &kafka_protocol::messages::create_topics_request::CreatableTopic,
+    meta: Option<&cluster::Meta>,
+    me: i32,
+) -> Result<Vec<Vec<i32>>, (i16, String)> {
+    const INVALID_REPLICA_ASSIGNMENT: i16 = 39;
+    let bad = |code, msg: &str| Err((code, msg.to_string()));
+    if t.replication_factor != -1 {
+        return bad(
+            INVALID_REQUEST,
+            "A manual partition assignment was specified, but replication factor was not set to -1.",
+        );
+    }
+    if t.num_partitions != -1 {
+        return bad(
+            INVALID_REQUEST,
+            "A manual partition assignment was specified, but numPartitions was not set to -1.",
+        );
+    }
+    let mut by_index = std::collections::BTreeMap::new();
+    for a in &t.assignments {
+        if by_index.insert(a.partition_index, a.broker_ids.iter().map(|id| id.0).collect::<Vec<i32>>()).is_some() {
+            let msg = format!("Found multiple manual partition assignments for partition {}", a.partition_index);
+            return Err((INVALID_REPLICA_ASSIGNMENT, msg));
+        }
+    }
+    if !by_index.keys().copied().eq(0..by_index.len() as i32) {
+        return bad(INVALID_REPLICA_ASSIGNMENT, "partitions should be a consecutive 0-based integer sequence");
+    }
+    let assignment: Vec<Vec<i32>> = by_index.into_values().collect();
+    match meta {
+        Some(m) => m.assign(0, &assignment, None)?,
+        None => cluster::Meta::single(me).assign(0, &assignment, None)?,
+    };
+    Ok(assignment)
 }
 
 #[cfg(test)]
@@ -1985,6 +2046,75 @@ mod tests {
         let r = metadata(&b, md, &az, 0).await;
         let got: Vec<_> = r.topics.iter().map(|t| (t.name.as_ref().map(|n| n.0.to_string()), t.error_code)).collect();
         assert_eq!(got, vec![(Some("dflt".into()), 0), (None, UNKNOWN_TOPIC_ID)]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// ReplicationControlManager.createTopic with assignments (kafka-topics.sh --replica-assignment)
+    /// on a single node, whose only broker is itself: counts must be -1, indexes 0..n once each,
+    /// replica lists checked as validateManualPartitionAssignment does.
+    #[tokio::test]
+    async fn create_topics_with_manual_assignment() {
+        use kafka_protocol::messages::create_topics_request::{CreatableReplicaAssignment, CreatableTopic};
+        let (b, dir) = test_broker("manual");
+        let t = |name: &str, parts: i32, rf: i16, a: &[(i32, &[i32])]| {
+            let a = a.iter().map(|(p, ids)| {
+                CreatableReplicaAssignment::default()
+                    .with_partition_index(*p)
+                    .with_broker_ids(ids.iter().map(|&id| BrokerId(id)).collect())
+            });
+            CreatableTopic::default()
+                .with_name(TopicName(StrBytes::from_string(name.into())))
+                .with_num_partitions(parts)
+                .with_replication_factor(rf)
+                .with_assignments(a.collect())
+        };
+        let me = b.node_id;
+        let cases = [
+            (t("ok", -1, -1, &[(1, &[me]), (0, &[me])]), 0, ""),
+            (
+                t("rf", -1, 1, &[(0, &[me])]),
+                INVALID_REQUEST,
+                "A manual partition assignment was specified, but replication factor was not set to -1.",
+            ),
+            (
+                t("n", 1, -1, &[(0, &[me])]),
+                INVALID_REQUEST,
+                "A manual partition assignment was specified, but numPartitions was not set to -1.",
+            ),
+            (
+                t("twice", -1, -1, &[(0, &[me]), (0, &[me])]),
+                39,
+                "Found multiple manual partition assignments for partition 0",
+            ),
+            (
+                t("gap", -1, -1, &[(0, &[me]), (2, &[me])]),
+                39,
+                "partitions should be a consecutive 0-based integer sequence",
+            ),
+            (t("empty", -1, -1, &[(0, &[])]), 39, "The manual partition assignment includes an empty replica list."),
+            (
+                t("other", -1, -1, &[(0, &[me + 1])]),
+                39,
+                "The manual partition assignment includes broker 1, but no such broker is registered.",
+            ),
+        ];
+        let req = CreateTopicsRequest::default().with_topics(cases.iter().map(|c| c.0.clone()).collect());
+        let resp = create_topics(&b, req).await;
+        for (r, (_, code, msg)) in resp.topics.iter().zip(&cases) {
+            assert_eq!((r.error_code, r.error_message.as_deref().unwrap_or("")), (*code, *msg), "{}", r.name.as_str());
+        }
+        assert_eq!((resp.topics[0].num_partitions, resp.topics[0].replication_factor), (2, 1));
+        assert_eq!(b.store.topic("ok").unwrap().partitions, 2);
+        assert!(b.store.topic("rf").is_none() && b.store.topic("other").is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Topic.isInternal: Metadata flags the coordinator topics (kafka-topics.sh --exclude-internal).
+    #[tokio::test]
+    async fn internal_topics() {
+        let (b, dir) = test_broker("internal");
+        assert!(internal_topic(&b, "__consumer_offsets") && internal_topic(&b, "__transaction_state"));
+        assert!(!internal_topic(&b, "__vayu_schedule_state") && !internal_topic(&b, "orders"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

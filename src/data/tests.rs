@@ -693,6 +693,49 @@ async fn list_offsets_by_timestamp_edges() {
     fs::remove_dir_all(&dir).unwrap();
 }
 
+/// LogSegmentTest.testFindOffsetByTimestamp at record level (FileRecords.searchForTimestamp) and
+/// UnifiedLogTest.testFetchOffsetByTimestampWithMaxTimestampIncludesTimestamp: inside one batch with
+/// records at 100, 300, 200, a lookup returns the first record at or after the time, not the batch
+/// base; MAX_TIMESTAMP returns the record holding it. Compressed and LogAppendTime batches too, and
+/// a log start moved inside the batch (DeleteRecords) hides the records below it.
+#[tokio::test]
+async fn list_offsets_by_timestamp_finds_the_record() {
+    let recs = |deltas: &[i64]| {
+        deltas.iter().enumerate().map(|(i, d)| validate::tests::record(i as i32, *d, None, b"v")).collect::<Vec<_>>()
+    };
+    for codec in [0, 1, 4] {
+        let dir = tmpdir(&format!("ts-rec-{codec}"));
+        let p = Arc::new(Partition::open(&dir, cfg(10_000)).unwrap());
+        let mut b = validate::tests::encode(codec, -1, -1, -1, 100, &recs(&[0, 200, 100]));
+        b[35..43].copy_from_slice(&300i64.to_be_bytes()); // max timestamp
+        recrc(&mut b);
+        append(&p, &b).await.unwrap();
+        assert_eq!(p.offset_for(50), (100, 0), "codec {codec}");
+        assert_eq!(p.offset_for(150), (300, 1), "codec {codec}");
+        assert_eq!(p.offset_for(250), (300, 1), "codec {codec}");
+        assert_eq!(p.offset_for(301), (-1, -1), "codec {codec}");
+        assert_eq!(p.offset_for(-3), (300, 1), "codec {codec}");
+        assert_eq!(p.advance_start(2, None), Ok(2));
+        assert_eq!(p.offset_for(50), (200, 2), "codec {codec}: below the log start");
+        assert_eq!(p.offset_for(250), (-1, -1), "codec {codec}: only below the log start");
+        fs::remove_dir_all(&dir).unwrap();
+    }
+    // LogAppendTime: every record carries the time the broker stamped on the batch.
+    let dir = tmpdir("ts-rec-append");
+    let p = Arc::new(Partition::open(&dir, LogConfig { log_append_time: true, ..cfg(10_000) }).unwrap());
+    let before = now_ms();
+    append(&p, &validate::tests::encode(0, -1, -1, -1, 100, &recs(&[0, 200]))).await.unwrap();
+    let (ts, off) = p.offset_for(150);
+    assert!(ts >= before && off == 0, "({ts}, {off})");
+    assert_eq!(p.offset_for(-3), (ts, 0));
+    fs::remove_dir_all(&dir).unwrap();
+}
+
+fn recrc(b: &mut [u8]) {
+    let crc = crc32c::crc32c(&b[21..]);
+    b[17..21].copy_from_slice(&crc.to_be_bytes());
+}
+
 /// LogLoaderTest.testCorruptIndexRebuild, LogSegmentTest.testRecoveryFixesCorruptIndex /
 /// testRecoveryFixesCorruptTimeIndex: sealed segments are trusted, but not index files that
 /// fail the sanity check.
@@ -1526,6 +1569,24 @@ fn topic_config_boundaries() {
     assert!(ok("retention.ms", "9223372036854775807") && !ok("retention.ms", "9223372036854775808"));
     assert!(!ok("retention.ms", "") && !ok("retention.ms", "ten") && ok("retention.ms", " 5 "));
     assert!(!ok("unclean.leader.election.enable", "true"));
+    assert!(ok("min.cleanable.dirty.ratio", "1") && !ok("min.cleanable.dirty.ratio", "2"));
+    // ConfigDef / LogConfig.validateNames messages, as kafka-topics.sh and kafka-configs.sh print them.
+    let msg = |k: &str, v: &str| validate_config(k, v).unwrap_err();
+    assert_eq!(
+        msg("retention.ms", "abc"),
+        "Invalid value abc for configuration retention.ms: Not a number of type LONG"
+    );
+    assert_eq!(msg("segment.bytes", "x"), "Invalid value x for configuration segment.bytes: Not a number of type INT");
+    assert_eq!(
+        msg("min.insync.replicas", "0"),
+        "Invalid value 0 for configuration min.insync.replicas: Value must be at least 1"
+    );
+    assert_eq!(
+        msg("max.message.bytes", "2147483648"),
+        "Invalid value 2147483648 for configuration max.message.bytes: Value must be no more than 2147483647"
+    );
+    assert_eq!(msg("no.such.config", "1"), "Unknown topic config name: no.such.config");
+    assert_eq!(msg("compression.type", "lz4"), "Topic config compression.type is not supported by VayuMQ");
 }
 
 /// LogManagerTest-style scale check: one topic with the per-request maximum of 10k partitions is

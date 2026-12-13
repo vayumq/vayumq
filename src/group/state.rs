@@ -62,6 +62,11 @@ pub(super) struct Member {
     pub(super) is_new: bool,
     /// Session expiry (Kafka's heartbeat timer key); None once fired.
     pub(super) heartbeat: Option<Instant>,
+    /// From the JoinGroup that added the member (ClassicGroupMember.clientId / clientHost).
+    // Limit: not in the group metadata record, so empty after a coordinator restart or failover
+    // until the member joins again; add them to record 3 if describe output must survive that
+    pub(super) client_id: String,
+    pub(super) client_host: String,
 }
 
 impl Member {
@@ -78,6 +83,9 @@ pub(super) struct Join {
     pub(super) protocols: Vec<(String, Bytes)>,
     pub(super) session: Duration,
     pub(super) rebalance: Duration,
+    /// The request header's client id, and "/" + the client's address.
+    pub(super) client_id: String,
+    pub(super) client_host: String,
 }
 
 pub(super) struct Group {
@@ -152,6 +160,8 @@ impl Group {
                     sync_tx: None,
                     is_new: false,
                     heartbeat: Some(now + session),
+                    client_id: String::new(),
+                    client_host: String::new(),
                 },
             );
         }
@@ -311,8 +321,8 @@ impl Group {
         if !self.supports(&j) {
             return send(tx, join_err(INCONSISTENT_GROUP_PROTOCOL, ""));
         }
-        // Kafka prefixes with the client id; handlers don't see request headers, so "member".
-        let id = format!("{}-{}", j.instance_id.as_deref().unwrap_or("member"), Uuid::new_v4());
+        // ClassicGroupMember id: the instance id or else the client id, then a UUID.
+        let id = format!("{}-{}", j.instance_id.as_deref().unwrap_or(&j.client_id), Uuid::new_v4());
         match j.instance_id.as_deref().map(|i| self.static_member(i)) {
             Some(Some(old)) => self.replace_static_member(old, id, j, version, tx, now),
             Some(None) => self.add_member(id, j, tx, now),
@@ -400,6 +410,8 @@ impl Group {
             is_new: true,
             // A new member can't heartbeat while its join is parked; Kafka bounds that wait instead.
             heartbeat: Some(now + NEW_MEMBER_JOIN_TIMEOUT),
+            client_id: j.client_id,
+            client_host: j.client_host,
         };
         self.members.insert(id, m);
         self.maybe_prepare_rebalance_or_complete_join(now);
@@ -428,6 +440,8 @@ impl Group {
             self.leader = Some(new.clone());
         }
         m.heartbeat = Some(now + m.session);
+        // The new instance is a new ClassicGroupMember (replaceStaticMember), with its own client.
+        (m.client_id, m.client_host) = (j.client_id.clone(), j.client_host.clone());
         self.members.insert(new.clone(), m);
         self.update_member(&new, j, tx);
 
@@ -779,8 +793,9 @@ impl Group {
             .map(|(id, m)| {
                 let d = DescribedGroupMember::default()
                     .with_member_id(s(id))
-                    .with_group_instance_id(m.instance_id.as_deref().map(s));
-                // Limit: client_id/client_host stay empty, request headers don't reach group.rs
+                    .with_group_instance_id(m.instance_id.as_deref().map(s))
+                    .with_client_id(s(&m.client_id))
+                    .with_client_host(s(&m.client_host));
                 if stable {
                     d.with_member_metadata(m.metadata(self.protocol.as_deref()))
                         .with_member_assignment(m.assignment.clone())

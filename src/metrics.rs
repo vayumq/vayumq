@@ -864,6 +864,7 @@ mod tests {
                 partitions: 1,
                 replication_factor: 1,
                 configs: BTreeMap::new(),
+                assignment: vec![],
             })
             .unwrap();
         }
@@ -920,6 +921,7 @@ mod tests {
                 partitions: 2,
                 replication_factor: 2,
                 configs: BTreeMap::new(),
+                assignment: vec![],
             })
             .unwrap();
         }
@@ -999,6 +1001,7 @@ mod tests {
             partitions: 1,
             replication_factor: 2,
             configs: BTreeMap::new(),
+            assignment: vec![],
         };
         let id = Uuid::new_v4();
         meta.apply(&create(id)).unwrap();

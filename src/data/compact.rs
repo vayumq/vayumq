@@ -127,9 +127,9 @@ impl OffsetMap {
 }
 
 /// One record of a decoded batch; ranges index the decompressed payload.
-struct Rec {
-    ts_delta: i64,
-    offset_delta: i32,
+pub(super) struct Rec {
+    pub(super) ts_delta: i64,
+    pub(super) offset_delta: i32,
     key: Option<(usize, usize)>,
     has_value: bool,
     /// From the key length to the end of the record (key, value, headers), copied as is.
@@ -138,7 +138,7 @@ struct Rec {
 
 /// The batch's records, decompressed (DefaultRecordBatch.streamingIterator, DefaultRecord.readFrom).
 // Limit: decompresses a whole batch into memory (Kafka does too, into its record list); stream if huge batches matter
-fn decode(b: &[u8]) -> io::Result<(Vec<u8>, Vec<Rec>)> {
+pub(super) fn decode(b: &[u8]) -> io::Result<(Vec<u8>, Vec<Rec>)> {
     let src = &b[HEADER..];
     let mut data = vec![];
     match i16_at(b, 21) & 7 {

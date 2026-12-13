@@ -457,14 +457,25 @@ impl Cluster {
 
     /// Creates a topic through the controller. `rf` -1 = the cluster default; RF >= 2 topics get
     /// min.insync.replicas=2 unless set, so acks=all survives one lost replica, never two.
-    pub async fn create_topic(
+    pub async fn create_topic(&self, name: &str, partitions: i32, rf: i32, configs: BTreeMap<String, String>) -> Reply {
+        self.create_topic_with(name, partitions, rf, configs, vec![]).await
+    }
+
+    /// `create_topic`, or with each partition's replicas chosen by the client when `assignment` is
+    /// not empty (then `partitions` and `rf` follow from it).
+    pub async fn create_topic_with(
         &self,
         name: &str,
         partitions: i32,
         rf: i32,
         mut configs: BTreeMap<String, String>,
+        assignment: Vec<Vec<i32>>,
     ) -> Reply {
-        let rf = if rf < 0 { self.default_rf.min(self.meta.lock().unwrap().live().len().max(1) as i32) } else { rf };
+        let rf = match assignment.first() {
+            Some(replicas) => replicas.len() as i32,
+            None if rf < 0 => self.default_rf.min(self.meta.lock().unwrap().live().len().max(1) as i32),
+            None => rf,
+        };
         if rf >= 2 {
             configs.entry("min.insync.replicas".into()).or_insert_with(|| "2".into());
         }
@@ -472,9 +483,10 @@ impl Cluster {
             .propose(Cmd::CreateTopic {
                 name: name.into(),
                 id: Uuid::new_v4(),
-                partitions,
+                partitions: if assignment.is_empty() { partitions } else { assignment.len() as i32 },
                 replication_factor: rf,
                 configs,
+                assignment,
             })
             .await;
         if r.is_ok() {

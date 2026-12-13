@@ -297,6 +297,8 @@ fn classic_group_upgrade() {
             sync_tx: None,
             is_new: false,
             heartbeat: None,
+            client_id: "c".into(),
+            client_host: "/127.0.0.1".into(),
         };
         classic.members.insert(id.into(), m);
     }
@@ -330,6 +332,8 @@ fn classic_group_upgrade() {
             protocols: vec![("range".into(), subscription(&["t1"], owned))],
             session: Duration::from_secs(10),
             rebalance: Duration::from_secs(30),
+            client_id: "c".into(),
+            client_host: "/127.0.0.1".into(),
         };
         g.join_classic(&j, 9, &topics, &cfg, now).unwrap()
     };

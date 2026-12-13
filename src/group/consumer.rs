@@ -886,6 +886,8 @@ impl ConsumerGroup {
                     session_ms: cm.session.as_millis() as i32,
                     protocols: cm.protocols.iter().map(|(n, b)| (n.clone(), b.to_vec())).collect(),
                 }),
+                client_id: cm.client_id.clone(),
+                client_host: cm.client_host.clone(),
                 ..Member::default()
             };
             cg.timers.insert(id.clone(), Timers { session: Some(now + m.session(cfg)), ..Timers::default() });
@@ -936,6 +938,7 @@ impl ConsumerGroup {
             m.rack_id = Some(rack.to_string());
         }
         m.rebalance_timeout_ms = j.rebalance.as_millis() as i32;
+        (m.client_id, m.client_host) = (j.client_id.clone(), j.client_host.clone());
         m.topics = sorted(sub.topics.iter().map(|t| t.to_string()));
         m.regex = String::new();
         m.classic = Some(Classic {

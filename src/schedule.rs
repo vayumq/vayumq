@@ -1258,7 +1258,7 @@ async fn ensure_cluster_topics(c: &Cluster, default_partitions: i32) -> Result<(
     match c.topic_info(STATE_TOPIC) {
         None => create_topic(c, STATE_TOPIC, n, &STATE_CONFIGS).await?,
         Some((_, have)) if have < n => {
-            let cmd = Cmd::AddPartitions { name: STATE_TOPIC.into(), total: n };
+            let cmd = Cmd::AddPartitions { name: STATE_TOPIC.into(), total: n, assignment: vec![] };
             // INVALID_PARTITIONS: a concurrent proposal already grew the topic to this size.
             if let Err((code, msg)) = c.propose(cmd).await
                 && code != INVALID_PARTITIONS

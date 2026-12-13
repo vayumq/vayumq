@@ -37,8 +37,8 @@ use crate::auth::scram::{Credential, Mechanism};
 pub const NO_LEADER: i32 = -1;
 /// The newest metadata level this binary reads and writes. Level 1: partition reassignment,
 /// leader elections, broker removal, dynamic broker configs (replication throttles). Level 2:
-/// client quotas.
-pub const LEVEL: u32 = 2;
+/// client quotas. Level 3: manual replica assignment in CreateTopic and AddPartitions.
+pub const LEVEL: u32 = 3;
 
 /// Protect the input and the intent from ordinary topic retention and compaction.
 pub(crate) fn check_schedule_configs(name: &str, configs: &BTreeMap<String, String>) -> Reply {
@@ -213,6 +213,9 @@ pub enum Cmd {
         partitions: i32,
         replication_factor: i32,
         configs: BTreeMap<String, String>,
+        /// Level 3: each partition's replicas as the client gave them; empty = placed here.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        assignment: Vec<Vec<i32>>,
     },
     DeleteTopic {
         name: String,
@@ -220,6 +223,9 @@ pub enum Cmd {
     AddPartitions {
         name: String,
         total: i32,
+        /// Level 3: the new partitions' replicas as the client gave them; empty = placed here.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        assignment: Vec<Vec<i32>>,
     },
     /// Replaces the topic's config overrides.
     SetConfigs {
@@ -301,6 +307,7 @@ impl Cmd {
             | Cmd::AdmitBroker { .. }
             | Cmd::SetBrokerConfigs { .. } => 1,
             Cmd::AlterQuotas { .. } => 2,
+            Cmd::CreateTopic { assignment, .. } | Cmd::AddPartitions { assignment, .. } if !assignment.is_empty() => 3,
             // Proposed only once every node supports `level`.
             Cmd::SetVersion { .. } => 0,
             _ => 0,
@@ -316,6 +323,13 @@ fn err(code: i16, msg: impl Into<String>) -> Reply {
 }
 
 impl Meta {
+    /// A single node's view: itself, the only broker.
+    pub fn single(node: i32) -> Meta {
+        let mut m = Meta::default();
+        m.brokers.insert(node, Broker { host: String::new(), port: 0, fenced: false });
+        m
+    }
+
     /// Unfenced brokers, by id.
     pub fn live(&self) -> Vec<i32> {
         self.brokers.iter().filter(|(_, b)| !b.fenced).map(|(id, _)| *id).collect()
@@ -380,11 +394,11 @@ impl Meta {
                 });
                 Ok(())
             }
-            Cmd::CreateTopic { name, id, partitions, replication_factor, configs } => {
+            Cmd::CreateTopic { name, id, partitions, replication_factor, configs, assignment } => {
                 if self.topics.contains_key(name) {
                     return err(TOPIC_ALREADY_EXISTS, format!("Topic '{name}' already exists."));
                 }
-                if *partitions < 1 {
+                if assignment.is_empty() && *partitions < 1 {
                     return err(INVALID_PARTITIONS, "Number of partitions was set to an invalid non-positive value.");
                 }
                 let mut configs = configs.clone();
@@ -392,7 +406,10 @@ impl Meta {
                     configs.entry("retention.ms".into()).or_insert_with(|| "-1".into());
                 }
                 check_schedule_configs(name, &configs)?;
-                let parts = self.place(name, 0, *partitions, *replication_factor)?;
+                let parts = match assignment.is_empty() {
+                    true => self.place(name, 0, *partitions, *replication_factor)?,
+                    false => self.assign(0, assignment, None)?,
+                };
                 self.topics.insert(name.clone(), Topic { id: *id, configs, parts });
                 Ok(())
             }
@@ -406,19 +423,20 @@ impl Meta {
                 self.deleted.insert(t.id);
                 Ok(())
             }
-            Cmd::AddPartitions { name, total } => {
+            Cmd::AddPartitions { name, total, assignment } => {
                 let Some(t) = self.topics.get(name) else {
                     return err(UNKNOWN_TOPIC_OR_PARTITION, format!("unknown topic {name}"));
                 };
                 let have = t.parts.len() as i32;
                 if *total <= have {
-                    return err(
-                        INVALID_PARTITIONS,
-                        format!("Topic currently has {have} partitions, {total} would not be an increase."),
-                    );
+                    return err(INVALID_PARTITIONS, not_an_increase(name, have, *total));
                 }
-                let rf = t.parts[0].replicas.len() as i32;
-                let new = self.place(name, have, total - have, rf)?;
+                // The original replica count while partition 0 is being moved (Kafka: replicas.length).
+                let rf = t.parts[0].original().len() as i32;
+                let new = match assignment.is_empty() {
+                    true => self.place(name, have, total - have, rf)?,
+                    false => self.assign(have, assignment, Some(rf as usize))?,
+                };
                 self.topics.get_mut(name).expect("invariant: looked up above").parts.extend(new);
                 Ok(())
             }
@@ -663,6 +681,32 @@ impl Meta {
             })
             .collect())
     }
+
+    /// Partitions numbered from `first` with the replicas a client chose (ReplicationControlManager
+    /// createTopic / createPartitions with assignments): each list valid for `check_manual`, with
+    /// `rf` replicas (CreateTopics: as many as the first partition). The ISR is the unfenced
+    /// replicas, led by the first of them.
+    pub fn assign(&self, first: i32, assignment: &[Vec<i32>], rf: Option<usize>) -> Result<Vec<Part>, (i16, String)> {
+        let registered: BTreeSet<i32> = self.brokers.keys().copied().collect();
+        let live = self.live();
+        let rf = rf.or_else(|| assignment.first().map(Vec::len));
+        (first..)
+            .zip(assignment)
+            .map(|(p, replicas)| {
+                check_manual(replicas, &registered, rf)?;
+                let isr: Vec<i32> = replicas.iter().copied().filter(|r| live.contains(r)).collect();
+                let Some(&leader) = isr.first() else {
+                    return Err((
+                        INVALID_REPLICA_ASSIGNMENT,
+                        format!(
+                            "All brokers specified in the manual partition assignment for partition {p} are fenced or in controlled shutdown."
+                        ),
+                    ));
+                };
+                Ok(Part { replicas: replicas.clone(), leader, leader_epoch: 0, isr, epoch: 0, adding: vec![], removing: vec![] })
+            })
+            .collect()
+    }
 }
 
 /// PartitionChangeBuilder.build for a partition whose target replicas, ISR, adding and removing
@@ -719,8 +763,38 @@ fn completed(p: &Part) -> Option<(Vec<i32>, Vec<i32>)> {
     Some((replicas, isr))
 }
 
+/// ReplicationControlManager.createPartitions' messages for a count that does not grow the topic.
+pub fn not_an_increase(name: &str, have: i32, count: i32) -> String {
+    match count == have {
+        true => format!("Topic already has {have} partition(s)."),
+        false => format!("The topic {name} currently has {have} partition(s); {count} would not be an increase."),
+    }
+}
+
 /// ReplicationControlManager.changePartitionReassignment + validateManualPartitionAssignment.
 fn reassign(p: &mut Part, target: &[i32], allow_rf_change: bool, registered: &BTreeSet<i32>) -> Reply {
+    check_manual(target, registered, None)?;
+    let rf = p.original().len();
+    if !allow_rf_change && target.len() != rf {
+        return err(
+            INVALID_REPLICATION_FACTOR,
+            format!(
+                "The replication factor is changed from {rf} to {} but allowReplicationFactorChange is false.",
+                target.len()
+            ),
+        );
+    }
+    // Sorted, as Kafka's TreeSet; replicas = target then the ones being removed.
+    let removing: Vec<i32> = sorted_diff(&p.replicas, target);
+    p.adding = sorted_diff(target, &p.replicas);
+    p.replicas = target.iter().chain(&removing).copied().collect();
+    p.removing = removing;
+    Ok(())
+}
+
+/// ReplicationControlManager.validateManualPartitionAssignment: a non-empty list of registered
+/// brokers, each once, and `rf` of them when given.
+fn check_manual(target: &[i32], registered: &BTreeSet<i32>, rf: Option<usize>) -> Reply {
     if target.is_empty() {
         return err(INVALID_REPLICA_ASSIGNMENT, "The manual partition assignment includes an empty replica list.");
     }
@@ -740,21 +814,17 @@ fn reassign(p: &mut Part, target: &[i32], allow_rf_change: bool, registered: &BT
             );
         }
     }
-    let rf = p.original().len();
-    if !allow_rf_change && target.len() != rf {
+    if let Some(rf) = rf
+        && target.len() != rf
+    {
         return err(
-            INVALID_REPLICATION_FACTOR,
+            INVALID_REPLICA_ASSIGNMENT,
             format!(
-                "The replication factor is changed from {rf} to {} but allowReplicationFactorChange is false.",
+                "The manual partition assignment includes a partition with {} replica(s), but this is not consistent with previous partitions, which have {rf} replica(s).",
                 target.len()
             ),
         );
     }
-    // Sorted, as Kafka's TreeSet; replicas = target then the ones being removed.
-    let removing: Vec<i32> = sorted_diff(&p.replicas, target);
-    p.adding = sorted_diff(target, &p.replicas);
-    p.replicas = target.iter().chain(&removing).copied().collect();
-    p.removing = removing;
     Ok(())
 }
 
@@ -802,6 +872,7 @@ mod tests {
             partitions: parts,
             replication_factor: rf,
             configs: Default::default(),
+            assignment: vec![],
         })
     }
 
@@ -961,9 +1032,76 @@ mod tests {
         create(&mut m, "two", 4, 2).unwrap();
         assert!(m.topics["two"].parts.iter().all(|p| !p.replicas.contains(&2)));
         assert_eq!(create(&mut m, "three", 1, 3).unwrap_err().0, INVALID_REPLICATION_FACTOR);
-        m.apply(&Cmd::AddPartitions { name: "two".into(), total: 6 }).unwrap();
+        m.apply(&Cmd::AddPartitions { name: "two".into(), total: 6, assignment: vec![] }).unwrap();
         assert_eq!(m.topics["two"].parts.len(), 6);
-        assert_eq!(m.apply(&Cmd::AddPartitions { name: "two".into(), total: 6 }).unwrap_err().0, INVALID_PARTITIONS);
+        let again = m.apply(&Cmd::AddPartitions { name: "two".into(), total: 6, assignment: vec![] });
+        assert_eq!(again, Err((INVALID_PARTITIONS, "Topic already has 6 partition(s).".into())));
+        let fewer = m.apply(&Cmd::AddPartitions { name: "two".into(), total: 2, assignment: vec![] });
+        assert_eq!(
+            fewer,
+            Err((INVALID_PARTITIONS, "The topic two currently has 6 partition(s); 2 would not be an increase.".into()))
+        );
+    }
+
+    /// ReplicationControlManagerTest.testValidateGoodManualPartitionAssignments /
+    /// testValidateBadManualPartitionAssignments / testManualPartitionAssignmentOnAllFencedBrokers /
+    /// testCreatePartitionsFailsWithManualAssignmentWithAllFenced: replicas as given, the first
+    /// unfenced one leads; Kafka's errors for empty, unknown, repeated, uneven and all-fenced
+    /// lists; only from metadata level 3.
+    #[test]
+    fn manual_assignment() {
+        let mut m = cluster(3);
+        let cmd = |name: &str, assignment: Vec<Vec<i32>>| Cmd::CreateTopic {
+            name: name.into(),
+            id: Uuid::new_v4(),
+            partitions: assignment.len() as i32,
+            replication_factor: assignment.first().map_or(0, |r| r.len() as i32),
+            configs: Default::default(),
+            assignment,
+        };
+        assert_eq!(code(m.apply(&cmd("t", vec![vec![2, 3]]))), UNSUPPORTED_VERSION, "needs level 3");
+        m.apply(&Cmd::SetVersion { level: LEVEL }).unwrap();
+        m.apply(&Cmd::Fence { node: 3 }).unwrap();
+        m.apply(&cmd("t", vec![vec![2, 1], vec![3, 2], vec![1, 3]])).unwrap();
+        let t = &m.topics["t"];
+        let got: Vec<_> = t.parts.iter().map(|p| (p.replicas.clone(), p.leader, p.isr.clone())).collect();
+        assert_eq!(got, [(vec![2, 1], 2, vec![2, 1]), (vec![3, 2], 2, vec![2]), (vec![1, 3], 1, vec![1])]);
+        let msg = |r: Reply| r.unwrap_err().1;
+        assert_eq!(
+            msg(m.apply(&cmd("x", vec![vec![]]))),
+            "The manual partition assignment includes an empty replica list."
+        );
+        assert_eq!(
+            msg(m.apply(&cmd("x", vec![vec![1, 9]]))),
+            "The manual partition assignment includes broker 9, but no such broker is registered."
+        );
+        assert_eq!(
+            msg(m.apply(&cmd("x", vec![vec![1, 2, 1]]))),
+            "The manual partition assignment includes the broker 1 more than once."
+        );
+        assert_eq!(
+            msg(m.apply(&cmd("x", vec![vec![1, 2], vec![1]]))),
+            "The manual partition assignment includes a partition with 1 replica(s), but this is not consistent with previous partitions, which have 2 replica(s)."
+        );
+        assert_eq!(
+            m.apply(&cmd("x", vec![vec![1], vec![3]])),
+            Err((
+                INVALID_REPLICA_ASSIGNMENT,
+                "All brokers specified in the manual partition assignment for partition 1 are fenced or in controlled shutdown."
+                    .into()
+            ))
+        );
+        assert!(!m.topics.contains_key("x"), "a failed create leaves nothing behind");
+        // CreatePartitions: numbered after the existing ones, with the topic's replica count.
+        let add = |assignment| Cmd::AddPartitions { name: "t".into(), total: 5, assignment };
+        assert_eq!(code(m.apply(&add(vec![vec![1, 2], vec![2]]))), INVALID_REPLICA_ASSIGNMENT);
+        assert_eq!(
+            msg(m.apply(&add(vec![vec![1, 2], vec![3]]))),
+            "The manual partition assignment includes a partition with 1 replica(s), but this is not consistent with previous partitions, which have 2 replica(s)."
+        );
+        m.apply(&add(vec![vec![1, 2], vec![3, 1]])).unwrap();
+        let t = &m.topics["t"];
+        assert_eq!((t.parts.len(), t.parts[4].replicas.clone(), t.parts[4].leader), (5, vec![3, 1], 1));
     }
 
     /// ReplicationControlManagerTest.testHandleBrokerFenced / PartitionChangeBuilderTest.testElectLeader:

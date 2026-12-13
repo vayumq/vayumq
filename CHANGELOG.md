@@ -45,6 +45,13 @@ All notable changes to VayuMQ are listed here. The format follows
   configurable principals, issuer and audience checks, and KIP-368 re-authentication. Signed
   tokens require a key ID and sessions end at token expiry. Loopback HTTP and unsigned tokens
   each require a separate development flag. [Setup](docs/security.md)
+- Manual replica assignment: `kafka-topics.sh --create|--alter --replica-assignment` places each
+  partition on the given brokers, with Kafka's validation messages (metadata level 3: a cluster
+  raises it once every node runs this version).
+- `compat/admin-scripts.sh` runs Apache Kafka 4.3.1's kafka-topics, kafka-configs,
+  kafka-consumer-groups, kafka-acls, kafka-reassign-partitions, kafka-leader-election,
+  kafka-log-dirs, kafka-get-offsets and kafka-features against a 3-node cluster and checks
+  their output; `--kafka` runs the same checks against Apache Kafka (compat/README.md).
 
 ### Changed
 
@@ -77,6 +84,19 @@ All notable changes to VayuMQ are listed here. The format follows
 - A new leader whose high watermark has not yet reached the start of its epoch answers ListOffsets
   with OFFSET_NOT_AVAILABLE instead of an end offset older than acknowledged writes (KIP-207).
   Found by Jepsen's list-append workload.
+- Admin tool output now matches Kafka's: DescribeConfigs returns config synonyms
+  (`kafka-configs.sh --describe`), invalid topic configs get ConfigDef's messages, Metadata flags
+  `__consumer_offsets` and `__transaction_state` as internal (`kafka-topics.sh
+  --exclude-internal`), CreatePartitions uses Kafka's messages for a count that is not an
+  increase, and DescribeGroups reports each classic member's client id and host and Kafka's
+  message for an unknown group. Classic group member ids start with the client id.
+- AlterUserScramCredentials refuses a second change for the same user in one request
+  (DUPLICATE_RESOURCE), as Kafka does, instead of applying both mechanisms.
+- ListOffsets by timestamp and MAX_TIMESTAMP return the matching record's offset instead of its
+  batch's base offset (`kafka-get-offsets.sh --time`, `kafka-consumer-groups.sh --reset-offsets
+  --to-datetime`).
+- AlterReplicaLogDirs to a directory the broker does not have returns LOG_DIR_NOT_FOUND, as in
+  Kafka, instead of KAFKA_STORAGE_ERROR.
 
 ## [0.2.0] - 2026-12-07
 

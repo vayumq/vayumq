@@ -39,33 +39,30 @@ pub const CLEANUP_POLICY_DOC: &str = "The retention policy for old log segments:
 
 /// Validates one topic config like Kafka's LogConfig. `Err` is the reason, for INVALID_CONFIG.
 pub fn validate_config(name: &str, value: &str) -> Result<(), String> {
-    let num = || value.trim().parse::<i64>().map_err(|_| format!("{name} must be a number, got {value:?}"));
-    let at_least = |min: i64| match num()? {
-        v if v < min => Err(format!("{name} must be at least {min}")),
-        _ => Ok(()),
-    };
+    // ConfigDef's messages: "Invalid value <v> for configuration <name>: <reason>".
+    let invalid = |reason: &str| Err(format!("Invalid value {value} for configuration {name}: {reason}"));
     match name {
-        "cleanup.policy" => match value.split(',').map(str::trim).find(|p| !matches!(*p, "delete" | "compact" | "")) {
-            Some(p) => Err(format!("cleanup.policy: unknown policy {p:?} (expected delete and/or compact)")),
-            None => Ok(()),
-        },
-        "max.message.bytes" => match num()? {
-            v if (0..=i32::MAX as i64).contains(&v) => Ok(()),
-            _ => Err(format!("max.message.bytes must be between 0 and {}", i32::MAX)),
-        },
-        "message.timestamp.after.max.ms" | "message.timestamp.before.max.ms" => at_least(0),
-        "delete.retention.ms" | "min.compaction.lag.ms" => at_least(0),
-        "min.insync.replicas" => at_least(1),
-        "max.compaction.lag.ms" => at_least(1),
-        "min.cleanable.dirty.ratio" => match value.trim().parse::<f64>() {
-            Ok(v) if (0.0..=1.0).contains(&v) => Ok(()),
-            _ => Err(format!("min.cleanable.dirty.ratio must be a number between 0 and 1, got {value:?}")),
-        },
-        "message.timestamp.type" => match value.trim() {
-            "CreateTime" | "LogAppendTime" => Ok(()),
-            v => Err(format!("message.timestamp.type must be CreateTime or LogAppendTime, got {v:?}")),
-        },
-        "retention.bytes" => num().map(drop),
+        "cleanup.policy" => {
+            return match value.split(',').map(str::trim).all(|p| matches!(p, "delete" | "compact" | "")) {
+                true => Ok(()),
+                false => invalid("String must be one of: compact, delete"),
+            };
+        }
+        "min.cleanable.dirty.ratio" => {
+            return match value.trim().parse::<f64>() {
+                Ok(v) if v.is_nan() => invalid("Not a number of type DOUBLE"),
+                Ok(v) if v < 0.0 => invalid("Value must be at least 0"),
+                Ok(v) if v > 1.0 => invalid("Value must be no more than 1"),
+                Ok(_) => Ok(()),
+                Err(_) => invalid("Not a number of type DOUBLE"),
+            };
+        }
+        "message.timestamp.type" => {
+            return match value.trim() {
+                "CreateTime" | "LogAppendTime" => Ok(()),
+                _ => invalid("String must be one of: CreateTime, LogAppendTime"),
+            };
+        }
         // ThrottledReplicaListValidator: "*", or "partition:broker" entries.
         "leader.replication.throttled.replicas" | "follower.replication.throttled.replicas" => {
             let entry_ok = |e: &str| {
@@ -73,23 +70,86 @@ pub fn validate_config(name: &str, value: &str) -> Result<(), String> {
                     .is_some_and(|(p, b)| p.trim().parse::<u32>().is_ok() && b.trim().parse::<u32>().is_ok())
             };
             let v = value.trim();
-            if v.is_empty() || v == "*" || v.split(',').all(entry_ok) {
-                Ok(())
-            } else {
-                Err(format!(
-                    "{name} must be the list [partitionId]:[brokerId],[partitionId]:[brokerId],... or the wildcard '*', got {value:?}"
-                ))
-            }
+            return match v.is_empty() || v == "*" || v.split(',').all(entry_ok) {
+                true => Ok(()),
+                false => invalid(
+                    "must be the list [partitionId]:[brokerId],[partitionId]:[brokerId],... or the wildcard '*'",
+                ),
+            };
         }
-        "retention.ms" => at_least(-1),
-        "segment.ms" => at_least(1),
-        "segment.bytes" => match num()? {
-            v if (1 << 20..=i32::MAX as i64).contains(&v) => Ok(()),
-            _ => Err(format!("segment.bytes must be between {} and {}", 1 << 20, i32::MAX)),
-        },
-        _ => Err(format!("unsupported topic config {name}")),
+        _ if !TOPIC_CONFIGS.iter().any(|c| c.0 == name) => return unsupported_config(name),
+        _ => {}
+    }
+    let int = matches!(name, "max.message.bytes" | "segment.bytes");
+    let Ok(v) = value.trim().parse::<i64>() else {
+        return invalid(if int { "Not a number of type INT" } else { "Not a number of type LONG" });
+    };
+    let (min, max) = match name {
+        "max.message.bytes" => (0, i32::MAX as i64),
+        "segment.bytes" => (1 << 20, i32::MAX as i64),
+        "min.insync.replicas" | "max.compaction.lag.ms" | "segment.ms" => (1, i64::MAX),
+        "retention.ms" => (-1, i64::MAX),
+        "retention.bytes" => (i64::MIN, i64::MAX),
+        _ => (0, i64::MAX), // the remaining *.ms configs
+    };
+    match v {
+        v if v < min => invalid(&format!("Value must be at least {min}")),
+        v if v > max => invalid(&format!("Value must be no more than {max}")),
+        _ => Ok(()),
     }
 }
+
+/// A topic config name VayuMQ does not take: Kafka's own error for a name Kafka does not know
+/// either (LogConfig.validateNames), else a plain "not supported".
+pub fn unsupported_config(name: &str) -> Result<(), String> {
+    match KAFKA_TOPIC_CONFIGS.contains(&name) {
+        true => Err(format!("Topic config {name} is not supported by VayuMQ")),
+        false => Err(format!("Unknown topic config name: {name}")),
+    }
+}
+
+/// Every topic config Kafka knows (TopicConfig and the replication throttles: LogConfig.configNames).
+pub const KAFKA_TOPIC_CONFIGS: &[&str] = &[
+    "segment.bytes",
+    "segment.ms",
+    "segment.jitter.ms",
+    "segment.index.bytes",
+    "flush.messages",
+    "flush.ms",
+    "retention.bytes",
+    "retention.ms",
+    "remote.storage.enable",
+    "local.retention.ms",
+    "local.retention.bytes",
+    "remote.log.copy.disable",
+    "remote.copy.lag.ms",
+    "remote.copy.lag.bytes",
+    "remote.log.delete.on.disable",
+    "max.message.bytes",
+    "max.decompressed.message.bytes",
+    "index.interval.bytes",
+    "file.delete.delay.ms",
+    "delete.retention.ms",
+    "min.compaction.lag.ms",
+    "max.compaction.lag.ms",
+    "min.cleanable.dirty.ratio",
+    "cleanup.policy",
+    "unclean.leader.election.enable",
+    "mirror.unclean.leader.election.enable",
+    "min.insync.replicas",
+    "compression.type",
+    "compression.gzip.level",
+    "compression.lz4.level",
+    "compression.zstd.level",
+    "preallocate",
+    "message.timestamp.type",
+    "message.timestamp.before.max.ms",
+    "message.timestamp.after.max.ms",
+    "message.downconversion.enable",
+    "errors.deadletterqueue.group.enable",
+    "leader.replication.throttled.replicas",
+    "follower.replication.throttled.replicas",
+];
 
 /// A note to send back with a successful config change that VayuMQ stores but does not act on.
 /// Every accepted config is acted on now (compaction included), so there is none; kept until the

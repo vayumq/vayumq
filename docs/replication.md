@@ -162,8 +162,9 @@ empty (no ELR).
 Kafka refuses to let an old broker join a cluster whose `metadata.version` it doesn't support,
 and new record types are only written once the version is finalized. Here:
 
-- `meta::LEVEL` is the newest metadata level a binary reads and writes (2: level 1 brought
-  reassignment fields, the commands above and dynamic broker configs; level 2 client quotas). `Meta::version` is the
+- `meta::LEVEL` is the newest metadata level a binary reads and writes (3: level 1 brought
+  reassignment fields, the commands above and dynamic broker configs; level 2 client quotas;
+  level 3 client-chosen replicas in `CreateTopic` and `AddPartitions`). `Meta::version` is the
   cluster's finalized level, 0 for clusters made before levels existed.
 - A command above the finalized level is refused before it reaches the log (`Cluster::propose`
   and the controller both check, `UNSUPPORTED_VERSION`), so a node still on the old binary never

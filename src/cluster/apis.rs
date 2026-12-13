@@ -51,6 +51,7 @@ const NOT_LEADER_OR_FOLLOWER: i16 = 6;
 const INVALID_TOPIC_EXCEPTION: i16 = 17;
 const INVALID_REQUEST: i16 = 42;
 const KAFKA_STORAGE_ERROR: i16 = 56;
+const LOG_DIR_NOT_FOUND: i16 = 57;
 const ELECTION_NOT_NEEDED: i16 = 84;
 /// The metadata "topic" DescribeQuorum reports on (Kafka's __cluster_metadata).
 const METADATA_TOPIC: &str = "__cluster_metadata";
@@ -394,7 +395,7 @@ pub fn describe_topic_partitions(
                     DescribeTopicPartitionsResponseTopic::default()
                         .with_name(Some(TopicName(s(&name))))
                         .with_error_code(code)
-                        .with_is_internal(name == super::OFFSETS_TOPIC || b.store.is_audit_topic(&name)),
+                        .with_is_internal(crate::server::internal_topic(b, &name)),
                 );
             }
             continue;
@@ -430,7 +431,7 @@ pub fn describe_topic_partitions(
             DescribeTopicPartitionsResponseTopic::default()
                 .with_name(Some(TopicName(s(&name))))
                 .with_topic_id(info.id)
-                .with_is_internal(name == super::OFFSETS_TOPIC || b.store.is_audit_topic(&name))
+                .with_is_internal(crate::server::internal_topic(b, &name))
                 .with_partitions(parts),
         );
         if end < info.partitions {
@@ -485,8 +486,8 @@ pub fn describe_log_dirs(b: &Broker, az: &Authz, r: DescribeLogDirsRequest) -> D
 
 /// AlterReplicaLogDirs (KafkaApis.handleAlterReplicaLogDirsRequest, ReplicaManager.alterReplicaLogDirs):
 /// a broker has one log dir, so the only valid destination is that dir and nothing moves. Another
-/// path is not an online log dir (KAFKA_STORAGE_ERROR); a partition without a replica here is
-/// NOT_LEADER_OR_FOLLOWER, as in Kafka.
+/// path is not a configured log dir (LOG_DIR_NOT_FOUND, LogManager.isLogDirOnline); a partition
+/// without a replica here is NOT_LEADER_OR_FOLLOWER, as in Kafka.
 pub fn alter_replica_log_dirs(b: &Broker, az: &Authz, r: AlterReplicaLogDirsRequest) -> AlterReplicaLogDirsResponse {
     use kafka_protocol::messages::alter_replica_log_dirs_response::{
         AlterReplicaLogDirPartitionResult, AlterReplicaLogDirTopicResult,
@@ -501,7 +502,7 @@ pub fn alter_replica_log_dirs(b: &Broker, az: &Authz, r: AlterReplicaLogDirsRequ
                 let code = if !az.cluster(acl::ALTER) {
                     auth::CLUSTER_AUTHORIZATION_FAILED
                 } else if !same {
-                    KAFKA_STORAGE_ERROR
+                    LOG_DIR_NOT_FOUND
                 } else if dir.join(format!("{}-{p}", t.name.as_str())).is_dir() {
                     0
                 } else {

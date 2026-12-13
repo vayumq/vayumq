@@ -340,7 +340,7 @@ impl Coordinator {
         self.offsets.delete_topic(topic).await
     }
 
-    fn join(&self, r: JoinGroupRequest, version: i16, topics: &dyn Fn() -> Topics) -> Joined {
+    fn join(&self, r: JoinGroupRequest, version: i16, client: (String, String), topics: &dyn Fn() -> Topics) -> Joined {
         let (tx, rx) = oneshot::channel();
         let group_id = r.group_id.0.to_string();
         let member_id = r.member_id.to_string();
@@ -358,6 +358,8 @@ impl Coordinator {
             session: ms(r.session_timeout_ms),
             // v0 has no rebalance timeout; Kafka uses the session timeout (JoinGroupRequest.java).
             rebalance: ms(if version == 0 { r.session_timeout_ms } else { r.rebalance_timeout_ms }),
+            client_id: client.0,
+            client_host: client.1,
         };
         let now = Instant::now();
         let cfg = self.cfg();
@@ -527,7 +529,8 @@ pub(crate) fn ensure_topic(c: &Arc<crate::cluster::Cluster>, topic: &'static str
     });
 }
 
-pub async fn join_group(b: &Broker, r: JoinGroupRequest, v: i16) -> JoinGroupResponse {
+/// `client`: the request header's client id and "/" + the peer address (DescribeGroups shows them).
+pub async fn join_group(b: &Broker, r: JoinGroupRequest, v: i16, client: (String, String)) -> JoinGroupResponse {
     if let Some(code) = not_serving(b) {
         let mut resp = join_err(code, &r.member_id);
         if v < 7 {
@@ -544,7 +547,7 @@ pub async fn join_group(b: &Broker, r: JoinGroupRequest, v: i16) -> JoinGroupRes
         return resp;
     }
     let member = r.member_id.to_string();
-    let joined = b.groups.join(r, v, &|| Topics::new(b.topic_infos()));
+    let joined = b.groups.join(r, v, client, &|| Topics::new(b.topic_infos()));
     let stored = b.groups.persist(&group).await;
     let mut resp = match joined {
         Joined::Parked(rx) => rx.await.unwrap_or_else(|_| join_err(UNKNOWN_MEMBER_ID, "")),
@@ -1001,9 +1004,14 @@ pub async fn describe_groups(b: &Broker, r: DescribeGroupsRequest, v: i16) -> De
         .map(|id| match groups.classic.get(id.as_str()) {
             Some(g) => g.describe(id),
             // Other group types are described by their own API (ConsumerGroupDescribe), as in Kafka.
+            // GroupMetadataManager.classicGroup's messages.
             None => {
+                let msg = match groups.consumer.contains_key(id.as_str()) {
+                    true => format!("Group {} is not a classic group.", id.as_str()),
+                    false => format!("Group {} not found.", id.as_str()),
+                };
                 let d = DescribedGroup::default().with_group_id(id).with_group_state(s("Dead"));
-                if v >= 6 { d.with_error_code(GROUP_ID_NOT_FOUND) } else { d }
+                if v >= 6 { d.with_error_code(GROUP_ID_NOT_FOUND).with_error_message(Some(s(&msg))) } else { d }
             }
         })
         .collect();
@@ -1219,8 +1227,12 @@ pub async fn consumer_group_describe(
         .into_iter()
         .map(|id| match groups.consumer.get(id.as_str()) {
             Some(g) => g.describe(id, &topics, b.groups.cfg(), v),
+            // GroupMetadataManager.consumerGroup's messages.
             None => {
-                let msg = format!("Group {} is not a consumer group.", id.as_str());
+                let msg = match groups.classic.contains_key(id.as_str()) {
+                    true => format!("Group {} is not a consumer group.", id.as_str()),
+                    false => format!("Group {} not found.", id.as_str()),
+                };
                 ConsumerDescribedGroup::default()
                     .with_group_id(id)
                     .with_error_code(GROUP_ID_NOT_FOUND)

@@ -8,7 +8,9 @@ use kafka_protocol::messages::create_partitions_response::CreatePartitionsTopicR
 use kafka_protocol::messages::delete_records_response::{DeleteRecordsPartitionResult, DeleteRecordsTopicResult};
 use kafka_protocol::messages::delete_topics_response::DeletableTopicResult;
 use kafka_protocol::messages::describe_cluster_response::DescribeClusterBroker;
-use kafka_protocol::messages::describe_configs_response::{DescribeConfigsResourceResult, DescribeConfigsResult};
+use kafka_protocol::messages::describe_configs_response::{
+    DescribeConfigsResourceResult, DescribeConfigsResult, DescribeConfigsSynonym,
+};
 use kafka_protocol::messages::incremental_alter_configs_response::AlterConfigsResourceResponse;
 use kafka_protocol::messages::*;
 use kafka_protocol::protocol::StrBytes;
@@ -76,7 +78,13 @@ fn config_type(name: &str) -> i8 {
         | "leader.replication.throttled.replicas"
         | "follower.replication.throttled.replicas" => LIST,
         "min.cleanable.dirty.ratio" | "log.cleaner.min.cleanable.ratio" => DOUBLE,
-        "segment.bytes" | "log.segment.bytes" | "broker.id" | "num.partitions" | "log.index.interval.bytes" => INT,
+        "segment.bytes"
+        | "log.segment.bytes"
+        | "log.retention.hours"
+        | "log.roll.hours"
+        | "broker.id"
+        | "num.partitions"
+        | "log.index.interval.bytes" => INT,
         "max.message.bytes" | "message.max.bytes" => INT,
         "producer.id.expiration.ms" | "producer.id.expiration.check.interval.ms" => INT,
         "transaction.max.timeout.ms" | "transactional.id.expiration.ms" => INT,
@@ -90,10 +98,21 @@ fn load(v: &std::sync::atomic::AtomicI64) -> String {
     v.load(std::sync::atomic::Ordering::Relaxed).to_string()
 }
 
+/// The broker config a topic config defaults to (ServerTopicConfigSynonyms) and its value. Kafka's
+/// defaults for retention and segment roll are set in hours (log.retention.hours=168,
+/// log.roll.hours=168); their .ms synonyms have no default.
+fn broker_default(topic_config: &str, value: &str) -> (String, String) {
+    let hours = || (value.parse::<i64>().unwrap_or(0) / 3_600_000).to_string();
+    match topic_config {
+        "retention.ms" => ("log.retention.hours".into(), hours()),
+        "segment.ms" => ("log.roll.hours".into(), hours()),
+        k => (broker_name(k), value.into()),
+    }
+}
+
 /// Broker-level name of a topic config's default (its Kafka synonym).
 fn broker_name(topic_config: &str) -> String {
     match topic_config {
-        "segment.ms" => "log.roll.ms".into(),
         "max.message.bytes" => "message.max.bytes".into(),
         "min.cleanable.dirty.ratio" => "log.cleaner.min.cleanable.ratio".into(),
         "delete.retention.ms" | "min.compaction.lag.ms" | "max.compaction.lag.ms" => {
@@ -103,6 +122,11 @@ fn broker_name(topic_config: &str) -> String {
     }
 }
 
+fn synonym(name: &str, value: &str, source: i8) -> DescribeConfigsSynonym {
+    DescribeConfigsSynonym::default().with_name(s(name)).with_value(Some(s(value))).with_source(source)
+}
+
+/// One config; its synonyms are itself, as for a static or default broker config (ConfigHelper).
 fn entry(name: &str, value: &str, source: i8, read_only: bool, docs: bool) -> DescribeConfigsResourceResult {
     let doc = (name == "cleanup.policy").then_some(data::CLEANUP_POLICY_DOC);
     DescribeConfigsResourceResult::default()
@@ -112,10 +136,26 @@ fn entry(name: &str, value: &str, source: i8, read_only: bool, docs: bool) -> De
         .with_config_source(source)
         .with_config_type(config_type(name))
         .with_documentation(doc.filter(|_| docs).map(s))
+        .with_synonyms(vec![synonym(name, value, source)])
+}
+
+/// ConfigHelper.createTopicConfigEntry: the override (if any), then the broker default it falls
+/// back to. The replication throttle lists have no broker synonym (ServerTopicConfigSynonyms).
+fn topic_entry(name: &str, value: &str, overridden: bool, docs: bool) -> DescribeConfigsResourceResult {
+    let mut synonyms = vec![];
+    if overridden {
+        synonyms.push(synonym(name, value, TOPIC_CONFIG));
+    }
+    if let Some((_, default)) = TOPIC_CONFIGS.iter().find(|c| c.0 == name && !name.ends_with(".throttled.replicas")) {
+        let (k, v) = broker_default(name, default);
+        synonyms.push(synonym(&k, &v, DEFAULT_CONFIG));
+    }
+    let source = if overridden { TOPIC_CONFIG } else { DEFAULT_CONFIG };
+    entry(name, value, source, false, docs).with_synonyms(synonyms)
 }
 
 pub async fn describe_configs(b: &Broker, mut r: DescribeConfigsRequest, _v: i16) -> DescribeConfigsResponse {
-    let docs = r.include_documentation;
+    let (docs, synonyms) = (r.include_documentation, r.include_synonyms);
     let groups = crate::share::take_group_configs(&mut r);
     let results = r
         .resources
@@ -135,12 +175,7 @@ pub async fn describe_configs(b: &Broker, mut r: DescribeConfigsRequest, _v: i16
                             .with_error_code(UNKNOWN_TOPIC_OR_PARTITION)
                             .with_error_message(Some(s(format!("unknown topic {name}"))));
                     }
-                    Some(cs) => cs
-                        .iter()
-                        .map(|(k, v, default)| {
-                            entry(k, v, if *default { DEFAULT_CONFIG } else { TOPIC_CONFIG }, false, docs)
-                        })
-                        .collect(),
+                    Some(cs) => cs.iter().map(|(k, v, default)| topic_entry(k, v, !*default, docs)).collect(),
                 },
                 BROKER if name.is_empty() || name == b.node_id.to_string() => {
                     // Broker settings are fixed at startup: read-only, and never "dynamic".
@@ -195,7 +230,8 @@ pub async fn describe_configs(b: &Broker, mut r: DescribeConfigsRequest, _v: i16
                         TOPIC_CONFIGS
                             .iter()
                             .filter(|(k, _)| !k.ends_with(".replication.throttled.replicas")) // topic-only
-                            .map(|(k, v)| entry(&broker_name(k), v, DEFAULT_CONFIG, true, docs)),
+                            .map(|(k, v)| broker_default(k, v))
+                            .map(|(k, v)| entry(&k, &v, DEFAULT_CONFIG, true, docs)),
                     );
                     // Dynamic configs (cluster): this broker's own, else the cluster-wide default.
                     if let Some(c) = &b.cluster {
@@ -204,7 +240,11 @@ pub async fn describe_configs(b: &Broker, mut r: DescribeConfigsRequest, _v: i16
                             let own = m.broker_configs.get(&b.node_id).and_then(|c| c.get(*key));
                             let default = m.broker_configs.get(&-1).and_then(|c| c.get(*key));
                             match (own, default) {
-                                (Some(v), _) => cs.push(entry(key, v, DYNAMIC_BROKER_CONFIG, false, docs)),
+                                (Some(v), default) => {
+                                    let mut e = entry(key, v, DYNAMIC_BROKER_CONFIG, false, docs);
+                                    e.synonyms.extend(default.map(|d| synonym(key, d, DYNAMIC_DEFAULT_BROKER_CONFIG)));
+                                    cs.push(e)
+                                }
                                 (None, Some(v)) => cs.push(entry(key, v, DYNAMIC_DEFAULT_BROKER_CONFIG, false, docs)),
                                 _ => {}
                             }
@@ -218,7 +258,9 @@ pub async fn describe_configs(b: &Broker, mut r: DescribeConfigsRequest, _v: i16
                         .with_error_message(Some(s(format!("unsupported resource type {t} / name {name:?}"))));
                 }
             };
-            out.with_configs(configs.into_iter().filter(|c| wanted(&c.name)).collect())
+            let configs = configs.into_iter().filter(|c| wanted(&c.name));
+            // Synonyms only when asked (DescribeConfigsRequest.includeSynonyms).
+            out.with_configs(configs.map(|c| if synonyms { c } else { c.with_synonyms(vec![]) }).collect())
         })
         .collect::<Vec<_>>();
     let mut results = results;
@@ -462,8 +504,9 @@ async fn alter_topic(
         };
         let valid = match &change {
             Some(v) => validate_config(&key, v),
-            None if TOPIC_CONFIGS.iter().any(|c| c.0 == key) => Ok(()),
-            None => Err(format!("unsupported topic config {key}")),
+            // Deleting a Kafka config VayuMQ never sets is a no-op, as deleting an unset one is in Kafka.
+            None if data::KAFKA_TOPIC_CONFIGS.contains(&key.as_str()) => Ok(()),
+            None => data::unsupported_config(&key),
         };
         if let Err(e) = valid {
             return (INVALID_CONFIG, Some(e));
@@ -590,31 +633,13 @@ pub async fn create_partitions(b: &Broker, r: CreatePartitionsRequest, _v: i16) 
         .into_iter()
         .map(|t| {
             let name = t.name.to_string();
-            let fail = |code, msg: String| (code, Some(msg));
-            let (code, msg) = match b.topic_info(&name) {
-                None => fail(UNKNOWN_TOPIC_OR_PARTITION, format!("unknown topic {name}")),
-                Some(info) if t.count <= info.partitions => fail(
-                    INVALID_PARTITIONS,
-                    format!(
-                        "Topic currently has {} partitions, which is higher than or equal to the requested {}.",
-                        info.partitions, t.count
-                    ),
-                ),
-                // Single node: every replica lives here. A cluster places replicas itself.
-                Some(_) if b.cluster.is_some() && t.assignments.as_ref().is_some_and(|a| !a.is_empty()) => {
-                    fail(INVALID_REPLICA_ASSIGNMENT, "manual replica assignment is not supported yet".to_string())
-                }
-                Some(_) if t.assignments.iter().flatten().flat_map(|a| &a.broker_ids).any(|id| id.0 != b.node_id) => {
-                    fail(INVALID_REPLICA_ASSIGNMENT, format!("only broker {} exists", b.node_id))
-                }
-                Some(info) if t.count - info.partitions > crate::data::MAX_PARTITIONS_PER_REQUEST => {
-                    fail(POLICY_VIOLATION, "Too many partitions in request.".to_string())
-                }
-                Some(_) if r.validate_only => (0, None),
-                Some(_) if b.cluster.is_some() => (-2, None), // proposed below
-                Some(_) => match b.store.add_partitions(&name, t.count) {
-                    Ok(()) => (0, None),
-                    Err(e) => fail(UNKNOWN_SERVER_ERROR, format!("{e:#}")),
+            let (code, msg, assignment) = match check_partitions(b, &name, &t) {
+                Err((code, msg)) => (code, Some(msg), vec![]),
+                Ok(_) if r.validate_only => (0, None, vec![]),
+                Ok(assignment) if b.cluster.is_some() => (-2, None, assignment), // proposed below
+                Ok(_) => match b.store.add_partitions(&name, t.count) {
+                    Ok(()) => (0, None, vec![]),
+                    Err(e) => (UNKNOWN_SERVER_ERROR, Some(format!("{e:#}")), vec![]),
                 },
             };
             (
@@ -623,27 +648,69 @@ pub async fn create_partitions(b: &Broker, r: CreatePartitionsRequest, _v: i16) 
                     .with_error_code(code)
                     .with_error_message(msg.map(s)),
                 t.count,
+                assignment,
             )
         })
         .collect::<Vec<_>>();
     let mut out = vec![];
-    for (mut res, total) in results {
+    for (mut res, total, assignment) in results {
         if let (-2, Some(c)) = (res.error_code, &b.cluster) {
             let name = res.name.to_string();
-            res.error_code = match c.propose(crate::cluster::Cmd::AddPartitions { name: name.clone(), total }).await {
-                Ok(()) => {
-                    c.wait_for(|m| m.topics.get(&name).is_some_and(|t| t.parts.len() as i32 >= total)).await;
-                    0
-                }
-                Err((code, msg)) => {
-                    res.error_message = Some(s(msg));
-                    code
-                }
-            };
+            res.error_code =
+                match c.propose(crate::cluster::Cmd::AddPartitions { name: name.clone(), total, assignment }).await {
+                    Ok(()) => {
+                        c.wait_for(|m| m.topics.get(&name).is_some_and(|t| t.parts.len() as i32 >= total)).await;
+                        0
+                    }
+                    Err((code, msg)) => {
+                        res.error_message = Some(s(msg));
+                        code
+                    }
+                };
         }
         out.push(res);
     }
     CreatePartitionsResponse::default().with_results(out)
+}
+
+/// One topic of a CreatePartitions request, checked in ReplicationControlManager.createPartitions'
+/// order. Ok: the new partitions' replicas as the client gave them (empty: placed by the controller).
+fn check_partitions(
+    b: &Broker,
+    name: &str,
+    t: &create_partitions_request::CreatePartitionsTopic,
+) -> Result<Vec<Vec<i32>>, (i16, String)> {
+    let Some(info) = b.topic_info(name) else {
+        return Err((UNKNOWN_TOPIC_OR_PARTITION, format!("unknown topic {name}")));
+    };
+    let (have, add) = (info.partitions, t.count - info.partitions);
+    if add <= 0 {
+        return Err((INVALID_PARTITIONS, crate::cluster::meta::not_an_increase(name, have, t.count)));
+    }
+    let assignment: Vec<Vec<i32>> =
+        t.assignments.iter().flatten().map(|a| a.broker_ids.iter().map(|id| id.0).collect()).collect();
+    if t.assignments.is_some() && assignment.len() as i32 != add {
+        let msg = format!(
+            "Attempted to add {add} additional partition(s), but only {} assignment(s) were specified.",
+            assignment.len()
+        );
+        return Err((INVALID_REPLICA_ASSIGNMENT, msg));
+    }
+    if add > crate::data::MAX_PARTITIONS_PER_REQUEST {
+        return Err((POLICY_VIOLATION, "Too many partitions in request.".to_string()));
+    }
+    if !assignment.is_empty() {
+        // The controller checks again when it applies them; this answers validate_only too.
+        match &b.cluster {
+            Some(c) => {
+                let m = c.meta();
+                let rf = m.topics.get(name).map_or(1, |t| t.parts[0].original().len());
+                m.assign(have, &assignment, Some(rf))?
+            }
+            None => crate::cluster::Meta::single(b.node_id).assign(have, &assignment, Some(1))?,
+        };
+    }
+    Ok(assignment)
 }
 
 pub async fn describe_cluster(b: &Broker, r: DescribeClusterRequest, _v: i16) -> DescribeClusterResponse {
@@ -792,7 +859,7 @@ mod tests {
     }
 
     /// AlterReplicaLogDirs with one log dir per broker: the broker's own dir is a no-op success,
-    /// another path is KAFKA_STORAGE_ERROR, a partition without a replica here NOT_LEADER_OR_FOLLOWER.
+    /// another path is LOG_DIR_NOT_FOUND (LogManager.isLogDirOnline), a partition without a replica here NOT_LEADER_OR_FOLLOWER.
     #[tokio::test]
     async fn alter_replica_log_dirs_with_one_dir() {
         use kafka_protocol::messages::alter_replica_log_dirs_request::{AlterReplicaLogDir, AlterReplicaLogDirTopic};
@@ -820,7 +887,7 @@ mod tests {
         assert!(!have.is_empty(), "the topic has partition dirs");
         assert_eq!(codes(req(&dir, have.clone())), have.iter().map(|&p| (p, 0)).collect::<Vec<_>>());
         assert_eq!(codes(req(&dir, vec![7])), vec![(7, 6)]);
-        assert_eq!(codes(req(std::path::Path::new("/nonexistent"), vec![0])), vec![(0, 56)]);
+        assert_eq!(codes(req(std::path::Path::new("/nonexistent"), vec![0])), vec![(0, 57)]);
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -892,6 +959,37 @@ mod tests {
         assert!(broker_cfg("transaction.version").is_some());
         // GROUP (32): the share-group configs, defaults until set (share.rs).
         assert_eq!((out[4].error_code, out[4].configs.len()), (0, 9));
+        assert!(out.iter().flat_map(|r| &r.configs).all(|c| c.synonyms.is_empty()), "only when asked");
+        // ConfigHelper synonyms (kafka-configs.sh --describe): the override, then the broker default.
+        assert_eq!(alter_code(&b, alter("t", &[("retention.ms", SET, Some("5000"))], false)).await, 0);
+        let keys = Some(vec!["retention.ms", "cleanup.policy", "leader.replication.throttled.replicas"]);
+        let broker_keys = Some(vec!["num.partitions", "log.roll.hours", "log.retention.hours", "log.retention.ms"]);
+        let r = DescribeConfigsRequest::default()
+            .with_include_synonyms(true)
+            .with_resources(vec![res(TOPIC, "t", keys), res(BROKER, "", broker_keys)]);
+        let out = describe_configs(&b, r, 4).await.results;
+        let syn = |i: usize, k: &str| -> Vec<(String, String, i8)> {
+            let c = out[i].configs.iter().find(|c| c.name.as_str() == k).unwrap();
+            c.synonyms.iter().map(|y| (y.name.to_string(), y.value.as_deref().unwrap().to_string(), y.source)).collect()
+        };
+        let o = |n: &str, v: &str, src| (n.to_string(), v.to_string(), src);
+        assert_eq!(
+            syn(0, "retention.ms"),
+            [o("retention.ms", "5000", TOPIC_CONFIG), o("log.retention.hours", "168", DEFAULT_CONFIG)]
+        );
+        assert_eq!(syn(0, "cleanup.policy"), [o("log.cleanup.policy", "delete", DEFAULT_CONFIG)]);
+        assert_eq!(syn(0, "leader.replication.throttled.replicas"), []);
+        assert_eq!(
+            syn(1, "num.partitions"),
+            [o("num.partitions", &b.default_partitions.to_string(), STATIC_BROKER_CONFIG)]
+        );
+        // Kafka's retention and roll defaults are in hours; log.retention.ms has no value to show.
+        let names: Vec<_> = out[1].configs.iter().map(|c| (c.name.as_str(), c.value.as_deref().unwrap())).collect();
+        let parts = b.default_partitions.to_string();
+        assert_eq!(
+            names,
+            [("num.partitions", parts.as_str()), ("log.retention.hours", "168"), ("log.roll.hours", "168")]
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -931,7 +1029,22 @@ mod tests {
                 POLICY_VIOLATION
             ]
         );
-        assert_eq!(codes(create_partitions(&b, req(vec![cp("t", 5, Some(0))], true), 3).await), [0]);
+        assert_eq!(codes(create_partitions(&b, req(vec![cp("t", 3, Some(0))], true), 3).await), [0]);
+        // ReplicationControlManager.createPartitions' messages: one assignment per new partition.
+        let r =
+            create_partitions(&b, req(vec![cp("t", 5, Some(0)), cp("t", 2, None), cp("t", 1, None)], true), 3).await;
+        let got: Vec<_> = r.results.iter().map(|x| (x.error_code, x.error_message.as_deref().unwrap_or(""))).collect();
+        assert_eq!(
+            got,
+            [
+                (
+                    INVALID_REPLICA_ASSIGNMENT,
+                    "Attempted to add 3 additional partition(s), but only 1 assignment(s) were specified."
+                ),
+                (INVALID_PARTITIONS, "Topic already has 2 partition(s)."),
+                (INVALID_PARTITIONS, "The topic t currently has 2 partition(s); 1 would not be an increase."),
+            ]
+        );
         assert_eq!(b.store.topic("t").unwrap().partitions, 2);
         assert_eq!(
             codes(

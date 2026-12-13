@@ -67,6 +67,37 @@ v12) runs a consume-transform-produce loop with commits and deliberate aborts on
 Clients on transactions V1 (librdkafka, older Java) are served too; start the broker with
 `--transaction-version 0` to make Java 4.x use V1 as well.
 
+## Admin scripts
+
+`compat/admin-scripts.sh` runs Apache Kafka 4.3.1's admin tools from the `apache/kafka:4.3.1`
+image against a 3-node VayuMQ cluster and checks their output, not only their exit codes.
+`--kafka` runs the same scenarios against 3 Apache Kafka nodes, which shows the expectations
+are Kafka's. `SCENARIOS="topics acls"` runs a subset.
+
+| scenario | tool | checks |
+|----------|------|--------|
+| `topics`, `topics-errors`, `topics-assign` | kafka-topics | create (with configs, `--if-not-exists`), list (`--exclude-internal`, regex), describe (under-replicated, unavailable, overrides), grow, delete; Kafka's error messages; `--replica-assignment` on create and alter |
+| `configs-topic`, `configs-broker`, `quotas`, `scram` | kafka-configs | topic overrides with synonyms, `--all`, broker and cluster-default throttles, client quotas, SCRAM credentials; invalid values and unknown names |
+| `groups-classic`, `groups-consumer`, `groups-reset`, `groups-delete` | kafka-consumer-groups | list, describe (offsets, lag, members with client id and host, state), every `--reset-offsets` mode including `--to-datetime` inside one batch, `--delete-offsets`, `--delete` |
+| `acls` | kafka-acls | add, list (match, principal), remove; literal, prefixed and wildcard patterns |
+| `reassign` | kafka-reassign-partitions | generate, throttled execute, list, verify, cancel, completion |
+| `leader-election` | kafka-leader-election | preferred and unclean elections |
+| `log-dirs` | kafka-log-dirs | per-broker sizes and lag |
+| `get-offsets` | kafka-get-offsets | latest, earliest, max-timestamp, by time (the record, not its batch) |
+| `features`, `quorum` | kafka-features, kafka-metadata-quorum | finalized features, voters |
+
+Not supported, with the error Kafka itself returns in the same situation:
+
+- A broker has one log directory. `kafka-reassign-partitions.sh` with a `log_dirs` entry naming
+  another directory fails with `LogDirNotFoundException`, as Kafka does for a directory that is
+  not configured.
+- Topic configs VayuMQ does not implement (for example `compression.type`) are refused with
+  `InvalidConfigurationException: Topic config <name> is not supported by VayuMQ`; names Kafka
+  does not know either get Kafka's `Unknown topic config name: <name>`.
+- Broker configs other than the replication throttles are fixed at startup: `kafka-configs.sh
+  --alter --entity-type brokers` with another key fails with `broker config <name> can't be
+  changed at runtime`.
+
 ## Expected failures
 
 `XFAIL` near the top of `run.sh` lists `client/scenario` globs that are "not yet" required

@@ -743,21 +743,22 @@ impl Log {
     /// (Partition.fetchOffsetForTimestamp, lastFetchableOffset).
     pub(super) fn offset_for_isolation(&self, ts: i64, committed: bool) -> (i64, i64) {
         let bound = if committed { self.lso() } else { self.hw };
-        // Limit: batch granularity for max-timestamp and by-time lookups (Kafka resolves the exact record);
-        // parse records if consumers need precision
         let found = match ts {
             -2 | -4 => return (-1, self.start), // earliest / earliest-local
             -1 => return (-1, bound),
             // LATEST_TIERED / EARLIEST_PENDING_UPLOAD without remote storage (UnifiedLog.fetchOffsetByTimestamp).
             -5 | -6 => return (-1, -1),
-            -3 => Ok(self
+            -3 => self
                 .segs
                 .iter()
                 .rev()
                 .filter(|s| s.max_ts >= 0 && s.max_ts_off < bound)
                 .max_by_key(|s| s.max_ts)
-                .map(|s| (s.max_ts, s.max_ts_off))),
-            ts => self.segs.iter().find(|s| s.max_ts >= ts).map_or(Ok(None), |s| s.offset_for_time(ts, bound)),
+                .map_or(Ok(None), |s| s.max_time_record()),
+            // UnifiedLog.searchOffsetInLocalLog: only the first segment that can hold the time.
+            ts => {
+                self.segs.iter().find(|s| s.max_ts >= ts).map_or(Ok(None), |s| s.offset_for_time(ts, self.start, bound))
+            }
         };
         found
             .unwrap_or_else(|e| {

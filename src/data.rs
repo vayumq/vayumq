@@ -84,7 +84,8 @@ pub fn colliding_name<'a>(existing: impl Iterator<Item = &'a String>, name: &str
 }
 
 pub use config::{
-    CLEANUP_POLICY_DOC, MAX_PARTITIONS_PER_REQUEST, TOPIC_CONFIGS, config_note, validate_config, validate_topic_name,
+    CLEANUP_POLICY_DOC, KAFKA_TOPIC_CONFIGS, MAX_PARTITIONS_PER_REQUEST, TOPIC_CONFIGS, config_note,
+    unsupported_config, validate_config, validate_topic_name,
 };
 
 const OFFSET_OUT_OF_RANGE: i16 = 1;

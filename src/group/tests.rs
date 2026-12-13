@@ -45,16 +45,21 @@ fn join_req(member: &str, instance: Option<&str>) -> JoinGroupRequest {
         ])
 }
 
+/// The request header's client id and the peer address, as server.rs passes them.
+fn client() -> (String, String) {
+    ("c1".into(), "/127.0.0.1".into())
+}
+
 /// Starts a JoinGroup (v9) for `member` ("" = new: does the MEMBER_ID_REQUIRED handshake first).
 async fn join(b: &Arc<Broker>, member: &str) -> tokio::task::JoinHandle<JoinGroupResponse> {
     let mut id = member.to_string();
     if id.is_empty() {
-        let r = join_group(b, join_req("", None), 9).await;
+        let r = join_group(b, join_req("", None), 9, client()).await;
         assert_eq!(r.error_code, MEMBER_ID_REQUIRED);
         id = r.member_id.to_string();
     }
     let b = b.clone();
-    let h = tokio::spawn(async move { join_group(&b, join_req(&id, None), 9).await });
+    let h = tokio::spawn(async move { join_group(&b, join_req(&id, None), 9, client()).await });
     tokio::task::yield_now().await; // let it park before the caller goes on
     h
 }
@@ -169,12 +174,12 @@ async fn session_expiry_removes_member() {
 async fn static_member_rejoin_keeps_assignment() {
     let dir = tmpdir("static");
     let b = broker(&dir);
-    let r = join_group(&b, join_req("", Some("i1")), 9).await; // static: no MEMBER_ID_REQUIRED round
+    let r = join_group(&b, join_req("", Some("i1")), 9, client()).await; // static: no MEMBER_ID_REQUIRED round
     assert_eq!(r.error_code, 0);
     let (old, g) = (r.member_id.to_string(), r.generation_id);
     assert_eq!(&sync(&b, &old, g, &[(&old, b"A")]).await.assignment[..], b"A");
     // Restarted instance: unknown member id, same instance id. Replaces the old id, no rebalance.
-    let r = join_group(&b, join_req("", Some("i1")), 9).await;
+    let r = join_group(&b, join_req("", Some("i1")), 9, client()).await;
     assert_eq!((r.error_code, r.generation_id), (0, g));
     assert!(r.skip_assignment);
     let new = r.member_id.to_string();
@@ -260,6 +265,19 @@ async fn membership_survives_restart() {
     let dir = tmpdir("restart");
     let b = broker(&dir);
     let (l, f, g) = two_stable(&b).await;
+    // DescribeGroups shows each member's client (kafka-consumer-groups.sh --members CLIENT-ID, HOST).
+    let d = describe_groups(&b, DescribeGroupsRequest::default().with_groups(vec![GroupId(s(G))]), 5).await;
+    let clients: Vec<_> =
+        d.groups[0].members.iter().map(|m| (m.client_id.to_string(), m.client_host.to_string())).collect();
+    assert_eq!(clients, vec![client(), client()]);
+    // ClassicGroupMember ids start with the client id.
+    assert!(d.groups[0].members.iter().all(|m| m.member_id.starts_with("c1-")));
+    // ConsumerGroupDescribe on a classic group and an unknown one (kafka-consumer-groups.sh tries it first).
+    let req = ConsumerGroupDescribeRequest::default().with_group_ids(vec![GroupId(s(G)), GroupId(s("nope"))]);
+    let d = consumer_group_describe(&b, req, 0).await;
+    let got: Vec<_> = d.groups.iter().map(|g| (g.error_code, g.error_message.as_deref().unwrap_or(""))).collect();
+    let not_consumer = format!("Group {G} is not a consumer group.");
+    assert_eq!(got, [(GROUP_ID_NOT_FOUND, not_consumer.as_str()), (GROUP_ID_NOT_FOUND, "Group nope not found.")]);
     drop(b);
     let b = broker(&dir);
     assert_eq!(state(&b).await, ("Stable".into(), 2));
@@ -317,7 +335,7 @@ async fn join_group_validation() {
     let b = broker(&dir);
     let code = |r: JoinGroupRequest| {
         let b = b.clone();
-        async move { join_group(&b, r, 9).await.error_code }
+        async move { join_group(&b, r, 9, client()).await.error_code }
     };
     assert_eq!(code(join_req("", None).with_group_id(GroupId(s("")))).await, INVALID_GROUP_ID);
     assert_eq!(code(join_req("", None).with_session_timeout_ms(MIN_SESSION_MS - 1)).await, INVALID_SESSION_TIMEOUT);
@@ -365,7 +383,7 @@ async fn sync_and_heartbeat_errors() {
         JoinGroupRequestProtocol::default().with_name(s("range")).with_metadata(Bytes::from_static(b"new")),
     ]);
     let b2 = b.clone();
-    let jl = tokio::spawn(async move { join_group(&b2, changed, 9).await });
+    let jl = tokio::spawn(async move { join_group(&b2, changed, 9, client()).await });
     tokio::task::yield_now().await;
     assert_eq!(state(&b).await.0, "PreparingRebalance");
     assert_eq!(sync(&b, &f, g, &[]).await.error_code, REBALANCE_IN_PROGRESS);
@@ -391,14 +409,14 @@ async fn rejoin_during_completing_rebalance() {
     let (ra, rb) = (ja.await.unwrap(), jb.await.unwrap());
     let g = ra.generation_id;
     assert_eq!(state(&b).await.0, "CompletingRebalance");
-    let again = join_group(&b, join_req(&rb.member_id, None), 9).await;
+    let again = join_group(&b, join_req(&rb.member_id, None), 9, client()).await;
     assert_eq!((again.error_code, again.generation_id), (0, g));
     assert_eq!(state(&b).await.0, "CompletingRebalance");
     let changed = join_req(&rb.member_id, None).with_protocols(vec![
         JoinGroupRequestProtocol::default().with_name(s("range")).with_metadata(Bytes::from_static(b"zz")),
     ]);
     let b2 = b.clone();
-    let h = tokio::spawn(async move { join_group(&b2, changed, 9).await });
+    let h = tokio::spawn(async move { join_group(&b2, changed, 9, client()).await });
     tokio::task::yield_now().await;
     assert_eq!(state(&b).await.0, "PreparingRebalance");
     let ra2 = join(&b, &ra.member_id).await.await.unwrap();
@@ -591,8 +609,11 @@ async fn consumer_protocol_group_survives_restart() {
     assert_eq!((l.groups[0].group_type.as_str(), l.groups[0].group_state.as_str()), ("consumer", "Stable"));
     let typed = ListGroupsRequest::default().with_types_filter(vec![s("classic")]);
     assert!(list_groups(&b, typed, 5).await.groups.is_empty());
-    let d = describe_groups(&b, DescribeGroupsRequest::default().with_groups(vec![GroupId(s(G))]), 6).await;
-    assert_eq!(d.groups[0].error_code, GROUP_ID_NOT_FOUND);
+    let names = vec![GroupId(s(G)), GroupId(s("nope"))];
+    let d = describe_groups(&b, DescribeGroupsRequest::default().with_groups(names), 6).await;
+    let got: Vec<_> = d.groups.iter().map(|g| (g.error_code, g.error_message.as_deref().unwrap_or(""))).collect();
+    let not_classic = format!("Group {G} is not a classic group.");
+    assert_eq!(got, [(GROUP_ID_NOT_FOUND, not_classic.as_str()), (GROUP_ID_NOT_FOUND, "Group nope not found.")]);
     let req = ConsumerGroupDescribeRequest::default().with_group_ids(vec![GroupId(s(G))]);
     let d = consumer_group_describe(&b, req, 0).await;
     assert_eq!((d.groups[0].error_code, d.groups[0].group_state.as_str(), d.groups[0].members.len()), (0, "Stable", 1));
@@ -648,11 +669,12 @@ async fn offset_delete_rules() {
     // A non-empty group of another protocol type refuses (NON_EMPTY_GROUP).
     let dir2 = tmpdir("offsetdelete2");
     let b = broker(&dir2);
-    let first = join_group(&b, join_req("", None).with_protocol_type(s("connect")), 9).await;
+    let first = join_group(&b, join_req("", None).with_protocol_type(s("connect")), 9, client()).await;
     let id = first.member_id.to_string();
     let b2 = b.clone();
-    let _m =
-        tokio::spawn(async move { join_group(&b2, join_req(&id, None).with_protocol_type(s("connect")), 9).await });
+    let _m = tokio::spawn(async move {
+        join_group(&b2, join_req(&id, None).with_protocol_type(s("connect")), 9, client()).await
+    });
     tokio::task::yield_now().await;
     assert_eq!(offset_delete(&b, offset_delete_req(G, "t", &[1]), 0).await.error_code, NON_EMPTY_GROUP);
     let _ = std::fs::remove_dir_all(&dir);

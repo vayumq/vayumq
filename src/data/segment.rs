@@ -405,20 +405,51 @@ impl Segment {
         Ok(None)
     }
 
-    /// First batch below `hw` whose max timestamp is >= `ts`: (its max timestamp, base offset).
-    pub(super) fn offset_for_time(&self, ts: i64, hw: i64) -> io::Result<Option<(i64, i64)>> {
+    /// The first record at or after time `ts` and offset `start`, in a batch below `hw`: (its
+    /// timestamp, offset). LogSegment.findOffsetByTimestamp and FileRecords.searchForTimestamp: the
+    /// first batch whose max timestamp is >= `ts`, then its records in order.
+    pub(super) fn offset_for_time(&self, ts: i64, start: i64, hw: i64) -> io::Result<Option<(i64, i64)>> {
         // Entries with a smaller timestamp prove every batch before their offset is older than `ts`.
         let from = floor_entry::<12>(&self.timeindex, self.timeindex_len, ts.saturating_sub(1), |e| i64_at(e, 0))?;
-        let mut pos = self.pos_for(from.map_or(self.base, |e| self.base + u32_at(&e, 8) as i64))?;
+        let from = from.map_or(self.base, |e| self.base + u32_at(&e, 8) as i64);
+        let mut pos = self.pos_for(from.max(start))?;
         while let Some(b) = self.batch_at(pos)? {
             if b.base >= hw {
                 break;
             }
-            if b.max_ts >= ts {
-                return Ok(Some((b.max_ts, b.base)));
+            if b.max_ts >= ts
+                && b.last >= start
+                && let Some(found) = self.record_in(pos, &b, |t, o| t >= ts && o >= start)?
+            {
+                return Ok(Some(found));
             }
             pos += b.len;
         }
         Ok(None)
+    }
+
+    /// The first record holding the segment's max timestamp: (timestamp, offset), as
+    /// RecordBatch.offsetOfMaxTimestamp. None for an empty segment.
+    pub(super) fn max_time_record(&self) -> io::Result<Option<(i64, i64)>> {
+        if self.max_ts < 0 {
+            return Ok(None);
+        }
+        let Some((pos, b)) = self.find(self.max_ts_off)? else { return Ok(None) };
+        let found = self.record_in(pos, &b, |t, _| t == self.max_ts)?;
+        Ok(Some(found.unwrap_or((self.max_ts, b.base))))
+    }
+
+    /// The first record of the batch at `pos` that `want(timestamp, offset)` accepts. Records of a
+    /// LogAppendTime batch all carry its max timestamp (DefaultRecordBatch.iterator).
+    fn record_in(&self, pos: u64, b: &BatchInfo, want: impl Fn(i64, i64) -> bool) -> io::Result<Option<(i64, i64)>> {
+        let mut buf = vec![0u8; b.len as usize];
+        self.log.read_exact_at(&mut buf, pos)?;
+        let (_, recs) = compact::decode(&buf)?;
+        let append_time = i16_at(&buf, 21) & validate::LOG_APPEND_TIME != 0;
+        let first_ts = i64_at(&buf, 27);
+        Ok(recs
+            .iter()
+            .map(|r| (if append_time { b.max_ts } else { first_ts + r.ts_delta }, b.base + r.offset_delta as i64))
+            .find(|&(t, o)| want(t, o)))
     }
 }
