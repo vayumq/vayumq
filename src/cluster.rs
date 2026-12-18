@@ -1074,20 +1074,7 @@ pub fn run(b: Arc<Broker>, listener: tokio::net::TcpListener, sec: Arc<crate::au
     });
 
     // Consumer groups: records go to __consumer_offsets-0; its leader loads them and coordinates.
-    let weak = Arc::downgrade(&b);
-    b.groups.set_sink(Arc::new(move |frames: Vec<u8>| {
-        let weak = weak.clone();
-        Box::pin(async move {
-            let b = weak.upgrade().ok_or_else(|| io::Error::other("shutting down"))?;
-            let batch =
-                crate::client::encode_batch([(None, Some(bytes::Bytes::from(frames)))], crate::client::now_ms())
-                    .map_err(io::Error::other)?;
-            match b.store.append_replicated(OFFSETS_TOPIC, 0, &batch, Duration::from_secs(10)).await {
-                0 => Ok(()),
-                code => Err(io::Error::other(format!("{OFFSETS_TOPIC} write failed with error {code}"))),
-            }
-        })
-    }));
+    b.groups.set_sink(sink(&b, OFFSETS_TOPIC, 0));
     let b2 = b.clone();
     tokio::spawn(async move {
         loop {
@@ -1472,6 +1459,88 @@ async fn follow(b: Arc<Broker>, c: Arc<Cluster>, topic: String, p: i32, id: Uuid
     }
 }
 
+/// What a coordinator (groups, transactions) writes to its replicated partition.
+pub enum Records {
+    /// Frames to append, in one batch.
+    Append(Vec<u8>),
+    /// The coordinator's whole state as frames: appended, then the log start moves to its first
+    /// batch, so older records are deleted (compaction).
+    Snapshot(Vec<u8>),
+}
+
+/// Cluster mode: where a coordinator's records go instead of its local file. Resolves once they
+/// are durable on the in-sync replicas.
+pub type Sink = Arc<dyn Fn(Records) -> std::pin::Pin<Box<dyn Future<Output = io::Result<()>> + Send>> + Send + Sync>;
+
+/// Snapshot batches stay well under the default max.message.bytes (1 MiB).
+const SNAPSHOT_BATCH: usize = 512 << 10;
+
+// ponytail: a snapshot is written while the coordinator holds its log, so commits wait for it
+// (about one replicated write per 512 KiB of live state); write it in the background if that shows.
+/// Writes a coordinator's records to `topic`-`p` with acks=all. A snapshot goes in batches of
+/// whole frames, each appended right where the previous one ended: if anything else lands in
+/// between (another leader), the rest is refused and the log start stays. Replaying a partial
+/// snapshot restates state already in the log, so it changes nothing.
+pub(crate) fn sink(b: &Arc<Broker>, topic: &'static str, p: i32) -> Sink {
+    let weak = Arc::downgrade(b);
+    Arc::new(move |records| {
+        let weak = weak.clone();
+        Box::pin(async move {
+            let b = weak.upgrade().ok_or_else(|| io::Error::other("shutting down"))?;
+            let failed = |code| io::Error::other(format!("{topic}-{p} write failed with error {code}"));
+            let timeout = Duration::from_secs(10);
+            let (frames, snapshot) = match records {
+                Records::Append(f) => (f, false),
+                Records::Snapshot(f) => (f, true),
+            };
+            // An empty snapshot (no state left) is one empty batch, so the log start still moves.
+            let mut chunks = if snapshot { frame_chunks(&frames, SNAPSHOT_BATCH) } else { vec![] };
+            if chunks.is_empty() {
+                chunks.push(&frames[..]);
+            }
+            let (mut first, mut next) = (None, None);
+            for chunk in chunks {
+                let batch = crate::client::encode_batch(
+                    [(None, Some(bytes::Bytes::copy_from_slice(chunk)))],
+                    crate::client::now_ms(),
+                )
+                .map_err(io::Error::other)?;
+                let (base, end, epoch) =
+                    b.store.append_internal(topic, p, &batch, next, timeout).await.map_err(failed)?;
+                first.get_or_insert((base, epoch));
+                next = Some(end);
+            }
+            if let (true, Some((base, Some(epoch)))) = (snapshot, first) {
+                // No wait for followers (the caller holds its log): the leader's start moves now,
+                // each follower's when it next fetches.
+                match b.store.delete_records_in(topic, p, epoch, base, Duration::ZERO).await {
+                    (_, 0 | REQUEST_TIMED_OUT) => tracing::info!("{topic}-{p}: compacted, log starts at {base}"),
+                    (_, code) => return Err(failed(code)),
+                }
+            }
+            Ok(())
+        })
+    })
+}
+
+/// Splits `len u32 | crc u32 | payload` frames into runs of whole frames of at most `max`
+/// bytes (a larger frame alone).
+fn frame_chunks(frames: &[u8], max: usize) -> Vec<&[u8]> {
+    let (mut out, mut start, mut at) = (vec![], 0, 0);
+    while let Some(h) = frames.get(at..at + 4) {
+        let end = (at + 8 + u32::from_be_bytes([h[0], h[1], h[2], h[3]]) as usize).min(frames.len());
+        if end - start > max && at > start {
+            out.push(&frames[start..at]);
+            start = at;
+        }
+        at = end;
+    }
+    if at > start {
+        out.push(&frames[start..at]);
+    }
+    out
+}
+
 /// The offsets-log frames stored in `__consumer_offsets-0`, in order.
 fn load_groups(b: &Broker) -> Result<Vec<u8>, i16> {
     let mut frames = vec![];
@@ -1764,6 +1833,62 @@ pub(crate) mod tests {
         state.partition_epoch += 1;
         b.store.set_replica_state(OFFSETS_TOPIC, 0, 2, &state).unwrap();
         assert_eq!(end(), Some(1));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn snapshot_batches_hold_whole_frames() {
+        let mut frames = vec![];
+        for len in [10usize, 10, 30, 5] {
+            frames.extend((len as u32).to_be_bytes());
+            frames.extend([0; 4]);
+            frames.extend(vec![7; len]);
+        }
+        let sizes = |max| frame_chunks(&frames, max).iter().map(|c| c.len()).collect::<Vec<_>>();
+        assert_eq!(sizes(36), [36, 38, 13]); // two frames fit; the 38-byte frame goes alone
+        assert_eq!(sizes(1000), [frames.len()]);
+        assert_eq!(sizes(1), [18, 18, 38, 13]);
+        assert!(frame_chunks(&[], 10).is_empty());
+    }
+
+    /// The offsets partition is compacted by its leader: a snapshot is appended and the log start
+    /// moves to it, and a new coordinator loading the trimmed log sees the same state.
+    #[tokio::test]
+    async fn coordinator_log_is_compacted() {
+        use crate::group::offsets::Committed;
+
+        let dir = std::env::temp_dir().join(format!("vayu-compact-{}", Uuid::new_v4()));
+        let b = Arc::new(broker(&dir));
+        b.store.create_topic_with_configs(OFFSETS_TOPIC, 1, &[("retention.ms".into(), "-1".into())]).unwrap();
+        let state =
+            ReplicaState { role: Role::Leader, leader_epoch: 3, partition_epoch: 3, replicas: vec![2], isr: vec![2] };
+        b.store.set_replica_state(OFFSETS_TOPIC, 0, 2, &state).unwrap();
+        b.groups.set_sink(sink(&b, OFFSETS_TOPIC, 0));
+        b.groups.load(&[], 3);
+        let o = b.groups.offsets();
+        o.compaction_min(3000);
+        let c = |offset| Committed { offset, leader_epoch: -1, metadata: String::new(), topic_id: None };
+        o.commit("gone", vec![("t".into(), 0, c(1))]).await.unwrap();
+        o.delete_group("gone").await.unwrap();
+        for i in 0..300 {
+            o.commit("g", vec![("t".into(), 0, c(i)), ("t".into(), 1, c(i * 2))]).await.unwrap();
+        }
+        let start = b.store.share_log_start(OFFSETS_TOPIC, 0).unwrap();
+        assert!(start > 250, "log start {start}");
+        b.groups.unload();
+        b.groups.load(&load_groups(&b).unwrap(), 4);
+        let o = b.groups.offsets();
+        assert_eq!(o.all("g"), [("t".into(), 0, c(299)), ("t".into(), 1, c(598))]);
+        assert!(o.groups().iter().all(|(g, _)| g == "g"));
+
+        // Every group deleted: the snapshot is empty and the log start still moves.
+        let before = b.store.share_log_start(OFFSETS_TOPIC, 0).unwrap();
+        o.compaction_min(10);
+        o.delete_group("g").await.unwrap();
+        assert!(b.store.share_log_start(OFFSETS_TOPIC, 0).unwrap() > before);
+        b.groups.unload();
+        b.groups.load(&load_groups(&b).unwrap(), 5);
+        assert!(b.groups.offsets().groups().is_empty());
         std::fs::remove_dir_all(dir).unwrap();
     }
 

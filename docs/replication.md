@@ -513,9 +513,11 @@ OffsetFetch and start reporting lag on the next commit.
   replication requirements and recovery protocol.
 - **Converting an existing single-node data dir into a cluster** is not supported: start the
   cluster on empty data dirs.
-- `__consumer_offsets` is a single partition (one coordinator for all groups) and is not
-  compacted (it grows with commits; the single-node offsets file is compacted on open). The
-  same holds for `__transaction_state` (one coordinator for all transactional ids).
+- `__consumer_offsets` is a single partition (one coordinator for all groups). The same holds
+  for `__transaction_state` (one coordinator for all transactional ids). Both are compacted: once
+  more than 64 MiB (or more than the live state, if larger) has been written since the last
+  compaction, the coordinator appends a snapshot of its live state and moves the log start to it.
+  Commits wait while the snapshot is written.
 - Deleting a topic in a cluster does not drop the committed offsets of that topic in groups yet.
 - The `vayu` CLI routes produce/consume to partition leaders but does not retry on a leader change.
 - Followers don't serve consumers (no KIP-392 rack-aware fetching), no fetch sessions.

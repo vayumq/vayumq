@@ -260,7 +260,7 @@ impl Coordinator {
     }
 
     /// Cluster mode: route records to the replicated partition.
-    pub fn set_sink(&self, sink: offsets::Sink) {
+    pub fn set_sink(&self, sink: crate::cluster::Sink) {
         self.offsets.set_sink(sink);
     }
 
@@ -520,7 +520,7 @@ pub(crate) fn ensure_topic(c: &Arc<crate::cluster::Cluster>, topic: &'static str
     }
     let c = c.clone();
     tokio::spawn(async move {
-        // Limit: kept forever, not compacted (records carry no keys); compact when it grows large
+        // Kept until the coordinator compacts it (a snapshot, then DeleteRecords: offsets.rs).
         let cfg = [("retention.ms".to_string(), "-1".to_string())].into();
         if let Err((code, msg)) = c.create_topic(topic, 1, c.default_rf, cfg).await {
             tracing::warn!("creating {topic}-0 with replication factor {} failed: {code} {msg}", c.default_rf);

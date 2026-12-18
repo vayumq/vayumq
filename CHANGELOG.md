@@ -6,6 +6,14 @@ All notable changes to VayuMQ are listed here. The format follows
 
 ## [Unreleased]
 
+### Fixed
+
+- `__consumer_offsets` and `__transaction_state` in a cluster were never compacted: every offset
+  commit stayed on disk forever. The coordinator now writes a snapshot of its live state once
+  64 MiB (or more than the live state) has been written since the last one, and deletes the
+  records before it. A single node now also compacts its offsets and transaction files while
+  running, not only at startup.
+
 ## [0.3.1] - 2026-12-13
 
 Dependency update. No behaviour or wire-format change.

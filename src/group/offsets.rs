@@ -28,13 +28,21 @@
 //! Strings are `u16 len | utf8` (so at most 65535 bytes; longer ones are refused, never truncated),
 //! `x?` is `u8 present | x`, subscription and assignment are `u32 len | bytes`.
 //! A torn or corrupt tail is truncated on open, like data.rs.
+//!
+//! Compaction: records carry no keys, so the log is rewritten as a snapshot of the live state
+//! (`snapshot`) once enough has been written since the last one (`Compaction`), on open and while
+//! running. A single node replaces its file; a cluster appends the snapshot to the replicated
+//! partition and moves the log start to it (cluster.rs `sink`).
 
 use std::collections::{BTreeMap, HashMap};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
 use std::os::unix::fs::FileExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+
+use crate::cluster::{Records, Sink};
 
 use uuid::Uuid;
 
@@ -92,10 +100,6 @@ struct Log {
     size: u64,
 }
 
-/// Cluster mode: where records go instead of the local file (the replicated `__consumer_offsets`
-/// partition). Resolves once they are durable on the in-sync replicas.
-pub type Sink = Arc<dyn Fn(Vec<u8>) -> std::pin::Pin<Box<dyn Future<Output = io::Result<()>> + Send>> + Send + Sync>;
-
 pub struct Offsets {
     /// Writers hold this across write + fsync + apply, so memory changes in file order and
     /// readers never see an offset that isn't durable yet.
@@ -103,6 +107,62 @@ pub struct Offsets {
     log: tokio::sync::Mutex<Log>,
     map: Mutex<Mem>,
     sink: std::sync::OnceLock<Sink>,
+    dir: PathBuf,
+    compaction: Compaction,
+}
+
+/// When to rewrite a coordinator log as a snapshot of its state: once the records written since
+/// the last snapshot exceed both `min` bytes and the snapshot's size, so rewriting costs at most
+/// as much again as writing (Kafka: the log cleaner's min.cleanable.dirty.ratio 0.5).
+pub(crate) struct Compaction {
+    pub(crate) min: AtomicU64,
+    written: AtomicU64,
+    live: AtomicU64,
+}
+
+impl Compaction {
+    pub(crate) fn new(live: u64, written: u64) -> Compaction {
+        // Test-only override: the cluster tests compact often to exercise it under faults.
+        let min = std::env::var("VAYU_TEST_COMPACT_BYTES").ok().and_then(|v| v.parse().ok()).unwrap_or(COMPACT_MIN);
+        Compaction { min: AtomicU64::new(min), written: AtomicU64::new(written), live: AtomicU64::new(live) }
+    }
+
+    /// Counts `n` bytes written; true when a snapshot is due (the count starts over).
+    pub(crate) fn wrote(&self, n: usize) -> bool {
+        let written = self.written.fetch_add(n as u64, Ordering::Relaxed) + n as u64;
+        let due = written > self.min.load(Ordering::Relaxed).max(self.live.load(Ordering::Relaxed));
+        if due {
+            self.written.store(0, Ordering::Relaxed);
+        }
+        due
+    }
+
+    /// A reload of `n` bytes from the replicated partition: its records count as written.
+    pub(crate) fn reset(&self, written: usize) {
+        self.live.store(0, Ordering::Relaxed);
+        self.written.store(written as u64, Ordering::Relaxed);
+    }
+
+    pub(crate) fn snapshot_written(&self, n: usize) {
+        self.live.store(n as u64, Ordering::Relaxed);
+    }
+}
+
+pub(crate) const COMPACT_MIN: u64 = 64 << 20;
+
+/// Writes `data` as `dir/name` atomically (temp file, fsync, rename, directory fsync) and
+/// returns the new file, open for appends at `data.len()`. Until the rename the old file stays.
+pub(crate) fn replace_file(dir: &Path, name: &str, data: &[u8]) -> io::Result<File> {
+    let tmp = dir.join(format!("{name}.tmp"));
+    let mut f = OpenOptions::new().read(true).write(true).create(true).truncate(true).open(&tmp)?;
+    f.write_all(data)?;
+    f.sync_all()?;
+    fs::rename(&tmp, dir.join(name))?;
+    // The old file is gone from the directory: carrying on with it would lose later writes.
+    if let Err(e) = File::open(dir).and_then(|d| d.sync_all()) {
+        fatal("fsync the directory after replacing a log", e);
+    }
+    Ok(f)
 }
 
 #[derive(Default)]
@@ -368,14 +428,29 @@ fn too_long(rec: &Rec) -> bool {
     }
 }
 
-/// Same as data.rs `write_atomic`: temp file + rename + fsync of file and directory.
-fn write_atomic(dir: &Path, name: &str, data: &[u8]) -> io::Result<()> {
-    let tmp = dir.join(format!("{name}.tmp"));
-    let mut f = File::create(&tmp)?;
-    f.write_all(data)?;
-    f.sync_all()?;
-    fs::rename(&tmp, dir.join(name))?;
-    File::open(dir)?.sync_all()
+/// Every live record of `map`: replayed alone, they rebuild it.
+fn snapshot(map: &Mem) -> Vec<u8> {
+    let mut buf = vec![];
+    for (g, offs) in &map.offsets {
+        for ((t, p), c) in offs {
+            frame(&mut buf, &Rec::Commit(g.clone(), t.clone(), *p, c.clone()));
+        }
+    }
+    for (g, m) in &map.groups {
+        frame(&mut buf, &Rec::Group(g.clone(), m.clone()));
+    }
+    for (pid, commits) in &map.pending {
+        for (g, t, p, c) in commits {
+            frame(&mut buf, &Rec::TxnCommit(*pid, g.clone(), t.clone(), *p, c.clone()));
+        }
+    }
+    for r in map.share.records() {
+        frame(&mut buf, &Rec::Share(r));
+    }
+    for (g, snapshot) in &map.consumer {
+        frame(&mut buf, &Rec::Consumer(g.clone(), snapshot.clone()));
+    }
+    buf
 }
 
 fn fatal(what: &str, e: io::Error) -> ! {
@@ -406,39 +481,22 @@ impl Offsets {
         if at < data.len() {
             tracing::warn!("{}: dropping {} bytes of torn/corrupt tail", path.display(), data.len() - at);
         }
-        // Compact on open: rewrite only live offsets when the log holds anything else.
-        // Limit: compaction only at startup; compact in the background when the log grows large
+        // Compact on open: rewrite only live state when the log holds anything else.
         let live: usize = map.offsets.values().map(|g: &GroupOffsets| g.len()).sum();
         let pending: usize = map.pending.values().map(Vec::len).sum();
         let mut size = at as u64;
-        if records != live + map.groups.len() + map.consumer.len() + pending + map.share.len() || at < data.len() {
-            let mut buf = vec![];
-            for (g, offs) in &map.offsets {
-                for ((t, p), c) in offs {
-                    frame(&mut buf, &Rec::Commit(g.clone(), t.clone(), *p, c.clone()));
+        let file =
+            if records != live + map.groups.len() + map.consumer.len() + pending + map.share.len() || at < data.len() {
+                let buf = snapshot(&map);
+                size = buf.len() as u64;
+                replace_file(dir, FILE, &buf)?
+            } else {
+                let file = OpenOptions::new().read(true).write(true).create(true).truncate(false).open(&path)?;
+                if size == 0 {
+                    File::open(dir)?.sync_all()?; // make a freshly created file's directory entry durable
                 }
-            }
-            for (g, m) in &map.groups {
-                frame(&mut buf, &Rec::Group(g.clone(), m.clone()));
-            }
-            for (pid, commits) in &map.pending {
-                for (g, t, p, c) in commits {
-                    frame(&mut buf, &Rec::TxnCommit(*pid, g.clone(), t.clone(), *p, c.clone()));
-                }
-            }
-            for r in map.share.records() {
-                frame(&mut buf, &Rec::Share(r));
-            }
-            for (g, snapshot) in &map.consumer {
-                frame(&mut buf, &Rec::Consumer(g.clone(), snapshot.clone()));
-            }
-            write_atomic(dir, FILE, &buf)?;
-            size = buf.len() as u64;
-        }
-        let file = OpenOptions::new().read(true).write(true).create(true).truncate(false).open(&path)?;
-        if size == 0 {
-            File::open(dir)?.sync_all()?; // make a freshly created file's directory entry durable
-        }
+                file
+            };
         tracing::info!(
             "loaded {live} committed offsets for {} groups, {} group memberships",
             map.offsets.len(),
@@ -448,7 +506,14 @@ impl Offsets {
             log: tokio::sync::Mutex::new(Log { file: Arc::new(file), size }),
             map: Mutex::new(map),
             sink: std::sync::OnceLock::new(),
+            dir: dir.to_path_buf(),
+            compaction: Compaction::new(size, 0),
         })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn compaction_min(&self, bytes: u64) {
+        self.compaction.min.store(bytes, Ordering::Relaxed);
     }
 
     /// Cluster mode: write records to `sink` instead of the local file.
@@ -472,6 +537,7 @@ impl Offsets {
             at += 8 + len;
         }
         *self.map.lock().unwrap() = map;
+        self.compaction.reset(frames.len());
     }
 
     /// Every group with committed offsets or stored metadata, with its metadata.
@@ -665,12 +731,16 @@ impl Offsets {
         for r in &recs {
             frame(&mut buf, r);
         }
+        let n = buf.len();
         if let Some(sink) = self.sink.get() {
-            sink(buf).await?;
-            let mut map = self.map.lock().unwrap();
-            for r in recs {
-                apply(&mut map, r);
+            sink(Records::Append(buf)).await?;
+            {
+                let mut map = self.map.lock().unwrap();
+                for r in recs {
+                    apply(&mut map, r);
+                }
             }
+            self.compact_if_due(&mut log, n).await;
             return Ok(());
         }
         if let Err(e) = log.file.write_all_at(&buf, log.size) {
@@ -687,11 +757,43 @@ impl Offsets {
         {
             fatal("fsync offsets log", e);
         }
-        let mut map = self.map.lock().unwrap();
-        for r in recs {
-            apply(&mut map, r);
+        {
+            let mut map = self.map.lock().unwrap();
+            for r in recs {
+                apply(&mut map, r);
+            }
         }
+        self.compact_if_due(&mut log, n).await;
         Ok(())
+    }
+
+    /// After a write of `n` bytes, holding the log: rewrites it as a snapshot when due. Memory
+    /// matches the log here, so the snapshot holds every acknowledged write. A failure only
+    /// leaves the log longer.
+    async fn compact_if_due(&self, log: &mut Log, n: usize) {
+        if !self.compaction.wrote(n) {
+            return;
+        }
+        let buf = { snapshot(&self.map.lock().unwrap()) };
+        let len = buf.len();
+        let res = match self.sink.get() {
+            Some(sink) => sink(Records::Snapshot(buf)).await,
+            None => {
+                let dir = self.dir.clone();
+                match tokio::task::spawn_blocking(move || replace_file(&dir, FILE, &buf)).await {
+                    Ok(Ok(file)) => {
+                        (log.file, log.size) = (Arc::new(file), len as u64);
+                        Ok(())
+                    }
+                    Ok(Err(e)) => Err(e),
+                    Err(e) => Err(io::Error::other(e)),
+                }
+            }
+        };
+        match res {
+            Ok(()) => self.compaction.snapshot_written(len),
+            Err(e) => tracing::warn!("compacting the offsets log failed, retrying later: {e}"),
+        }
     }
 }
 
@@ -802,6 +904,32 @@ mod tests {
             ];
             assert_eq!(o.groups(), want);
         }
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A long-running coordinator compacts its log while running, not only on open: offsets,
+    /// group metadata and pending transactional commits survive; deleted groups stay deleted.
+    #[tokio::test]
+    async fn log_compacts_while_running() {
+        let dir = tmpdir("running");
+        let o = Offsets::open(&dir).unwrap();
+        o.compaction.min.store(4000, Ordering::Relaxed);
+        let meta = GroupMeta { generation: 7, protocol_type: "consumer".into(), ..Default::default() };
+        store(&o, "g", meta.clone()).await;
+        o.commit("gone", vec![("t".into(), 0, c(5))]).await.unwrap();
+        o.delete_group("gone").await.unwrap();
+        o.txn_commit(9, "g", vec![("t".into(), 1, c(40))]).await.unwrap();
+        for i in 0..1000 {
+            o.commit("g", vec![("t".into(), 0, c(i))]).await.unwrap();
+        }
+        assert!(fs::metadata(dir.join(FILE)).unwrap().len() < 8000, "log compacted while running");
+        drop(o);
+        let o = Offsets::open(&dir).unwrap();
+        assert_eq!(o.get("g", "t", 0), Some(c(999)));
+        assert_eq!(o.groups(), vec![("g".to_string(), Stored::Classic(meta))]);
+        assert!(o.pending("g", "t", 1));
+        o.end_txn(9, true).await.unwrap();
+        assert_eq!(o.get("g", "t", 1), Some(c(40)));
         fs::remove_dir_all(&dir).unwrap();
     }
 

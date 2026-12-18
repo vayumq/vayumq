@@ -663,6 +663,19 @@ impl Store {
         self.delete_records_on(part, offset, None, timeout).await
     }
 
+    /// DeleteRecords fenced by the leader epoch the caller wrote in (coordinator log compaction).
+    pub async fn delete_records_in(
+        &self,
+        topic: &str,
+        p: i32,
+        epoch: i32,
+        offset: i64,
+        timeout: Duration,
+    ) -> (i64, i16) {
+        let Some(part) = self.partition(topic, p) else { return (-1, UNKNOWN_TOPIC_OR_PARTITION) };
+        self.delete_records_on(part, offset, Some(epoch), timeout).await
+    }
+
     /// Scheduler GC is bound to the source topic incarnation and leadership epoch.
     pub async fn delete_scheduled_records(
         &self,
@@ -773,15 +786,30 @@ impl Store {
         expect_next: Option<i64>,
         timeout: Duration,
     ) -> i16 {
-        let Some(part) = self.partition(topic, p) else { return UNKNOWN_TOPIC_OR_PARTITION };
-        if super::disk::full() {
-            return KAFKA_STORAGE_ERROR;
+        match self.append_internal(topic, p, batch, expect_next, timeout).await {
+            Ok(_) => 0,
+            Err(code) => code,
         }
-        let (_, target, epoch) = match part.append_as_leader_at(batch, true, None, expect_next) {
-            Ok(r) => r,
-            Err(code) => return code,
-        };
-        self.finish_internal_append(part, target, epoch, timeout).await
+    }
+
+    /// `append_replicated_at`, returning (base offset, log end after the batch, leader epoch).
+    pub async fn append_internal(
+        &self,
+        topic: &str,
+        p: i32,
+        batch: &[u8],
+        expect_next: Option<i64>,
+        timeout: Duration,
+    ) -> Result<(i64, i64, Option<i32>), i16> {
+        let part = self.partition(topic, p).ok_or(UNKNOWN_TOPIC_OR_PARTITION)?;
+        if super::disk::full() {
+            return Err(KAFKA_STORAGE_ERROR);
+        }
+        let (base, target, epoch) = part.append_as_leader_at(batch, true, None, expect_next)?;
+        match self.finish_internal_append(part, target, epoch, timeout).await {
+            0 => Ok((base, target, epoch)),
+            code => Err(code),
+        }
     }
 
     /// Fence an internal append against a topic incarnation and the writer's ownership.

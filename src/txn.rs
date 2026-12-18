@@ -16,11 +16,12 @@
 //!
 //! Durability mirrors the group coordinator: one record per change, `len u32 | crc32c u32 | JSON`
 //! with JSON `[transactional_id, metadata or null]` (latest wins on replay, null removes). A single
-//! node appends them to `transaction_state.log` in the data dir (fsynced, compacted on open); a
+//! node appends them to `transaction_state.log` in the data dir (fsynced); a
 //! cluster writes them to the replicated `__transaction_state` partition 0, and its leader is the
 //! coordinator: it loads every record when it becomes leader, with that leader epoch as its
 //! coordinator epoch (which markers carry, so a deposed coordinator's markers are refused), and
-//! resumes the transactions it finds half-way (PrepareCommit / PrepareAbort).
+//! resumes the transactions it finds half-way (PrepareCommit / PrepareAbort). Either log is compacted
+//! by rewriting it as a snapshot of the live ids (`Compaction`, offsets.rs).
 //!
 //! A reply to EndTxn goes out once PrepareCommit / PrepareAbort is durable (the decision); the
 //! markers follow, retried until every partition has one, then CompleteCommit / CompleteAbort is
@@ -30,9 +31,9 @@ mod state;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, Write};
+use std::io;
 use std::os::unix::fs::FileExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicI16;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
@@ -47,8 +48,9 @@ use kafka_protocol::protocol::StrBytes;
 use serde::{Deserialize, Serialize};
 
 use crate::auth::{self, Authz, acl};
-use crate::cluster::{OFFSETS_TOPIC, rpc};
+use crate::cluster::{OFFSETS_TOPIC, Records, Sink, rpc};
 use crate::data::{Role, TxnChecks};
+use crate::group::offsets::{Compaction, replace_file};
 use crate::server::Broker;
 use state::*;
 pub use state::{State, TxnMeta};
@@ -96,9 +98,6 @@ const WRITE_TIMEOUT: Duration = Duration::from_secs(10);
 // Limit: process-wide (one broker per process), like rpc::TLS
 pub static TRANSACTION_VERSION: AtomicI16 = AtomicI16::new(2);
 
-/// Cluster mode: where records go instead of the local file (the replicated partition).
-pub type Sink = Arc<dyn Fn(Vec<u8>) -> std::pin::Pin<Box<dyn Future<Output = io::Result<()>> + Send>> + Send + Sync>;
-
 pub struct Coordinator {
     txns: Mutex<HashMap<String, TxnMeta>>,
     /// Ids with a change being written: other requests for them get CONCURRENT_TRANSACTIONS
@@ -108,6 +107,8 @@ pub struct Coordinator {
     loaded: Mutex<Option<i32>>,
     file: tokio::sync::Mutex<(Arc<File>, u64)>,
     sink: OnceLock<Sink>,
+    dir: PathBuf,
+    compaction: Compaction,
 }
 
 fn frame(out: &mut Vec<u8>, id: &str, m: Option<&TxnMeta>) {
@@ -115,6 +116,15 @@ fn frame(out: &mut Vec<u8>, id: &str, m: Option<&TxnMeta>) {
     out.extend((p.len() as u32).to_be_bytes());
     out.extend(crc32c::crc32c(&p).to_be_bytes());
     out.extend(p);
+}
+
+/// Every live record of `map`: replayed alone, they rebuild it.
+fn snapshot(map: &HashMap<String, TxnMeta>) -> Vec<u8> {
+    let mut buf = vec![];
+    for (id, m) in map {
+        frame(&mut buf, id, Some(m));
+    }
+    buf
 }
 
 /// Replays frames into `map`; returns (bytes of whole valid frames, frame count).
@@ -159,26 +169,20 @@ impl Coordinator {
         let mut map = HashMap::new();
         let (at, n) = replay(&data, &mut map);
         let mut size = at as u64;
-        if at < data.len() || n != map.len() {
+        let file = if at < data.len() || n != map.len() {
             if at < data.len() {
                 tracing::warn!("{}: dropping {} bytes of torn/corrupt tail", path.display(), data.len() - at);
             }
-            let mut buf = vec![];
-            for (id, m) in &map {
-                frame(&mut buf, id, Some(m));
-            }
-            let tmp = dir.join(format!("{FILE}.tmp"));
-            let mut f = File::create(&tmp)?;
-            f.write_all(&buf)?;
-            f.sync_all()?;
-            fs::rename(&tmp, &path)?;
-            File::open(dir)?.sync_all()?;
+            let buf = snapshot(&map);
             size = buf.len() as u64;
-        }
-        let file = OpenOptions::new().read(true).write(true).create(true).truncate(false).open(&path)?;
-        if size == 0 {
-            File::open(dir)?.sync_all()?;
-        }
+            replace_file(dir, FILE, &buf)?
+        } else {
+            let file = OpenOptions::new().read(true).write(true).create(true).truncate(false).open(&path)?;
+            if size == 0 {
+                File::open(dir)?.sync_all()?;
+            }
+            file
+        };
         if !map.is_empty() {
             tracing::info!("loaded {} transactional ids", map.len());
         }
@@ -188,6 +192,8 @@ impl Coordinator {
             loaded: Mutex::new(None),
             file: tokio::sync::Mutex::new((Arc::new(file), size)),
             sink: OnceLock::new(),
+            dir: dir.to_path_buf(),
+            compaction: Compaction::new(size, 0),
         })
     }
 
@@ -201,6 +207,7 @@ impl Coordinator {
     pub fn load(&self, frames: &[u8], epoch: i32) {
         let mut map = HashMap::new();
         replay(frames, &mut map);
+        self.compaction.reset(frames.len());
         tracing::info!("transaction coordinator: loaded {} transactional ids (epoch {epoch})", map.len());
         *self.txns.lock().unwrap() = map;
         *self.loaded.lock().unwrap() = Some(epoch);
@@ -233,29 +240,58 @@ impl Coordinator {
         self.txns.lock().unwrap().get(id).cloned()
     }
 
-    async fn persist(&self, id: &str, m: Option<&TxnMeta>) -> io::Result<()> {
+    /// Writes `m` (None: the id is removed) durably, then runs `apply` before the next write can
+    /// start, so memory changes in log order and a compaction snapshot sees every write.
+    async fn persist<T>(&self, id: &str, m: Option<&TxnMeta>, apply: impl FnOnce() -> T) -> io::Result<T> {
         let mut buf = vec![];
         frame(&mut buf, id, m);
+        let n = buf.len();
         let mut f = self.file.lock().await; // also orders sink writes
         if let Some(sink) = self.sink.get() {
-            return sink(buf).await;
-        }
-        if let Err(e) = f.0.write_all_at(&buf, f.1) {
-            if let Err(e) = f.0.set_len(f.1) {
-                tracing::error!("truncate transaction log after failed append failed: {e}; exiting to avoid data loss");
+            sink(Records::Append(buf)).await?;
+        } else {
+            if let Err(e) = f.0.write_all_at(&buf, f.1) {
+                if let Err(e) = f.0.set_len(f.1) {
+                    tracing::error!(
+                        "truncate transaction log after failed append failed: {e}; exiting to avoid data loss"
+                    );
+                    std::process::exit(1);
+                }
+                return Err(e);
+            }
+            f.1 += buf.len() as u64;
+            let file = f.0.clone();
+            if let Err(e) =
+                tokio::task::spawn_blocking(move || file.sync_data()).await.unwrap_or_else(|e| Err(io::Error::other(e)))
+            {
+                tracing::error!("fsync transaction log failed: {e}; exiting to avoid data loss");
                 std::process::exit(1);
             }
-            return Err(e);
         }
-        f.1 += buf.len() as u64;
-        let file = f.0.clone();
-        if let Err(e) =
-            tokio::task::spawn_blocking(move || file.sync_data()).await.unwrap_or_else(|e| Err(io::Error::other(e)))
-        {
-            tracing::error!("fsync transaction log failed: {e}; exiting to avoid data loss");
-            std::process::exit(1);
+        let out = apply();
+        if self.compaction.wrote(n) {
+            let buf = { snapshot(&self.txns.lock().unwrap()) };
+            let len = buf.len();
+            let res = match self.sink.get() {
+                Some(sink) => sink(Records::Snapshot(buf)).await,
+                None => {
+                    let dir = self.dir.clone();
+                    match tokio::task::spawn_blocking(move || replace_file(&dir, FILE, &buf)).await {
+                        Ok(Ok(file)) => {
+                            *f = (Arc::new(file), len as u64);
+                            Ok(())
+                        }
+                        Ok(Err(e)) => Err(e),
+                        Err(e) => Err(io::Error::other(e)),
+                    }
+                }
+            };
+            match res {
+                Ok(()) => self.compaction.snapshot_written(len),
+                Err(e) => tracing::warn!("compacting the transaction log failed, retrying later: {e}"),
+            }
         }
-        Ok(())
+        Ok(out)
     }
 
     /// Decide under the lock (`f` sees the current metadata, None for an unknown id, and returns
@@ -281,18 +317,25 @@ impl Coordinator {
             (new, out)
         };
         let Some(new) = new else { return Ok(out) };
-        let res = self.persist(id, Some(&new)).await;
-        let mut txns = self.txns.lock().unwrap();
-        self.pending.lock().unwrap().remove(id);
-        if let Err(e) = res {
-            tracing::warn!("transactional id {id}: writing the transaction log failed: {e}");
-            return Err(COORDINATOR_NOT_AVAILABLE);
+        let res = self
+            .persist(id, Some(&new), || {
+                let mut txns = self.txns.lock().unwrap();
+                self.pending.lock().unwrap().remove(id);
+                if self.epoch(b) != Ok(epoch) {
+                    return Err(NOT_COORDINATOR);
+                }
+                txns.insert(id.to_string(), new.clone());
+                Ok(out)
+            })
+            .await;
+        match res {
+            Ok(res) => res,
+            Err(e) => {
+                self.pending.lock().unwrap().remove(id);
+                tracing::warn!("transactional id {id}: writing the transaction log failed: {e}");
+                Err(COORDINATOR_NOT_AVAILABLE)
+            }
         }
-        if self.epoch(b) != Ok(epoch) {
-            return Err(NOT_COORDINATOR);
-        }
-        txns.insert(id.to_string(), new);
-        Ok(out)
     }
 }
 
@@ -303,19 +346,7 @@ impl Coordinator {
 /// in cluster mode also follows `__transaction_state-0` leadership (load / unload).
 pub fn spawn(b: Arc<Broker>) {
     if b.cluster.is_some() {
-        let weak = Arc::downgrade(&b);
-        b.txn.set_sink(Arc::new(move |frames: Vec<u8>| {
-            let weak = weak.clone();
-            Box::pin(async move {
-                let b = weak.upgrade().ok_or_else(|| io::Error::other("shutting down"))?;
-                let batch = crate::client::encode_batch([(None, Some(bytes::Bytes::from(frames)))], now_ms())
-                    .map_err(io::Error::other)?;
-                match b.store.append_replicated(TXN_TOPIC, 0, &batch, WRITE_TIMEOUT).await {
-                    0 => Ok(()),
-                    code => Err(io::Error::other(format!("{TXN_TOPIC} write failed with error {code}"))),
-                }
-            })
-        }));
+        b.txn.set_sink(crate::cluster::sink(&b, TXN_TOPIC, 0));
     } else {
         resume(&b, 0);
     }
@@ -409,11 +440,15 @@ async fn tick(b: &Arc<Broker>) {
         if !claimed {
             continue;
         }
-        let res = b.txn.persist(&id, None).await;
-        if res.is_ok() && b.txn.epoch(b) == Ok(epoch) {
-            b.txn.txns.lock().unwrap().remove(&id);
-            tracing::info!("transactional id {id}: expired after {ID_EXPIRATION_MS} ms idle");
-        }
+        let _ = b
+            .txn
+            .persist(&id, None, || {
+                if b.txn.epoch(b) == Ok(epoch) {
+                    b.txn.txns.lock().unwrap().remove(&id);
+                    tracing::info!("transactional id {id}: expired after {ID_EXPIRATION_MS} ms idle");
+                }
+            })
+            .await;
         b.txn.pending.lock().unwrap().remove(&id);
     }
 }
@@ -1052,6 +1087,30 @@ mod tests {
         drop(c);
         let mut map = HashMap::new();
         assert_eq!(replay(&fs::read(dir.join(FILE)).unwrap(), &mut map).1, 1, "compacted to one record");
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A long-running coordinator compacts its log while running, not only on open; writes after
+    /// a compaction go to the new file and survive a restart.
+    #[tokio::test]
+    async fn log_compacts_while_running() {
+        let dir = std::env::temp_dir().join(format!("vayumq-txnlog-run-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let c = Coordinator::open(&dir).unwrap();
+        c.compaction.min.store(2000, std::sync::atomic::Ordering::Relaxed);
+        let m = TxnMeta::new(5, 1);
+        for epoch in 0..500 {
+            let m = TxnMeta { epoch, ..m.clone() };
+            c.persist("a", Some(&m), || c.txns.lock().unwrap().insert("a".into(), m.clone())).await.unwrap();
+        }
+        c.persist("b", Some(&m), || c.txns.lock().unwrap().insert("b".into(), m.clone())).await.unwrap();
+        c.persist("gone", Some(&m), || ()).await.unwrap();
+        c.persist("gone", None, || ()).await.unwrap();
+        assert!(fs::metadata(dir.join(FILE)).unwrap().len() < 4000, "log compacted while running");
+        drop(c);
+        let c = Coordinator::open(&dir).unwrap();
+        assert_eq!(c.get("a").map(|m| m.epoch), Some(499));
+        assert!(c.get("b").is_some() && c.get("gone").is_none());
         fs::remove_dir_all(&dir).unwrap();
     }
 }

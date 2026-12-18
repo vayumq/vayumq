@@ -58,7 +58,10 @@
   (start! [this test node]
     (c/su
       (cu/start-daemon!
-        {:chdir dir :logfile log-file :pidfile pid-file}
+        ; VAYU_TEST_COMPACT_BYTES on the control node: compact coordinator logs that often.
+        (merge {:chdir dir :logfile log-file :pidfile pid-file}
+               (when-let [b (System/getenv "VAYU_TEST_COMPACT_BYTES")]
+                 {:env {"VAYU_TEST_COMPACT_BYTES" b}}))
         bin
         :start
         :--listen "0.0.0.0:9092"

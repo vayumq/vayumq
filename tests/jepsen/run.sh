@@ -5,6 +5,7 @@
 # Defaults: --workload queue --time-limit 60. Results: $WORK/store (lein run serve to browse).
 # Resource caps keep a laptop usable: nodes 384 MiB / 0.75 CPU each, control 3.5 GiB / 2 CPUs (JVM 2.5 GiB).
 # No clock faults: containers share the host's clock.
+# VAYU_TEST_COMPACT_BYTES=N (env): nodes compact __consumer_offsets / __transaction_state every N bytes.
 set -euo pipefail
 T=$(cd "$(dirname "$0")" && pwd)
 ROOT=$(cd "$T/../.." && pwd)
@@ -64,6 +65,7 @@ done
 docker run --rm --name jepsen-control --network "$NET" --memory 3584m --cpus 2 \
   -v "$WORK/suite:/suite" -v "$WORK/store:/suite/store" -v jepsen-vayu-m2:/root/.m2 \
   -v "$ROOT/target/release/vayu:/vayu:ro" -v "$WORK/id_ed25519:/root/.ssh/id_ed25519:ro" \
+  -e VAYU_TEST_COMPACT_BYTES \
   -e LEIN_JVM_OPTS=-Xmx256m -w /suite "$CONTROL_IMAGE" \
   lein run test --db vayumq --nodes "${NODES// /,}" --username root --ssh-private-key /root/.ssh/id_ed25519 \
   --workload queue --time-limit 60 "$@"
