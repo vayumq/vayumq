@@ -237,15 +237,26 @@ fn leader(meta: &Meta, topic: &str, partition: i32, id: Uuid) -> Option<(i32, i3
     (topic_id == id).then_some((node, epoch))
 }
 
-fn coordinator(b: &Broker, m: &Meta) -> Option<(Uuid, i32)> {
+/// The `__consumer_offsets` partitions this node coordinates, with the leader epochs they were
+/// loaded in, when each is still led here in `m` and its high watermark is known. None otherwise,
+/// or when it coordinates none: each node exports the lag of the groups it coordinates.
+fn coordinator(b: &Broker, m: &Meta) -> Option<Coordinated> {
     let id = m.topics.get(OFFSETS_TOPIC)?.id;
-    let (node, epoch) = leader(m, OFFSETS_TOPIC, 0, id)?;
-    if node != b.node_id || b.groups.loaded_epoch() != Some(epoch) {
+    let loaded: BTreeMap<i32, i32> = b.groups.loaded().into_iter().collect();
+    if loaded.is_empty() {
         return None;
     }
-    b.store.lag_end(OFFSETS_TOPIC, 0, id, Some(epoch))?;
-    Some((id, epoch))
+    for (&p, &epoch) in &loaded {
+        if leader(m, OFFSETS_TOPIC, p, id)? != (b.node_id, epoch) {
+            return None;
+        }
+        b.store.lag_end(OFFSETS_TOPIC, p, id, Some(epoch))?;
+    }
+    Some((id, loaded))
 }
+
+/// The offsets topic id and its partitions coordinated here, with their leader epochs.
+type Coordinated = (Uuid, BTreeMap<i32, i32>);
 
 fn decode_lag_request(body: &[u8]) -> io::Result<Vec<LagPartition>> {
     // Limit: 2 MiB covers LAG_LIMIT max-length topic names and keeps decoding bounded.
@@ -293,7 +304,7 @@ fn decode_lag_reply(reply: &[u8], expected: usize) -> io::Result<Vec<Option<i64>
 
 #[derive(Default)]
 struct RemoteLag {
-    coordinator: Option<(Uuid, i32)>,
+    coordinator: Option<Coordinated>,
     incomplete: bool,
     // Topic ID and partition -> broker, leader epoch and high watermark.
     ends: BTreeMap<(Uuid, i32), (i32, i32, i64)>,
@@ -948,11 +959,12 @@ mod tests {
             isr: vec![owner, peer],
         };
         assert!(coordinator(&b, &m).is_none());
-        b.groups.load(&[], 0);
+        b.groups.set_sink(std::sync::Arc::new(|_, _| Box::pin(async { Ok(()) })));
+        b.groups.load(0, &[], 0);
         assert!(coordinator(&b, &m).is_none());
         b.store.set_replica_state(OFFSETS_TOPIC, 0, owner, &state).unwrap();
         let epoch = coordinator(&b, &m);
-        assert_eq!(epoch, Some((offsets.id, 0)));
+        assert_eq!(epoch, Some((offsets.id, BTreeMap::from([(0, 0)]))));
         let id = m.topics["t"].id;
         let partition = m.topics["t"].parts.iter().position(|p| p.leader == peer).unwrap() as i32;
         for group in ["a", "b"] {
@@ -963,7 +975,7 @@ mod tests {
         assert_eq!(targets.len(), 1);
         assert_eq!(targets[&peer].len(), 1);
         let reply = || RemoteLag {
-            coordinator: epoch,
+            coordinator: epoch.clone(),
             ends: BTreeMap::from([((id, partition), (peer, 0, 4))]),
             incomplete: false,
         };
@@ -973,15 +985,15 @@ mod tests {
         assert_eq!(rows.len(), 2);
         assert!(rows.iter().all(|(_, n)| n == "3"));
         b.groups.offsets().delete_group("a").await.unwrap();
-        let failed = RemoteLag { coordinator: epoch, incomplete: true, ..Default::default() };
+        let failed = RemoteLag { coordinator: epoch.clone(), incomplete: true, ..Default::default() };
         assert_eq!(consumer_lag(&b, Some(&m), failed), Some((vec![], true)));
         assert_eq!(consumer_lag(&b, Some(&m), reply()).unwrap().0.len(), 1);
         m.apply(&Cmd::Fence { node: peer }).unwrap();
         assert!(lag_targets(&b, &m).is_empty());
         assert!(consumer_lag(&b, Some(&m), reply()).unwrap().0.is_empty());
-        b.groups.unload();
+        b.groups.unload(0);
         assert!(consumer_lag(&b, Some(&m), reply()).is_none());
-        b.groups.load(&[], 1);
+        b.groups.load(0, &[], 1);
         assert!(coordinator(&b, &m).is_none());
         std::fs::remove_dir_all(dir).unwrap();
     }

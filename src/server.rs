@@ -159,6 +159,14 @@ pub async fn run(
         };
         let (broker, sec, conns) = (broker.clone(), sec.clone(), conns.clone());
         tasks.spawn(async move {
+            // Kafka enables client listeners only once the broker has caught up with the
+            // metadata (BrokerServer: initialCatchUpFuture); until then connections wait in the
+            // backlog. Serving earlier answers from an empty image: every topic "unknown".
+            if let Some(c) = &broker.cluster {
+                while !c.caught_up() {
+                    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                }
+            }
             loop {
                 // Kafka's Acceptor never exits on an accept error: out of fds (EMFILE) or a peer
                 // that reset before accept must not take the listener down for everyone else.

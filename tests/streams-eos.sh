@@ -64,7 +64,11 @@ for r in $(seq "$ROUNDS"); do
        sleep 2
        app_start "$a"
        continue ;;
-    2) vt=__transaction_state vp=0 kind="transaction coordinator" ;;
+    # The coordinator of one of the app's transactional ids (<app>-<process>-<n>: listed, not known).
+    2) vt=__transaction_state kind="transaction coordinator"
+       id=$(kafka_cli kafka-transactions.sh --bootstrap-server "$BOOTSTRAP" list | awk -v app="$APP" 'index($1, app "-") == 1 { print $1; exit }')
+       [ -n "$id" ] || fail "round $r: no transactional id of $APP listed"
+       vp=$(coord_part "$vt" "$id") || fail "round $r: no $vt" ;;
     0) vt=$OUT vp=$((RANDOM % 3)) kind="leader of $OUT-$vp" ;;
   esac
   victim=$(leader_of "$vt" "$vp") || fail "round $r: no leader of $vt-$vp"

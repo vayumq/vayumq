@@ -52,10 +52,12 @@ Every state change is one record, `len u32 | crc32c u32 | JSON [transactional_id
 same framing as the group coordinator's offsets log:
 
 - **Single node**: appended and fsynced to `transaction_state.log` in the data dir, compacted
-  (latest per id) when the broker opens it. Coordinator epoch 0.
-- **Cluster**: appended to the replicated `__transaction_state` partition 0 (created on the first
-  FindCoordinator with key type 1, the default replication factor, `min.insync.replicas=2`,
-  `retention.ms=-1`), acks=all. Its leader is the coordinator for every transactional id. When a
+  (latest per id) on open and while running. Coordinator epoch 0.
+- **Cluster**: appended to the transactional id's partition of the replicated
+  `__transaction_state` (`abs(id.hashCode()) % partitions`, as in Kafka; created on the first
+  FindCoordinator with key type 1, 16 partitions, the default replication factor,
+  `min.insync.replicas=2`, `retention.ms=-1`), acks=all, and compacted while running. Each
+  partition's leader coordinates its ids. When a
   node becomes leader it reads the partition back, takes the partition's leader epoch as its
   coordinator epoch, and resumes the transactions it finds in PrepareCommit / PrepareAbort by
   sending their markers again. Until loaded it answers `COORDINATOR_LOAD_IN_PROGRESS`; other nodes
@@ -149,7 +151,8 @@ shown in DescribeConfigs).
 
 ## Limits
 
-- `__transaction_state` is one partition: one coordinator for every transactional id.
+- A cluster upgraded from 0.3 keeps `__transaction_state` at one partition: one coordinator for
+  every transactional id. Clusters created on 0.4 get 16.
 - Markers are kept forever by compaction (Kafka removes them after `delete.retention.ms` once
   their transaction's data is gone).
 - The aborted-transaction list lives in memory and in the checkpoint, pruned by retention; no

@@ -166,10 +166,10 @@ check to `FeatureControlManager.reasonNotSupported`, which checks the ranges in
 `ClusterControlManager.processRegistrationFeature` refuses incompatible registrations.
 VayuMQ uses one range per broker, from zero to its advertised maximum.
 
-- `meta::LEVEL` is the newest metadata level a binary reads and writes (4: level 1 brought
+- `meta::LEVEL` is the newest metadata level a binary reads and writes (5: level 1 brought
   reassignment fields, the commands above and dynamic broker configs; level 2 client quotas;
   level 3 client-chosen replicas in `CreateTopic` and `AddPartitions`; level 4 enables leader
-  leases). `Meta::version` is the
+  leases; level 5 creates the coordinator topics with 16 partitions). `Meta::version` is the
   cluster's finalized level, 0 for clusters made before levels existed.
 - A command above the finalized level is refused before it reaches the log (`Cluster::propose`
   and the controller both check, `UNSUPPORTED_VERSION`), so a node still on the old binary never
@@ -340,8 +340,15 @@ Producer ids are `node_id << 40 | n` in a cluster, so two brokers never hand out
 
 ## Consumer groups
 
-The leader of `__consumer_offsets-0` coordinates every group. FindCoordinator creates this
-single-partition topic at the configured default replication factor. Until enough brokers are
+A group's coordinator is the leader of its partition of `__consumer_offsets`: partition
+`abs(group.hashCode()) % partitions`, as in Kafka (Java's `String.hashCode`), so groups spread
+over the brokers. FindCoordinator creates the topic at the configured default replication
+factor, with 16 partitions once every node runs metadata level 5. A cluster that stays below
+level 5 (a 0.3 node during a rolling upgrade) creates it with 1 partition after 30 seconds,
+because a 0.3 node sends every group to partition 0. A cluster upgraded from 0.3 keeps the
+partition count its topic already has. The count is fixed: CreatePartitions on either
+coordinator topic is refused, since a new count would move groups away from their state.
+Until enough brokers are
 registered and unfenced, clients get `COORDINATOR_NOT_AVAILABLE` and should retry. The same
 rule applies to `__transaction_state`. With two or more replicas, both topics use
 `min.insync.replicas=2`. Existing assignments stay in place. If an earlier release created
@@ -349,17 +356,20 @@ too few replicas during startup, check the assignment with `vayu topic describe`
 [partition reassignment](#partition-reassignment-kip-455) to add replicas.
 
 Commits and group metadata are the same records the single node writes to
-`consumer_offsets.log` (`group/offsets.rs`), but appended as record values to that partition with
-acks=all semantics; they are applied in memory only after the in-sync replicas have them. When a
-node becomes the partition's leader it reads the whole partition back and rebuilds groups and
-offsets (`GroupMetadataManager.loadGroupsAndOffsets`); until then it answers
-`COORDINATOR_LOAD_IN_PROGRESS`, other nodes answer `NOT_COORDINATOR`, and clients re-discover it.
+`consumer_offsets.log` (`group/offsets.rs`), but appended as record values to the group's
+partition with acks=all semantics; they are applied in memory only after the in-sync replicas
+have them. When a node becomes a partition's leader it reads the whole partition back and
+rebuilds that partition's groups and offsets (`GroupMetadataManager.loadGroupsAndOffsets`); until
+then it answers `COORDINATOR_LOAD_IN_PROGRESS` for those groups, other nodes answer
+`NOT_COORDINATOR`, and clients re-discover it. Share groups live in the same records, so a share
+group's coordinator is chosen the same way. A transaction that commits offsets adds the group's
+partition to the transaction (AddOffsetsToTxn); its marker settles the commits pending there.
 
 ## Transactions
 
-The transaction coordinator for every transactional id is the leader of `__transaction_state`
-partition 0 (one partition, created by FindCoordinator with key type 1 under the
-[same replication rules](#consumer-groups)). Its state changes are appended to that partition with
+The transaction coordinator of a transactional id is the leader of its partition of
+`__transaction_state` (`abs(id.hashCode()) % partitions`, created by FindCoordinator with key type
+1 under the [same rules](#consumer-groups)). Its state changes are appended to that partition with
 acks=all, the same way group records go to `__consumer_offsets`; a new leader reads them back
 (`TransactionStateManager.loadTransactionsForTxnTopicPartition`), uses the partition's leader
 epoch as its coordinator epoch, and finishes any transaction it finds in PrepareCommit /
@@ -409,11 +419,12 @@ the console needs no client credentials or listener of its own. It trusts the in
 same way Raft and metadata proposals do: with cluster certificates only brokers can connect.
 
 Scrape every broker for [Prometheus metrics](../deploy/grafana/README.md). The active controller
-reports partition health, and each broker reports its own traffic and leader count. The loaded
-consumer group coordinator reports lag from committed offsets and batches high-watermark lookups
+reports partition health, and each broker reports its own traffic and leader count. Each broker
+reports the lag of the groups it coordinates (the `__consumer_offsets` partitions it leads and has
+loaded) from committed offsets and batches high-watermark lookups
 to the relevant leaders on the internal ports. Each scrape makes fresh calls with a shared
-one-second deadline. After failover, lag is withheld until the offsets partition's high
-watermark reaches the start of the new leader epoch. A data partition with an unknown
+one-second deadline. After failover, a broker withholds lag until the high watermark of every
+offsets partition it coordinates reaches the start of its new leader epoch. A data partition with an unknown
 high watermark is also omitted.
 Lag requires a commit with the current topic ID. Older commits remain readable through
 OffsetFetch and start reporting lag on the next commit.
@@ -513,8 +524,9 @@ OffsetFetch and start reporting lag on the next commit.
   replication requirements and recovery protocol.
 - **Converting an existing single-node data dir into a cluster** is not supported: start the
   cluster on empty data dirs.
-- `__consumer_offsets` is a single partition (one coordinator for all groups). The same holds
-  for `__transaction_state` (one coordinator for all transactional ids). Both are compacted: once
+- `__consumer_offsets` and `__transaction_state` keep the partition count they were created
+  with: a cluster upgraded from 0.3 keeps one partition each (one coordinator for all groups
+  and all transactional ids); only clusters created on 0.4 get 16. Both are compacted: once
   more than 64 MiB (or more than the live state, if larger) has been written since the last
   compaction, the coordinator appends a snapshot of its live state and moves the log start to it.
   Commits wait while the snapshot is written.

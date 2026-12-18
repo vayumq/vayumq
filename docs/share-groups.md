@@ -41,8 +41,8 @@ kafka-share-groups.sh --bootstrap-server localhost:9092 --delete --group jobs
 
 The state of each share partition (SPSO plus the state and delivery count of each in-flight record)
 lives in the same log as committed consumer offsets: `consumer_offsets.log` on a single node,
-`__consumer_offsets` partition 0 (replicated, acks=all) in a cluster. The group coordinator is
-also the share coordinator; the partition leader holds the in-memory share partition and writes its
+the group's partition of `__consumer_offsets` (replicated, acks=all) in a cluster. The group's
+coordinator is also its share coordinator; the partition leader holds the in-memory share partition and writes its
 state there over the internal port.
 
 - Every acknowledgement, release and lock expiry is written before it takes effect. Acquiring

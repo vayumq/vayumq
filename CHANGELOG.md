@@ -6,6 +6,16 @@ All notable changes to VayuMQ are listed here. The format follows
 
 ## [Unreleased]
 
+### Added
+
+- `__consumer_offsets` and `__transaction_state` have 16 partitions in a new cluster, so group
+  and transaction coordination spreads over the brokers instead of one node. A group or
+  transactional id goes to partition `abs(key.hashCode()) % 16`, as in Kafka. Clusters upgraded
+  from 0.3 keep their existing single partition (the count of a coordinator topic never changes,
+  and CreatePartitions on them is now refused). Metadata level 5 gates it: until every node runs
+  0.4, a new coordinator topic still gets one partition.
+- Each broker exports consumer lag for the groups it coordinates.
+
 ### Fixed
 
 - `__consumer_offsets` and `__transaction_state` in a cluster were never compacted: every offset
@@ -13,6 +23,9 @@ All notable changes to VayuMQ are listed here. The format follows
   64 MiB (or more than the live state) has been written since the last one, and deletes the
   records before it. A single node now also compacts its offsets and transaction files while
   running, not only at startup.
+- A cluster node that restarted answered clients before it had caught up with the cluster
+  metadata, so for a moment every topic looked unknown (a librdkafka producer could fail with
+  "Unknown topic"). As in Kafka, client connections now wait until the node has caught up.
 
 ## [0.3.1] - 2026-12-13
 

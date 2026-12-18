@@ -170,8 +170,8 @@ yet.
   on failover. [CDC guide](docs/cdc.md)
 - Not supported yet: Kerberos (GSSAPI), delegation tokens, Kafka Streams groups (KIP-1071),
   tiered storage, rack awareness and follower fetching, eligible leader replicas (KIP-966),
-  `request_percentage` and `controller_mutation_rate` quotas. `__consumer_offsets` and
-  `__transaction_state` have one partition each. [Full list](docs/replication.md#not-done-yet-honest-list)
+  `request_percentage` and `controller_mutation_rate` quotas. A cluster upgraded from 0.3 keeps
+  one partition each in `__consumer_offsets` and `__transaction_state`. [Full list](docs/replication.md#not-done-yet-honest-list)
 
 The roadmap is in [DESIGN.md](DESIGN.md#roadmap).
 

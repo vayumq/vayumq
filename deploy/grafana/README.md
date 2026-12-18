@@ -36,7 +36,9 @@ ISR counter to avoid summing replicated events. A broker withholds cluster and
 topic series while metadata catches up, during a controller election or after
 five seconds without contact with its leader or quorum.
 
-The loaded group coordinator batches remote high-watermark reads by leader.
+Each broker exports the lag of the groups it coordinates (scrape every broker; the
+dashboard takes the maximum per group, topic and partition) and batches remote high-watermark
+reads by leader.
 One scrape uses at most 16 concurrent peer calls and a shared one-second deadline.
 The coordinator checks the topic ID, leader and epoch again after the calls.
 Unavailable partitions and leaders running older binaries can leave gaps.

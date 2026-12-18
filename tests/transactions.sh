@@ -2,7 +2,8 @@
 # Transactions test: a Java exactly-once consume-transform-produce loop (tests/Eos.java,
 # kafka-clients from apache/kafka) copies a seeded RF=3 input topic to an output topic in
 # transactions that also commit the input offsets, aborting every 5th one on purpose. Meanwhile
-# this script kill -9s the transaction coordinator (leader of __transaction_state) and the leader
+# this script kill -9s the transaction coordinator (leader of the transactional id's partition of
+# __transaction_state) and the leader
 # of an output partition, ROUNDS times, each time waiting for the failover before restarting it.
 # Then a read_committed consumer must see every input exactly once and no aborted record, and a
 # read_uncommitted one the aborted ones; kafka-transactions.sh list/describe/describe-producers
@@ -51,7 +52,8 @@ run_flow() {
     for r in $(seq "$ROUNDS"); do
       sleep "$((1 + RANDOM % 3)).$((RANDOM % 10))"
       if [ $((r % 2)) = 1 ]; then
-        vt=__transaction_state vp=0 kind="transaction coordinator"
+        vt=__transaction_state kind="transaction coordinator"
+        vp=$(coord_part "$vt" "$txnid") || fail "round $r: no $vt"
       else
         vt=$out vp=$((RANDOM % 3)) kind="leader of $out-$vp"
       fi

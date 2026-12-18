@@ -687,6 +687,11 @@ fn check_partitions(
     if add <= 0 {
         return Err((INVALID_PARTITIONS, crate::cluster::meta::not_an_increase(name, have, t.count)));
     }
+    // Groups and transactional ids are assigned to partitions by count: a new count would move
+    // them away from their state (Kafka allows it and warns against it).
+    if b.cluster.is_some() && (name == crate::cluster::OFFSETS_TOPIC || name == crate::txn::TXN_TOPIC) {
+        return Err((POLICY_VIOLATION, format!("the partition count of {name} is fixed")));
+    }
     let assignment: Vec<Vec<i32>> =
         t.assignments.iter().flatten().map(|a| a.broker_ids.iter().map(|id| id.0).collect()).collect();
     if t.assignments.is_some() && assignment.len() as i32 != add {

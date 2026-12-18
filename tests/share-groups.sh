@@ -83,7 +83,7 @@ if [ -n "${SINGLE:-}" ]; then
   done
 else
   for round in 1 2; do
-    coord=$(leader_of __consumer_offsets 0) || fail "no coordinator"
+    coord=$(leader_of __consumer_offsets "$(coord_part __consumer_offsets "$GROUP")") || fail "no coordinator"
     node_kill "$coord"; KILLS=$((KILLS + 1))
     echo "killed -9 node $coord (group and share coordinator)"
     sleep 6

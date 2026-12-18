@@ -30,11 +30,10 @@
 mod state;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::fs::{self, File, OpenOptions};
+use std::fs;
 use std::io;
-use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::AtomicI16;
+use std::sync::atomic::{AtomicI16, AtomicI32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
@@ -48,9 +47,9 @@ use kafka_protocol::protocol::StrBytes;
 use serde::{Deserialize, Serialize};
 
 use crate::auth::{self, Authz, acl};
-use crate::cluster::{OFFSETS_TOPIC, Records, Sink, rpc};
+use crate::cluster::{OFFSETS_TOPIC, Sink, rpc};
+use crate::coord_log::{self, Log};
 use crate::data::{Role, TxnChecks};
-use crate::group::offsets::{Compaction, replace_file};
 use crate::server::Broker;
 use state::*;
 pub use state::{State, TxnMeta};
@@ -103,12 +102,16 @@ pub struct Coordinator {
     /// Ids with a change being written: other requests for them get CONCURRENT_TRANSACTIONS
     /// (TransactionMetadata.pendingState).
     pending: Mutex<HashSet<String>>,
-    /// Cluster mode: the leader epoch of `__transaction_state-0` whose records are loaded here.
-    loaded: Mutex<Option<i32>>,
-    file: tokio::sync::Mutex<(Arc<File>, u64)>,
+    /// Cluster mode: the partitions of `__transaction_state` whose records are loaded here, with
+    /// the leader epoch they were loaded in (their coordinator epoch).
+    loaded: Mutex<HashMap<i32, i32>>,
+    /// The log of each partition loaded here (partition 0 alone, a file, on a single node).
+    logs: Mutex<HashMap<i32, Arc<tokio::sync::Mutex<Log>>>>,
+    /// Partitions of `__transaction_state` (1 on a single node).
+    count: AtomicI32,
     sink: OnceLock<Sink>,
     dir: PathBuf,
-    compaction: Compaction,
+    compact_min: AtomicU64,
 }
 
 fn frame(out: &mut Vec<u8>, id: &str, m: Option<&TxnMeta>) {
@@ -118,10 +121,10 @@ fn frame(out: &mut Vec<u8>, id: &str, m: Option<&TxnMeta>) {
     out.extend(p);
 }
 
-/// Every live record of `map`: replayed alone, they rebuild it.
-fn snapshot(map: &HashMap<String, TxnMeta>) -> Vec<u8> {
+/// Every live record of `map` that `keep` selects: replayed alone, they rebuild it.
+fn snapshot(map: &HashMap<String, TxnMeta>, keep: impl Fn(&str) -> bool) -> Vec<u8> {
     let mut buf = vec![];
-    for (id, m) in map {
+    for (id, m) in map.iter().filter(|(id, _)| keep(id)) {
         frame(&mut buf, id, Some(m));
     }
     buf
@@ -168,69 +171,84 @@ impl Coordinator {
         };
         let mut map = HashMap::new();
         let (at, n) = replay(&data, &mut map);
-        let mut size = at as u64;
-        let file = if at < data.len() || n != map.len() {
-            if at < data.len() {
-                tracing::warn!("{}: dropping {} bytes of torn/corrupt tail", path.display(), data.len() - at);
-            }
-            let buf = snapshot(&map);
-            size = buf.len() as u64;
-            replace_file(dir, FILE, &buf)?
-        } else {
-            let file = OpenOptions::new().read(true).write(true).create(true).truncate(false).open(&path)?;
-            if size == 0 {
-                File::open(dir)?.sync_all()?;
-            }
-            file
-        };
+        if at < data.len() {
+            tracing::warn!("{}: dropping {} bytes of torn/corrupt tail", path.display(), data.len() - at);
+        }
+        let rewrite = (at < data.len() || n != map.len()).then(|| snapshot(&map, |_| true));
+        let log = coord_log::open_file(dir, FILE, at, rewrite)?;
         if !map.is_empty() {
             tracing::info!("loaded {} transactional ids", map.len());
         }
         Ok(Coordinator {
             txns: Mutex::new(map),
             pending: Mutex::new(HashSet::new()),
-            loaded: Mutex::new(None),
-            file: tokio::sync::Mutex::new((Arc::new(file), size)),
+            loaded: Mutex::new(HashMap::new()),
+            logs: Mutex::new(HashMap::from([(0, Arc::new(tokio::sync::Mutex::new(log)))])),
+            count: AtomicI32::new(1),
             sink: OnceLock::new(),
             dir: dir.to_path_buf(),
-            compaction: Compaction::new(size, 0),
+            compact_min: AtomicU64::new(coord_log::compact_min()),
         })
     }
 
-    /// Cluster mode: records go to `__transaction_state-0`; nothing is served until loaded.
+    /// Cluster mode: records go to `__transaction_state`; nothing is served until loaded.
     pub fn set_sink(&self, sink: Sink) {
         let _ = self.sink.set(sink);
         self.txns.lock().unwrap().clear();
+        self.logs.lock().unwrap().clear();
     }
 
-    /// Cluster mode: became coordinator (leader of `__transaction_state-0` in `epoch`).
-    pub fn load(&self, frames: &[u8], epoch: i32) {
+    /// The coordinator partition of a transactional id.
+    pub fn partition(&self, id: &str) -> i32 {
+        crate::cluster::partition_for(id, self.count.load(Ordering::Relaxed))
+    }
+
+    /// Cluster mode: became coordinator of partition `p` (its leader in `epoch`).
+    pub fn load(&self, p: i32, frames: &[u8], epoch: i32) {
         let mut map = HashMap::new();
         replay(frames, &mut map);
-        self.compaction.reset(frames.len());
-        tracing::info!("transaction coordinator: loaded {} transactional ids (epoch {epoch})", map.len());
-        *self.txns.lock().unwrap() = map;
-        *self.loaded.lock().unwrap() = Some(epoch);
+        tracing::info!(
+            "transaction coordinator: loaded {} transactional ids from {TXN_TOPIC}-{p} (epoch {epoch})",
+            map.len()
+        );
+        {
+            let mut txns = self.txns.lock().unwrap();
+            txns.retain(|id, _| self.partition(id) != p);
+            txns.extend(map.into_iter().filter(|(id, _)| self.partition(id) == p));
+        }
+        let log = Arc::new(tokio::sync::Mutex::new(Log::replicated(frames.len())));
+        self.logs.lock().unwrap().insert(p, log);
+        self.loaded.lock().unwrap().insert(p, epoch);
     }
 
-    pub fn unload(&self) {
-        if self.loaded.lock().unwrap().take().is_some() {
-            self.txns.lock().unwrap().clear();
-            tracing::info!("transaction coordinator: moved to another node");
+    pub fn unload(&self, p: i32) {
+        if self.loaded.lock().unwrap().remove(&p).is_some() {
+            self.txns.lock().unwrap().retain(|id, _| self.partition(id) != p);
+            self.logs.lock().unwrap().remove(&p);
+            tracing::info!("transaction coordinator: {TXN_TOPIC}-{p} moved to another node");
         }
     }
 
-    fn loaded_epoch(&self) -> Option<i32> {
-        *self.loaded.lock().unwrap()
+    fn loaded_epoch(&self, p: i32) -> Option<i32> {
+        self.loaded.lock().unwrap().get(&p).copied()
     }
 
-    /// The coordinator epoch when this node serves transactions now, else the error to answer.
-    fn epoch(&self, b: &Broker) -> Result<i32, i16> {
+    /// Cluster mode: this node leads a partition it has not loaded yet.
+    fn loading(&self, b: &Broker) -> bool {
+        let Some(c) = &b.cluster else { return false };
+        let n = c.topic_info(TXN_TOPIC).map_or(0, |(_, n)| n);
+        (0..n).any(|p| matches!(b.store.replica_role(TXN_TOPIC, p), Some((Role::Leader, e)) if self.loaded_epoch(p) != Some(e)))
+    }
+
+    /// The coordinator epoch when this node serves transactional id `id` now, else the error to
+    /// answer.
+    fn epoch(&self, b: &Broker, id: &str) -> Result<i32, i16> {
         if b.cluster.is_none() {
             return Ok(0);
         }
-        match b.store.replica_role(TXN_TOPIC, 0) {
-            Some((Role::Leader, e)) if self.loaded_epoch() == Some(e) => Ok(e),
+        let p = self.partition(id);
+        match b.store.replica_role(TXN_TOPIC, p) {
+            Some((Role::Leader, e)) if self.loaded_epoch(p) == Some(e) => Ok(e),
             Some((Role::Leader, _)) => Err(COORDINATOR_LOAD_IN_PROGRESS),
             _ => Err(NOT_COORDINATOR),
         }
@@ -243,54 +261,17 @@ impl Coordinator {
     /// Writes `m` (None: the id is removed) durably, then runs `apply` before the next write can
     /// start, so memory changes in log order and a compaction snapshot sees every write.
     async fn persist<T>(&self, id: &str, m: Option<&TxnMeta>, apply: impl FnOnce() -> T) -> io::Result<T> {
+        let p = self.partition(id);
+        let log = self.logs.lock().unwrap().get(&p).cloned();
+        let log = log.ok_or_else(|| io::Error::other(format!("{TXN_TOPIC}-{p} is not loaded here")))?;
+        let mut log = log.lock().await;
         let mut buf = vec![];
         frame(&mut buf, id, m);
-        let n = buf.len();
-        let mut f = self.file.lock().await; // also orders sink writes
-        if let Some(sink) = self.sink.get() {
-            sink(Records::Append(buf)).await?;
-        } else {
-            if let Err(e) = f.0.write_all_at(&buf, f.1) {
-                if let Err(e) = f.0.set_len(f.1) {
-                    tracing::error!(
-                        "truncate transaction log after failed append failed: {e}; exiting to avoid data loss"
-                    );
-                    std::process::exit(1);
-                }
-                return Err(e);
-            }
-            f.1 += buf.len() as u64;
-            let file = f.0.clone();
-            if let Err(e) =
-                tokio::task::spawn_blocking(move || file.sync_data()).await.unwrap_or_else(|e| Err(io::Error::other(e)))
-            {
-                tracing::error!("fsync transaction log failed: {e}; exiting to avoid data loss");
-                std::process::exit(1);
-            }
-        }
+        log.append(self.sink.get(), p, buf, "the transaction log").await?;
         let out = apply();
-        if self.compaction.wrote(n) {
-            let buf = { snapshot(&self.txns.lock().unwrap()) };
-            let len = buf.len();
-            let res = match self.sink.get() {
-                Some(sink) => sink(Records::Snapshot(buf)).await,
-                None => {
-                    let dir = self.dir.clone();
-                    match tokio::task::spawn_blocking(move || replace_file(&dir, FILE, &buf)).await {
-                        Ok(Ok(file)) => {
-                            *f = (Arc::new(file), len as u64);
-                            Ok(())
-                        }
-                        Ok(Err(e)) => Err(e),
-                        Err(e) => Err(io::Error::other(e)),
-                    }
-                }
-            };
-            match res {
-                Ok(()) => self.compaction.snapshot_written(len),
-                Err(e) => tracing::warn!("compacting the transaction log failed, retrying later: {e}"),
-            }
-        }
+        let min = self.compact_min.load(Ordering::Relaxed);
+        let snapshot = || snapshot(&self.txns.lock().unwrap(), |id| self.partition(id) == p);
+        log.compact_if_due(self.sink.get(), p, min, (&self.dir, FILE), snapshot).await;
         Ok(out)
     }
 
@@ -303,7 +284,7 @@ impl Coordinator {
         id: &str,
         f: impl FnOnce(Option<&TxnMeta>) -> Result<(Option<TxnMeta>, T), i16>,
     ) -> Result<T, i16> {
-        let epoch = self.epoch(b)?;
+        let epoch = self.epoch(b, id)?;
         let (new, out) = {
             let txns = self.txns.lock().unwrap();
             let mut pending = self.pending.lock().unwrap();
@@ -321,7 +302,7 @@ impl Coordinator {
             .persist(id, Some(&new), || {
                 let mut txns = self.txns.lock().unwrap();
                 self.pending.lock().unwrap().remove(id);
-                if self.epoch(b) != Ok(epoch) {
+                if self.epoch(b, id) != Ok(epoch) {
                     return Err(NOT_COORDINATOR);
                 }
                 txns.insert(id.to_string(), new.clone());
@@ -343,27 +324,34 @@ impl Coordinator {
 // Background work: timeouts, expiry, completing transactions, failover
 
 /// Starts the timer (timed-out transactions, idle id expiry) and resumes half-done transactions;
-/// in cluster mode also follows `__transaction_state-0` leadership (load / unload).
+/// in cluster mode also follows the leadership of each `__transaction_state` partition (load /
+/// unload).
 pub fn spawn(b: Arc<Broker>) {
     if b.cluster.is_some() {
-        b.txn.set_sink(crate::cluster::sink(&b, TXN_TOPIC, 0));
+        b.txn.set_sink(crate::cluster::sink(&b, TXN_TOPIC));
     } else {
-        resume(&b, 0);
+        resume(&b, 0, 0);
     }
     tokio::spawn(async move {
         loop {
             tokio::time::sleep(if b.cluster.is_some() { Duration::from_millis(250) } else { TICK }).await;
-            if b.cluster.is_some() {
-                match b.store.replica_role(TXN_TOPIC, 0) {
-                    Some((Role::Leader, e)) if b.txn.loaded_epoch() != Some(e) => match load_frames(&b) {
-                        Ok(frames) => {
-                            b.txn.load(&frames, e);
-                            resume(&b, e);
+            if let Some(c) = &b.cluster {
+                let n = c.topic_info(TXN_TOPIC).map_or(0, |(_, n)| n);
+                b.txn.count.store(n.max(1), Ordering::Relaxed);
+                for p in 0..n {
+                    match b.store.replica_role(TXN_TOPIC, p) {
+                        Some((Role::Leader, e)) if b.txn.loaded_epoch(p) != Some(e) => {
+                            match crate::cluster::load_frames(&b, TXN_TOPIC, p) {
+                                Ok(frames) => {
+                                    b.txn.load(p, &frames, e);
+                                    resume(&b, p, e);
+                                }
+                                Err(code) => tracing::warn!("loading transactions from {TXN_TOPIC}-{p}: error {code}"),
+                            }
                         }
-                        Err(code) => tracing::warn!("loading transactions: error {code}"),
-                    },
-                    Some((Role::Leader, _)) => {}
-                    _ => b.txn.unload(),
+                        Some((Role::Leader, _)) => {}
+                        _ => b.txn.unload(p),
+                    }
                 }
             }
             tick(&b).await;
@@ -371,25 +359,16 @@ pub fn spawn(b: Arc<Broker>) {
     });
 }
 
-fn load_frames(b: &Broker) -> Result<Vec<u8>, i16> {
-    let mut frames = vec![];
-    for batch in b.store.read_all(TXN_TOPIC, 0)? {
-        for r in crate::client::decode(batch).map_err(|_| 2i16)? {
-            frames.extend_from_slice(r.value.as_deref().unwrap_or_default());
-        }
-    }
-    Ok(frames)
-}
-
-/// A new coordinator finishes what its predecessor decided (TransactionStateManager.loadTransactionsForTxnTopicPartition).
-fn resume(b: &Arc<Broker>, epoch: i32) {
+/// A new coordinator of partition `p` finishes what its predecessor decided
+/// (TransactionStateManager.loadTransactionsForTxnTopicPartition).
+fn resume(b: &Arc<Broker>, p: i32, epoch: i32) {
     let ids: Vec<String> = b
         .txn
         .txns
         .lock()
         .unwrap()
         .iter()
-        .filter(|(_, m)| matches!(m.state, State::PrepareCommit | State::PrepareAbort))
+        .filter(|(id, m)| b.txn.partition(id) == p && matches!(m.state, State::PrepareCommit | State::PrepareAbort))
         .map(|(id, _)| id.clone())
         .collect();
     for id in ids {
@@ -399,7 +378,6 @@ fn resume(b: &Arc<Broker>, epoch: i32) {
 
 /// abortTimedOutTransactions and removeExpiredTransactionalIds.
 async fn tick(b: &Arc<Broker>) {
-    let Ok(epoch) = b.txn.epoch(b) else { return };
     let now = now_ms();
     let (timed_out, expired): (Vec<String>, Vec<String>) = {
         let txns = b.txn.txns.lock().unwrap();
@@ -416,6 +394,7 @@ async fn tick(b: &Arc<Broker>) {
         (t, e)
     };
     for id in timed_out {
+        let Ok(epoch) = b.txn.epoch(b, &id) else { continue };
         let res = b
             .txn
             .transit(b, &id, |m| match m {
@@ -431,6 +410,7 @@ async fn tick(b: &Arc<Broker>) {
         }
     }
     for id in expired {
+        let Ok(epoch) = b.txn.epoch(b, &id) else { continue };
         let claimed = {
             let txns = b.txn.txns.lock().unwrap();
             let mut pending = b.txn.pending.lock().unwrap();
@@ -443,7 +423,7 @@ async fn tick(b: &Arc<Broker>) {
         let _ = b
             .txn
             .persist(&id, None, || {
-                if b.txn.epoch(b) == Ok(epoch) {
+                if b.txn.epoch(b, &id) == Ok(epoch) {
                     b.txn.txns.lock().unwrap().remove(&id);
                     tracing::info!("transactional id {id}: expired after {ID_EXPIRATION_MS} ms idle");
                 }
@@ -464,7 +444,7 @@ async fn complete_txn(b: Arc<Broker>, id: String, epoch: i32) {
     let mut left: Vec<(String, i32)> = m.partitions.iter().cloned().collect();
     let mut delay = Duration::from_millis(50);
     while !left.is_empty() {
-        if b.txn.epoch(&b) != Ok(epoch) {
+        if b.txn.epoch(&b, &id) != Ok(epoch) {
             return;
         }
         let codes = send_markers(&b, m.pid, m.epoch, epoch, commit, m.tv2, &left).await;
@@ -608,8 +588,8 @@ async fn write_markers(
     parts: &[(String, i32)],
 ) -> Vec<i16> {
     let writes = parts.iter().map(|(t, p)| async move {
-        if t == OFFSETS_TOPIC && *p == 0 {
-            return b.groups.complete_txn(b, pid, commit).await.err().unwrap_or(0);
+        if t == OFFSETS_TOPIC {
+            return b.groups.complete_txn(b, pid, commit, *p).await.err().unwrap_or(0);
         }
         b.store.write_marker(t, *p, pid, epoch, coord_epoch, commit, tv2, WRITE_TIMEOUT).await
     });
@@ -631,7 +611,7 @@ pub async fn verify(
 ) -> HashMap<(String, i32), i16> {
     let node = match &b.cluster {
         None => Some(b.node_id),
-        Some(c) => c.leader_node(TXN_TOPIC, 0).map(|l| l.0),
+        Some(c) => c.coordinator(TXN_TOPIC, id).map(|l| l.0),
     };
     let codes = match node {
         None => vec![COORDINATOR_NOT_AVAILABLE; parts.len()],
@@ -655,7 +635,7 @@ async fn verify_local(b: &Arc<Broker>, id: &str, pid: i64, epoch: i16, parts: &[
             .await;
         return vec![res.err().unwrap_or(0); parts.len()];
     }
-    if let Err(code) = b.txn.epoch(b) {
+    if let Err(code) = b.txn.epoch(b, id) {
         return vec![code; parts.len()];
     }
     if b.txn.pending.lock().unwrap().contains(id) {
@@ -801,7 +781,7 @@ pub async fn init_producer_id(b: &Arc<Broker>, r: InitProducerIdRequest, v: i16,
         Ok(Ok((pid, epoch))) => resp.with_producer_id(pid.into()).with_producer_epoch(epoch),
         Ok(Err(code)) => {
             // The open transaction is being aborted: the client retries after it completed.
-            if let Ok(e) = b.txn.epoch(b) {
+            if let Ok(e) = b.txn.epoch(b, &id) {
                 tokio::spawn(complete_txn(b.clone(), id, e));
             }
             resp.with_error_code(code)
@@ -911,8 +891,11 @@ pub async fn add_offsets_to_txn(
     } else if !az.group(acl::READ, &r.group_id) {
         auth::GROUP_AUTHORIZATION_FAILED
     } else {
-        // Every group lives in the one offsets partition.
-        add(b, &id, r.producer_id.0, r.producer_epoch, &[(OFFSETS_TOPIC.to_string(), 0)]).await
+        // The group's partition of __consumer_offsets joins the transaction.
+        match crate::group::offsets_partition(b, &r.group_id) {
+            Some(p) => add(b, &id, r.producer_id.0, r.producer_epoch, &[(OFFSETS_TOPIC.to_string(), p)]).await,
+            None => COORDINATOR_NOT_AVAILABLE,
+        }
     };
     AddOffsetsToTxnResponse::default().with_error_code(fenced_for(code, v, 2))
 }
@@ -944,7 +927,7 @@ pub async fn end_txn(b: &Arc<Broker>, r: EndTxnRequest, v: i16, az: &Authz) -> E
         .await;
     match res {
         Ok((p, e, wrote)) => {
-            if wrote && let Ok(ce) = b.txn.epoch(b) {
+            if wrote && let Ok(ce) = b.txn.epoch(b, &id) {
                 tokio::spawn(complete_txn(b.clone(), id, ce));
             }
             if tv2 { resp.with_producer_id(p.into()).with_producer_epoch(e) } else { resp }
@@ -959,7 +942,6 @@ pub async fn describe_transactions(
     _v: i16,
     az: &Authz,
 ) -> DescribeTransactionsResponse {
-    let serving = b.txn.epoch(b);
     let states = r
         .transactional_ids
         .into_iter()
@@ -973,7 +955,7 @@ pub async fn describe_transactions(
             if !az.ok(acl::DESCRIBE, acl::TRANSACTIONAL_ID, &id) {
                 return d.with_error_code(auth::TRANSACTIONAL_ID_AUTHORIZATION_FAILED);
             }
-            if let Err(code) = serving {
+            if let Err(code) = b.txn.epoch(b, &id) {
                 return d.with_error_code(code);
             }
             let Some(m) = b.txn.get(&id) else { return d.with_error_code(TRANSACTIONAL_ID_NOT_FOUND) };
@@ -1008,10 +990,9 @@ pub async fn list_transactions(
     let resp = ListTransactionsResponse::default();
     let unknown: Vec<StrBytes> =
         r.state_filters.iter().filter(|f| !State::ALL.iter().any(|s| s.name() == f.as_str())).cloned().collect();
-    match b.txn.epoch(b) {
-        Ok(_) => {}
-        Err(COORDINATOR_LOAD_IN_PROGRESS) => return resp.with_error_code(COORDINATOR_LOAD_IN_PROGRESS),
-        Err(_) => return resp.with_unknown_state_filters(unknown), // coordinates nothing
+    // Lists the ids of the partitions loaded here (TransactionStateManager.listTransactionStates).
+    if b.txn.loading(b) {
+        return resp.with_error_code(COORDINATOR_LOAD_IN_PROGRESS);
     }
     let now = now_ms();
     let txns = b.txn.txns.lock().unwrap();
@@ -1097,7 +1078,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("vayumq-txnlog-run-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         let c = Coordinator::open(&dir).unwrap();
-        c.compaction.min.store(2000, std::sync::atomic::Ordering::Relaxed);
+        c.compact_min.store(2000, Ordering::Relaxed);
         let m = TxnMeta::new(5, 1);
         for epoch in 0..500 {
             let m = TxnMeta { epoch, ..m.clone() };

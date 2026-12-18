@@ -188,9 +188,9 @@ leader_total_settled() {
 # FindCoordinator creates the group offsets topic: look it up first.
 eventually wire coordinator 1 >/dev/null
 coordinator=$(wire coordinator 1)
-offsets_replicated() {
+offsets_replicated() { # the partition of metrics-group
   "$VAYU" topic describe __consumer_offsets -b "$(bootstrap "$coordinator")" |
-    awk -F'\t' '$3 == "Partition: 0" && $5 ~ /^Replicas: [0-9]+,[0-9]+,[0-9]+$/ && $6 ~ /^Isr: [0-9]+,[0-9]+,[0-9]+$/ { ok=1 } END { exit !ok }'
+    awk -F'\t' -v p="Partition: $(coord_part __consumer_offsets metrics-group)" '$3 == p && $5 ~ /^Replicas: [0-9]+,[0-9]+,[0-9]+$/ && $6 ~ /^Isr: [0-9]+,[0-9]+,[0-9]+$/ { ok=1 } END { exit !ok }'
 }
 eventually offsets_replicated
 eventually leader_total_settled
@@ -257,7 +257,7 @@ eventually value_over "$coordinator" vayu_isr_expands_total "$expands"
 eventually value_over "$victim" vayu_isr_shrinks_total "$((shrunk - 1))"
 eventually value_is "$coordinator" "$lag_single" 0
 
-# The data partition and __consumer_offsets-0 rejoin independently. As in failover.sh,
+# The data partition and the group's __consumer_offsets partition rejoin independently. As in failover.sh,
 # restore the full ISR before testing the next single-broker failure.
 eventually offsets_replicated
 kill_node "$coordinator"

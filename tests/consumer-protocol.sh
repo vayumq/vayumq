@@ -66,7 +66,7 @@ restart_node() { # node, what
   wait_port "localhost:$(client_port "$1")" 100 || fail "node $1 did not restart"
   step "node $1 restarted"
 }
-coordinator() { if [ "$MODE" = single ]; then echo 1; else leader_of __consumer_offsets 0; fi; }
+coordinator() { if [ "$MODE" = single ]; then echo 1; else leader_of __consumer_offsets "$(coord_part __consumer_offsets "$GROUP")"; fi; }
 leader() { if [ "$MODE" = single ]; then echo 1; else leader_of "$TOPIC" "$1"; fi; }
 
 (cd "$ROOT" && CARGO_INCREMENTAL=0 ~/.cargo/bin/cargo build -q --release) || exit 1

@@ -3,8 +3,8 @@
 
 //! Consumer group coordinator: FindCoordinator, the classic protocol (Join/Sync/Heartbeat/Leave),
 //! the consumer protocol (KIP-848: ConsumerGroupHeartbeat, ConsumerGroupDescribe),
-//! OffsetCommit/OffsetFetch, List/Describe/DeleteGroups. In a cluster the leader of
-//! `__consumer_offsets-0` coordinates every group.
+//! OffsetCommit/OffsetFetch, List/Describe/DeleteGroups. In a cluster the leader of a group's
+//! partition of `__consumer_offsets` (`offsets.partition`) coordinates it.
 //!
 //! The state machine follows Apache Kafka's classic group coordinator
 //! (group-coordinator/.../GroupMetadataManager.java `classicGroup*`, classic/ClassicGroup.java,
@@ -139,9 +139,9 @@ type Groups = Mutex<Registry>;
 pub struct Coordinator {
     groups: Arc<Groups>,
     offsets: Arc<Offsets>,
-    /// Cluster mode: the leader epoch of `__consumer_offsets` partition 0 whose groups are loaded
-    /// here; None when this node is not the coordinator.
-    loaded: Mutex<Option<i32>>,
+    /// Cluster mode: the partitions of `__consumer_offsets` whose groups are loaded here, with
+    /// the leader epoch they were loaded in.
+    loaded: Mutex<HashMap<i32, i32>>,
     /// Share groups (KIP-932), see share.rs.
     pub shares: crate::share::Shares,
     cfg: std::sync::OnceLock<ConsumerConfig>,
@@ -153,16 +153,16 @@ pub struct Coordinator {
 async fn store(groups: &Groups, offsets: &Offsets, group: String) -> Result<(), i16> {
     let mut generation = None;
     let res = offsets
-        .store_with(|| {
+        .store_with(&group, || {
             let mut gs = groups.lock().unwrap();
             if let Some(g) = gs.classic.get_mut(&group) {
                 g.queued = false;
                 let (gen_id, meta) = g.take_store()?;
                 generation = Some(gen_id);
-                return Some((group.clone(), Meta::Classic(meta)));
+                return Some(Meta::Classic(meta));
             }
             let snapshot = gs.consumer.get_mut(&group)?.take_snapshot()?;
-            Some((group.clone(), Meta::Consumer(snapshot)))
+            Some(Meta::Consumer(snapshot))
         })
         .await;
     if let Err(e) = &res {
@@ -187,10 +187,11 @@ async fn store(groups: &Groups, offsets: &Offsets, group: String) -> Result<(), 
     res.map(|_| ()).map_err(|_| NOT_COORDINATOR)
 }
 
-/// Groups as loaded from their records; those that only hold offsets come back Empty classic groups.
-fn restore(offsets: &Offsets, cfg: &ConsumerConfig, now: Instant) -> Registry {
+/// The groups of coordinator partition `p` as loaded from their records; those that only hold
+/// offsets come back Empty classic groups.
+fn restore(offsets: &Offsets, p: i32, cfg: &ConsumerConfig, now: Instant) -> Registry {
     let mut r = Registry::default();
-    for (id, stored) in offsets.groups() {
+    for (id, stored) in offsets.groups(p) {
         match stored {
             Stored::None => drop(r.classic.insert(id, Group::new())),
             Stored::Classic(m) => drop(r.classic.insert(id, Group::restore(m, now))),
@@ -208,7 +209,7 @@ impl Coordinator {
     pub fn open(dir: &Path) -> anyhow::Result<Coordinator> {
         let offsets = Arc::new(Offsets::open(dir)?);
         // Session timeouts restart from now; `configure` comes right after, before any request.
-        let groups = Arc::new(Mutex::new(restore(&offsets, &ConsumerConfig::default(), Instant::now())));
+        let groups = Arc::new(Mutex::new(restore(&offsets, 0, &ConsumerConfig::default(), Instant::now())));
         let weak = Arc::downgrade(&groups);
         let weak_offsets = Arc::downgrade(&offsets);
         // Limit: fixed 100 ms tick scans every group; a timer wheel if groups number in the 100ks
@@ -244,7 +245,7 @@ impl Coordinator {
         Ok(Coordinator {
             groups,
             offsets,
-            loaded: Mutex::new(None),
+            loaded: Mutex::new(HashMap::new()),
             cfg: std::sync::OnceLock::new(),
             shares: Default::default(),
         })
@@ -259,45 +260,67 @@ impl Coordinator {
         self.cfg.get_or_init(ConsumerConfig::default)
     }
 
-    /// Cluster mode: route records to the replicated partition.
+    /// Cluster mode: route records to the replicated partitions; nothing is served until loaded.
     pub fn set_sink(&self, sink: crate::cluster::Sink) {
         self.offsets.set_sink(sink);
+        *self.groups.lock().unwrap() = Registry::default();
     }
 
-    /// Cluster mode: this node became coordinator (leader of `__consumer_offsets` in `epoch`):
-    /// load every group and offset from the partition's records.
-    pub fn load(&self, frames: &[u8], epoch: i32) {
-        self.offsets.reload(frames);
-        let mut groups = self.groups.lock().unwrap();
-        *groups = restore(&self.offsets, self.cfg(), Instant::now());
-        let n = groups.classic.len() + groups.consumer.len();
-        tracing::info!("group coordinator: loaded {n} groups from __consumer_offsets-0 (leader epoch {epoch})");
-        *self.loaded.lock().unwrap() = Some(epoch);
+    /// Cluster mode: the partition count of `__consumer_offsets`.
+    pub fn set_partitions(&self, n: i32) {
+        self.offsets.set_partitions(n);
     }
 
-    /// Cluster mode: no longer coordinator; parked joins are dropped (clients find the new one).
-    pub fn unload(&self) {
-        if self.loaded.lock().unwrap().take().is_some() {
-            *self.groups.lock().unwrap() = Registry::default();
-            tracing::info!("group coordinator: moved to another node");
+    /// Cluster mode: this node became coordinator of partition `p` (its leader in `epoch`): load
+    /// its groups and offsets from the partition's records.
+    pub fn load(&self, p: i32, frames: &[u8], epoch: i32) {
+        self.offsets.reload(p, frames);
+        let loaded = restore(&self.offsets, p, self.cfg(), Instant::now());
+        let n = loaded.classic.len() + loaded.consumer.len();
+        {
+            let mut groups = self.groups.lock().unwrap();
+            groups.retain(|id| self.offsets.partition(id) != p);
+            groups.classic.extend(loaded.classic);
+            groups.consumer.extend(loaded.consumer);
+        }
+        tracing::info!(
+            "group coordinator: loaded {n} groups from {}-{p} (leader epoch {epoch})",
+            crate::cluster::OFFSETS_TOPIC
+        );
+        self.loaded.lock().unwrap().insert(p, epoch);
+    }
+
+    /// Cluster mode: no longer coordinator of partition `p`; its parked joins are dropped
+    /// (clients find the new coordinator).
+    pub fn unload(&self, p: i32) {
+        if self.loaded.lock().unwrap().remove(&p).is_some() {
+            self.groups.lock().unwrap().retain(|id| self.offsets.partition(id) != p);
+            self.offsets.unload(p);
+            tracing::info!("group coordinator: {}-{p} moved to another node", crate::cluster::OFFSETS_TOPIC);
         }
     }
 
-    /// A transaction marker for the offsets partition (Kafka: GroupCoordinator.completeTransaction):
-    /// the producer's pending transactional commits apply or are dropped. Err is the error for the
-    /// marker's sender: this node is not the (loaded) coordinator, or the write failed.
-    pub async fn complete_txn(&self, b: &Broker, pid: i64, commit: bool) -> Result<(), i16> {
-        if not_serving(b).is_some() {
+    /// A transaction marker for offsets partition `p` (Kafka: GroupCoordinator.completeTransaction):
+    /// the producer's pending transactional commits there apply or are dropped. Err is the error
+    /// for the marker's sender: this node is not its (loaded) coordinator, or the write failed.
+    pub async fn complete_txn(&self, b: &Broker, pid: i64, commit: bool, p: i32) -> Result<(), i16> {
+        if partition_not_served(b, p).is_some() {
             return Err(NOT_LEADER_OR_FOLLOWER);
         }
-        self.offsets.end_txn(pid, commit).await.map_err(|e| {
+        self.offsets.end_txn(pid, commit, p).await.map_err(|e| {
             tracing::warn!("ending transaction of producer {pid} in the offsets log: {e}");
             NOT_LEADER_OR_FOLLOWER
         })
     }
 
-    pub fn loaded_epoch(&self) -> Option<i32> {
-        *self.loaded.lock().unwrap()
+    /// The leader epoch partition `p` was loaded in, if it is loaded here.
+    pub fn loaded_epoch(&self, p: i32) -> Option<i32> {
+        self.loaded.lock().unwrap().get(&p).copied()
+    }
+
+    /// Every partition loaded here, with its leader epoch.
+    pub(crate) fn loaded(&self) -> HashMap<i32, i32> {
+        self.loaded.lock().unwrap().clone()
     }
 
     pub(crate) fn offsets(&self) -> &Offsets {
@@ -311,12 +334,27 @@ impl Coordinator {
     }
 }
 
-/// Cluster mode: the error for a group request this node can't serve now (Kafka's
-/// NOT_COORDINATOR / COORDINATOR_LOAD_IN_PROGRESS); None when it is the loaded coordinator.
-pub(crate) fn not_serving(b: &Broker) -> Option<i16> {
+/// Cluster mode: the error for a request about `group` this node can't serve now (Kafka's
+/// NOT_COORDINATOR / COORDINATOR_LOAD_IN_PROGRESS); None when it is the group's loaded coordinator.
+pub(crate) fn not_serving(b: &Broker, group: &str) -> Option<i16> {
     b.cluster.as_ref()?;
-    match b.store.replica_role(crate::cluster::OFFSETS_TOPIC, 0) {
-        Some((crate::data::Role::Leader, e)) if b.groups.loaded_epoch() == Some(e) => None,
+    partition_not_served(b, b.groups.offsets.partition(group))
+}
+
+/// The `__consumer_offsets` partition of a group, from cluster metadata (None: the topic does not
+/// exist yet); 0 on a single node.
+pub(crate) fn offsets_partition(b: &Broker, group: &str) -> Option<i32> {
+    match &b.cluster {
+        None => Some(0),
+        Some(c) => c.topic_info(crate::cluster::OFFSETS_TOPIC).map(|(_, n)| crate::cluster::partition_for(group, n)),
+    }
+}
+
+/// `not_serving` for coordinator partition `p`.
+pub(crate) fn partition_not_served(b: &Broker, p: i32) -> Option<i16> {
+    b.cluster.as_ref()?;
+    match b.store.replica_role(crate::cluster::OFFSETS_TOPIC, p) {
+        Some((crate::data::Role::Leader, e)) if b.groups.loaded_epoch(p) == Some(e) => None,
         Some((crate::data::Role::Leader, _)) => Some(COORDINATOR_LOAD_IN_PROGRESS),
         _ => Some(NOT_COORDINATOR),
     }
@@ -446,63 +484,64 @@ impl Registry {
 pub async fn find_coordinator(b: &Broker, r: FindCoordinatorRequest, v: i16) -> FindCoordinatorResponse {
     // Group (0) and transaction (1) keys: share groups (2) aren't supported, and Kafka answers an
     // unsupported key type with INVALID_REQUEST (KafkaApis.getCoordinator), which clients don't retry.
-    // A cluster: the leader of __consumer_offsets partition 0 coordinates every group, the leader
-    // of __transaction_state partition 0 every transactional id (each topic created on first use,
-    // as Kafka does); until it has a leader clients retry COORDINATOR_NOT_AVAILABLE.
-    let found = match &b.cluster {
-        Some(c) if r.key_type == 0 => match c.coordinator() {
-            Some(found) => Some(found),
-            None => {
-                ensure_topic(c, crate::cluster::OFFSETS_TOPIC);
+    // A cluster: the leader of a group's partition of __consumer_offsets coordinates it, the
+    // leader of a transactional id's partition of __transaction_state coordinates that (each topic
+    // created on first use, as Kafka does); until it has a leader clients retry
+    // COORDINATOR_NOT_AVAILABLE.
+    let lookup = |key: &str| {
+        let topic = match r.key_type {
+            0 => crate::cluster::OFFSETS_TOPIC,
+            1 => crate::txn::TXN_TOPIC,
+            _ => return (INVALID_REQUEST, -1, String::new(), -1),
+        };
+        let found = match &b.cluster {
+            Some(c) => c.coordinator(topic, key).or_else(|| {
+                ensure_topic(c, topic);
                 None
-            }
-        },
-        Some(c) if r.key_type == 1 => match c.leader_node(crate::txn::TXN_TOPIC, 0) {
-            Some(found) => Some(found),
-            None => {
-                ensure_topic(c, crate::txn::TXN_TOPIC);
-                None
-            }
-        },
-        _ => Some((b.node_id, b.host.clone(), b.port)),
+            }),
+            None => Some((b.node_id, b.host.clone(), b.port)),
+        };
+        match found {
+            Some((node, host, port)) => (0, node, host, port),
+            None => (COORDINATOR_NOT_AVAILABLE, -1, String::new(), -1),
+        }
     };
-    let (code, node, host, port) = match found {
-        _ if !(0..=1).contains(&r.key_type) => (INVALID_REQUEST, -1, String::new(), -1),
-        Some((node, host, port)) => (0, node, host, port),
-        None => (COORDINATOR_NOT_AVAILABLE, -1, String::new(), -1),
-    };
-    let host = host.as_str();
-    let msg = match code {
+    let msg = |code| match code {
         0 => None,
         COORDINATOR_NOT_AVAILABLE => Some(s("the coordinator is not available yet")),
         _ => Some(s("only group and transaction coordinators are supported")),
     };
     if v < 4 {
+        let (code, node, host, port) = lookup(&r.key);
         return FindCoordinatorResponse::default()
             .with_error_code(code)
-            .with_error_message(msg)
+            .with_error_message(msg(code))
             .with_node_id(BrokerId(node))
-            .with_host(s(host))
+            .with_host(s(&host))
             .with_port(port);
     }
     let coordinators = r
         .coordinator_keys
-        .into_iter()
+        .iter()
         .map(|key| {
+            let (code, node, host, port) = lookup(key);
             FoundCoordinator::default()
-                .with_key(key)
+                .with_key(key.clone())
                 .with_node_id(BrokerId(node))
-                .with_host(s(host))
+                .with_host(s(&host))
                 .with_port(port)
                 .with_error_code(code)
-                .with_error_message(msg.clone())
+                .with_error_message(msg(code))
         })
         .collect();
     FindCoordinatorResponse::default().with_coordinators(coordinators)
 }
 
-/// Creates an internal topic (`__consumer_offsets`, `__transaction_state`: 1 partition, the
-/// cluster's default replication factor) on the first lookup with enough live brokers.
+/// Creates a coordinator topic (`__consumer_offsets`, `__transaction_state`) at the cluster's
+/// default replication factor on the first lookup with enough live brokers: with
+/// `COORDINATOR_PARTITIONS` once every node runs metadata level 5. A fresh cluster reaches it
+/// within seconds; a cluster that stays below it (a 0.3 node during a rolling upgrade) gets 1
+/// partition after `WAIT`. The count never changes once created, as in Kafka.
 pub(crate) fn ensure_topic(c: &Arc<crate::cluster::Cluster>, topic: &'static str) {
     static STARTED: Mutex<Vec<&str>> = Mutex::new(vec![]);
     // Kafka's DefaultAutoTopicCreationManager.creatableTopic uses the configured factor.
@@ -518,12 +557,21 @@ pub(crate) fn ensure_topic(c: &Arc<crate::cluster::Cluster>, topic: &'static str
         }
         started.push(topic);
     }
+    const WAIT: Duration = Duration::from_secs(30);
     let c = c.clone();
     tokio::spawn(async move {
-        // Kept until the coordinator compacts it (a snapshot, then DeleteRecords: offsets.rs).
+        let since = Instant::now();
+        while !c.meta().partitioned_coordinators() && since.elapsed() < WAIT {
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+        let n = if c.meta().partitioned_coordinators() { crate::cluster::COORDINATOR_PARTITIONS } else { 1 };
+        // Kept until the coordinator compacts it (a snapshot, then DeleteRecords: coord_log.rs).
         let cfg = [("retention.ms".to_string(), "-1".to_string())].into();
-        if let Err((code, msg)) = c.create_topic(topic, 1, c.default_rf, cfg).await {
-            tracing::warn!("creating {topic}-0 with replication factor {} failed: {code} {msg}", c.default_rf);
+        if let Err((code, msg)) = c.create_topic(topic, n, c.default_rf, cfg).await {
+            tracing::warn!(
+                "creating {topic} ({n} partitions, replication factor {}) failed: {code} {msg}",
+                c.default_rf
+            );
         }
         STARTED.lock().unwrap().retain(|t| *t != topic);
     });
@@ -531,7 +579,7 @@ pub(crate) fn ensure_topic(c: &Arc<crate::cluster::Cluster>, topic: &'static str
 
 /// `client`: the request header's client id and "/" + the peer address (DescribeGroups shows them).
 pub async fn join_group(b: &Broker, r: JoinGroupRequest, v: i16, client: (String, String)) -> JoinGroupResponse {
-    if let Some(code) = not_serving(b) {
+    if let Some(code) = not_serving(b, &r.group_id) {
         let mut resp = join_err(code, &r.member_id);
         if v < 7 {
             resp.protocol_name = Some(s(""));
@@ -563,7 +611,7 @@ pub async fn join_group(b: &Broker, r: JoinGroupRequest, v: i16, client: (String
 }
 
 pub async fn sync_group(b: &Broker, r: SyncGroupRequest, _v: i16) -> SyncGroupResponse {
-    if let Some(code) = not_serving(b) {
+    if let Some(code) = not_serving(b, &r.group_id) {
         return SyncGroupResponse::default().with_error_code(code);
     }
     if r.group_id.is_empty() {
@@ -588,7 +636,7 @@ pub async fn sync_group(b: &Broker, r: SyncGroupRequest, _v: i16) -> SyncGroupRe
 }
 
 pub async fn heartbeat(b: &Broker, r: HeartbeatRequest, _v: i16) -> HeartbeatResponse {
-    if let Some(code) = not_serving(b) {
+    if let Some(code) = not_serving(b, &r.group_id) {
         return HeartbeatResponse::default().with_error_code(code);
     }
     if r.group_id.is_empty() {
@@ -613,7 +661,7 @@ pub async fn heartbeat(b: &Broker, r: HeartbeatRequest, _v: i16) -> HeartbeatRes
 }
 
 pub async fn leave_group(b: &Broker, r: LeaveGroupRequest, v: i16) -> LeaveGroupResponse {
-    if let Some(code) = not_serving(b) {
+    if let Some(code) = not_serving(b, &r.group_id) {
         return LeaveGroupResponse::default().with_error_code(code);
     }
     if r.group_id.is_empty() {
@@ -648,7 +696,7 @@ pub async fn offset_commit(b: &Broker, r: OffsetCommitRequest, v: i16) -> Offset
     // A consumer-group member committing with an older epoch: each partition is checked.
     let mut older: Option<consumer::Member> = None;
     let epoch = r.generation_id_or_member_epoch;
-    let group_err = if let Some(code) = not_serving(b) {
+    let group_err = if let Some(code) = not_serving(b, &group) {
         Some(code)
     } else if group.len() > i16::MAX as usize {
         Some(INVALID_GROUP_ID)
@@ -740,7 +788,7 @@ pub async fn txn_offset_commit(b: &Arc<Broker>, r: TxnOffsetCommitRequest, v: i1
     let group = r.group_id.0.to_string();
     // A consumer-group member committing with an older epoch: each partition is checked.
     let mut older: Option<consumer::Member> = None;
-    let group_err = if let Some(code) = not_serving(b) {
+    let group_err = if let Some(code) = not_serving(b, &group) {
         Some(code)
     } else if group.is_empty() || group.len() > i16::MAX as usize {
         Some(INVALID_GROUP_ID)
@@ -774,7 +822,7 @@ pub async fn txn_offset_commit(b: &Arc<Broker>, r: TxnOffsetCommitRequest, v: i1
     let group_err = match group_err {
         Some(e) => Some(e),
         None => {
-            let part = (crate::cluster::OFFSETS_TOPIC.to_string(), 0);
+            let part = (crate::cluster::OFFSETS_TOPIC.to_string(), b.groups.offsets.partition(&group));
             let (pid, epoch) = (r.producer_id.0, r.producer_epoch);
             let id = r.transactional_id.as_str();
             // v4+ clients understand TRANSACTION_ABORTABLE (KIP-890); v5+ adds the partition itself.
@@ -860,16 +908,10 @@ fn committed(c: Option<Committed>) -> (i64, i32, StrBytes) {
 }
 
 pub async fn offset_fetch(b: &Broker, r: OffsetFetchRequest, v: i16) -> OffsetFetchResponse {
-    if let Some(code) = not_serving(b) {
-        if v < 8 {
-            return OffsetFetchResponse::default().with_error_code(code);
-        }
-        let groups = r
-            .groups
-            .into_iter()
-            .map(|g| OffsetFetchResponseGroup::default().with_group_id(g.group_id).with_error_code(code))
-            .collect();
-        return OffsetFetchResponse::default().with_groups(groups);
+    if v < 8
+        && let Some(code) = not_serving(b, &r.group_id)
+    {
+        return OffsetFetchResponse::default().with_error_code(code);
     }
     // require_stable: a partition with a transactional commit pending answers UNSTABLE_OFFSET_COMMIT
     // (the consumer retries), as OffsetMetadataManager.fetchOffsets.
@@ -903,14 +945,11 @@ pub async fn offset_fetch(b: &Broker, r: OffsetFetchRequest, v: i16) -> OffsetFe
         .into_iter()
         .map(|g| {
             // ConsumerGroup.validateOffsetFetch: a consumer-protocol member must send its epoch.
-            let invalid = b
-                .groups
-                .groups
-                .lock()
-                .unwrap()
-                .consumer
-                .get(g.group_id.as_str())
-                .and_then(|cg| cg.validate_fetch(g.member_id.as_deref(), g.member_epoch).err());
+            let invalid = not_serving(b, &g.group_id).or_else(|| {
+                let groups = b.groups.groups.lock().unwrap();
+                let group = groups.consumer.get(g.group_id.as_str())?;
+                group.validate_fetch(g.member_id.as_deref(), g.member_epoch).err()
+            });
             if let Some(code) = invalid {
                 return OffsetFetchResponseGroup::default().with_group_id(g.group_id).with_error_code(code);
             }
@@ -941,9 +980,7 @@ pub async fn offset_fetch(b: &Broker, r: OffsetFetchRequest, v: i16) -> OffsetFe
 }
 
 pub async fn list_groups(b: &Broker, r: ListGroupsRequest, _v: i16) -> ListGroupsResponse {
-    if not_serving(b).is_some() {
-        return ListGroupsResponse::default(); // a broker lists only the groups it coordinates
-    }
+    // A broker lists only the groups it coordinates: those of the partitions loaded here.
     let wanted = |filter: &[StrBytes], v: &str| filter.is_empty() || filter.iter().any(|f| f.eq_ignore_ascii_case(v));
     let groups = b.groups.groups.lock().unwrap();
     let mut listed: Vec<ListedGroup> = groups
@@ -973,6 +1010,11 @@ struct Listed<'a> {
 }
 
 impl Registry {
+    fn retain(&mut self, mut keep: impl FnMut(&str) -> bool) {
+        self.classic.retain(|id, _| keep(id));
+        self.consumer.retain(|id, _| keep(id));
+    }
+
     /// Every group, of every type; another group type adds its own here.
     fn listed(&self) -> impl Iterator<Item = Listed<'_>> {
         let classic = self.classic.iter().map(|(id, g)| Listed {
@@ -992,16 +1034,14 @@ impl Registry {
 }
 
 pub async fn describe_groups(b: &Broker, r: DescribeGroupsRequest, v: i16) -> DescribeGroupsResponse {
-    if let Some(code) = not_serving(b) {
-        let groups =
-            r.groups.into_iter().map(|id| DescribedGroup::default().with_group_id(id).with_error_code(code)).collect();
-        return DescribeGroupsResponse::default().with_groups(groups);
-    }
     let groups = b.groups.groups.lock().unwrap();
     let described = r
         .groups
         .into_iter()
         .map(|id| match groups.classic.get(id.as_str()) {
+            _ if let Some(code) = not_serving(b, &id) => {
+                DescribedGroup::default().with_group_id(id).with_error_code(code)
+            }
             Some(g) => g.describe(id),
             // Other group types are described by their own API (ConsumerGroupDescribe), as in Kafka.
             // GroupMetadataManager.classicGroup's messages.
@@ -1019,16 +1059,12 @@ pub async fn describe_groups(b: &Broker, r: DescribeGroupsRequest, v: i16) -> De
 }
 
 pub async fn delete_groups(b: &Broker, r: DeleteGroupsRequest, _v: i16) -> DeleteGroupsResponse {
-    if let Some(code) = not_serving(b) {
-        let results = r
-            .groups_names
-            .into_iter()
-            .map(|id| DeletableGroupResult::default().with_group_id(id).with_error_code(code))
-            .collect();
-        return DeleteGroupsResponse::default().with_results(results);
-    }
     let mut results = vec![];
     for id in r.groups_names {
+        if let Some(code) = not_serving(b, &id) {
+            results.push(DeletableGroupResult::default().with_group_id(id).with_error_code(code));
+            continue;
+        }
         let code = {
             let mut groups = b.groups.groups.lock().unwrap();
             let empty = match (groups.classic.get(id.as_str()), groups.consumer.get(id.as_str())) {
@@ -1066,7 +1102,7 @@ pub async fn delete_groups(b: &Broker, r: DeleteGroupsRequest, _v: i16) -> Delet
 /// refuses (ClassicGroup.validateOffsetDelete).
 pub async fn offset_delete(b: &Broker, r: OffsetDeleteRequest, _v: i16) -> OffsetDeleteResponse {
     let fail = |code| OffsetDeleteResponse::default().with_error_code(code);
-    if let Some(code) = not_serving(b) {
+    if let Some(code) = not_serving(b, &r.group_id) {
         return fail(code);
     }
     let group = r.group_id.to_string();
@@ -1122,7 +1158,7 @@ pub async fn consumer_group_heartbeat(
     let fail = |code: i16, msg: &str| {
         ConsumerGroupHeartbeatResponse::default().with_error_code(code).with_error_message(Some(s(msg)))
     };
-    if let Some(code) = not_serving(b) {
+    if let Some(code) = not_serving(b, &r.group_id) {
         return ConsumerGroupHeartbeatResponse::default().with_error_code(code);
     }
     // GroupCoordinatorService.throwIfConsumerGroupHeartbeatRequestIsInvalid.
@@ -1212,20 +1248,15 @@ pub async fn consumer_group_describe(
     r: ConsumerGroupDescribeRequest,
     v: i16,
 ) -> ConsumerGroupDescribeResponse {
-    if let Some(code) = not_serving(b) {
-        let groups = r
-            .group_ids
-            .into_iter()
-            .map(|id| ConsumerDescribedGroup::default().with_group_id(id).with_error_code(code))
-            .collect();
-        return ConsumerGroupDescribeResponse::default().with_groups(groups);
-    }
     let topics = Topics::new(b.topic_infos());
     let groups = b.groups.groups.lock().unwrap();
     let described = r
         .group_ids
         .into_iter()
         .map(|id| match groups.consumer.get(id.as_str()) {
+            _ if let Some(code) = not_serving(b, &id) => {
+                ConsumerDescribedGroup::default().with_group_id(id).with_error_code(code)
+            }
             Some(g) => g.describe(id, &topics, b.groups.cfg(), v),
             // GroupMetadataManager.consumerGroup's messages.
             None => {

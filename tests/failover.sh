@@ -85,16 +85,17 @@ cat "$WORK/producer.log"
 [ -s "$WORK/acked" ] || fail "producer wrote no ack log"
 verify_topic "$TOPIC" || fail "acked data lost or duplicated"
 
-# Consumer groups: commit offsets, kill the group coordinator (leader of __consumer_offsets-0),
-# and a new member of the group must resume exactly at the committed offsets.
+# Consumer groups: commit offsets, kill the group coordinator (leader of the group's partition of
+# __consumer_offsets), and a new member of the group must resume exactly at the committed offsets.
 G=$TOPIC-group
 py "$PY_IMAGE" python /t/crash.py create "$BOOTSTRAP" "$G" /work || fail "create $G"
 py "$PY_IMAGE" python /t/crash.py produce_n "$BOOTSTRAP" "$G" /work || fail "produce to $G"
 py "$PY_IMAGE" python /t/crash.py group_half "$BOOTSTRAP" "$G" /work || fail "group: first member"
-coord=$(leader_of __consumer_offsets 0) || fail "no group coordinator"
+gp=$(coord_part __consumer_offsets "$G") || fail "no __consumer_offsets"
+coord=$(leader_of __consumer_offsets "$gp") || fail "no group coordinator"
 node_kill "$coord"
 t0=$SECONDS
-until l=$(leader_of __consumer_offsets 0) && [ "$l" != "$coord" ]; do
+until l=$(leader_of __consumer_offsets "$gp") && [ "$l" != "$coord" ]; do
   [ $((SECONDS - t0)) -gt 60 ] && fail "group coordinator did not move off node $coord"
   sleep 0.2
 done

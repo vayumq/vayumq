@@ -44,6 +44,25 @@ nodes_kill_all() { for i in $NODES; do node_kill "$i"; done; }
 
 # The node leading a partition, from the metadata of a live node other than $3 (a node that just
 # restarted may answer from stale metadata for a moment), e.g. leader_of topic 0 [skip-node]
+# The coordinator partition of KEY (a group or transactional id) among N: Kafka's
+# Utils.abs(key.hashCode()) % N (src/cluster.rs partition_for). ASCII keys.
+coord_partition() {
+  local h=0 i c
+  for ((i = 0; i < ${#1}; i++)); do printf -v c '%d' "'${1:i:1}"; h=$(((h * 31 + c) & 0xFFFFFFFF)); done
+  ((h >= 0x80000000)) && h=$((h - 0x100000000))
+  ((h == -2147483648)) && h=0
+  echo $(((h < 0 ? -h : h) % $2))
+}
+# The partition of TOPIC (__consumer_offsets, __transaction_state) that coordinates KEY.
+coord_part() {
+  local i n
+  for i in $NODES; do
+    [ -n "${PID[$i]:-}" ] || continue
+    n=$("$VAYU" topic describe "$1" -b "localhost:$(client_port "$i")" 2>/dev/null | grep -c $'\tPartition: ') && [ "$n" -gt 0 ] &&
+      { coord_partition "$2" "$n"; return 0; }
+  done
+  return 1
+}
 leader_of() {
   local i
   for i in $NODES; do

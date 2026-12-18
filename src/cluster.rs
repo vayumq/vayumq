@@ -51,7 +51,7 @@ use uuid::Uuid;
 
 use crate::data::{ReplicaFetch, ReplicaFetched, ReplicaState, Role, disk};
 use crate::server::Broker;
-pub use meta::{Cmd, Election, LEVEL, Meta, NO_LEADER, Reply};
+pub use meta::{COORDINATOR_PARTITIONS, Cmd, Election, LEVEL, Meta, NO_LEADER, Reply};
 
 /// Brokers heartbeat the controller this often (Kafka broker.heartbeat.interval.ms = 2 s).
 const HEARTBEAT_EVERY: Duration = Duration::from_millis(500);
@@ -395,9 +395,12 @@ impl Cluster {
         self.raft.metrics().borrow_watched().current_leader.map(|l| l as i32)
     }
 
-    /// The node coordinating consumer groups: the leader of `__consumer_offsets` partition 0.
-    pub fn coordinator(&self) -> Option<(i32, String, i32)> {
-        self.leader_node(OFFSETS_TOPIC, 0)
+    /// The node coordinating `key` (a group in `__consumer_offsets`, a transactional id in
+    /// `__transaction_state`): the live leader of its partition. None: no leader yet, or the
+    /// topic does not exist yet (`group::ensure_topic` creates it).
+    pub fn coordinator(&self, topic: &str, key: &str) -> Option<(i32, String, i32)> {
+        let (_, n) = self.topic_info(topic)?;
+        self.leader_node(topic, partition_for(key, n))
     }
 
     /// The live leader of a partition: (node, client host, client port).
@@ -1073,20 +1076,29 @@ pub fn run(b: Arc<Broker>, listener: tokio::net::TcpListener, sec: Arc<crate::au
         }
     });
 
-    // Consumer groups: records go to __consumer_offsets-0; its leader loads them and coordinates.
-    b.groups.set_sink(sink(&b, OFFSETS_TOPIC, 0));
-    let b2 = b.clone();
+    // Consumer groups: a group's records go to its partition of __consumer_offsets; the leader of
+    // each partition loads it and coordinates its groups.
+    b.groups.set_sink(sink(&b, OFFSETS_TOPIC));
+    let (b2, c2) = (b.clone(), c.clone());
     tokio::spawn(async move {
         loop {
-            match b2.store.replica_role(OFFSETS_TOPIC, 0) {
-                Some((Role::Leader, e)) if b2.groups.loaded_epoch() != Some(e) => match load_groups(&b2) {
-                    Ok(frames) => b2.groups.load(&frames, e),
-                    Err(code) => {
-                        tracing::warn!("loading groups from {OFFSETS_TOPIC}-0 in epoch {e} failed: error {code}")
+            let n = c2.topic_info(OFFSETS_TOPIC).map_or(0, |(_, n)| n);
+            b2.groups.set_partitions(n);
+            for p in 0..n {
+                match b2.store.replica_role(OFFSETS_TOPIC, p) {
+                    Some((Role::Leader, e)) if b2.groups.loaded_epoch(p) != Some(e) => {
+                        match load_frames(&b2, OFFSETS_TOPIC, p) {
+                            Ok(frames) => b2.groups.load(p, &frames, e),
+                            Err(code) => {
+                                tracing::warn!(
+                                    "loading groups from {OFFSETS_TOPIC}-{p} in epoch {e} failed: error {code}"
+                                )
+                            }
+                        }
                     }
-                },
-                Some((Role::Leader, _)) => {}
-                _ => b2.groups.unload(),
+                    Some((Role::Leader, _)) => {}
+                    _ => b2.groups.unload(p),
+                }
             }
             tokio::time::sleep(Duration::from_millis(250)).await;
         }
@@ -1470,20 +1482,30 @@ pub enum Records {
 
 /// Cluster mode: where a coordinator's records go instead of its local file. Resolves once they
 /// are durable on the in-sync replicas.
-pub type Sink = Arc<dyn Fn(Records) -> std::pin::Pin<Box<dyn Future<Output = io::Result<()>> + Send>> + Send + Sync>;
+pub type Sink =
+    Arc<dyn Fn(i32, Records) -> std::pin::Pin<Box<dyn Future<Output = io::Result<()>> + Send>> + Send + Sync>;
+
+/// The coordinator partition of a group or transactional id among `n`: Kafka's
+/// `Utils.abs(key.hashCode()) % n` (GroupCoordinatorService.partitionFor,
+/// TransactionStateManager.partitionFor), with Java's String.hashCode over UTF-16 units.
+pub fn partition_for(key: &str, n: i32) -> i32 {
+    let h = key.encode_utf16().fold(0i32, |h, c| h.wrapping_mul(31).wrapping_add(c as i32));
+    // Utils.abs: Integer.MIN_VALUE maps to 0.
+    (if h == i32::MIN { 0 } else { h.abs() }) % n.max(1)
+}
 
 /// Snapshot batches stay well under the default max.message.bytes (1 MiB).
 const SNAPSHOT_BATCH: usize = 512 << 10;
 
 // ponytail: a snapshot is written while the coordinator holds its log, so commits wait for it
 // (about one replicated write per 512 KiB of live state); write it in the background if that shows.
-/// Writes a coordinator's records to `topic`-`p` with acks=all. A snapshot goes in batches of
+/// Writes a coordinator's records to a partition of `topic` with acks=all. A snapshot goes in batches of
 /// whole frames, each appended right where the previous one ended: if anything else lands in
 /// between (another leader), the rest is refused and the log start stays. Replaying a partial
 /// snapshot restates state already in the log, so it changes nothing.
-pub(crate) fn sink(b: &Arc<Broker>, topic: &'static str, p: i32) -> Sink {
+pub(crate) fn sink(b: &Arc<Broker>, topic: &'static str) -> Sink {
     let weak = Arc::downgrade(b);
-    Arc::new(move |records| {
+    Arc::new(move |p, records| {
         let weak = weak.clone();
         Box::pin(async move {
             let b = weak.upgrade().ok_or_else(|| io::Error::other("shutting down"))?;
@@ -1541,10 +1563,11 @@ fn frame_chunks(frames: &[u8], max: usize) -> Vec<&[u8]> {
     out
 }
 
-/// The offsets-log frames stored in `__consumer_offsets-0`, in order.
-fn load_groups(b: &Broker) -> Result<Vec<u8>, i16> {
+/// The records of a coordinator partition (`__consumer_offsets`, `__transaction_state`), log
+/// start to log end: the frames they hold, in order.
+pub(crate) fn load_frames(b: &Broker, topic: &str, p: i32) -> Result<Vec<u8>, i16> {
     let mut frames = vec![];
-    for batch in b.store.read_all(OFFSETS_TOPIC, 0)? {
+    for batch in b.store.read_all(topic, p)? {
         for r in crate::client::decode(batch).map_err(|_| 2i16)? {
             frames.extend_from_slice(r.value.as_deref().unwrap_or_default());
         }
@@ -1725,6 +1748,7 @@ pub(crate) mod tests {
     #[tokio::test(start_paused = true)]
     async fn coordinator_topics_wait_for_the_configured_replication_factor() {
         use kafka_protocol::messages::FindCoordinatorRequest;
+        use kafka_protocol::protocol::StrBytes;
 
         // One Raft voter, no sockets. Register the brokers in the order seen in tests/metrics.sh.
         let dir = std::env::temp_dir().join(format!("vayu-coordinator-{}", Uuid::new_v4()));
@@ -1745,18 +1769,51 @@ pub(crate) mod tests {
         }
         assert!(c.meta().topics.is_empty(), "premature assignments: {:?}", c.meta().topics);
         c.propose(up(1)).await.unwrap();
-        for (kind, name) in [(0, OFFSETS_TOPIC), (1, crate::txn::TXN_TOPIC)] {
+        // Below metadata level 5 a 0.3 node may route every group to partition 0: one partition,
+        // after a wait (a fresh cluster reaches level 5 first). At level 5: COORDINATOR_PARTITIONS.
+        for (kind, name, n) in [(0, OFFSETS_TOPIC, 1), (1, crate::txn::TXN_TOPIC, COORDINATOR_PARTITIONS)] {
+            if n > 1 {
+                // Every broker reports level 5 in this controller term (heartbeats need sockets).
+                c.check_sessions().await;
+                for node in 1..=3 {
+                    let mut sessions = c.sessions.lock().unwrap();
+                    sessions.levels.insert(node, LEVEL);
+                    sessions.seen.insert(node, Instant::now());
+                }
+                c.check_sessions().await;
+                assert!(c.meta().partitioned_coordinators());
+            }
             assert_eq!(find(kind).await.error_code, 15);
             assert_eq!(find(kind).await.error_code, 15); // creation still in flight
+            if n == 1 {
+                tokio::time::sleep(Duration::from_secs(29)).await;
+                assert!(c.meta().topics.is_empty() || name != OFFSETS_TOPIC, "created before the wait");
+                tokio::time::sleep(Duration::from_secs(2)).await;
+            }
             c.wait_for(|m| m.topics.contains_key(name)).await;
             let m = c.meta();
             let t = &m.topics[name];
-            assert_eq!(t.parts.len(), 1);
+            assert_eq!(t.parts.len() as i32, n);
             assert_eq!(t.parts[0].replicas.len(), 3);
             assert_eq!(t.configs["min.insync.replicas"], "2");
             assert_eq!(t.configs["retention.ms"], "-1");
             let r = find(kind).await;
             assert_eq!((r.error_code, r.node_id.0), (0, t.parts[0].leader));
+        }
+        // FindCoordinator v4: each key goes to the leader of its own partition.
+        let keys: Vec<StrBytes> =
+            ["hello", "Hello World", "polygenelubricants", "g-7"].map(StrBytes::from_static_str).into();
+        let r = crate::group::find_coordinator(
+            &b,
+            FindCoordinatorRequest::default().with_key_type(1).with_coordinator_keys(keys.clone()),
+            4,
+        )
+        .await;
+        let m = c.meta();
+        for (key, found) in keys.iter().zip(&r.coordinators) {
+            let p = partition_for(key, COORDINATOR_PARTITIONS) as usize;
+            assert_eq!((&found.key, found.error_code), (key, 0));
+            assert_eq!(found.node_id.0, m.topics[crate::txn::TXN_TOPIC].parts[p].leader);
         }
         let leader = find(0).await.node_id.0;
         assert!(c.propose(Cmd::Fence { node: leader }).await.is_err());
@@ -1810,7 +1867,8 @@ pub(crate) mod tests {
         state.partition_epoch = 1;
         state.isr = vec![2];
         b.store.set_replica_state(OFFSETS_TOPIC, 0, 2, &state).unwrap();
-        b.groups.load(&load_groups(&b).unwrap(), 1);
+        b.groups.set_sink(sink(&Arc::new(broker(&dir.join("unused"))), OFFSETS_TOPIC));
+        b.groups.load(0, &load_frames(&b, OFFSETS_TOPIC, 0).unwrap(), 1);
         assert_eq!(b.groups.offsets().get("metrics-group", "metrics-rf3", 2), Some(value));
         let end = || b.store.lag_end(OFFSETS_TOPIC, 0, topic.id, Some(1));
         assert_eq!(end(), None);
@@ -1834,6 +1892,18 @@ pub(crate) mod tests {
         b.store.set_replica_state(OFFSETS_TOPIC, 0, 2, &state).unwrap();
         assert_eq!(end(), Some(1));
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// Kafka's Utils.abs(key.hashCode()) % n, with known Java String.hashCode values.
+    #[test]
+    fn coordinator_partition_matches_kafka() {
+        assert_eq!(partition_for("hello", 16), 99162322 % 16); // "hello".hashCode() = 99162322
+        assert_eq!(partition_for("Hello World", 16), 862545276 % 16); // -862545276
+        assert_eq!(partition_for("polygenelubricants", 50), 0); // Integer.MIN_VALUE: Utils.abs gives 0
+        assert_eq!(partition_for("", 50), 0);
+        assert_eq!(partition_for("\u{1F600}", 50), ((0xD83Di32 * 31 + 0xDE00) % 50)); // UTF-16 units
+        assert_eq!(partition_for("anything", 1), 0);
+        assert_eq!(partition_for("anything", 0), 0);
     }
 
     #[test]
@@ -1863,8 +1933,8 @@ pub(crate) mod tests {
         let state =
             ReplicaState { role: Role::Leader, leader_epoch: 3, partition_epoch: 3, replicas: vec![2], isr: vec![2] };
         b.store.set_replica_state(OFFSETS_TOPIC, 0, 2, &state).unwrap();
-        b.groups.set_sink(sink(&b, OFFSETS_TOPIC, 0));
-        b.groups.load(&[], 3);
+        b.groups.set_sink(sink(&b, OFFSETS_TOPIC));
+        b.groups.load(0, &[], 3);
         let o = b.groups.offsets();
         o.compaction_min(3000);
         let c = |offset| Committed { offset, leader_epoch: -1, metadata: String::new(), topic_id: None };
@@ -1875,20 +1945,20 @@ pub(crate) mod tests {
         }
         let start = b.store.share_log_start(OFFSETS_TOPIC, 0).unwrap();
         assert!(start > 250, "log start {start}");
-        b.groups.unload();
-        b.groups.load(&load_groups(&b).unwrap(), 4);
+        b.groups.unload(0);
+        b.groups.load(0, &load_frames(&b, OFFSETS_TOPIC, 0).unwrap(), 4);
         let o = b.groups.offsets();
         assert_eq!(o.all("g"), [("t".into(), 0, c(299)), ("t".into(), 1, c(598))]);
-        assert!(o.groups().iter().all(|(g, _)| g == "g"));
+        assert!(o.groups(0).iter().all(|(g, _)| g == "g"));
 
         // Every group deleted: the snapshot is empty and the log start still moves.
         let before = b.store.share_log_start(OFFSETS_TOPIC, 0).unwrap();
         o.compaction_min(10);
         o.delete_group("g").await.unwrap();
         assert!(b.store.share_log_start(OFFSETS_TOPIC, 0).unwrap() > before);
-        b.groups.unload();
-        b.groups.load(&load_groups(&b).unwrap(), 5);
-        assert!(b.groups.offsets().groups().is_empty());
+        b.groups.unload(0);
+        b.groups.load(0, &load_frames(&b, OFFSETS_TOPIC, 0).unwrap(), 5);
+        assert!(b.groups.offsets().groups(0).is_empty());
         std::fs::remove_dir_all(dir).unwrap();
     }
 

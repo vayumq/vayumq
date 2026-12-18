@@ -206,8 +206,8 @@ struct Slot {
 /// Coordinator: the live membership of share groups (not persisted, members rejoin after a move).
 #[derive(Default)]
 struct Live {
-    /// The coordinator load (leader epoch of `__consumer_offsets-0`) these belong to.
-    loaded: Option<i32>,
+    /// The coordinator partitions loaded (with their leader epochs) these belong to.
+    loaded: HashMap<i32, i32>,
     groups: HashMap<String, members::Group>,
 }
 
@@ -287,25 +287,22 @@ async fn tick(b: &Arc<Broker>) {
             });
         }
     }
-    // Coordinator: member sessions.
-    if crate::group::not_serving(b).is_none() {
+    // Coordinator: member sessions, of the groups this node coordinates.
+    {
         let topics = topic_partitions(b);
         let part = |t: &str| topics.get(t).map(|x| x.1);
         let mut bumped = vec![];
-        {
-            let mut live = shares(b).live.lock().unwrap();
-            if live.loaded == b.groups.loaded_epoch() {
-                for (id, g) in live.groups.iter_mut() {
-                    let before = g.epoch;
-                    for m in g.expire(now, &part) {
-                        tracing::info!("share group {id}: member {m} session expired");
-                    }
-                    if g.epoch != before {
-                        bumped.push((id.clone(), g.epoch));
-                    }
+        with_live(b, |groups| {
+            for (id, g) in groups.iter_mut().filter(|(id, _)| crate::group::not_serving(b, id).is_none()) {
+                let before = g.epoch;
+                for m in g.expire(now, &part) {
+                    tracing::info!("share group {id}: member {m} session expired");
+                }
+                if g.epoch != before {
+                    bumped.push((id.clone(), g.epoch));
                 }
             }
-        }
+        });
         for (id, epoch) in bumped {
             let b = b.clone();
             tokio::spawn(async move {
@@ -338,6 +335,17 @@ pub enum Rpc {
     AlterConfigs { group: String, changes: Vec<(String, Option<String>)>, validate_only: bool },
 }
 
+impl Rpc {
+    fn group(&self) -> &str {
+        match self {
+            Rpc::Read { group, .. }
+            | Rpc::Write { group, .. }
+            | Rpc::Configs { group }
+            | Rpc::AlterConfigs { group, .. } => group,
+        }
+    }
+}
+
 #[derive(Serialize, Deserialize, Debug, Default)]
 pub struct Reply {
     snapshot: Option<Snapshot>,
@@ -348,7 +356,7 @@ type RpcResult = Result<Reply, (i16, String)>;
 
 async fn coord(b: &Broker, req: Rpc) -> RpcResult {
     let Some(c) = &b.cluster else { return serve_local(b, req).await };
-    let Some((id, ..)) = c.coordinator() else {
+    let Some((id, ..)) = c.coordinator(crate::cluster::OFFSETS_TOPIC, req.group()) else {
         crate::group::ensure_topic(c, crate::cluster::OFFSETS_TOPIC);
         return Err((COORDINATOR_NOT_AVAILABLE, "no group coordinator yet".into()));
     };
@@ -380,19 +388,22 @@ pub async fn serve_rpc(b: &Broker, body: &[u8]) -> std::io::Result<Vec<u8>> {
     Ok(serde_json::to_vec(&serve_local(b, req).await).expect("invariant: replies serialize"))
 }
 
+/// Writes share records, all of one group, to the group's coordinator partition.
 async fn append(b: &Broker, recs: Vec<Rec>) -> Result<(), (i16, String)> {
-    b.groups.offsets().append_share(recs).await.map_err(|e| {
+    let Some(group) = recs.first().map(|r| r.group().to_string()) else { return Ok(()) };
+    debug_assert!(recs.iter().all(|r| r.group() == group));
+    b.groups.offsets().append_share(&group, recs).await.map_err(|e| {
         tracing::warn!("share coordinator: storing state failed: {e}");
         (crate::group::NOT_COORDINATOR, format!("storing share state failed: {e}"))
     })
 }
 
 fn group_rec(b: &Broker, group: &str) -> Option<GroupRec> {
-    b.groups.offsets().share(|s| s.groups.get(group).cloned())
+    b.groups.offsets().share(group, |s| s.groups.get(group).cloned())
 }
 
 async fn serve_local(b: &Broker, req: Rpc) -> RpcResult {
-    if let Some(code) = crate::group::not_serving(b) {
+    if let Some(code) = crate::group::not_serving(b, req.group()) {
         return Err((code, "not the share coordinator".into()));
     }
     let _c = shares(b).coord.lock().await;
@@ -400,7 +411,7 @@ async fn serve_local(b: &Broker, req: Rpc) -> RpcResult {
     match req {
         Rpc::Read { group, topic, partition, leader_epoch } => {
             let key = (group.clone(), topic, partition);
-            let (cur, grp) = o.share(|s| (s.parts.get(&key).cloned(), s.groups.get(&group).cloned()));
+            let (cur, grp) = o.share(&group, |s| (s.parts.get(&key).cloned(), s.groups.get(&group).cloned()));
             let configs = grp.as_ref().map(|g| g.configs.clone()).unwrap_or_default();
             // Reading in a newer leader epoch fences the older leader's writes from now on.
             let snap = match cur {
@@ -422,7 +433,7 @@ async fn serve_local(b: &Broker, req: Rpc) -> RpcResult {
         Rpc::Write { group, topic, partition, snapshot } => {
             let key = (group.clone(), topic, partition);
             let (cur, configs) =
-                o.share(|s| (s.parts.get(&key).cloned(), s.groups.get(&group).map(|g| g.configs.clone())));
+                o.share(&group, |s| (s.parts.get(&key).cloned(), s.groups.get(&group).map(|g| g.configs.clone())));
             let Some(cur) = cur else {
                 return Err((INVALID_REQUEST, "the share partition is not initialized".into()));
             };
@@ -751,12 +762,18 @@ pub async fn handle(b: &Broker, req: RequestKind, az: &Authz, conn: u64, client:
     })
 }
 
-/// The live group for the coordinator, (re)created from what is stored after a coordinator move.
+/// The live groups for the coordinator, (re)created from what is stored after a coordinator
+/// move: those of a partition no longer loaded, or loaded again in a new epoch, are dropped.
 fn with_live<T>(b: &Broker, f: impl FnOnce(&mut HashMap<String, members::Group>) -> T) -> T {
     let mut live = shares(b).live.lock().unwrap();
-    let loaded = b.groups.loaded_epoch();
+    let loaded = b.groups.loaded();
     if live.loaded != loaded {
-        live.groups.clear();
+        let before = std::mem::take(&mut live.loaded);
+        let o = b.groups.offsets();
+        live.groups.retain(|id, _| {
+            let p = o.partition(id);
+            loaded.get(&p).is_some_and(|e| before.get(&p) == Some(e))
+        });
         live.loaded = loaded;
     }
     f(&mut live.groups)
@@ -786,7 +803,7 @@ async fn heartbeat(b: &Broker, r: ShareGroupHeartbeatRequest, az: &Authz, client
         return err(auth::TOPIC_AUTHORIZATION_FAILED, "Topic authorization failed.");
     }
     let _c = shares(b).coord.lock().await;
-    if let Some(code) = crate::group::not_serving(b) {
+    if let Some(code) = crate::group::not_serving(b, &group) {
         return err(code, "not the coordinator");
     }
     if b.groups.has_group(&group) {
@@ -830,7 +847,7 @@ async fn heartbeat(b: &Broker, r: ShareGroupHeartbeatRequest, az: &Authz, client
         let configs = stored.map(|g| g.configs).unwrap_or_default();
         recs.push(Rec::Group(group.clone(), GroupRec { epoch, configs }));
     }
-    let known = b.groups.offsets().share(|st| st.partitions(&group));
+    let known = b.groups.offsets().share(&group, |st| st.partitions(&group));
     for t in subscribed.iter().collect::<std::collections::BTreeSet<_>>() {
         let Some(&(id, n)) = topics.get(t) else { continue };
         let start = if known.iter().any(|k| k.0 == id) { 0 } else { -1 };
@@ -873,7 +890,7 @@ fn describe(b: &Broker, r: ShareGroupDescribeRequest, az: &Authz) -> ShareGroupD
             if !az.group(acl::DESCRIBE, &group) {
                 return d.with_error_code(auth::GROUP_AUTHORIZATION_FAILED);
             }
-            if let Some(code) = crate::group::not_serving(b) {
+            if let Some(code) = crate::group::not_serving(b, &group) {
                 return d.with_error_code(code);
             }
             let stored = group_rec(b, &group).filter(|g| g.epoch >= 0);
@@ -1214,10 +1231,10 @@ fn describe_offsets(b: &Broker, r: DescribeShareGroupOffsetsRequest, az: &Authz)
             if !az.group(acl::DESCRIBE, &group) {
                 return out.with_error_code(auth::GROUP_AUTHORIZATION_FAILED);
             }
-            if let Some(code) = crate::group::not_serving(b) {
+            if let Some(code) = crate::group::not_serving(b, &group) {
                 return out.with_error_code(code);
             }
-            let stored = b.groups.offsets().share(|st| st.partitions(&group));
+            let stored = b.groups.offsets().share(&group, |st| st.partitions(&group));
             let names: HashMap<Uuid, &String> = topics.iter().map(|(n, x)| (x.0, n)).collect();
             // Every share partition of the group, or the ones asked for.
             let wanted: Vec<(String, Vec<i32>)> = match g.topics {
@@ -1267,7 +1284,7 @@ fn describe_offsets(b: &Broker, r: DescribeShareGroupOffsetsRequest, az: &Authz)
 /// Group-level checks for altering a share group's offsets: coordinator, a share group (or
 /// none), and no members (GroupMetadataManager.throwIfShareGroupIsNotEmpty).
 fn check_empty_share_group(b: &Broker, group: &str) -> Result<Option<GroupRec>, (i16, String)> {
-    if let Some(code) = crate::group::not_serving(b) {
+    if let Some(code) = crate::group::not_serving(b, group) {
         return Err((code, "not the coordinator".into()));
     }
     if group.is_empty() {
@@ -1300,7 +1317,7 @@ async fn alter_offsets(b: &Broker, r: AlterShareGroupOffsetsRequest, az: &Authz)
     let mut g = stored.unwrap_or_default();
     g.epoch = g.epoch.max(0) + 1;
     let topics = topic_partitions(b);
-    let existing = b.groups.offsets().share(|st| st.partitions(&group));
+    let existing = b.groups.offsets().share(&group, |st| st.partitions(&group));
     let mut recs = vec![Rec::Group(group.clone(), g.clone())];
     let mut out = vec![];
     for t in r.topics {
@@ -1401,10 +1418,10 @@ pub fn list_groups(b: &Broker, states: &[StrBytes], types: &[StrBytes]) -> Vec<L
     if !wanted(types, "share") {
         return vec![];
     }
-    let mut ids: BTreeMap<String, bool> = b
-        .groups
+    let mut ids = BTreeMap::new();
+    b.groups
         .offsets()
-        .share(|st| st.groups.iter().filter(|g| g.1.epoch >= 0).map(|g| (g.0.clone(), false)).collect());
+        .share_all(|st| ids.extend(st.groups.iter().filter(|g| g.1.epoch >= 0).map(|g| (g.0.clone(), false))));
     with_live(b, |l| {
         for (id, g) in l.iter() {
             ids.insert(id.clone(), !g.members.is_empty());

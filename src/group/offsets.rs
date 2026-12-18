@@ -31,18 +31,21 @@
 //!
 //! Compaction: records carry no keys, so the log is rewritten as a snapshot of the live state
 //! (`snapshot`) once enough has been written since the last one (`Compaction`), on open and while
-//! running. A single node replaces its file; a cluster appends the snapshot to the replicated
-//! partition and moves the log start to it (cluster.rs `sink`).
+//! running (`coord_log.rs`).
+//!
+//! In a cluster `__consumer_offsets` has several partitions (fixed when it is created); a group's
+//! records go to `partition_for(group)` and that partition's leader coordinates the group. Each
+//! partition loaded here has its own log and state (`Part`).
 
 use std::collections::{BTreeMap, HashMap};
-use std::fs::{self, File, OpenOptions};
-use std::io::{self, Write};
-use std::os::unix::fs::FileExt;
+use std::fs;
+use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicI32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
-use crate::cluster::{Records, Sink};
+use crate::cluster::Sink;
+use crate::coord_log::{self, Log};
 
 use uuid::Uuid;
 
@@ -95,74 +98,25 @@ pub struct MemberMeta {
     pub assignment: bytes::Bytes,
 }
 
-struct Log {
-    file: Arc<File>,
-    size: u64,
+/// One coordinator partition: its log and the state replayed from it.
+struct Part {
+    /// Writers hold this across write + apply, so memory changes in log order and readers never
+    /// see an offset that isn't durable yet.
+    // Limit: commits to one partition are serialized, one write each; batch concurrent commits if commit rate matters
+    log: tokio::sync::Mutex<Log>,
+    mem: Mutex<Mem>,
 }
 
 pub struct Offsets {
-    /// Writers hold this across write + fsync + apply, so memory changes in file order and
-    /// readers never see an offset that isn't durable yet.
-    // Limit: commits are serialized, one fsync each; batch concurrent commits into one fsync if commit rate matters
-    log: tokio::sync::Mutex<Log>,
-    map: Mutex<Mem>,
+    /// The partitions this node coordinates: partition 0 alone on a single node; in a cluster
+    /// those of `__consumer_offsets` it leads and has loaded.
+    parts: Mutex<BTreeMap<i32, Arc<Part>>>,
+    /// Partitions of `__consumer_offsets` (1 on a single node): a group's records go to
+    /// `partition_for(group, count)`, as Kafka's GroupCoordinator.partitionFor.
+    count: AtomicI32,
     sink: std::sync::OnceLock<Sink>,
     dir: PathBuf,
-    compaction: Compaction,
-}
-
-/// When to rewrite a coordinator log as a snapshot of its state: once the records written since
-/// the last snapshot exceed both `min` bytes and the snapshot's size, so rewriting costs at most
-/// as much again as writing (Kafka: the log cleaner's min.cleanable.dirty.ratio 0.5).
-pub(crate) struct Compaction {
-    pub(crate) min: AtomicU64,
-    written: AtomicU64,
-    live: AtomicU64,
-}
-
-impl Compaction {
-    pub(crate) fn new(live: u64, written: u64) -> Compaction {
-        // Test-only override: the cluster tests compact often to exercise it under faults.
-        let min = std::env::var("VAYU_TEST_COMPACT_BYTES").ok().and_then(|v| v.parse().ok()).unwrap_or(COMPACT_MIN);
-        Compaction { min: AtomicU64::new(min), written: AtomicU64::new(written), live: AtomicU64::new(live) }
-    }
-
-    /// Counts `n` bytes written; true when a snapshot is due (the count starts over).
-    pub(crate) fn wrote(&self, n: usize) -> bool {
-        let written = self.written.fetch_add(n as u64, Ordering::Relaxed) + n as u64;
-        let due = written > self.min.load(Ordering::Relaxed).max(self.live.load(Ordering::Relaxed));
-        if due {
-            self.written.store(0, Ordering::Relaxed);
-        }
-        due
-    }
-
-    /// A reload of `n` bytes from the replicated partition: its records count as written.
-    pub(crate) fn reset(&self, written: usize) {
-        self.live.store(0, Ordering::Relaxed);
-        self.written.store(written as u64, Ordering::Relaxed);
-    }
-
-    pub(crate) fn snapshot_written(&self, n: usize) {
-        self.live.store(n as u64, Ordering::Relaxed);
-    }
-}
-
-pub(crate) const COMPACT_MIN: u64 = 64 << 20;
-
-/// Writes `data` as `dir/name` atomically (temp file, fsync, rename, directory fsync) and
-/// returns the new file, open for appends at `data.len()`. Until the rename the old file stays.
-pub(crate) fn replace_file(dir: &Path, name: &str, data: &[u8]) -> io::Result<File> {
-    let tmp = dir.join(format!("{name}.tmp"));
-    let mut f = OpenOptions::new().read(true).write(true).create(true).truncate(true).open(&tmp)?;
-    f.write_all(data)?;
-    f.sync_all()?;
-    fs::rename(&tmp, dir.join(name))?;
-    // The old file is gone from the directory: carrying on with it would lose later writes.
-    if let Err(e) = File::open(dir).and_then(|d| d.sync_all()) {
-        fatal("fsync the directory after replacing a log", e);
-    }
-    Ok(f)
+    compact_min: AtomicU64,
 }
 
 #[derive(Default)]
@@ -453,11 +407,6 @@ fn snapshot(map: &Mem) -> Vec<u8> {
     buf
 }
 
-fn fatal(what: &str, e: io::Error) -> ! {
-    tracing::error!("{what} failed: {e}; exiting to avoid data loss");
-    std::process::exit(1);
-}
-
 impl Offsets {
     pub fn open(dir: &Path) -> io::Result<Offsets> {
         fs::create_dir_all(dir)?;
@@ -484,65 +433,82 @@ impl Offsets {
         // Compact on open: rewrite only live state when the log holds anything else.
         let live: usize = map.offsets.values().map(|g: &GroupOffsets| g.len()).sum();
         let pending: usize = map.pending.values().map(Vec::len).sum();
-        let mut size = at as u64;
-        let file =
-            if records != live + map.groups.len() + map.consumer.len() + pending + map.share.len() || at < data.len() {
-                let buf = snapshot(&map);
-                size = buf.len() as u64;
-                replace_file(dir, FILE, &buf)?
-            } else {
-                let file = OpenOptions::new().read(true).write(true).create(true).truncate(false).open(&path)?;
-                if size == 0 {
-                    File::open(dir)?.sync_all()?; // make a freshly created file's directory entry durable
-                }
-                file
-            };
+        let stale = records != live + map.groups.len() + map.consumer.len() + pending + map.share.len();
+        let log = coord_log::open_file(dir, FILE, at, (stale || at < data.len()).then(|| snapshot(&map)))?;
         tracing::info!(
             "loaded {live} committed offsets for {} groups, {} group memberships",
             map.offsets.len(),
             map.groups.len() + map.consumer.len()
         );
+        let part = Arc::new(Part { log: tokio::sync::Mutex::new(log), mem: Mutex::new(map) });
         Ok(Offsets {
-            log: tokio::sync::Mutex::new(Log { file: Arc::new(file), size }),
-            map: Mutex::new(map),
+            parts: Mutex::new(BTreeMap::from([(0, part)])),
+            count: AtomicI32::new(1),
             sink: std::sync::OnceLock::new(),
             dir: dir.to_path_buf(),
-            compaction: Compaction::new(size, 0),
+            compact_min: AtomicU64::new(coord_log::compact_min()),
         })
     }
 
     #[cfg(test)]
     pub(crate) fn compaction_min(&self, bytes: u64) {
-        self.compaction.min.store(bytes, Ordering::Relaxed);
+        self.compact_min.store(bytes, Ordering::Relaxed);
     }
 
-    /// Cluster mode: write records to `sink` instead of the local file.
+    /// Cluster mode: records go to `sink`; nothing is served until a partition is loaded.
     pub fn set_sink(&self, sink: Sink) {
         let _ = self.sink.set(sink);
+        self.parts.lock().unwrap().clear();
     }
 
-    /// Cluster mode: replaces everything in memory with the frames read back from the replicated
-    /// partition (a new coordinator loading, Kafka's GroupMetadataManager.loadGroupsAndOffsets).
-    pub fn reload(&self, frames: &[u8]) {
+    /// Cluster mode: the partition count of `__consumer_offsets` (fixed once it exists).
+    pub fn set_partitions(&self, n: i32) {
+        self.count.store(n.max(1), Ordering::Relaxed);
+    }
+
+    /// The coordinator partition of a group.
+    pub fn partition(&self, group: &str) -> i32 {
+        crate::cluster::partition_for(group, self.count.load(Ordering::Relaxed))
+    }
+
+    /// Cluster mode: partition `p` as read back from the replicated log (a new coordinator
+    /// loading, Kafka's GroupMetadataManager.loadGroupsAndOffsets); replaces what was loaded.
+    pub fn reload(&self, p: i32, frames: &[u8]) {
         let mut map = Mem::default();
         let mut at = 0;
         while let Some(hdr) = frames.get(at..at + 8) {
             let len = u32::from_be_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]) as usize;
             let crc = u32::from_be_bytes([hdr[4], hdr[5], hdr[6], hdr[7]]);
-            let Some(p) = frames.get(at + 8..at + 8 + len) else { break };
-            match (crc32c::crc32c(p) == crc).then(|| parse(p)).flatten() {
+            let Some(rec) = frames.get(at + 8..at + 8 + len) else { break };
+            match (crc32c::crc32c(rec) == crc).then(|| parse(rec)).flatten() {
                 Some(rec) => apply(&mut map, rec),
-                None => tracing::warn!("{}: skipping a corrupt offsets record", crate::cluster::OFFSETS_TOPIC),
+                None => tracing::warn!("{}-{p}: skipping a corrupt offsets record", crate::cluster::OFFSETS_TOPIC),
             }
             at += 8 + len;
         }
-        *self.map.lock().unwrap() = map;
-        self.compaction.reset(frames.len());
+        let part = Part { log: tokio::sync::Mutex::new(Log::replicated(frames.len())), mem: Mutex::new(map) };
+        self.parts.lock().unwrap().insert(p, Arc::new(part));
     }
 
-    /// Every group with committed offsets or stored metadata, with its metadata.
-    pub fn groups(&self) -> Vec<(String, Stored)> {
-        let map = self.map.lock().unwrap();
+    /// Cluster mode: no longer the coordinator of partition `p`.
+    pub fn unload(&self, p: i32) {
+        self.parts.lock().unwrap().remove(&p);
+    }
+
+    fn part(&self, p: i32) -> Option<Arc<Part>> {
+        self.parts.lock().unwrap().get(&p).cloned()
+    }
+
+    /// Reads the state of the group's partition (None: not loaded here).
+    fn mem<T>(&self, group: &str, f: impl FnOnce(&Mem) -> T) -> Option<T> {
+        let part = self.part(self.partition(group))?;
+        Some(f(&part.mem.lock().unwrap()))
+    }
+
+    /// Every group of partition `p` with committed offsets or stored metadata, with its metadata.
+    pub fn groups(&self, p: i32) -> Vec<(String, Stored)> {
+        let Some(part) = self.part(p) else { return vec![] };
+        let map = part.mem.lock().unwrap();
         let ids: std::collections::BTreeSet<&String> =
             map.offsets.keys().chain(map.groups.keys()).chain(map.consumer.keys()).collect();
         let stored = |g: &String| match (map.groups.get(g), map.consumer.get(g)) {
@@ -554,13 +520,15 @@ impl Offsets {
     }
 
     pub fn get(&self, group: &str, topic: &str, partition: i32) -> Option<Committed> {
-        self.map.lock().unwrap().offsets.get(group)?.get(&(topic.to_string(), partition)).cloned()
+        self.mem(group, |m| m.offsets.get(group)?.get(&(topic.to_string(), partition)).cloned()).flatten()
     }
 
     /// Every committed offset of the group, ordered by topic then partition.
     pub fn all(&self, group: &str) -> Vec<(String, i32, Committed)> {
-        let map = self.map.lock().unwrap();
-        map.offsets.get(group).map_or(vec![], |g| g.iter().map(|((t, p), c)| (t.clone(), *p, c.clone())).collect())
+        self.mem(group, |m| {
+            m.offsets.get(group).map_or(vec![], |g| g.iter().map(|((t, p), c)| (t.clone(), *p, c.clone())).collect())
+        })
+        .unwrap_or_default()
     }
 
     /// Copies only the fields used by Kafka's ConsumerGroupCommand lag calculation.
@@ -569,68 +537,73 @@ impl Offsets {
         use std::ops::Bound::{Excluded, Included, Unbounded};
         // Copy short pages, releasing the coordinator mutex between them. Resume strictly
         // after the last key, even if a concurrent delete removed that group or partition.
+        // Coordinator partitions in order, each in group order.
         const PAGE: usize = 64;
-        let mut cursor: Option<(String, (String, i32))> = None;
         let mut rows = Vec::new();
         let mut truncated = false;
         let mut examined = 0usize;
-        loop {
-            let map = self.map.lock().unwrap();
-            let start = cursor.as_ref().map_or(Unbounded, |(g, _)| Included(g));
-            let mut next = None;
-            'page: for (group, offsets) in map.offsets.range::<String, _>((start, Unbounded)) {
-                let after = cursor.as_ref().filter(|(g, _)| g == group).map_or(Unbounded, |(_, k)| Excluded(k));
-                for (key, committed) in offsets.range::<(String, i32), _>((after, Unbounded)) {
-                    if examined == LAG_LIMIT {
-                        return (rows, true);
-                    }
-                    examined += 1;
-                    let (topic, partition) = key;
-                    // Limit: longer IDs remain usable via Kafka. Legacy records have no
-                    // topic identity and cannot safely be attributed after name reuse.
-                    match committed.topic_id {
-                        Some(id) if group.len() <= 255 && topic.len() <= 249 => {
-                            if *partition >= 0 && committed.offset >= 0 {
-                                rows.push(LagOffset {
-                                    group: group.clone(),
-                                    topic: topic.clone(),
-                                    partition: *partition,
-                                    id,
-                                    committed: committed.offset,
-                                });
-                            }
+        let parts: Vec<Arc<Part>> = self.parts.lock().unwrap().values().cloned().collect();
+        for part in parts {
+            let mut cursor: Option<(String, (String, i32))> = None;
+            loop {
+                let map = part.mem.lock().unwrap();
+                let start = cursor.as_ref().map_or(Unbounded, |(g, _)| Included(g));
+                let mut next = None;
+                'page: for (group, offsets) in map.offsets.range::<String, _>((start, Unbounded)) {
+                    let after = cursor.as_ref().filter(|(g, _)| g == group).map_or(Unbounded, |(_, k)| Excluded(k));
+                    for (key, committed) in offsets.range::<(String, i32), _>((after, Unbounded)) {
+                        if examined == LAG_LIMIT {
+                            return (rows, true);
                         }
-                        _ => truncated = true,
-                    }
-                    if examined.is_multiple_of(PAGE) {
-                        next = Some((group.clone(), key.clone()));
-                        break 'page;
+                        examined += 1;
+                        let (topic, partition) = key;
+                        // Limit: longer IDs remain usable via Kafka. Legacy records have no
+                        // topic identity and cannot safely be attributed after name reuse.
+                        match committed.topic_id {
+                            Some(id) if group.len() <= 255 && topic.len() <= 249 => {
+                                if *partition >= 0 && committed.offset >= 0 {
+                                    rows.push(LagOffset {
+                                        group: group.clone(),
+                                        topic: topic.clone(),
+                                        partition: *partition,
+                                        id,
+                                        committed: committed.offset,
+                                    });
+                                }
+                            }
+                            _ => truncated = true,
+                        }
+                        if examined.is_multiple_of(PAGE) {
+                            next = Some((group.clone(), key.clone()));
+                            break 'page;
+                        }
                     }
                 }
+                drop(map);
+                if next.is_none() {
+                    break;
+                }
+                cursor = next;
             }
-            drop(map);
-            if next.is_none() {
-                return (rows, truncated);
-            }
-            cursor = next;
         }
+        (rows, truncated)
     }
 
-    /// Durably records the commits; they become visible once fsynced.
+    /// Durably records the commits; they become visible once written.
     pub async fn commit(&self, group: &str, entries: Vec<(String, i32, Committed)>) -> io::Result<()> {
         let recs = entries.into_iter().map(|(t, p, c)| Rec::Commit(group.to_string(), t, p, c)).collect();
-        self.append(recs).await
+        self.append(group, recs).await
     }
 
     /// Durably records a group's metadata snapshot, taken by `snapshot` once this writer holds the
     /// log: snapshots are written in the order they are taken, so a later one never loses to an
     /// earlier one. Returns whether there was anything to write.
-    pub async fn store_with(&self, snapshot: impl FnOnce() -> Option<(String, Meta)>) -> io::Result<bool> {
+    pub async fn store_with(&self, group: &str, snapshot: impl FnOnce() -> Option<Meta>) -> io::Result<bool> {
         let mut wrote = false;
-        self.append_with(|| {
-            let rec = snapshot().map(|(g, m)| match m {
-                Meta::Classic(m) => Rec::Group(g, m),
-                Meta::Consumer(c) => Rec::Consumer(g, c),
+        self.append_with(self.partition(group), |_| {
+            let rec = snapshot().map(|m| match m {
+                Meta::Classic(m) => Rec::Group(group.to_string(), m),
+                Meta::Consumer(c) => Rec::Consumer(group.to_string(), c),
             });
             wrote = rec.is_some();
             rec.into_iter().collect()
@@ -643,34 +616,33 @@ impl Offsets {
     /// transaction commits (`end_txn`).
     pub async fn txn_commit(&self, pid: i64, group: &str, entries: Vec<(String, i32, Committed)>) -> io::Result<()> {
         let recs = entries.into_iter().map(|(t, p, c)| Rec::TxnCommit(pid, group.to_string(), t, p, c)).collect();
-        self.append(recs).await
+        self.append(group, recs).await
     }
 
-    /// The transaction of `pid` ended (its marker for the offsets partition): its pending
-    /// commits apply (`commit`) or are dropped.
-    pub async fn end_txn(&self, pid: i64, commit: bool) -> io::Result<()> {
-        if !self.map.lock().unwrap().pending.contains_key(&pid) {
-            return Ok(());
-        }
-        self.append(vec![Rec::TxnEnd(pid, commit)]).await
+    /// The transaction of `pid` ended (its marker for offsets partition `p`): its pending commits
+    /// there apply (`commit`) or are dropped. Err: `p` is not loaded here, or the write failed.
+    pub async fn end_txn(&self, pid: i64, commit: bool, p: i32) -> io::Result<()> {
+        self.append_with(p, |m| if m.pending.contains_key(&pid) { vec![Rec::TxnEnd(pid, commit)] } else { vec![] })
+            .await
     }
 
     /// A transaction has an offset of this group and partition pending (OffsetFetch with
     /// require_stable answers UNSTABLE_OFFSET_COMMIT then).
     pub fn pending(&self, group: &str, topic: &str, partition: i32) -> bool {
-        let map = self.map.lock().unwrap();
-        map.pending.values().flatten().any(|(g, t, p, _)| g == group && t == topic && *p == partition)
+        self.mem(group, |m| {
+            m.pending.values().flatten().any(|(g, t, p, _)| g == group && t == topic && *p == partition)
+        })
+        .unwrap_or(false)
     }
 
     pub async fn delete_group(&self, group: &str) -> io::Result<()> {
-        self.append(vec![Rec::Delete(group.to_string())]).await
+        self.append(group, vec![Rec::Delete(group.to_string())]).await
     }
 
     /// OffsetDelete: forgets the committed and pending offsets of these partitions; writes only
     /// for those that have one.
     pub async fn delete_offsets(&self, group: &str, parts: Vec<(String, i32)>) -> io::Result<()> {
-        let recs = {
-            let map = self.map.lock().unwrap();
+        self.append_with(self.partition(group), |map| {
             let has = |t: &String, p: i32| {
                 map.offsets.get(group).is_some_and(|o| o.contains_key(&(t.clone(), p)))
                     || map.pending.values().flatten().any(|(g, pt, pp, _)| g == group && pt == t && *pp == p)
@@ -682,42 +654,57 @@ impl Offsets {
                     let tombstone = Committed { offset: -1, leader_epoch: -1, metadata: String::new(), topic_id: None };
                     Rec::Commit(group.to_string(), t, p, tombstone)
                 })
-                .collect::<Vec<_>>()
-        };
-        if recs.is_empty() {
-            return Ok(());
-        }
-        self.append(recs).await
+                .collect()
+        })
+        .await
     }
 
-    /// Forgets every group's offsets for a deleted topic, so a topic later created with the same
-    /// name starts with no committed offsets (Kafka: GroupCoordinator.onPartitionsDeleted).
+    /// Forgets every group's offsets for a deleted topic, in every partition loaded here, so a
+    /// topic later created with the same name starts with no committed offsets (Kafka:
+    /// GroupCoordinator.onPartitionsDeleted).
     pub async fn delete_topic(&self, topic: &str) -> io::Result<()> {
-        let used = self.map.lock().unwrap().offsets.values().any(|g| g.keys().any(|(t, _)| t == topic));
-        if !used {
-            return Ok(());
+        let loaded: Vec<i32> = self.parts.lock().unwrap().keys().copied().collect();
+        for p in loaded {
+            self.append_with(p, |m| {
+                let used = m.offsets.values().any(|g| g.keys().any(|(t, _)| t == topic));
+                if used { vec![Rec::DeleteTopic(topic.to_string())] } else { vec![] }
+            })
+            .await?;
         }
-        self.append(vec![Rec::DeleteTopic(topic.to_string())]).await
+        Ok(())
     }
 
-    /// Reads the share-group state (share.rs).
-    pub fn share<T>(&self, f: impl FnOnce(&crate::share::state::Store) -> T) -> T {
-        f(&self.map.lock().unwrap().share)
+    /// Reads the share-group state of the group's partition (empty when not loaded here).
+    pub fn share<T>(&self, group: &str, f: impl FnOnce(&crate::share::state::Store) -> T) -> T {
+        match self.part(self.partition(group)) {
+            Some(part) => f(&part.mem.lock().unwrap().share),
+            None => f(&Default::default()),
+        }
     }
 
-    /// Durably records share-group records (share.rs).
-    pub async fn append_share(&self, recs: Vec<crate::share::state::Rec>) -> io::Result<()> {
-        self.append(recs.into_iter().map(Rec::Share).collect()).await
+    /// Reads the share-group state of every partition loaded here.
+    pub fn share_all(&self, mut f: impl FnMut(&crate::share::state::Store)) {
+        let parts: Vec<Arc<Part>> = self.parts.lock().unwrap().values().cloned().collect();
+        for part in parts {
+            f(&part.mem.lock().unwrap().share);
+        }
     }
 
-    async fn append(&self, recs: Vec<Rec>) -> io::Result<()> {
-        self.append_with(|| recs).await
+    /// Durably records share-group records of `group` (share.rs).
+    pub async fn append_share(&self, group: &str, recs: Vec<crate::share::state::Rec>) -> io::Result<()> {
+        self.append(group, recs.into_iter().map(Rec::Share).collect()).await
     }
 
-    /// Appends the records `recs` returns once the log is held (none: nothing to do).
-    async fn append_with(&self, recs: impl FnOnce() -> Vec<Rec>) -> io::Result<()> {
-        let mut log = self.log.lock().await;
-        let recs = recs();
+    async fn append(&self, group: &str, recs: Vec<Rec>) -> io::Result<()> {
+        self.append_with(self.partition(group), |_| recs).await
+    }
+
+    /// Appends to partition `p` the records `recs` returns once its log is held (none: nothing
+    /// to do), applies them, and compacts the log when due.
+    async fn append_with(&self, p: i32, recs: impl FnOnce(&Mem) -> Vec<Rec>) -> io::Result<()> {
+        let part = self.part(p).ok_or_else(|| io::Error::other(format!("offsets partition {p} is not loaded here")))?;
+        let mut log = part.log.lock().await;
+        let recs = { recs(&part.mem.lock().unwrap()) };
         if recs.is_empty() {
             return Ok(());
         }
@@ -731,69 +718,16 @@ impl Offsets {
         for r in &recs {
             frame(&mut buf, r);
         }
-        let n = buf.len();
-        if let Some(sink) = self.sink.get() {
-            sink(Records::Append(buf)).await?;
-            {
-                let mut map = self.map.lock().unwrap();
-                for r in recs {
-                    apply(&mut map, r);
-                }
-            }
-            self.compact_if_due(&mut log, n).await;
-            return Ok(());
-        }
-        if let Err(e) = log.file.write_all_at(&buf, log.size) {
-            if let Err(e) = log.file.set_len(log.size) {
-                fatal("truncate offsets log after failed append", e);
-            }
-            return Err(e);
-        }
-        log.size += buf.len() as u64;
-        let f = log.file.clone();
-        // A panic in the blocking task is no more trustworthy than an fsync error.
-        if let Err(e) =
-            tokio::task::spawn_blocking(move || f.sync_data()).await.unwrap_or_else(|e| Err(io::Error::other(e)))
+        log.append(self.sink.get(), p, buf, "the offsets log").await?;
         {
-            fatal("fsync offsets log", e);
-        }
-        {
-            let mut map = self.map.lock().unwrap();
+            let mut map = part.mem.lock().unwrap();
             for r in recs {
                 apply(&mut map, r);
             }
         }
-        self.compact_if_due(&mut log, n).await;
+        let min = self.compact_min.load(Ordering::Relaxed);
+        log.compact_if_due(self.sink.get(), p, min, (&self.dir, FILE), || snapshot(&part.mem.lock().unwrap())).await;
         Ok(())
-    }
-
-    /// After a write of `n` bytes, holding the log: rewrites it as a snapshot when due. Memory
-    /// matches the log here, so the snapshot holds every acknowledged write. A failure only
-    /// leaves the log longer.
-    async fn compact_if_due(&self, log: &mut Log, n: usize) {
-        if !self.compaction.wrote(n) {
-            return;
-        }
-        let buf = { snapshot(&self.map.lock().unwrap()) };
-        let len = buf.len();
-        let res = match self.sink.get() {
-            Some(sink) => sink(Records::Snapshot(buf)).await,
-            None => {
-                let dir = self.dir.clone();
-                match tokio::task::spawn_blocking(move || replace_file(&dir, FILE, &buf)).await {
-                    Ok(Ok(file)) => {
-                        (log.file, log.size) = (Arc::new(file), len as u64);
-                        Ok(())
-                    }
-                    Ok(Err(e)) => Err(e),
-                    Err(e) => Err(io::Error::other(e)),
-                }
-            }
-        };
-        match res {
-            Ok(()) => self.compaction.snapshot_written(len),
-            Err(e) => tracing::warn!("compacting the offsets log failed, retrying later: {e}"),
-        }
     }
 }
 
@@ -812,12 +746,12 @@ mod tests {
     }
 
     async fn store(o: &Offsets, g: &str, m: GroupMeta) {
-        assert!(o.store_with(|| Some((g.into(), Meta::Classic(m)))).await.unwrap());
+        assert!(o.store_with(g, || Some(Meta::Classic(m))).await.unwrap());
     }
 
     async fn store_consumer(o: &Offsets, g: &str, snapshot: &'static [u8]) {
         let snapshot = bytes::Bytes::from_static(snapshot);
-        assert!(o.store_with(|| Some((g.into(), Meta::Consumer(snapshot)))).await.unwrap());
+        assert!(o.store_with(g, || Some(Meta::Consumer(snapshot))).await.unwrap());
     }
 
     /// OffsetMetadataManagerTest.testReplay: old records have no UUID. Both types survive
@@ -825,18 +759,19 @@ mod tests {
     #[tokio::test]
     async fn lag_requires_a_complete_commit_identity() {
         let dir = tmpdir("lag-compat");
-        let o = Offsets::open(&dir).unwrap();
         let legacy = Committed { topic_id: None, ..c(3) };
         let mut bytes = Vec::new();
         frame(&mut bytes, &Rec::Commit("a".into(), "t".into(), 0, legacy.clone()));
-        o.reload(&bytes);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join(FILE), &bytes).unwrap();
+        let o = Offsets::open(&dir).unwrap();
         assert_eq!(o.get("a", "t", 0), Some(legacy.clone()));
         assert!(matches!(o.lag_offsets(), (rows, true) if rows.is_empty()));
         bytes.push(1);
         assert!(parse(&bytes[8..]).is_none());
         o.commit("a", vec![("t".into(), 0, legacy.clone())]).await.unwrap();
         o.txn_commit(3, "b", vec![("t".into(), 2, c(7))]).await.unwrap();
-        o.end_txn(3, true).await.unwrap();
+        o.end_txn(3, true, 0).await.unwrap();
         drop(o);
         for _ in 0..2 {
             let o = Offsets::open(&dir).unwrap();
@@ -875,7 +810,7 @@ mod tests {
         o.commit("bad-partition", vec![("t".into(), -1, c(0))]).await.unwrap();
         o.txn_commit(13, "bad-offset", vec![("t".into(), 0, c(-92))]).await.unwrap();
         assert!(matches!(o.lag_offsets(), (rows, true) if rows.is_empty()));
-        o.end_txn(13, true).await.unwrap();
+        o.end_txn(13, true, 0).await.unwrap();
         assert!(matches!(o.lag_offsets(), (rows, true) if rows.is_empty()));
         o.delete_group(&"x".repeat(256)).await.unwrap();
         o.commit(&"y".repeat(255), vec![("t".into(), 0, c(0))]).await.unwrap();
@@ -894,7 +829,7 @@ mod tests {
         store_consumer(&o, "up", b"{\"v\":1}").await;
         store_consumer(&o, "down", b"{}").await;
         store(&o, "down", GroupMeta { generation: 1, ..classic.clone() }).await;
-        assert!(!o.store_with(|| None).await.unwrap());
+        assert!(!o.store_with("down", || None).await.unwrap());
         drop(o);
         for _ in 0..2 {
             let o = Offsets::open(&dir).unwrap();
@@ -902,7 +837,7 @@ mod tests {
                 ("down".to_string(), Stored::Classic(GroupMeta { generation: 1, ..classic.clone() })),
                 ("up".to_string(), Stored::Consumer(bytes::Bytes::from_static(b"{\"v\":1}"))),
             ];
-            assert_eq!(o.groups(), want);
+            assert_eq!(o.groups(0), want);
         }
         fs::remove_dir_all(&dir).unwrap();
     }
@@ -913,7 +848,7 @@ mod tests {
     async fn log_compacts_while_running() {
         let dir = tmpdir("running");
         let o = Offsets::open(&dir).unwrap();
-        o.compaction.min.store(4000, Ordering::Relaxed);
+        o.compaction_min(4000);
         let meta = GroupMeta { generation: 7, protocol_type: "consumer".into(), ..Default::default() };
         store(&o, "g", meta.clone()).await;
         o.commit("gone", vec![("t".into(), 0, c(5))]).await.unwrap();
@@ -926,11 +861,54 @@ mod tests {
         drop(o);
         let o = Offsets::open(&dir).unwrap();
         assert_eq!(o.get("g", "t", 0), Some(c(999)));
-        assert_eq!(o.groups(), vec![("g".to_string(), Stored::Classic(meta))]);
+        assert_eq!(o.groups(0), vec![("g".to_string(), Stored::Classic(meta))]);
         assert!(o.pending("g", "t", 1));
-        o.end_txn(9, true).await.unwrap();
+        o.end_txn(9, true, 0).await.unwrap();
         assert_eq!(o.get("g", "t", 1), Some(c(40)));
         fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Cluster mode with several coordinator partitions: each group's records go to its own
+    /// partition; a transaction marker for one partition settles only the commits pending there;
+    /// unloading a partition leaves the others.
+    #[tokio::test]
+    async fn partitions_are_independent() {
+        use std::sync::Mutex as M;
+        let dir = tmpdir("partitions");
+        let o = Offsets::open(&dir).unwrap();
+        let written: Arc<M<Vec<(i32, bool)>>> = Default::default();
+        let w = written.clone();
+        o.set_sink(Arc::new(move |p, r| {
+            w.lock().unwrap().push((p, matches!(r, crate::cluster::Records::Snapshot(_))));
+            Box::pin(async { Ok(()) })
+        }));
+        o.set_partitions(16);
+        let (g1, g2) = (
+            "group-1",
+            (2..).map(|i| format!("group-{i}")).find(|g| o.partition(g) != o.partition("group-1")).unwrap(),
+        );
+        let (p1, p2) = (o.partition(g1), o.partition(&g2));
+        assert!(o.commit(g1, vec![("t".into(), 0, c(1))]).await.is_err(), "partition not loaded");
+        o.reload(p1, &[]);
+        o.reload(p2, &[]);
+        o.commit(g1, vec![("t".into(), 0, c(1))]).await.unwrap();
+        o.commit(&g2, vec![("t".into(), 0, c(2))]).await.unwrap();
+        o.txn_commit(5, g1, vec![("t".into(), 1, c(10))]).await.unwrap();
+        o.txn_commit(5, &g2, vec![("t".into(), 1, c(20))]).await.unwrap();
+        assert_eq!(*written.lock().unwrap(), [(p1, false), (p2, false), (p1, false), (p2, false)]);
+        o.end_txn(5, true, p1).await.unwrap();
+        assert_eq!(o.get(g1, "t", 1), Some(c(10)));
+        assert_eq!(o.get(&g2, "t", 1), None);
+        assert!(o.pending(&g2, "t", 1), "the other partition's commit waits for its own marker");
+        o.end_txn(5, false, p2).await.unwrap();
+        assert!(!o.pending(&g2, "t", 1));
+        assert_eq!(o.groups(p1).len(), 1);
+        o.unload(p1);
+        assert_eq!(o.get(g1, "t", 0), None);
+        assert_eq!(o.get(&g2, "t", 0), Some(c(2)));
+        assert_eq!(o.lag_offsets().0.len(), 1);
+        assert!(o.end_txn(5, true, p1).await.is_err());
+        fs::remove_dir_all(&dir).ok();
     }
 
     /// OffsetMetadataManagerTest.testReplay / testReplayWithTombstone: commits, group deletes and
@@ -986,7 +964,7 @@ mod tests {
         for _ in 0..2 {
             // the second open reads the log the first one compacted
             let o = Offsets::open(&dir).unwrap();
-            assert_eq!(o.groups(), vec![("g".into(), Stored::Classic(meta(3, vec![member("m1"), member("m2")])))]);
+            assert_eq!(o.groups(0), vec![("g".into(), Stored::Classic(meta(3, vec![member("m1"), member("m2")])))]);
             assert_eq!(o.get("g", "t", 0), Some(c(9)));
         }
         fs::remove_dir_all(&dir).unwrap();
@@ -1004,8 +982,8 @@ mod tests {
         o.txn_commit(9, "g", vec![("t".into(), 2, c(7))]).await.unwrap();
         assert_eq!(o.get("g", "t", 0), None);
         assert!(o.pending("g", "t", 0));
-        o.end_txn(7, true).await.unwrap();
-        o.end_txn(8, false).await.unwrap();
+        o.end_txn(7, true, 0).await.unwrap();
+        o.end_txn(8, false, 0).await.unwrap();
         assert_eq!(o.get("g", "t", 0), Some(c(5)));
         assert_eq!(o.get("g", "t", 1), None);
         assert!(!o.pending("g", "t", 0) && !o.pending("g", "t", 1));
@@ -1013,7 +991,7 @@ mod tests {
         let o = Offsets::open(&dir).unwrap();
         assert_eq!(o.get("g", "t", 0), Some(c(5)));
         assert!(o.pending("g", "t", 2));
-        o.end_txn(9, true).await.unwrap();
+        o.end_txn(9, true, 0).await.unwrap();
         assert_eq!(o.get("g", "t", 2), Some(c(7)));
         fs::remove_dir_all(&dir).unwrap();
     }
@@ -1050,6 +1028,7 @@ mod tests {
         drop(o);
         let mut bytes = fs::read(dir.join(FILE)).unwrap();
         bytes[good + 9] ^= 1;
+        fs::create_dir_all(&dir).unwrap();
         fs::write(dir.join(FILE), &bytes).unwrap();
         let o = Offsets::open(&dir).unwrap();
         assert_eq!(o.all("g"), vec![("t".into(), 0, c(1))]);
@@ -1059,6 +1038,7 @@ mod tests {
         bytes.extend((p.len() as u32).to_be_bytes());
         bytes.extend(crc32c::crc32c(&p).to_be_bytes());
         bytes.extend(p);
+        fs::create_dir_all(&dir).unwrap();
         fs::write(dir.join(FILE), &bytes).unwrap();
         let o = Offsets::open(&dir).unwrap();
         assert_eq!(o.all("g").len(), 1);
@@ -1087,18 +1067,20 @@ mod tests {
         sp.acquire(&member, &[(0, 9)], 500, &lim, std::time::Instant::now());
         let acks = [crate::share::partition::Ack { first: 0, last: 4, types: vec![1] }];
         sp.acknowledge("m", &acks, &lim, std::time::Instant::now()).unwrap();
-        o.append_share(vec![S::Group("sg".into(), GroupRec { epoch: 1, configs: Default::default() })]).await.unwrap();
-        o.append_share(vec![S::State("sg".into(), t, 0, SharePartition::new(0, 1, 0).snapshot())]).await.unwrap();
-        o.append_share(vec![S::State("sg".into(), t, 0, sp.snapshot())]).await.unwrap();
-        o.append_share(vec![S::Group("gone".into(), GroupRec::default())]).await.unwrap();
-        o.append_share(vec![S::State("gone".into(), t, 0, sp.snapshot())]).await.unwrap();
+        o.append_share("sg", vec![S::Group("sg".into(), GroupRec { epoch: 1, configs: Default::default() })])
+            .await
+            .unwrap();
+        o.append_share("sg", vec![S::State("sg".into(), t, 0, SharePartition::new(0, 1, 0).snapshot())]).await.unwrap();
+        o.append_share("sg", vec![S::State("sg".into(), t, 0, sp.snapshot())]).await.unwrap();
+        o.append_share("gone", vec![S::Group("gone".into(), GroupRec::default())]).await.unwrap();
+        o.append_share("gone", vec![S::State("gone".into(), t, 0, sp.snapshot())]).await.unwrap();
         o.delete_group("gone").await.unwrap();
         drop(o);
         for _ in 0..2 {
             let o = Offsets::open(&dir).unwrap(); // the second open reads the compacted file
-            let (parts, groups) = o.share(|s| (s.partitions("sg"), s.groups.len()));
+            let (parts, groups) = o.share("sg", |s| (s.partitions("sg"), s.groups.len()));
             assert_eq!((parts.len(), groups), (1, 1));
-            assert!(o.share(|s| s.partitions("gone").is_empty()));
+            assert!(o.share("gone", |s| s.partitions("gone").is_empty()));
             let mut back = SharePartition::load(&parts[0].2, 1);
             assert_eq!((back.start(), back.end()), (5, 10));
             assert_eq!(back.acquire(&member, &[(0, 9)], 500, &lim, std::time::Instant::now()), vec![(5, 9, 2)]);

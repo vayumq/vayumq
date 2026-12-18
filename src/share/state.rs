@@ -6,9 +6,10 @@
 //! share-group records of GroupMetadataManager over `__consumer_offsets`).
 //!
 //! VayuMQ keeps these records in the same log as committed offsets (`group/offsets.rs`:
-//! `consumer_offsets.log` on a single node, `__consumer_offsets-0` replicated with acks=all in a
-//! cluster), as record type 10, so the group coordinator is also the share coordinator and one
-//! load after a failover brings back groups, offsets and share state together.
+//! `consumer_offsets.log` on a single node, the group's partition of `__consumer_offsets`
+//! replicated with acks=all in a cluster), as record type 10, so the group coordinator is also
+//! the share coordinator and one load after a failover brings back groups, offsets and share
+//! state together.
 //!
 //! Records (payload after the type byte 10):
 //!   `0 | group | epoch i32 | n u32 | n x (key | value)`       a share group: epoch and group configs
@@ -73,6 +74,15 @@ pub enum Rec {
 pub struct Store {
     pub groups: HashMap<String, GroupRec>,
     pub parts: HashMap<(String, Uuid, i32), Snapshot>,
+}
+
+impl Rec {
+    /// The share group a record belongs to (its coordinator partition follows from it).
+    pub fn group(&self) -> &str {
+        match self {
+            Rec::Group(g, _) | Rec::State(g, ..) | Rec::DeleteTopic(g, _) => g,
+        }
+    }
 }
 
 impl Store {

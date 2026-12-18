@@ -17,6 +17,7 @@ mod cli;
 mod client;
 mod cluster;
 mod console;
+mod coord_log;
 mod data;
 mod group;
 mod mcp;

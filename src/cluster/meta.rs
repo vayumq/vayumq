@@ -39,9 +39,13 @@ pub const NO_LEADER: i32 = -1;
 /// The newest metadata level this binary reads and writes. Level 1: partition reassignment,
 /// leader elections, broker removal, dynamic broker configs (replication throttles). Level 2:
 /// client quotas. Level 3: manual replica assignment in CreateTopic and AddPartitions.
-/// Level 4: leader leases.
-pub const LEVEL: u32 = 4;
+/// Level 4: leader leases. Level 5: coordinator topics created with `COORDINATOR_PARTITIONS`.
+pub const LEVEL: u32 = 5;
 pub(super) const LEASE_LEVEL: u32 = 4;
+pub(super) const PARTITIONED_LEVEL: u32 = 5;
+/// Partitions of `__consumer_offsets` and `__transaction_state` when created at level 5 (Kafka's
+/// offsets.topic.num.partitions and transaction.state.log.num.partitions default to 50).
+pub const COORDINATOR_PARTITIONS: i32 = 16;
 
 /// Protect the input and the intent from ordinary topic retention and compaction.
 pub(crate) fn check_schedule_configs(name: &str, configs: &BTreeMap<String, String>) -> Reply {
@@ -335,6 +339,13 @@ impl Meta {
 
     pub(super) fn leases_enabled(&self) -> bool {
         self.version >= LEASE_LEVEL
+    }
+
+    /// Every node routes groups and transactional ids by partition (all run level 5+): a
+    /// coordinator topic created now gets `COORDINATOR_PARTITIONS`. Before, a 0.3 node would send
+    /// every group to partition 0.
+    pub fn partitioned_coordinators(&self) -> bool {
+        self.version >= PARTITIONED_LEVEL
     }
 
     /// Unfenced brokers, by id.
