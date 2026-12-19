@@ -364,6 +364,9 @@ then it answers `COORDINATOR_LOAD_IN_PROGRESS` for those groups, other nodes ans
 `NOT_COORDINATOR`, and clients re-discover it. Share groups live in the same records, so a share
 group's coordinator is chosen the same way. A transaction that commits offsets adds the group's
 partition to the transaction (AddOffsetsToTxn); its marker settles the commits pending there.
+When a topic is deleted, each coordinator drops the groups' committed offsets for it once its
+metadata shows the delete, and again after loading a partition, so a topic created later under
+the same name starts with none (commits carry the topic id, so a recreated topic is told apart).
 
 ## Transactions
 
@@ -530,7 +533,6 @@ OffsetFetch and start reporting lag on the next commit.
   more than 64 MiB (or more than the live state, if larger) has been written since the last
   compaction, the coordinator appends a snapshot of its live state and moves the log start to it.
   Commits wait while the snapshot is written.
-- Deleting a topic in a cluster does not drop the committed offsets of that topic in groups yet.
 - The `vayu` CLI routes produce/consume to partition leaders but does not retry on a leader change.
 - Followers don't serve consumers (no KIP-392 rack-aware fetching), no fetch sessions.
 - Fixed timings: heartbeat 500 ms, session timeout 5 s, replica lag 10 s, Raft election

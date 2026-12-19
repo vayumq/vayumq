@@ -378,6 +378,16 @@ impl Coordinator {
         self.offsets.delete_topic(topic).await
     }
 
+    /// Cluster mode: drops the offsets of deleted topics in every partition loaded here
+    /// (`Offsets::drop_deleted`). Err: a write failed; the caller retries on its next pass.
+    pub async fn drop_deleted_topics(&self, live: &HashMap<String, uuid::Uuid>) -> std::io::Result<()> {
+        let loaded: Vec<i32> = self.loaded.lock().unwrap().keys().copied().collect();
+        for p in loaded {
+            self.offsets.drop_deleted(p, live).await?;
+        }
+        Ok(())
+    }
+
     fn join(&self, r: JoinGroupRequest, version: i16, client: (String, String), topics: &dyn Fn() -> Topics) -> Joined {
         let (tx, rx) = oneshot::channel();
         let group_id = r.group_id.0.to_string();

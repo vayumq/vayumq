@@ -551,7 +551,8 @@ async fn alter_topic(
 /// instead of handing consumers offsets from the old one.
 pub async fn delete_topic(b: &Broker, name: &str) -> anyhow::Result<()> {
     if let Some(c) = &b.cluster {
-        // Limit: committed offsets of the deleted topic stay in __consumer_offsets for now
+        // Each coordinator drops the topic's committed offsets once its metadata shows the
+        // delete (the group loop in cluster.rs, `Coordinator::drop_deleted_topics`).
         c.propose(crate::cluster::Cmd::DeleteTopic { name: name.to_string() })
             .await
             .map_err(|(code, msg)| anyhow::anyhow!("delete {name}: error {code}: {msg}"))?;

@@ -1081,6 +1081,8 @@ pub fn run(b: Arc<Broker>, listener: tokio::net::TcpListener, sec: Arc<crate::au
     b.groups.set_sink(sink(&b, OFFSETS_TOPIC));
     let (b2, c2) = (b.clone(), c.clone());
     tokio::spawn(async move {
+        // The topics (name -> id) whose offsets the loaded partitions were last cleaned against.
+        let mut cleaned: Option<HashMap<String, Uuid>> = None;
         loop {
             let n = c2.topic_info(OFFSETS_TOPIC).map_or(0, |(_, n)| n);
             b2.groups.set_partitions(n);
@@ -1088,7 +1090,10 @@ pub fn run(b: Arc<Broker>, listener: tokio::net::TcpListener, sec: Arc<crate::au
                 match b2.store.replica_role(OFFSETS_TOPIC, p) {
                     Some((Role::Leader, e)) if b2.groups.loaded_epoch(p) != Some(e) => {
                         match load_frames(&b2, OFFSETS_TOPIC, p) {
-                            Ok(frames) => b2.groups.load(p, &frames, e),
+                            Ok(frames) => {
+                                b2.groups.load(p, &frames, e);
+                                cleaned = None;
+                            }
                             Err(code) => {
                                 tracing::warn!(
                                     "loading groups from {OFFSETS_TOPIC}-{p} in epoch {e} failed: error {code}"
@@ -1098,6 +1103,15 @@ pub fn run(b: Arc<Broker>, listener: tokio::net::TcpListener, sec: Arc<crate::au
                     }
                     Some((Role::Leader, _)) => {}
                     _ => b2.groups.unload(p),
+                }
+            }
+            // Deleted topics: their committed offsets go too (admin::delete_topic on one node).
+            let live: HashMap<String, Uuid> = c2.meta().topics.iter().map(|(n, t)| (n.clone(), t.id)).collect();
+            // An image that hasn't caught up would make every topic look deleted.
+            if c2.caught_up() && cleaned.as_ref() != Some(&live) {
+                match b2.groups.drop_deleted_topics(&live).await {
+                    Ok(()) => cleaned = Some(live),
+                    Err(e) => tracing::warn!("dropping offsets of deleted topics: {e}; retrying"),
                 }
             }
             tokio::time::sleep(Duration::from_millis(250)).await;

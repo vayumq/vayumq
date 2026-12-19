@@ -37,7 +37,7 @@
 //! records go to `partition_for(group)` and that partition's leader coordinates the group. Each
 //! partition loaded here has its own log and state (`Part`).
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -674,6 +674,36 @@ impl Offsets {
         Ok(())
     }
 
+    /// Cluster mode, partition `p`: forgets the committed offsets of topics deleted from the
+    /// metadata (`live`: name -> topic id), including a topic deleted and created again under the
+    /// same name (the commit's topic id differs). Legacy commits without a topic id are kept
+    /// while the name exists. Kafka: GroupCoordinator.onPartitionsDeleted on every metadata
+    /// delta; running it after a load also covers a delete that happened during a failover.
+    pub async fn drop_deleted(&self, p: i32, live: &HashMap<String, Uuid>) -> io::Result<()> {
+        // ponytail: one batch per sweep; a recreated topic committed by very many groups makes a
+        // large batch. Chunk it if that shows up.
+        self.append_with(p, |m| {
+            let mut gone = BTreeSet::new();
+            let mut recs = vec![];
+            for (g, offsets) in &m.offsets {
+                for ((t, part), c) in offsets {
+                    match live.get(t) {
+                        None => drop(gone.insert(t.clone())),
+                        Some(id) if c.topic_id.is_some_and(|old| old != *id) => {
+                            let tombstone =
+                                Committed { offset: -1, leader_epoch: -1, metadata: String::new(), topic_id: None };
+                            recs.push(Rec::Commit(g.clone(), t.clone(), *part, tombstone));
+                        }
+                        Some(_) => {}
+                    }
+                }
+            }
+            recs.extend(gone.into_iter().map(Rec::DeleteTopic));
+            recs
+        })
+        .await
+    }
+
     /// Reads the share-group state of the group's partition (empty when not loaded here).
     pub fn share<T>(&self, group: &str, f: impl FnOnce(&crate::share::state::Store) -> T) -> T {
         match self.part(self.partition(group)) {
@@ -908,6 +938,49 @@ mod tests {
         assert_eq!(o.get(&g2, "t", 0), Some(c(2)));
         assert_eq!(o.lag_offsets().0.len(), 1);
         assert!(o.end_txn(5, true, p1).await.is_err());
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    /// A deleted topic's offsets go, and so do those of a topic deleted and created again under
+    /// the same name (another id); the records replay the same on the next leader.
+    #[tokio::test]
+    async fn deleted_topics_lose_their_offsets() {
+        use std::sync::Mutex as M;
+        let dir = tmpdir("drop-deleted");
+        let o = Offsets::open(&dir).unwrap();
+        let log: Arc<M<Vec<u8>>> = Default::default();
+        let l = log.clone();
+        o.set_sink(Arc::new(move |_, r| {
+            if let crate::cluster::Records::Append(b) = r {
+                l.lock().unwrap().extend(b);
+            }
+            Box::pin(async { Ok(()) })
+        }));
+        o.set_partitions(1);
+        o.reload(0, &[]);
+        let (old, new) = (Uuid::from_u128(1), Uuid::from_u128(2));
+        let with = |n, id| Committed { topic_id: id, ..c(n) };
+        o.commit("g", vec![("gone".into(), 0, with(1, Some(old)))]).await.unwrap();
+        o.commit("g", vec![("reused".into(), 0, with(2, Some(old)))]).await.unwrap();
+        o.commit("g", vec![("reused".into(), 1, with(3, Some(new)))]).await.unwrap();
+        o.commit("g", vec![("kept".into(), 0, with(4, Some(old)))]).await.unwrap();
+        o.commit("g", vec![("legacy".into(), 0, with(5, None))]).await.unwrap();
+        let live: HashMap<String, Uuid> =
+            [("reused".to_string(), new), ("kept".to_string(), old), ("legacy".to_string(), new)].into();
+        let check = |o: &Offsets| {
+            assert_eq!(o.get("g", "gone", 0), None);
+            assert_eq!(o.get("g", "reused", 0), None, "committed against the old topic id");
+            assert_eq!(o.get("g", "reused", 1), Some(with(3, Some(new))));
+            assert_eq!(o.get("g", "kept", 0), Some(with(4, Some(old))));
+            assert_eq!(o.get("g", "legacy", 0), Some(with(5, None)), "no id: kept while the name exists");
+        };
+        o.drop_deleted(0, &live).await.unwrap();
+        check(&o);
+        let before = log.lock().unwrap().len();
+        o.drop_deleted(0, &live).await.unwrap();
+        assert_eq!(log.lock().unwrap().len(), before, "nothing left to drop: nothing written");
+        o.reload(0, &log.lock().unwrap());
+        check(&o);
         fs::remove_dir_all(&dir).ok();
     }
 

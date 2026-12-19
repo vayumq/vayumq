@@ -121,6 +121,18 @@ if mode == "coordinator":
     if error:
         sys.exit(1)
     print(struct.unpack_from(">i", response, 8 + max(0, message_len))[0])
+elif mode == "fetch":
+    # OffsetFetch v1 for one partition: print the committed offset (-1: none).
+    topic, partition = args[0].encode(), int(args[1])
+    response = request(9, 1, string(b"metrics-group") + struct.pack(">i", 1) + string(topic) + struct.pack(">ii", 1, partition))
+    assert struct.unpack_from(">i", response)[0] == 1
+    size, = struct.unpack_from(">h", response, 4)
+    at = 6 + size + 4
+    _, offset = struct.unpack_from(">iq", response, at)
+    size, = struct.unpack_from(">h", response, at + 12)
+    error, = struct.unpack_from(">h", response, at + 14 + max(0, size))
+    assert error == 0, error
+    print(offset)
 elif mode == "commit":
     grouped = {}
     for topic, partition, offset in zip(args[::3], args[1::3], args[2::3]):
@@ -284,6 +296,11 @@ eventually "$VAYU" -b "$(bootstrap "$current")" topic create "$TOPIC" --partitio
 eventually leader_total_is "$((BASE + 6))"
 eventually value_is "$current" vayu_consumer_group_lag_truncated 0
 value_is "$current" "$lag_remote" "" || fail "stale lag after recreating $TOPIC-$remote"
+# ...and the group's committed offsets: the new topic starts with none (Kafka:
+# GroupCoordinator.onPartitionsDeleted).
+no_commit() { [ "$(wire fetch "$1" "$TOPIC" "$remote")" = -1 ]; }
+eventually no_commit "$current"
+echo "PASS: deleting $TOPIC dropped metrics-group's committed offsets"
 
 start_node 4
 eventually value_is 4 vayu_schedule_delivered_total 0

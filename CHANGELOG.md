@@ -23,6 +23,10 @@ All notable changes to VayuMQ are listed here. The format follows
   64 MiB (or more than the live state) has been written since the last one, and deletes the
   records before it. A single node now also compacts its offsets and transaction files while
   running, not only at startup.
+- Deleting a topic in a cluster left the groups' committed offsets for it in
+  `__consumer_offsets`, so a new topic with the same name handed consumers the old positions.
+  Each group coordinator now drops them once the delete reaches its metadata, as a single node
+  already did.
 - A cluster node that restarted answered clients before it had caught up with the cluster
   metadata, so for a moment every topic looked unknown (a librdkafka producer could fail with
   "Unknown topic"). As in Kafka, client connections now wait until the node has caught up.
