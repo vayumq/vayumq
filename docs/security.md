@@ -134,8 +134,11 @@ Like Kafka's `ConnectionQuotas`:
 | `--max-connections-per-ip` | `max.connections.per.ip` | the new connection is closed |
 | `--max-connections-per-ip-overrides 10.0.0.5:500,::1:0` | `max.connections.per.ip.overrides` | the new connection is closed |
 | `connection_creation_rate` client quota on an IP | KIP-612 IP quota | the connection is held, unread, for its throttle time, then closed |
+| `--queued-max-request-bytes` (default 512 MiB, at least 100 MiB) | `queued.max.request.bytes` | no connection reads its next request until replies free memory |
 
-All limits are unlimited by default. The counts cover client listeners. Node-to-node cluster
+Fetch responses are capped at 55 MiB whatever the client asks (Kafka's broker
+`fetch.max.bytes`); a first batch bigger than that still goes out whole. The connection limits
+are unlimited by default. The counts cover client listeners. Node-to-node cluster
 traffic has its own port and does not count. Set or remove the rate for one IP or for every IP
 with the Admin API (DescribeClientQuotas and AlterClientQuotas) or `kafka-configs.sh`. In a cluster
 the quota is replicated, and each broker enforces it for its own connections.

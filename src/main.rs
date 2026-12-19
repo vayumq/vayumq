@@ -135,6 +135,10 @@ struct Start {
     /// Per-IP exceptions, e.g. 10.0.0.5:500,::1:0 (Kafka max.connections.per.ip.overrides)
     #[arg(long, env = "VAYUMQ_MAX_CONNECTIONS_PER_IP_OVERRIDES", default_value = "")]
     max_connections_per_ip_overrides: String,
+    /// Bytes of client requests held in memory at once, over all connections; beyond it the
+    /// broker reads no more requests until replies go out (Kafka queued.max.request.bytes)
+    #[arg(long, env = "VAYUMQ_QUEUED_MAX_REQUEST_BYTES", default_value_t = server::DEFAULT_QUEUED_MAX_REQUEST_BYTES)]
+    queued_max_request_bytes: usize,
     /// Where topics and offsets are stored
     #[arg(long, env = "VAYUMQ_DATA_DIR", default_value = "./data")]
     data_dir: String,
@@ -451,6 +455,7 @@ async fn start(s: Start) -> anyhow::Result<()> {
         .oauthbearer
         .validator(sasl && s.sasl_enabled_mechanisms.iter().any(|m| m == auth::oauthbearer::MECHANISM))
         .await?;
+    server::set_queued_max_request_bytes(s.queued_max_request_bytes);
     let sec = Arc::new(auth::Security::open(
         s.data_dir.as_ref(),
         auth::Config {

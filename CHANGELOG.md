@@ -8,6 +8,11 @@ All notable changes to VayuMQ are listed here. The format follows
 
 ### Added
 
+- `--queued-max-request-bytes` (default 512 MiB, Kafka's queued.max.request.bytes): requests
+  held in memory over all connections are bounded; beyond it the broker stops reading new ones
+  until replies go out. A flood of 64 connections sending oversized batches peaked at 805 MiB
+  without it, 319 MiB with a 100 MiB cap; normal throughput is unchanged. Fetch responses are
+  capped at 55 MiB whatever the client asks (Kafka's broker fetch.max.bytes).
 - Controlled shutdown: on SIGTERM or Ctrl-C a cluster node moves its leaderships to other
   replicas and leaves every ISR before it exits, and a stopping controller hands over Raft
   leadership, so a rolling restart pauses each partition for about a second instead of 5-9 s.

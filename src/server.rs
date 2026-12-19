@@ -81,6 +81,23 @@ const INVALID_REQUEST: i16 = 42;
 const LEADER_NOT_AVAILABLE: i16 = 5;
 // Limit: 100 MiB frame cap, make configurable when someone needs bigger batches
 const MAX_FRAME: usize = 100 << 20;
+/// The most a fetch answers, whatever the client asks (Kafka's broker fetch.max.bytes, 55 MiB).
+/// The first batch still goes out whole if it is bigger, so a consumer always makes progress.
+const FETCH_MAX_BYTES: i32 = 55 << 20;
+/// Bytes of requests read but not yet answered, over every connection (Kafka's
+/// queued.max.request.bytes, a MemoryPool): beyond it no connection reads its next request until
+/// replies go out, so many clients sending big batches slow down instead of exhausting memory.
+static REQUEST_BYTES: std::sync::OnceLock<Arc<tokio::sync::Semaphore>> = std::sync::OnceLock::new();
+pub const DEFAULT_QUEUED_MAX_REQUEST_BYTES: usize = 512 << 20;
+
+/// `--queued-max-request-bytes`; set once at startup, before any connection.
+pub fn set_queued_max_request_bytes(n: usize) {
+    let _ = REQUEST_BYTES.set(Arc::new(tokio::sync::Semaphore::new(n.max(MAX_FRAME))));
+}
+
+fn request_bytes() -> Arc<tokio::sync::Semaphore> {
+    REQUEST_BYTES.get_or_init(|| Arc::new(tokio::sync::Semaphore::new(DEFAULT_QUEUED_MAX_REQUEST_BYTES))).clone()
+}
 /// Before authentication frames are small (Kafka sasl.server.max.receive.size = 512 KiB),
 /// and a connection gets this long to authenticate.
 const MAX_PRE_AUTH_FRAME: usize = 512 << 10;
@@ -258,13 +275,15 @@ where
 {
     let mut rd = BufReader::new(rd);
     let conn = share::next_conn_id();
-    let (tx, mut rx) = tokio::sync::mpsc::channel::<(Reply, Option<metrics::RequestTimer>)>(MAX_IN_FLIGHT);
+    type Queued = (Reply, Option<metrics::RequestTimer>, tokio::sync::OwnedSemaphorePermit);
+    let (tx, mut rx) = tokio::sync::mpsc::channel::<Queued>(MAX_IN_FLIGHT);
+    let pool = request_bytes();
     let writer_broker = broker.clone();
     let mut writer = tokio::spawn(async move {
         let mut wr = wr;
         // Each reply goes out as soon as it's ready (like Kafka's one send per response);
         // buffering until the queue drained held finished acks behind slower replies.
-        while let Some((reply, _timer)) = rx.recv().await {
+        while let Some((reply, _timer, _bytes)) = rx.recv().await {
             reply.await?.write(&writer_broker, &mut wr).await?;
         }
         anyhow::Ok(())
@@ -294,6 +313,8 @@ where
                 }
                 bail!("frame of {len} bytes exceeds limit");
             }
+            // The frame's bytes stay reserved until its reply is written.
+            let permit = pool.clone().acquire_many_owned(len as u32).await.expect("invariant: never closed");
             let mut frame = vec![0u8; len];
             let body = rd.read_exact(&mut frame);
             if bounded {
@@ -320,7 +341,7 @@ where
                 if authed && !authenticating && sess.oauth_exchange() {
                     deadline = tokio::time::Instant::now() + PRE_AUTH_TIMEOUT;
                 }
-                if tx.send((ready(Ok(reply)), timer)).await.is_err() || !keep {
+                if tx.send((ready(Ok(reply)), timer, permit)).await.is_err() || !keep {
                     return Ok(());
                 }
                 continue;
@@ -332,7 +353,7 @@ where
             let reply = handle(&broker, &sess, conn, Bytes::from(frame))
                 .await
                 .with_context(|| format!("Kafka request from {:?} failed", sess.az.principal))?;
-            if tx.send((reply, timer)).await.is_err() {
+            if tx.send((reply, timer, permit)).await.is_err() {
                 return Ok(()); // writer died; its error is reported below
             }
         }
@@ -503,6 +524,8 @@ pub(crate) async fn handle(b: &Arc<Broker>, sess: &auth::Session, conn: u64, mut
             })
         }
         RequestKind::Fetch(mut r) => {
+            r.max_bytes = r.max_bytes.min(FETCH_MAX_BYTES);
+            r.min_bytes = r.min_bytes.min(r.max_bytes);
             let denied = apis::fetch(&az, &mut r);
             let client = header.client_id.as_deref().unwrap_or("").to_string();
             // Under a consumer_byte_rate quota a fetch returns at most one second of it (Kafka caps
