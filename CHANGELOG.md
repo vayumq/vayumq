@@ -8,6 +8,10 @@ All notable changes to VayuMQ are listed here. The format follows
 
 ### Added
 
+- Auto-repair: `--auto-repair-after-secs N` (off by default; 900 recommended). Partitions on a
+  broker that has been down for N seconds get a new replica on a live broker, rack-aware and
+  least-loaded first, through an ordinary reassignment, so they return to their replication
+  factor without manual steps.
 - Startup checks: the open-file limit is raised to the hard limit, with a warning and the fix if
   it is below 65536; a warning when memory is under twice `--queued-max-request-bytes`. A panic
   or fatal storage error is recorded in `<data-dir>/crash.log`, and the next start reports it.

@@ -131,6 +131,22 @@ trip; it never shows uncommitted or later-truncated records. In `tests/rack.sh` 
 reads 12000 records almost entirely from the az2 node (12 MB from it, under 1 KB from each
 leader in az1).
 
+## Auto-repair
+
+`--auto-repair-after-secs 900` (off by default; Redpanda's `partition_autobalancing_mode:
+continuous` with its 900 s node availability timeout, an Enterprise feature there; Kafka needs
+Cruise Control): once a broker has been fenced that long, the controller replaces it in every
+partition it holds with an ordinary reassignment, so each partition gets back to its
+replication factor without anyone running `kafka-reassign-partitions.sh`. The replacement is a
+live broker the partition doesn't use, preferring a rack its other replicas don't cover, then
+the broker holding the fewest replicas; the dead broker's position in the replica list is kept.
+At most 16 partitions move at a time; partitions without a leader (nothing to copy from) or
+already moving wait. The timer counts from when the current controller first saw the broker
+fenced, so a controller change starts it again. A broker that comes back after its partitions
+moved is no longer their replica and drops their data. Pick a timeout longer than a planned
+restart or OS patch takes. `tests/auto-repair.sh`: with a 10 s timeout, a dead node's partitions
+are back to two in-sync replicas about 20 s after it died, with no acked record lost.
+
 ## Partition reassignment (KIP-455)
 
 `kafka-reassign-partitions.sh --execute/--verify/--cancel` work as against Kafka.

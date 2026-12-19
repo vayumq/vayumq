@@ -191,6 +191,11 @@ struct Start {
     /// rack
     #[arg(long, env = "VAYUMQ_REPLICA_SELECTOR", default_value = "leader", value_parser = parse_selector)]
     replica_selector: String,
+    /// Give partitions on a broker that has been down this many seconds a new replica on a live
+    /// broker, so they get back to their replication factor (0 = off; 900 is Redpanda's default
+    /// for its continuous mode)
+    #[arg(long, env = "VAYUMQ_AUTO_REPAIR_AFTER_SECS", default_value_t = 0)]
+    auto_repair_after_secs: u64,
     /// Move partition leadership back to each partition's preferred (first) replica when it
     /// drifted (Kafka auto.leader.rebalance.enable)
     #[arg(long, env = "VAYUMQ_AUTO_LEADER_REBALANCE_ENABLE", default_value_t = true, action = clap::ArgAction::Set)]
@@ -557,6 +562,8 @@ async fn start(s: Start) -> anyhow::Result<()> {
                 enable: s.auto_leader_rebalance_enable,
                 interval: std::time::Duration::from_secs(s.leader_imbalance_check_interval_seconds.max(1)),
                 imbalance_pct: s.leader_imbalance_per_broker_percentage,
+                repair_after: (s.auto_repair_after_secs > 0)
+                    .then(|| std::time::Duration::from_secs(s.auto_repair_after_secs)),
             };
             let (c, l) =
                 cluster::Cluster::open(me, peers, s.cluster_listen.clone(), s.data_dir.as_ref(), rf, s.join, rebalance)

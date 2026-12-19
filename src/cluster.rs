@@ -87,7 +87,13 @@ pub struct Rebalance {
     pub interval: Duration,
     /// A broker whose preferred partitions are led elsewhere above this share gets them back.
     pub imbalance_pct: u32,
+    /// `--auto-repair-after-secs`: replace a broker that has been down this long in every
+    /// partition it holds (`Cluster::repair`). None: off.
+    pub repair_after: Option<Duration>,
 }
+
+/// Auto-repair moves at most this many partitions at a time.
+const MAX_REPAIRS: usize = 16;
 
 /// A membership change, run by the controller.
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
@@ -132,6 +138,9 @@ pub struct Cluster {
     changing: tokio::sync::Mutex<()>,
     throttle: Mutex<Throttle>,
     rebalance: Rebalance,
+    /// Controller only: when it first saw each broker fenced (auto-repair counts from there; a new
+    /// controller starts counting again).
+    down_since: Mutex<HashMap<i32, Instant>>,
     /// This node has applied the metadata log up to what the cluster has committed, at least once
     /// since it started. Until then it neither heartbeats nor serves partitions: after a restart
     /// its metadata is stale and could still name it leader (Kafka: a broker catches up with the
@@ -291,6 +300,7 @@ impl Cluster {
             changing: tokio::sync::Mutex::new(()),
             throttle: Mutex::new(Throttle::default()),
             rebalance,
+            down_since: Mutex::new(HashMap::new()),
             ready: std::sync::atomic::AtomicBool::new(false),
             admitted: std::sync::atomic::AtomicBool::new(admitted),
             stopping: std::sync::atomic::AtomicBool::new(false),
@@ -1051,6 +1061,88 @@ impl Cluster {
     }
 }
 
+impl Cluster {
+    /// Controller duty, `--auto-repair-after-secs` (Redpanda's partition_autobalancing_mode
+    /// continuous with partition_autobalancing_node_availability_timeout_sec; Kafka needs Cruise
+    /// Control): a broker fenced for that long is replaced in every partition it holds, through
+    /// an ordinary reassignment, so each partition gets back to its replication factor. The
+    /// replacement is a live broker the partition doesn't use, preferring one in a rack the other
+    /// replicas don't cover, then the one holding the fewest replicas. Skips partitions without
+    /// a leader (nothing to copy from) or already moving, and starts at most `MAX_REPAIRS` moves
+    /// at a time.
+    async fn repair(&self, after: Duration) {
+        let m = self.meta();
+        if m.version < 1 {
+            return;
+        }
+        let now = Instant::now();
+        let dead: Vec<i32> = {
+            let mut since = self.down_since.lock().unwrap();
+            since.retain(|b, _| m.brokers.get(b).is_some_and(|x| x.fenced));
+            for (b, x) in &m.brokers {
+                if x.fenced {
+                    since.entry(*b).or_insert(now);
+                }
+            }
+            since.iter().filter(|(_, t)| now.duration_since(**t) >= after).map(|(b, _)| *b).collect()
+        };
+        if dead.is_empty() {
+            return;
+        }
+        let live = m.live();
+        let mut load: BTreeMap<i32, usize> = live.iter().map(|b| (*b, 0)).collect();
+        let mut moving = 0;
+        for t in m.topics.values() {
+            for p in &t.parts {
+                moving += usize::from(p.reassigning());
+                for r in &p.replicas {
+                    *load.entry(*r).or_default() += 1;
+                }
+            }
+        }
+        for (name, t) in &m.topics {
+            for (i, p) in t.parts.iter().enumerate() {
+                if moving >= MAX_REPAIRS {
+                    return;
+                }
+                let Some(at) = p.replicas.iter().position(|r| dead.contains(r)) else { continue };
+                if p.reassigning() || p.leader == meta::NO_LEADER {
+                    continue;
+                }
+                let racks: BTreeSet<Option<&str>> =
+                    p.replicas.iter().filter(|r| !dead.contains(r)).map(|r| m.rack(*r)).collect();
+                let Some(&to) = live
+                    .iter()
+                    .filter(|b| !p.replicas.contains(b))
+                    .min_by_key(|b| (racks.contains(&m.rack(**b)), load[*b], **b))
+                else {
+                    continue; // no spare broker: nothing to do until one joins
+                };
+                let mut target = p.replicas.clone();
+                target[at] = to;
+                tracing::info!(
+                    "controller: broker {} down for {after:?}; moving {name}-{i} from {:?} to {target:?}",
+                    p.replicas[at],
+                    p.replicas
+                );
+                let cmd = Cmd::Reassign {
+                    topic: name.clone(),
+                    partition: i as i32,
+                    target: Some(target),
+                    allow_rf_change: false,
+                };
+                match self.propose(cmd).await {
+                    Ok(()) => {
+                        moving += 1;
+                        *load.entry(to).or_default() += 1;
+                    }
+                    Err((code, msg)) => tracing::warn!("auto-repair of {name}-{i}: {msg} ({code})"),
+                }
+            }
+        }
+    }
+}
+
 /// ReplicationQuotaManager as a token bucket: the rate in bytes/s, with up to one second of it
 /// spent ahead. Only replicas outside the ISR are throttled (`shouldLeaderThrottle` /
 /// `shouldFollowerThrottle`), so acks=all traffic never waits on it.
@@ -1284,6 +1376,21 @@ pub fn run(b: Arc<Broker>, listener: tokio::net::TcpListener, sec: Arc<crate::au
             tokio::time::sleep(Duration::from_millis(250)).await;
         }
     });
+
+    // Controller: auto-repair of partitions on a broker that stays down.
+    if let Some(after) = c.rebalance.repair_after {
+        let c2 = c.clone();
+        tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(Duration::from_secs(5)).await;
+                if c2.controller() == Some(c2.me) {
+                    c2.repair(after).await;
+                } else {
+                    c2.down_since.lock().unwrap().clear();
+                }
+            }
+        });
+    }
 
     // Controller: preferred-leader rebalancing.
     let c2 = c.clone();
@@ -1882,7 +1989,7 @@ pub(crate) mod tests {
 
     async fn single_voter(dir: &std::path::Path) -> Arc<Cluster> {
         let peers = BTreeMap::from([(2, "localhost:0".into())]);
-        let rebalance = Rebalance { enable: false, interval: Duration::ZERO, imbalance_pct: 0 };
+        let rebalance = Rebalance { enable: false, interval: Duration::ZERO, imbalance_pct: 0, repair_after: None };
         let c = Cluster::open_raft(2, peers, dir, 1, false, rebalance).await.unwrap();
         c.raft.wait(None).current_leader(2, "single voter").await.unwrap();
         c
@@ -2032,7 +2139,7 @@ pub(crate) mod tests {
         // One Raft voter, no sockets. Register the brokers in the order seen in tests/metrics.sh.
         let dir = std::env::temp_dir().join(format!("vayu-coordinator-{}", Uuid::new_v4()));
         let peers = BTreeMap::from([(2, "localhost:0".into())]);
-        let rebalance = Rebalance { enable: false, interval: Duration::ZERO, imbalance_pct: 0 };
+        let rebalance = Rebalance { enable: false, interval: Duration::ZERO, imbalance_pct: 0, repair_after: None };
         let c = Cluster::open_raft(2, peers, &dir, 3, false, rebalance).await.unwrap();
         c.raft.wait(None).current_leader(2, "single voter").await.unwrap();
         let b = Broker { cluster: Some(c.clone()), ..broker(&dir) };
