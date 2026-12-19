@@ -215,6 +215,11 @@ VayuMQ uses one range per broker, from zero to its advertised maximum.
   `add-node` refuses a node that reports a lower level than the cluster's. After level 4
   the controller also logs and rejects legacy heartbeats before registration or session
   refresh. A 0.2 broker must be upgraded before it can rejoin.
+- Rolling back: until the last node runs the new binary the level can't move, so upgraded nodes
+  can go back to the previous release one at a time. Once the controller finalizes the new level
+  (every node logs `cluster: metadata level N -> M`) there is no way back: the old binary stops at
+  startup with "run a newer VayuMQ" and the node is fine again on the new one. `OLD_VERSION="0.2.0
+  0.3.1" ROLLBACK=1 tests/upgrade.sh` runs the whole chain under load with both rollbacks.
 
 Leader leases are gated by level 4. While any node still runs 0.2 the cluster stays below it
 and brokers serve Produce, Fetch and ListOffsets without lease checks, as 0.2 did, so a rolling

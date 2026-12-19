@@ -620,6 +620,9 @@ impl Meta {
                         format!("metadata level {} can't go down to {level}", self.version),
                     );
                 }
+                if *level > self.version {
+                    tracing::info!("cluster: metadata level {} -> {level}", self.version);
+                }
                 if !self.leases_enabled() && *level >= LEASE_LEVEL {
                     tracing::info!("cluster: leader leases enabled at metadata level {level}");
                 }

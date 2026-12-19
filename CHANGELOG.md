@@ -8,6 +8,9 @@ All notable changes to VayuMQ are listed here. The format follows
 
 ### Added
 
+- `tests/upgrade.sh` runs a chain of releases (`OLD_VERSION="0.2.0 0.3.1"`) and, with
+  `ROLLBACK=1`, a rollback mid-upgrade plus the old binary refusing finalized data. Nodes log
+  each metadata level change.
 - Rack awareness: `vayu start --broker-rack <rack>` (Kafka's `broker.rack`). New partitions put
   their replicas in as many racks or availability zones as there are, with leaders still spread
   evenly; Metadata and DescribeCluster report each broker's rack.
