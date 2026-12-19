@@ -33,7 +33,8 @@ use openraft::entry::RaftEntry;
 use openraft::errors::{RPCError, RaftError, ReplicationClosed, StreamingError, Unreachable};
 use openraft::network::{RPCOption, RaftNetworkFactory};
 use openraft::raft::{
-    AppendEntriesRequest, AppendError, AppendResult, ConflictHint, SnapshotResponse, VoteRequest, VoteResponse,
+    AppendEntriesRequest, AppendError, AppendResult, ConflictHint, SnapshotResponse, TransferLeaderRequest,
+    TransferLeaderResponse, VoteRequest, VoteResponse,
 };
 use openraft::storage::{EntryResponder, IOFlushed, RaftLogStorage, RaftStateMachine};
 use openraft::{BasicNode, EntryPayload, LogState, OptionalSend, RaftLogReader, RaftNetworkV2, RaftSnapshotBuilder};
@@ -499,6 +500,16 @@ impl RaftNetworkV2<C> for NetClient {
 
     async fn pre_vote(&mut self, req: VoteRequest<C>, option: RPCOption) -> Result<VoteResponse<C>, RPCError<C>> {
         self.request(rpc::RAFT_PRE_VOTE, &req, option.hard_ttl()).await
+    }
+
+    /// A node that doesn't know the RPC (older binary) errors: the transfer just doesn't happen
+    /// and the others elect a controller after the leader lease, as before.
+    async fn transfer_leader(
+        &mut self,
+        req: TransferLeaderRequest<C>,
+        option: RPCOption,
+    ) -> Result<TransferLeaderResponse<C>, RPCError<C>> {
+        self.request(rpc::RAFT_TRANSFER, &req, option.hard_ttl()).await
     }
 
     async fn full_snapshot(

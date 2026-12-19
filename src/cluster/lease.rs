@@ -120,6 +120,18 @@ impl Cluster {
     /// current term's barrier first. A stale controller cannot grant itself a lease, nor
     /// carry a fence or handoff decision into another term (openraft WriteRequest::with_leader).
     pub(super) async fn controller_write(&self, cmd: Cmd) -> Result<Reply> {
+        self.write_as_controller(cmd, true).await
+    }
+
+    /// Controlled shutdown: fence a broker that is still alive but has already resigned its
+    /// lease and stopped heartbeating (`Cluster::controlled_shutdown`), so its session needn't
+    /// expire first.
+    pub(super) async fn fence_stopping(&self, node: i32) -> Result<Reply> {
+        tracing::info!("controller: broker {node} is shutting down; moving its leaderships");
+        self.write_as_controller(Cmd::Fence { node }, false).await
+    }
+
+    async fn write_as_controller(&self, cmd: Cmd, check_session: bool) -> Result<Reply> {
         // Defer finalization during admission without delaying fencing for a slow learner.
         let _membership = if matches!(cmd, Cmd::SetVersion { .. }) { Some(self.changing.try_lock()?) } else { None };
         let guard = self.grants.clone().write_owned().await;
@@ -130,7 +142,9 @@ impl Cluster {
                 return Ok(Err((UNSUPPORTED_VERSION, format!("cannot finalize metadata level {level}"))));
             }
         }
-        if let Cmd::Fence { node } = cmd {
+        if let Cmd::Fence { node } = cmd
+            && check_session
+        {
             let mut sessions = self.sessions.lock().unwrap();
             sessions.enter(read.committed_leader_id().term);
             if !sessions.expired(node, Instant::now()) {

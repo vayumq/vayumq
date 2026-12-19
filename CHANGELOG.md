@@ -8,6 +8,9 @@ All notable changes to VayuMQ are listed here. The format follows
 
 ### Added
 
+- Controlled shutdown: on SIGTERM or Ctrl-C a cluster node moves its leaderships to other
+  replicas and leaves every ISR before it exits, and a stopping controller hands over Raft
+  leadership, so a rolling restart pauses each partition for about a second instead of 5-9 s.
 - `tests/upgrade.sh` runs a chain of releases (`OLD_VERSION="0.2.0 0.3.1"`) and, with
   `ROLLBACK=1`, a rollback mid-upgrade plus the old binary refusing finalized data. Nodes log
   each metadata level change.

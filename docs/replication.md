@@ -292,7 +292,18 @@ acknowledged resignation from any live leader being displaced. Resignation inval
 the broker's lease, including outstanding heartbeats and client replies. Other partitions
 on that broker may have to retry until the next heartbeat. An unreachable leader blocks
 a planned handoff until normal fencing. Explicit unclean elections only fill a vacancy.
-There is no early controlled-shutdown election. Removal requires draining all replicas.
+Removal requires draining all replicas.
+
+**Controlled shutdown.** SIGTERM or Ctrl-C (Kafka's controlled shutdown, Redpanda's drain):
+the node stops heartbeating and resigns its lease, so it stops answering as leader at once, and
+asks the controller to fence it (`rpc::SHUTDOWN`). That moves its leaderships to other ISR
+members and takes it out of every ISR, so acks=all writes don't wait for it. A stopping controller
+then hands Raft leadership to the most caught-up voter (openraft `transfer_leader`). The node
+exits once it sees itself fenced, at most 10 s later; a restart unfences it with its first
+heartbeat. In `tests/controlled-shutdown.sh` every partition takes writes again within 2 s of
+the SIGTERM (5-9 s after a kill -9). During a rolling upgrade an older controller doesn't
+know the request and the node exits after 10 s, to be fenced by its session timeout as before.
+`kill -9`, a crash or a power loss still wait for the session timeout.
 
 Fetch, ListOffsets and Produce check before accessing a partition and again on each
 socket write. Expiry returns [Kafka error 6](https://kafka.apache.org/41/javadoc/org/apache/kafka/common/errors/NotLeaderOrFollowerException.html)

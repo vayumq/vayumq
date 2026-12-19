@@ -63,6 +63,9 @@ const FETCH_WAIT: Duration = Duration::from_millis(500);
 const FETCH_MAX_BYTES: usize = 8 << 20;
 /// How long a metadata change may wait for a controller.
 const PROPOSE_TIMEOUT: Duration = Duration::from_secs(15);
+/// How long a stopping broker waits to be fenced (Kafka's controlled.shutdown.max.retries x
+/// retry.backoff.ms is about 15 s).
+const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(10);
 const REQUEST_TIMED_OUT: i16 = 7;
 const UNSUPPORTED_VERSION: i16 = 35;
 const INVALID_REQUEST: i16 = 42;
@@ -139,6 +142,8 @@ pub struct Cluster {
     /// (`add_node`, rpc::ADMIT). Until then Raft RPCs to it fail, so it neither votes nor acks
     /// entries, never learns a leader, and so neither heartbeats nor serves clients.
     admitted: std::sync::atomic::AtomicBool,
+    /// Set by `controlled_shutdown`: no more heartbeats, so no new lease and no unfencing.
+    stopping: std::sync::atomic::AtomicBool,
     /// `--broker-rack`, recorded in the metadata once caught up (`meta::RACK`).
     pub rack: std::sync::OnceLock<String>,
 }
@@ -288,6 +293,7 @@ impl Cluster {
             rebalance,
             ready: std::sync::atomic::AtomicBool::new(false),
             admitted: std::sync::atomic::AtomicBool::new(admitted),
+            stopping: std::sync::atomic::AtomicBool::new(false),
             rack: std::sync::OnceLock::new(),
         });
         if fresh && !join && !admitted {
@@ -816,6 +822,81 @@ impl Cluster {
         self.membership(openraft::ChangeMembers::AddVoterIds([node as u64].into())).await
     }
 
+    /// Kafka's controlled shutdown (a heartbeat with wantShutDown; the controller's
+    /// handleBrokerInControlledShutdown moves leaderships and shrinks ISRs before the broker
+    /// stops). This broker stops heartbeating, resigns its lease (it stops answering as leader at
+    /// once), and asks the controller to fence it, which moves its leaderships to other ISR
+    /// members and takes it out of every ISR. Returns once its own metadata shows it fenced, or
+    /// after `SHUTDOWN_TIMEOUT` (then the session timeout fences it, as after a crash). A restart
+    /// unfences it with its first heartbeat.
+    /// A stopping controller then hands Raft leadership over (`hand_over_controller`).
+    pub async fn controlled_shutdown(&self) {
+        self.stopping.store(true, std::sync::atomic::Ordering::SeqCst);
+        self.resign();
+        let fenced = || self.meta.lock().unwrap().brokers.get(&self.me).is_none_or(|b| b.fenced);
+        let body = serde_json::to_vec(&self.me).expect("invariant: serializes");
+        let deadline = Instant::now() + SHUTDOWN_TIMEOUT;
+        while !fenced() && Instant::now() < deadline {
+            let asked = match self.controller() {
+                Some(l) if l == self.me => self.fence_stopping(self.me).await.is_ok_and(|r| r.is_ok()),
+                Some(l) => match self.addr_of(l) {
+                    Some(addr) => rpc::Conn::new(addr)
+                        .call(rpc::SHUTDOWN, &body, Duration::from_secs(2))
+                        .await
+                        .ok()
+                        .and_then(|out| serde_json::from_slice::<Result<Reply, String>>(&out).ok())
+                        .is_some_and(|r| matches!(r, Ok(Ok(())))),
+                    None => false,
+                },
+                None => false,
+            };
+            if !asked {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            for _ in 0..20 {
+                if fenced() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        }
+        match fenced() {
+            true => tracing::info!("cluster: controlled shutdown: leaderships moved, out of every ISR"),
+            false => tracing::warn!("cluster: controlled shutdown timed out; the session timeout will fence this node"),
+        }
+        self.hand_over_controller().await;
+    }
+
+    /// A stopping controller hands Raft leadership to the most caught-up other voter, which takes
+    /// over at once instead of after an election (Kafka: a resigning KRaft leader). Leases need
+    /// a controller to renew them, so this keeps them from lapsing on the other brokers.
+    async fn hand_over_controller(&self) {
+        if self.controller() != Some(self.me) {
+            return;
+        }
+        let m = self.raft.metrics().borrow_watched().clone();
+        let voters: BTreeSet<u64> = m.membership_config.membership().voter_ids().collect();
+        let to = m
+            .replication
+            .iter()
+            .flatten()
+            .filter(|(id, _)| **id != self.me as u64 && voters.contains(*id))
+            .max_by_key(|(_, matched)| matched.as_ref().map(|l| l.index()))
+            .map(|(id, _)| *id);
+        let Some(to) = to else { return };
+        if self.raft.trigger().transfer_leader(to).await.is_err() {
+            return;
+        }
+        for _ in 0..40 {
+            if self.controller().is_some_and(|l| l != self.me) {
+                tracing::info!("cluster: handed the controller over to node {to}");
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        tracing::warn!("cluster: node {to} didn't take over the controller; the others will elect one");
+    }
+
     /// add-node for a voter whose node lost its data: remove it from the voters (refused without
     /// a live majority of the rest) and fence its broker, which takes it out of every ISR and
     /// moves its leaderships, so its empty logs are never elected. Kafka: RemoveRaftVoter of the
@@ -1164,6 +1245,9 @@ pub fn run(b: Arc<Broker>, listener: tokio::net::TcpListener, sec: Arc<crate::au
         let body = serde_json::to_vec(&(c2.me, &host, port, LEVEL)).expect("invariant: serializes");
         let legacy = serde_json::to_vec(&(c2.me, &host, port)).expect("invariant: serializes");
         loop {
+            if c2.stopping.load(std::sync::atomic::Ordering::SeqCst) {
+                return;
+            }
             let generation = c2.lease_generation();
             let sent = tokio::time::Instant::now();
             let ack = match c2.controller().filter(|_| c2.caught_up()) {
@@ -1302,7 +1386,7 @@ pub fn run(b: Arc<Broker>, listener: tokio::net::TcpListener, sec: Arc<crate::au
 /// Internal RPC dispatch.
 async fn handle(b: &Arc<Broker>, c: &Arc<Cluster>, kind: u8, body: Vec<u8>) -> io::Result<Vec<u8>> {
     Ok(match kind {
-        rpc::RAFT_APPEND | rpc::RAFT_VOTE | rpc::RAFT_PRE_VOTE | rpc::RAFT_SNAPSHOT
+        rpc::RAFT_APPEND | rpc::RAFT_VOTE | rpc::RAFT_PRE_VOTE | rpc::RAFT_SNAPSHOT | rpc::RAFT_TRANSFER
             if !c.admitted.load(std::sync::atomic::Ordering::SeqCst) =>
         {
             return Err(io::Error::other("not admitted to the quorum yet"));
@@ -1313,6 +1397,12 @@ async fn handle(b: &Arc<Broker>, c: &Arc<Cluster>, kind: u8, body: Vec<u8>) -> i
         }
         rpc::RAFT_VOTE => json(&c.raft.vote(serde_json::from_slice(&body).map_err(io::Error::other)?).await),
         rpc::RAFT_PRE_VOTE => json(&c.raft.pre_vote(serde_json::from_slice(&body).map_err(io::Error::other)?).await),
+        rpc::RAFT_TRANSFER => json(
+            &c.raft
+                .handle_transfer_leader(serde_json::from_slice(&body).map_err(io::Error::other)?)
+                .await
+                .map_err(openraft::errors::RaftError::<raft::TypeConfig>::Fatal),
+        ),
         rpc::RAFT_SNAPSHOT => {
             let (vote, meta, data): (raft::Vote, raft::SnapshotMeta, Vec<u8>) =
                 serde_json::from_slice(&body).map_err(io::Error::other)?;
@@ -1360,6 +1450,15 @@ async fn handle(b: &Arc<Broker>, c: &Arc<Cluster>, kind: u8, body: Vec<u8>) -> i
                 meta.brokers.contains_key(&a) || meta.removed.contains(&a)
             });
             json(&(c.me, LEVEL, fresh, knows))
+        }
+        rpc::SHUTDOWN => {
+            let node: i32 = serde_json::from_slice(&body).map_err(io::Error::other)?;
+            let r: Result<Reply, String> = if c.controller() == Some(c.me) {
+                c.fence_stopping(node).await.map_err(|e| e.to_string())
+            } else {
+                Err("not the controller".into())
+            };
+            json(&r)
         }
         rpc::ADMIT => {
             c.admitted.store(true, std::sync::atomic::Ordering::SeqCst);

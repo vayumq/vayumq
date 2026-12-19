@@ -622,7 +622,26 @@ async fn start(s: Start) -> anyhow::Result<()> {
             None => std::future::pending().await,
         }
     };
-    tokio::try_join!(server::run(broker.clone(), listeners, sec.clone(), tls.clone()), mcp, console).map(|_| ())
+    let serve = async {
+        tokio::try_join!(server::run(broker.clone(), listeners, sec.clone(), tls.clone()), mcp, console).map(|_| ())
+    };
+    use tokio::signal::unix::{SignalKind, signal};
+    let (mut term, mut int) = (signal(SignalKind::terminate())?, signal(SignalKind::interrupt())?);
+    tokio::select! {
+        r = serve => r,
+        _ = term.recv() => stop(&broker).await,
+        _ = int.recv() => stop(&broker).await,
+    }
+}
+
+/// SIGTERM or Ctrl-C: in a cluster, a controlled shutdown first, so clients move to the other
+/// replicas at once instead of after the session timeout. Every write is already fsynced.
+async fn stop(broker: &server::Broker) -> anyhow::Result<()> {
+    tracing::info!("stopping");
+    if let Some(c) = &broker.cluster {
+        c.controlled_shutdown().await;
+    }
+    std::process::exit(0)
 }
 
 async fn console_cmd(c: ConsoleCmd, bootstrap: &[String], security: &client::SecurityArgs) -> anyhow::Result<()> {

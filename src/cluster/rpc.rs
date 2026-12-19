@@ -67,6 +67,10 @@ pub const LEASE_HEARTBEAT: u8 = 21;
 pub const RESIGN: u8 = 22;
 /// The controller lets a node with an empty data dir take part in Raft (`Cluster::admitted`).
 pub const ADMIT: u8 = 23;
+/// Controlled shutdown: a stopping broker (body: its id), already resigned, asks to be fenced.
+pub const SHUTDOWN: u8 = 24;
+/// Raft leadership transfer (openraft `TransferLeaderRequest`), sent by a stopping controller.
+pub const RAFT_TRANSFER: u8 = 25;
 
 /// Snapshots and fetch replies fit well below this.
 const MAX_FRAME: usize = 256 << 20;
