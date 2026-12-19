@@ -120,6 +120,7 @@ fn check_level(m: &Meta) -> io::Result<()> {
 /// Exits rather than apply metadata this binary would get wrong (the state machine is shared by
 /// every task; there is no partial way out).
 fn stop(e: &io::Error) -> ! {
+    crate::syscheck::record(&e.to_string());
     tracing::error!("{e}");
     eprintln!("vayu: {e}");
     std::process::exit(1)

@@ -8,6 +8,9 @@ All notable changes to VayuMQ are listed here. The format follows
 
 ### Added
 
+- Startup checks: the open-file limit is raised to the hard limit, with a warning and the fix if
+  it is below 65536; a warning when memory is under twice `--queued-max-request-bytes`. A panic
+  or fatal storage error is recorded in `<data-dir>/crash.log`, and the next start reports it.
 - Reading from the nearest replica (KIP-392): `--replica-selector rack-aware` sends consumers
   that set `client.rack` to an in-sync replica in their rack, which serves them up to its high
   watermark. Saves cross-zone traffic; off by default, as in Kafka.

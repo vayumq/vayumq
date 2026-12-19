@@ -37,6 +37,12 @@ docker run -d -p 9092:9092 -v vayu-data:/data ghcr.io/vayumq/vayumq
 
 To build from source, run `cargo install --locked --git https://github.com/vayumq/vayumq`.
 
+At startup `vayu` raises its open-file limit as far as the system allows and warns when it is
+below 65536 (each log segment keeps 3 files open) or when memory looks too small for
+`--queued-max-request-bytes`. If a run dies from a panic or a storage error, the reason goes to
+`<data-dir>/crash.log` and the next start prints it once. SIGTERM stops a cluster node cleanly,
+handing its partitions to other replicas first.
+
 ## Get started
 
 ```sh

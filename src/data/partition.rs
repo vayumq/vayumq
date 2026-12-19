@@ -772,6 +772,7 @@ impl Log {
 /// An fsync/truncate failure leaves the page cache in an unknown state; retrying can
 /// silently lose data (fsyncgate), so stop like Kafka does and recover from disk on restart.
 pub(super) fn fatal(what: &str, e: io::Error) -> ! {
+    crate::syscheck::record(&format!("{what} failed: {e}"));
     tracing::error!("{what} failed: {e}; exiting to avoid data loss");
     std::process::exit(1);
 }

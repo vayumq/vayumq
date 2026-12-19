@@ -26,6 +26,7 @@ mod quota;
 mod schedule;
 mod server;
 mod share;
+mod syscheck;
 mod txn;
 
 use std::sync::Arc;
@@ -470,6 +471,10 @@ async fn start(s: Start) -> anyhow::Result<()> {
         .validator(sasl && s.sasl_enabled_mechanisms.iter().any(|m| m == auth::oauthbearer::MECHANISM))
         .await?;
     server::set_queued_max_request_bytes(s.queued_max_request_bytes);
+    anyhow::Context::with_context(std::fs::create_dir_all(&s.data_dir), || {
+        format!("creating data dir {}", s.data_dir)
+    })?;
+    syscheck::startup(s.data_dir.as_ref(), s.queued_max_request_bytes);
     data::set_follower_fetching(s.replica_selector == "rack-aware");
     let sec = Arc::new(auth::Security::open(
         s.data_dir.as_ref(),
