@@ -249,6 +249,9 @@ pub async fn describe_configs(b: &Broker, mut r: DescribeConfigsRequest, _v: i16
                                 _ => {}
                             }
                         }
+                        if let Some(r) = c.rack.get() {
+                            cs.push(entry(crate::cluster::meta::RACK, r, STATIC_BROKER_CONFIG, true, docs));
+                        }
                     }
                     cs
                 }
@@ -722,11 +725,16 @@ fn check_partitions(
 pub async fn describe_cluster(b: &Broker, r: DescribeClusterRequest, _v: i16) -> DescribeClusterResponse {
     // Single node: it is both the only broker and the controller, whichever endpoint type is asked
     // for. A cluster: its live brokers, and the Raft leader as controller.
+    let racks = b.racks();
     let brokers = b
         .brokers(b.port)
         .into_iter()
         .map(|(id, host, port)| {
-            DescribeClusterBroker::default().with_broker_id(BrokerId(id)).with_host(s(host)).with_port(port)
+            DescribeClusterBroker::default()
+                .with_broker_id(BrokerId(id))
+                .with_host(s(host))
+                .with_port(port)
+                .with_rack(racks.get(&id).cloned().map(s))
         })
         .collect();
     DescribeClusterResponse::default()

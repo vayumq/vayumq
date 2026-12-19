@@ -8,6 +8,9 @@ All notable changes to VayuMQ are listed here. The format follows
 
 ### Added
 
+- Rack awareness: `vayu start --broker-rack <rack>` (Kafka's `broker.rack`). New partitions put
+  their replicas in as many racks or availability zones as there are, with leaders still spread
+  evenly; Metadata and DescribeCluster report each broker's rack.
 - `__consumer_offsets` and `__transaction_state` have 16 partitions in a new cluster, so group
   and transaction coordination spreads over the brokers instead of one node. A group or
   transactional id goes to partition `abs(key.hashCode()) % 16`, as in Kafka. Clusters upgraded

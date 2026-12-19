@@ -39,10 +39,15 @@ pub const NO_LEADER: i32 = -1;
 /// The newest metadata level this binary reads and writes. Level 1: partition reassignment,
 /// leader elections, broker removal, dynamic broker configs (replication throttles). Level 2:
 /// client quotas. Level 3: manual replica assignment in CreateTopic and AddPartitions.
-/// Level 4: leader leases. Level 5: coordinator topics created with `COORDINATOR_PARTITIONS`.
+/// Level 4: leader leases. Level 5: coordinator topics created with `COORDINATOR_PARTITIONS`,
+/// and rack-aware replica placement (`RACK`).
 pub const LEVEL: u32 = 5;
 pub(super) const LEASE_LEVEL: u32 = 4;
 pub(super) const PARTITIONED_LEVEL: u32 = 5;
+pub(super) const RACK_LEVEL: u32 = 5;
+/// A broker's rack (`--broker-rack`, Kafka's broker.rack), kept with its dynamic configs; each node
+/// sets its own at startup (`SetBrokerConfigs`, level 1, so any node can apply it).
+pub const RACK: &str = "broker.rack";
 /// Partitions of `__consumer_offsets` and `__transaction_state` when created at level 5 (Kafka's
 /// offsets.topic.num.partitions and transaction.state.log.num.partitions default to 50).
 pub const COORDINATOR_PARTITIONS: i32 = 16;
@@ -674,11 +679,39 @@ impl Meta {
         )
     }
 
+    /// A broker's rack, once placement may use it (level 5: every node places the same way).
+    pub fn rack(&self, node: i32) -> Option<&str> {
+        if self.version < RACK_LEVEL {
+            return None;
+        }
+        self.broker_configs.get(&node)?.get(RACK).map(String::as_str)
+    }
+
+    /// The live brokers in placement order: racks interleaved (rack-1's first broker, rack-2's
+    /// first, ..., rack-1's second, ...; racks by name, brokers by id, no rack counting as one
+    /// more rack). Without racks: the live brokers by id.
+    fn placement_order(&self) -> Vec<i32> {
+        let mut racks: BTreeMap<Option<&str>, Vec<i32>> = BTreeMap::new();
+        for b in self.live() {
+            racks.entry(self.rack(b)).or_default().push(b);
+        }
+        let mut lists: Vec<std::collections::VecDeque<i32>> = racks.into_values().map(Into::into).collect();
+        let mut out = vec![];
+        while lists.iter().any(|l| !l.is_empty()) {
+            out.extend(lists.iter_mut().filter_map(|l| l.pop_front()));
+        }
+        out
+    }
+
     /// `count` new partitions numbered from `first`, replicas striped over the live brokers: the
     /// leaders (first replica) rotate so each broker leads its share. Starts at a point derived
-    /// from the topic name so topics don't all put partition 0 on the same broker.
+    /// from the topic name so topics don't all put partition 0 on the same broker. With racks
+    /// (Kafka's StripedReplicaPlacer guarantee, made deterministic: every node applies this),
+    /// each further replica is the next broker in placement order whose rack this partition
+    /// doesn't use yet, so a partition spans min(rf, racks) racks; once every rack is used it
+    /// starts over. Without racks that is simply the next broker, as before.
     fn place(&self, name: &str, first: i32, count: i32, rf: i32) -> Result<Vec<Part>, (i16, String)> {
-        let live = self.live();
+        let live = self.placement_order();
         if rf < 1 || rf as usize > live.len() {
             return Err((
                 INVALID_REPLICATION_FACTOR,
@@ -691,8 +724,25 @@ impl Meta {
         let start = crc32c::crc32c(name.as_bytes()) as usize;
         Ok((first..first + count)
             .map(|p| {
-                let replicas: Vec<i32> =
-                    (0..rf as usize).map(|i| live[(start + p as usize + i) % live.len()]).collect();
+                let lead = (start + p as usize) % live.len();
+                let mut replicas = vec![live[lead]];
+                let mut used: BTreeSet<Option<&str>> = BTreeSet::from([self.rack(live[lead])]);
+                let racks = live.iter().map(|b| self.rack(*b)).collect::<BTreeSet<_>>().len();
+                while replicas.len() < rf as usize {
+                    if used.len() == racks {
+                        used.clear();
+                    }
+                    let mut after =
+                        (1..live.len()).map(|k| live[(lead + k) % live.len()]).filter(|b| !replicas.contains(b));
+                    let next = after
+                        .clone()
+                        .find(|b| !used.contains(&self.rack(*b)))
+                        // The racks not used yet may have no broker left: any unplaced one.
+                        .or_else(|| after.next())
+                        .expect("invariant: rf <= live brokers");
+                    used.insert(self.rack(next));
+                    replicas.push(next);
+                }
                 Part {
                     leader: replicas[0],
                     leader_epoch: 0,
@@ -1032,6 +1082,82 @@ mod tests {
             c
         );
         assert!(shown.contains("alice") && !shown.contains(&key), "{shown}");
+    }
+
+    /// Racks (level 5): a partition spans min(rf, racks) racks and leaders stay even; without
+    /// racks, or below level 5, placement is exactly the pre-rack striping (older nodes apply the
+    /// same commands and must place the same way).
+    #[test]
+    fn placement_spreads_replicas_over_racks() {
+        let racked = |n: i32, rack: &dyn Fn(i32) -> Option<&'static str>, level: u32| {
+            let mut m = cluster(n);
+            m.version = level;
+            for id in 1..=n {
+                if let Some(r) = rack(id) {
+                    let configs = [(RACK.to_string(), r.to_string())].into();
+                    m.apply(&Cmd::SetBrokerConfigs { broker: id, configs }).unwrap();
+                }
+            }
+            m
+        };
+        let old = |m: &Meta, name: &str, parts: usize, rf: usize| -> Vec<Vec<i32>> {
+            let live = m.live();
+            let start = crc32c::crc32c(name.as_bytes()) as usize;
+            (0..parts).map(|p| (0..rf).map(|i| live[(start + p + i) % live.len()]).collect()).collect()
+        };
+        let replicas = |m: &Meta, name: &str| -> Vec<Vec<i32>> {
+            m.topics[name].parts.iter().map(|p| p.replicas.clone()).collect()
+        };
+        // No racks at level 5, and racks below level 5: unchanged.
+        for (n, level, rack) in [(5, 5, None), (6, 4, Some("a"))] {
+            let mut m = racked(n, &|id| rack.map(|r| if id % 2 == 0 { "b" } else { r }), level);
+            for (name, rf) in [("x", 1), ("orders", 3), ("events-2", 2)] {
+                create(&mut m, name, 7, rf).unwrap();
+                assert_eq!(replicas(&m, name), old(&m, name, 7, rf as usize), "{name} rf {rf} level {level}");
+            }
+        }
+        // Six brokers in three racks (ids interleaved oddly), and uneven racks.
+        let even = |id: i32| Some(["r1", "r2", "r3", "r1", "r3", "r2"][id as usize - 1]);
+        let uneven = |id: i32| {
+            Some(if id <= 3 {
+                "big"
+            } else if id == 4 {
+                "small"
+            } else {
+                "other"
+            })
+        };
+        for rack in [&even as &dyn Fn(i32) -> Option<&'static str>, &uneven] {
+            let mut m = racked(6, rack, 5);
+            for rf in 1..=6 {
+                let name = format!("t{rf}");
+                create(&mut m, &name, 12, rf).unwrap();
+                let mut leaders = BTreeMap::new();
+                for p in &m.topics[&name].parts {
+                    let racks: BTreeSet<_> = p.replicas.iter().map(|r| rack(*r)).collect();
+                    assert_eq!(p.replicas.iter().collect::<BTreeSet<_>>().len(), rf as usize);
+                    assert_eq!(racks.len(), (rf as usize).min(3), "{name}: {:?}", p.replicas);
+                    *leaders.entry(p.leader).or_insert(0) += 1;
+                }
+                assert_eq!(leaders.values().copied().collect::<Vec<_>>(), [2; 6], "{name} leaders");
+            }
+        }
+        // Racks without a broker left to place: any broker fills in, no panic.
+        let mut m = racked(
+            5,
+            &|id| {
+                Some(if id == 1 {
+                    "a"
+                } else if id == 2 {
+                    "b"
+                } else {
+                    "c"
+                })
+            },
+            5,
+        );
+        create(&mut m, "all", 5, 5).unwrap();
+        assert!(m.topics["all"].parts.iter().all(|p| p.replicas.len() == 5));
     }
 
     /// StripedReplicaPlacerTest-style: every partition gets rf distinct live replicas, leaders spread.

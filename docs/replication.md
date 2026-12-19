@@ -107,6 +107,20 @@ its partitions again from the leaders and rejoins each ISR once caught up, with 
 answers, then bootstraps as before. During a rolling upgrade, add nodes only once the controller
 runs this version: an older controller never admits them.
 
+## Racks
+
+`vayu start --broker-rack az1` (Kafka's `broker.rack`): each node records its rack in the
+metadata at startup, Metadata and DescribeCluster report it, and `kafka-configs.sh --describe
+--entity-type brokers` shows it as a static config. Once the cluster runs at metadata level 5,
+new topics and partitions spread each partition's replicas over as many racks as there are
+(`Meta::place`, the guarantee of Kafka's `StripedReplicaPlacer`): the live brokers are put in
+rack-interleaved order, leaders rotate through it, and each further replica is the next broker
+whose rack the partition doesn't use yet. Placement runs in the state machine on every node, so it
+is deterministic (Kafka's placer shuffles at random on the controller). Without racks it is the
+same striping as before. Brokers without a rack count as one more rack. Existing partitions don't
+move; reassign them to spread them (`tests/rack.sh`). Surviving the loss of a whole zone also
+needs the Raft voters in at least three zones.
+
 ## Partition reassignment (KIP-455)
 
 `kafka-reassign-partitions.sh --execute/--verify/--cancel` work as against Kafka.
@@ -184,7 +198,7 @@ VayuMQ uses one range per broker, from zero to its advertised maximum.
 - `meta::LEVEL` is the newest metadata level a binary reads and writes (5: level 1 brought
   reassignment fields, the commands above and dynamic broker configs; level 2 client quotas;
   level 3 client-chosen replicas in `CreateTopic` and `AddPartitions`; level 4 enables leader
-  leases; level 5 creates the coordinator topics with 16 partitions). `Meta::version` is the
+  leases; level 5 creates the coordinator topics with 16 partitions and places replicas by rack). `Meta::version` is the
   cluster's finalized level, 0 for clusters made before levels existed.
 - A command above the finalized level is refused before it reaches the log (`Cluster::propose`
   and the controller both check, `UNSUPPORTED_VERSION`), so a node still on the old binary never

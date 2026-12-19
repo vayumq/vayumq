@@ -139,6 +139,8 @@ pub struct Cluster {
     /// (`add_node`, rpc::ADMIT). Until then Raft RPCs to it fail, so it neither votes nor acks
     /// entries, never learns a leader, and so neither heartbeats nor serves clients.
     admitted: std::sync::atomic::AtomicBool,
+    /// `--broker-rack`, recorded in the metadata once caught up (`meta::RACK`).
+    pub rack: std::sync::OnceLock<String>,
 }
 
 /// A node's NODE_INFO answer.
@@ -286,6 +288,7 @@ impl Cluster {
             rebalance,
             ready: std::sync::atomic::AtomicBool::new(false),
             admitted: std::sync::atomic::AtomicBool::new(admitted),
+            rack: std::sync::OnceLock::new(),
         });
         if fresh && !join && !admitted {
             // An empty data dir without --join: the first start of a new cluster, or a node that
@@ -379,6 +382,12 @@ impl Cluster {
     /// A copy of the current metadata as this node has applied it.
     pub fn meta(&self) -> Meta {
         self.meta.lock().unwrap().clone()
+    }
+
+    /// Each broker's recorded rack, without copying the metadata.
+    pub fn racks(&self) -> HashMap<i32, String> {
+        let m = self.meta.lock().unwrap();
+        m.broker_configs.iter().filter_map(|(id, cfg)| Some((*id, cfg.get(meta::RACK)?.clone()))).collect()
     }
 
     /// A topic's id and partition count, without copying the metadata.
@@ -1077,6 +1086,33 @@ impl Cluster {
 /// checks, metadata reconciliation (with one fetcher per followed partition) and ISR updates.
 pub fn run(b: Arc<Broker>, listener: tokio::net::TcpListener, sec: Arc<crate::auth::Security>) {
     let c = b.cluster.clone().expect("invariant: run is only called in cluster mode");
+
+    // This node's rack (or none) into the metadata, as Kafka's broker registration carries it.
+    // ponytail: replaces the node's whole dynamic config map, so a throttle changed in the same
+    // second can be lost; it runs once per start.
+    let c2 = c.clone();
+    tokio::spawn(async move {
+        loop {
+            // SetBrokerConfigs needs level 1, finalized soon after a new cluster forms.
+            if c2.caught_up() && c2.meta().version >= 1 {
+                let m = c2.meta();
+                let mut configs = m.broker_configs.get(&c2.me).cloned().unwrap_or_default();
+                let want = c2.rack.get().cloned();
+                if configs.get(meta::RACK) == want.as_ref() {
+                    return;
+                }
+                match &want {
+                    Some(r) => drop(configs.insert(meta::RACK.into(), r.clone())),
+                    None => drop(configs.remove(meta::RACK)),
+                }
+                match c2.propose(Cmd::SetBrokerConfigs { broker: c2.me, configs }).await {
+                    Ok(()) => tracing::info!("cluster: broker rack {}", want.as_deref().unwrap_or("(none)")),
+                    Err((code, msg)) => tracing::warn!("cluster: recording the broker rack: {msg} ({code}); retrying"),
+                }
+            }
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        }
+    });
 
     // Users and ACLs: merge this node's pre-cluster files once, then follow the metadata.
     sec.attach(c.clone());

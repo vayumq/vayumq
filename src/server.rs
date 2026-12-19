@@ -1118,6 +1118,11 @@ impl Broker {
         out
     }
 
+    /// Each broker's rack (`--broker-rack`), as Metadata and DescribeCluster report them.
+    pub fn racks(&self) -> std::collections::HashMap<i32, String> {
+        self.cluster.as_ref().map(|c| c.racks()).unwrap_or_default()
+    }
+
     /// The controller's id (this node on a single node, -1 while a cluster has none).
     pub fn controller_id(&self) -> i32 {
         self.cluster.as_ref().map_or(self.node_id, |c| c.controller().unwrap_or(-1))
@@ -1204,6 +1209,7 @@ async fn metadata(b: &Broker, req: MetadataRequest, az: &auth::Authz, port: i32)
             }
         }
     }
+    let racks = b.racks();
     let brokers = b
         .brokers(port)
         .into_iter()
@@ -1212,6 +1218,7 @@ async fn metadata(b: &Broker, req: MetadataRequest, az: &auth::Authz, port: i32)
                 .with_node_id(BrokerId(id))
                 .with_host(StrBytes::from_string(host))
                 .with_port(port)
+                .with_rack(racks.get(&id).cloned().map(StrBytes::from_string))
         })
         .collect();
     // KafkaApis.handleTopicMetadataRequest (v8+): authorized operations of the topics it

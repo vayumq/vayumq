@@ -177,6 +177,10 @@ struct Start {
     /// with --no-initial-controllers, then kafka-metadata-quorum.sh add-controller)
     #[arg(long, env = "VAYUMQ_JOIN", requires = "node_id")]
     join: bool,
+    /// This broker's rack or availability zone (Kafka broker.rack): new partitions spread their
+    /// replicas over as many racks as they can
+    #[arg(long, env = "VAYUMQ_BROKER_RACK", value_parser = parse_rack)]
+    broker_rack: Option<String>,
     /// Move partition leadership back to each partition's preferred (first) replica when it
     /// drifted (Kafka auto.leader.rebalance.enable)
     #[arg(long, env = "VAYUMQ_AUTO_LEADER_REBALANCE_ENABLE", default_value_t = true, action = clap::ArgAction::Set)]
@@ -316,6 +320,15 @@ struct ConsoleCmd {
 
 /// Startup banner: the logo when stderr is a terminal (without colours under NO_COLOR), where
 /// the broker listens and where to find the community. Plain text when piped or logged.
+/// A rack name: printable, no surrounding spaces, at most 255 bytes.
+fn parse_rack(s: &str) -> Result<String, String> {
+    let r = s.trim();
+    if r.is_empty() || r.len() > 255 || r.chars().any(char::is_control) {
+        return Err("a rack is 1 to 255 printable characters".into());
+    }
+    Ok(r.to_string())
+}
+
 fn banner(listen: &str, console: Option<&str>, data_dir: &str) {
     use std::io::Write;
     let (tty, b, d, r) = style();
@@ -523,6 +536,9 @@ async fn start(s: Start) -> anyhow::Result<()> {
             let (c, l) =
                 cluster::Cluster::open(me, peers, s.cluster_listen.clone(), s.data_dir.as_ref(), rf, s.join, rebalance)
                     .await?;
+            if let Some(r) = &s.broker_rack {
+                let _ = c.rack.set(r.clone());
+            }
             (Some(c), Some(l))
         }
         _ => (None, None),
