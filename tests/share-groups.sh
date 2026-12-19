@@ -218,4 +218,4 @@ got_a=$(awk '$2 == "GOT"' "$WORK/rc.log" | awk '{print $3}' | sed 's/k//' | awk 
 echo "read_committed: committed records delivered $got_c/100, aborted delivered $got_a"
 [ "$got_c" = 100 ] && [ "$got_a" = 0 ] || fail "read_committed share group"
 echo "PASS: share group on $([ -n "${SINGLE:-}" ] && echo 1 node || echo 3 nodes), $N records, $KILLS kill -9s"
-rm -rf "$WORK" "$DATA"
+nodes_kill_all; rm -rf "$WORK" "$DATA"

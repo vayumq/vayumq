@@ -8,6 +8,13 @@ from confluent_kafka.admin import AdminClient, AlterConfigOpType, ConfigEntry, C
 
 bootstrap, nodes, topic, group = sys.argv[1], sys.argv[2].split(","), sys.argv[3], sys.argv[4]
 admin = AdminClient({"bootstrap.servers": bootstrap})
+# A node answers as soon as it has caught up, possibly before the others have registered; then
+# librdkafka knows only the brokers in that first answer, and a request for another one's
+# configs waits for it until it times out. Refresh until every node is listed.
+for _ in range(60):
+    if len(admin.list_topics(timeout=10).brokers) == len(nodes):
+        break
+    time.sleep(0.5)
 T = ConfigResource.Type
 
 

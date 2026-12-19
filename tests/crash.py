@@ -13,7 +13,7 @@ import os
 import sys
 import time
 
-from confluent_kafka import Consumer, KafkaException, Producer, TopicPartition
+from confluent_kafka import Consumer, KafkaError, KafkaException, Producer, TopicPartition
 from confluent_kafka.admin import AdminClient, NewTopic
 
 PARTITIONS = 3
@@ -114,7 +114,17 @@ def verify(bootstrap, topic, work):
     c = Consumer({"bootstrap.servers": bootstrap, "group.id": "crash-verify", "enable.auto.commit": False,
                   "auto.offset.reset": "earliest", "log_level": 2,
                   "fetch.max.bytes": 10 << 20})
-    ends = {p: c.get_watermark_offsets(TopicPartition(topic, p), timeout=30)[1] for p in range(PARTITIONS)}
+    def end(p):
+        # librdkafka drops its bootstrap connection once it has learned the broker's id, failing a
+        # query still on it with _DESTROY_BROKER; ask again.
+        for i in range(10):
+            try:
+                return c.get_watermark_offsets(TopicPartition(topic, p), timeout=30)[1]
+            except KafkaException as e:
+                if i == 9 or e.args[0].code() != KafkaError._DESTROY_BROKER:
+                    raise
+                time.sleep(0.5)
+    ends = {p: end(p) for p in range(PARTITIONS)}
     c.assign([TopicPartition(topic, p, 0) for p in range(PARTITIONS)])  # 0 = earliest; no retention here
     seen = {}  # seq -> list of (partition, offset)
     last = {p: -1 for p in range(PARTITIONS)}

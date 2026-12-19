@@ -93,7 +93,9 @@ for _ in $(seq 100); do
   sleep 0.3
 done
 [ "$(echo "$h" | q 'v[0]["result"]["status"]')" = degraded ] || fail "health after kill: $h"
-[ "$(echo "$h" | q 'v[0]["result"]["under_replicated"]["count"]')" = 6 ] || fail "under-replicated: $h"
+# The internal scheduler and CDC topics are under-replicated too; count the test topic's.
+[ "$(echo "$h" | q 'sum(p["topic"] == "spread" for p in v[0]["result"]["under_replicated"]["partitions"])')" = 6 ] ||
+  fail "under-replicated: $h"
 total=$(read_all)
 [ "$total" = 600 ] || fail "consume after kill: $total of 600"
 pass "node $victim killed: cluster_health degraded (6 under-replicated), consume still 600/600"
