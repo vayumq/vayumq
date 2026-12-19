@@ -48,20 +48,20 @@ echo "time,node,pid,rss_kb,fds,threads,data_bytes" > "$WORK/resources.csv"
 declare -A BASE_RSS BASE_FDS STARTED
 for i in $NODES; do STARTED[$i]=$SECONDS; done
 sample() {
-  local i pid rss fds thr bytes now
+  local i pid rss fds threads bytes now
   now=$(date +%s)
   for i in $NODES; do
     pid=${PID[$i]:-}
     [ -n "$pid" ] && [ -d "/proc/$pid" ] || continue
     rss=$(awk '/^VmRSS/ { print $2 }' "/proc/$pid/status")
     fds=$(ls "/proc/$pid/fd" | wc -l)
-    thr=$(awk '/^Threads/ { print $2 }' "/proc/$pid/status")
+    threads=$(awk '/^Threads/ { print $2 }' "/proc/$pid/status")
     bytes=$(du -sb "$DATA/n$i" | cut -f1)
-    echo "$now,$i,$pid,$rss,$fds,$thr,$bytes" >> "$WORK/resources.csv"
+    echo "$now,$i,$pid,$rss,$fds,$threads,$bytes" >> "$WORK/resources.csv"
     if [ $((SECONDS - STARTED[$i])) -ge "$WARMUP" ]; then
       if [ -z "${BASE_RSS[$i]:-}" ]; then
         BASE_RSS[$i]=$rss BASE_FDS[$i]=$fds
-        log "node $i baseline: rss ${rss} KiB, $fds open files, $thr threads"
+        log "node $i baseline: rss ${rss} KiB, $fds open files, $threads threads"
       elif [ "$fds" -gt $((BASE_FDS[$i] * 2 + 200)) ]; then
         fail "node $i: $fds open files, baseline ${BASE_FDS[$i]} (a descriptor leak?)"
       elif [ "$rss" -gt $((BASE_RSS[$i] * 3 + 262144)) ]; then
