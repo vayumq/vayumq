@@ -214,6 +214,14 @@ impl RaftLogReader<C> for LogStore {
     }
 }
 
+impl LogStore {
+    /// Nothing was ever written: no vote, no entry, nothing purged (a new or wiped data dir).
+    pub async fn is_fresh(&self) -> bool {
+        let g = self.0.lock().await;
+        g.vote.is_none() && g.entries.is_empty() && g.purged.is_none()
+    }
+}
+
 impl RaftLogStorage<C> for LogStore {
     type LogReader = Self;
 

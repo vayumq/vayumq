@@ -18,6 +18,11 @@ All notable changes to VayuMQ are listed here. The format follows
 
 ### Fixed
 
+- A node that lost its disk and was started again with an empty data dir rejoined the Raft
+  quorum and its ISRs with no state, which could lose committed metadata or records. It now
+  takes no part until `vayu cluster add-node <id> <addr>` re-admits it; add-node replaces it in
+  place (it refetches its partitions, no reassignment). A new cluster's first start waits until
+  a second node of `--peers` answers.
 - `vayu produce` and `vayu consume` stopped with an error when a partition's leader changed.
   They now re-read the metadata (from any broker they know) and retry for up to 30 seconds.
   `vayu produce` with acks=all is idempotent, as Kafka's console producer, so a retry never

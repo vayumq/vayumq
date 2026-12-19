@@ -35,7 +35,8 @@ pub const TXN: u8 = 8;
 /// A heartbeat that also carries the metadata level the node supports (older controllers close
 /// the connection on it; the node then falls back to HEARTBEAT).
 pub const HEARTBEAT_LEVEL: u8 = 9;
-/// "Who are you": (node id, supported metadata level, has no Raft state yet).
+/// "Who are you": (node id, supported metadata level, has no Raft state yet, and whether the
+/// metadata has the asker as a broker; the body is the asker's id or empty).
 pub const NODE_INFO: u8 = 10;
 /// Add or remove a node (Raft membership + broker registration), for the controller.
 pub const MEMBERSHIP: u8 = 11;
@@ -64,6 +65,8 @@ pub const AUDIT: u8 = 20;
 pub const LEASE_HEARTBEAT: u8 = 21;
 /// Invalidate the lease and outstanding grants before moving live leadership.
 pub const RESIGN: u8 = 22;
+/// The controller lets a node with an empty data dir take part in Raft (`Cluster::admitted`).
+pub const ADMIT: u8 = 23;
 
 /// Snapshots and fetch replies fit well below this.
 const MAX_FRAME: usize = 256 << 20;

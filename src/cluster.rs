@@ -134,6 +134,38 @@ pub struct Cluster {
     /// its metadata is stale and could still name it leader (Kafka: a broker catches up with the
     /// metadata log before it is unfenced).
     ready: std::sync::atomic::AtomicBool,
+    /// May take part in Raft: false for a node with an empty data dir that joins an existing
+    /// cluster, until the controller has made sure it is not counted as a voter and admits it
+    /// (`add_node`, rpc::ADMIT). Until then Raft RPCs to it fail, so it neither votes nor acks
+    /// entries, never learns a leader, and so neither heartbeats nor serves clients.
+    admitted: std::sync::atomic::AtomicBool,
+}
+
+/// A node's NODE_INFO answer.
+struct NodeInfo {
+    id: i32,
+    level: u32,
+    /// No Raft state yet.
+    fresh: bool,
+    /// Its metadata has the asking node as a broker (registered or removed): it took part
+    /// before. False from a node older than this check.
+    knows_asker: bool,
+}
+
+/// NODE_INFO of the node at `addr`, asking as `asker`. The reply is `[id, level, fresh]`, plus
+/// `knows_asker` from nodes that read the asker (older ones ignore the body).
+async fn node_info(addr: &str, asker: Option<i32>) -> Result<NodeInfo, String> {
+    let mut conn = rpc::Conn::new(addr.to_string());
+    let body = asker.map_or(vec![], |a| json(&a));
+    let out = conn.call(rpc::NODE_INFO, &body, Duration::from_secs(5)).await.map_err(|e| e.to_string())?;
+    let v: Vec<serde_json::Value> = serde_json::from_slice(&out).map_err(|e| e.to_string())?;
+    let bad = || format!("bad NODE_INFO reply from {addr}");
+    Ok(NodeInfo {
+        id: v.first().and_then(|x| x.as_i64()).ok_or_else(bad)? as i32,
+        level: v.get(1).and_then(|x| x.as_u64()).ok_or_else(bad)? as u32,
+        fresh: v.get(2).and_then(|x| x.as_bool()).ok_or_else(bad)?,
+        knows_asker: v.get(3).and_then(|x| x.as_bool()).unwrap_or(false),
+    })
 }
 
 /// Topic id, live leader and leader epoch.
@@ -205,6 +237,8 @@ impl Cluster {
     ) -> Result<Arc<Cluster>> {
         let dir = data_dir.join("raft");
         let log = raft::LogStore::open(&dir)?;
+        // From the files, not the Raft metrics: those are not filled in right after Raft::new.
+        let fresh = log.is_fresh().await;
         let (sm, changed) = raft::StateMachine::open(&dir)?;
         let meta = sm.meta.clone();
         let config = openraft::Config {
@@ -217,7 +251,11 @@ impl Cluster {
         let raft = raft::Raft::new(me as u64, Arc::new(config.validate()?), raft::Net, log, sm).await?;
         let members: BTreeMap<u64, BasicNode> =
             peers.iter().map(|(id, a)| (*id as u64, BasicNode { addr: a.clone() })).collect();
-        let fresh = raft.metrics().borrow_watched().last_log_index.is_none();
+        let others: Vec<(i32, String)> =
+            peers.iter().filter(|(id, _)| **id != me).map(|(i, a)| (*i, a.clone())).collect();
+        // A fresh node that is not (yet) known to be founding a new cluster takes no part in Raft
+        // until the controller admits it (`admitted`); a lone founder initializes right away.
+        let admitted = !fresh || (!join && others.is_empty());
         if join {
             // Never bootstrap a membership of our own next to a running cluster: two logs would
             // share index 0 with different contents.
@@ -225,8 +263,8 @@ impl Cluster {
                 let addr = &peers[&me]; // checked before binding the listener
                 tracing::info!("cluster: --join: waiting to be added (`vayu cluster add-node {me} {addr}`)");
             }
-        } else {
-            match raft.initialize(members).await {
+        } else if admitted {
+            match raft.initialize(members.clone()).await {
                 Ok(()) => tracing::info!("cluster: initialized Raft membership {:?}", peers.keys().collect::<Vec<_>>()),
                 Err(e) => tracing::debug!("cluster: already initialized ({e})"),
             }
@@ -247,8 +285,56 @@ impl Cluster {
             throttle: Mutex::new(Throttle::default()),
             rebalance,
             ready: std::sync::atomic::AtomicBool::new(false),
+            admitted: std::sync::atomic::AtomicBool::new(admitted),
         });
+        if fresh && !join && !admitted {
+            // An empty data dir without --join: the first start of a new cluster, or a node that
+            // lost its disk. Ask the peers (once our internal port serves, so two new nodes can
+            // answer each other) before bootstrapping anything.
+            let c2 = c.clone();
+            tokio::spawn(async move { c2.bootstrap_or_wait(others, members).await });
+        }
         Ok(c)
+    }
+
+    /// A fresh node started without --join: the first start of a new cluster, or a node that lost
+    /// its disk. Once a peer answers: if the cluster's metadata already has this node as a broker,
+    /// it took part before and lost its Raft state. It must not vote or count toward commits with
+    /// an empty log (Raft assumes both survive a restart; Kafka's KIP-853 tells voters apart by
+    /// directory id for the same reason), so it waits to be re-added with `add-node`. Otherwise
+    /// it bootstraps the same initial membership as every other founding node.
+    async fn bootstrap_or_wait(self: Arc<Self>, others: Vec<(i32, String)>, members: BTreeMap<u64, BasicNode>) {
+        let me = self.me;
+        let mut said = false;
+        loop {
+            let mut answered = false;
+            for (id, addr) in &others {
+                let Ok(info) = node_info(addr, Some(me)).await else { continue };
+                answered = true;
+                if info.knows_asker {
+                    let addr = members.get(&(me as u64)).map_or("", |n| n.addr.as_str());
+                    tracing::warn!(
+                        "cluster: node {id} knows this node from before, but its data dir is empty (a new disk?): \
+                         it takes no part until re-added: `vayu cluster add-node {me} {addr}`"
+                    );
+                    return;
+                }
+            }
+            if answered {
+                let ids: Vec<u64> = members.keys().copied().collect();
+                match self.raft.initialize(members).await {
+                    Ok(()) => tracing::info!("cluster: initialized Raft membership {ids:?}"),
+                    Err(e) => tracing::debug!("cluster: already initialized ({e})"),
+                }
+                self.admitted.store(true, std::sync::atomic::Ordering::SeqCst);
+                return;
+            }
+            if !said {
+                tracing::info!("cluster: empty data dir: waiting for another node of --peers to answer");
+                said = true;
+            }
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        }
     }
 
     /// See `ready`; latches once true.
@@ -662,20 +748,26 @@ impl Cluster {
     /// cluster, a binary that reads the cluster's metadata level), add it as a learner, wait
     /// until it has caught up, then make it a voter. Safe to repeat.
     async fn add_node(self: &Arc<Self>, node: i32, addr: String) -> Reply {
-        let (voters, learners) = self.members();
+        let (voters, _) = self.members();
         if voters.contains(&node) {
-            return match self.addr_of(node) {
-                Some(a) if a == addr => Ok(()),
-                a => Err((DUPLICATE_VOTER, format!("node {node} is already a voter at {a:?}"))),
-            };
+            match self.addr_of(node) {
+                Some(a) if a == addr => {}
+                a => return Err((DUPLICATE_VOTER, format!("node {node} is already a voter at {a:?}"))),
+            }
+            // A voter that came back with an empty data dir (a replaced disk): take it out of the
+            // voters and out of every ISR first, then add it back like a new node. Its replica
+            // assignments stay; it fetches them again and rejoins each ISR once caught up.
+            match node_info(&addr, None).await {
+                Ok(i) if i.id == node && i.fresh => self.replace_voter(node).await?,
+                _ => return Ok(()),
+            }
         }
+        let (_, learners) = self.members();
         if !learners.contains(&node) {
-            let mut conn = rpc::Conn::new(addr.clone());
-            let out = conn.call(rpc::NODE_INFO, b"", Duration::from_secs(5)).await.map_err(|e| {
+            let info = node_info(&addr, None).await.map_err(|e| {
                 (INVALID_REQUEST, format!("node {node} at {addr} did not answer ({e}); is it running with --join (and this version or newer)?"))
             })?;
-            let (id, level, fresh): (i32, u32, bool) =
-                serde_json::from_slice(&out).map_err(|e| (INVALID_REQUEST, format!("node at {addr}: {e}")))?;
+            let (id, level, fresh) = (info.id, info.level, info.fresh);
             if id != node {
                 return Err((INVALID_REQUEST, format!("{addr} is node {id}, not {node}")));
             }
@@ -696,6 +788,9 @@ impl Cluster {
         if self.meta.lock().unwrap().removed.contains(&node) {
             self.propose(Cmd::AdmitBroker { node }).await?;
         }
+        // Let a fresh node take part in Raft (it refuses until now). An older node has no ADMIT
+        // and takes part anyway; a lost reply shows as a learner that doesn't catch up (rerun).
+        let _ = rpc::Conn::new(addr.clone()).call(rpc::ADMIT, b"", Duration::from_secs(5)).await;
         let learner = self.raft.add_learner(node as u64, BasicNode { addr: addr.clone() }, true);
         match tokio::time::timeout(CATCH_UP_TIMEOUT, learner).await {
             Ok(Ok(_)) => {}
@@ -712,6 +807,44 @@ impl Cluster {
         self.membership(openraft::ChangeMembers::AddVoterIds([node as u64].into())).await
     }
 
+    /// add-node for a voter whose node lost its data: remove it from the voters (refused without
+    /// a live majority of the rest) and fence its broker, which takes it out of every ISR and
+    /// moves its leaderships, so its empty logs are never elected. Kafka: RemoveRaftVoter of the
+    /// old directory id, and the broker re-registering after an unclean shutdown.
+    async fn replace_voter(self: &Arc<Self>, node: i32) -> Reply {
+        tracing::info!("controller: node {node} lost its data; replacing it in the quorum");
+        self.check_majority_without(node)?;
+        self.membership(openraft::ChangeMembers::RemoveVoters(BTreeSet::from([node as u64]))).await?;
+        let unfenced = self.meta.lock().unwrap().brokers.get(&node).is_some_and(|b| !b.fenced);
+        if unfenced {
+            self.propose(Cmd::Fence { node }).await?;
+        }
+        Ok(())
+    }
+
+    /// Err unless a majority of the voters other than `node` have heartbeated within a session.
+    fn check_majority_without(&self, node: i32) -> Reply {
+        let (voters, _) = self.members();
+        let rest: Vec<i32> = voters.iter().copied().filter(|v| *v != node).collect();
+        let now = Instant::now();
+        let seen = self.sessions.lock().unwrap().seen.clone();
+        let alive =
+            rest.iter().filter(|v| **v == self.me || seen.get(v).is_some_and(|t| now - *t < SESSION_TIMEOUT)).count();
+        if rest.is_empty() {
+            return Err((INVALID_REQUEST, "cannot remove the last voter".into()));
+        }
+        if alive * 2 <= rest.len() {
+            return Err((
+                INVALID_REQUEST,
+                format!(
+                    "only {alive} of the {} voters that would remain are alive: removing node {node} would leave no majority",
+                    rest.len()
+                ),
+            ));
+        }
+        Ok(())
+    }
+
     /// RemoveRaftVoter + broker decommission: refused while the node holds any replica (the
     /// registration goes first, so nothing is placed on it meanwhile) or when the voters left
     /// would not have a live majority. Removing the controller itself works: openraft hands
@@ -719,25 +852,7 @@ impl Cluster {
     async fn remove_node(self: &Arc<Self>, node: i32) -> Reply {
         let (voters, learners) = self.members();
         if voters.contains(&node) {
-            let rest: Vec<i32> = voters.iter().copied().filter(|v| *v != node).collect();
-            let now = Instant::now();
-            let seen = self.sessions.lock().unwrap().seen.clone();
-            let alive = rest
-                .iter()
-                .filter(|v| **v == self.me || seen.get(v).is_some_and(|t| now - *t < SESSION_TIMEOUT))
-                .count();
-            if rest.is_empty() {
-                return Err((INVALID_REQUEST, "cannot remove the last voter".into()));
-            }
-            if alive * 2 <= rest.len() {
-                return Err((
-                    INVALID_REQUEST,
-                    format!(
-                        "only {alive} of the {} voters that would remain are alive: removing node {node} would leave no majority",
-                        rest.len()
-                    ),
-                ));
-            }
+            self.check_majority_without(node)?;
         }
         let registered = {
             let m = self.meta.lock().unwrap();
@@ -1151,6 +1266,11 @@ pub fn run(b: Arc<Broker>, listener: tokio::net::TcpListener, sec: Arc<crate::au
 /// Internal RPC dispatch.
 async fn handle(b: &Arc<Broker>, c: &Arc<Cluster>, kind: u8, body: Vec<u8>) -> io::Result<Vec<u8>> {
     Ok(match kind {
+        rpc::RAFT_APPEND | rpc::RAFT_VOTE | rpc::RAFT_PRE_VOTE | rpc::RAFT_SNAPSHOT
+            if !c.admitted.load(std::sync::atomic::Ordering::SeqCst) =>
+        {
+            return Err(io::Error::other("not admitted to the quorum yet"));
+        }
         rpc::RAFT_APPEND => {
             let req = serde_json::from_slice(&body).map_err(io::Error::other)?;
             json(&c.raft.append_entries(req).await.map(raft::AppendReply::from))
@@ -1198,7 +1318,17 @@ async fn handle(b: &Arc<Broker>, c: &Arc<Cluster>, kind: u8, body: Vec<u8>) -> i
         }
         rpc::NODE_INFO => {
             let m = c.raft.metrics().borrow_watched().clone();
-            json(&(c.me, LEVEL, m.last_log_index.is_none() && m.current_leader.is_none()))
+            let fresh = m.last_log_index.is_none() && m.current_leader.is_none();
+            let knows = serde_json::from_slice::<i32>(&body).is_ok_and(|a| {
+                let meta = c.meta.lock().unwrap();
+                meta.brokers.contains_key(&a) || meta.removed.contains(&a)
+            });
+            json(&(c.me, LEVEL, fresh, knows))
+        }
+        rpc::ADMIT => {
+            c.admitted.store(true, std::sync::atomic::Ordering::SeqCst);
+            tracing::info!("cluster: admitted by the controller; joining the quorum");
+            json(&true)
         }
         rpc::MEMBERSHIP => {
             let ch: Change = serde_json::from_slice(&body).map_err(io::Error::other)?;

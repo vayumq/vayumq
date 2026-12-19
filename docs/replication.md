@@ -92,6 +92,21 @@ leaders shift as little as possible), optionally throttled, then it calls Remove
 it after an interruption and it continues. Stop the removed process afterwards. Re-adding the
 same id later works (`AdmitBroker`) with an empty data dir.
 
+**A node that lost its disk** (a new, empty data dir under the same id and address): start it
+with its usual command line, then run `vayu cluster add-node <id> <addr>`. Raft assumes a voter's
+vote and log survive a restart, so a voter that forgot them could help elect a leader without
+committed entries; Kafka tells voters apart by directory id (KIP-853) for this reason. Here a node
+with an empty data dir asks its peers before it bootstraps anything: if the cluster has it as a
+broker already, it takes no part (Raft RPCs to it fail, so it neither votes nor acks, and never
+heartbeats or serves clients) until the controller admits it. It is fenced like any broker
+that stops heartbeating, which takes it out of every ISR. `add-node` on such a voter removes it
+from the voters (refused without a live majority of the rest), fences its broker if needed,
+admits it and adds it back as a learner, then a voter. Its replica assignments stay: it fetches
+its partitions again from the leaders and rejoins each ISR once caught up, with no reassignment
+(`tests/disk-loss.sh`). The first start of a new cluster waits until another node of `--peers`
+answers, then bootstraps as before. During a rolling upgrade, add nodes only once the controller
+runs this version: an older controller never admits them.
+
 ## Partition reassignment (KIP-455)
 
 `kafka-reassign-partitions.sh --execute/--verify/--cancel` work as against Kafka.
@@ -502,8 +517,6 @@ OffsetFetch and start reporting lag on the next commit.
 - **Every node is a Raft voter**: `add-node` makes the node a voter (an even count tolerates no
   more failures than one less). Broker-only nodes (learners) exist only transiently while being
   added.
-- A node that lost its disk must be removed and added back (`remove-node`, wipe, `--join`,
-  `add-node`); restarting it with an empty dir under the same id is not supported.
 - Reassignment moves whole partitions between brokers; there is one log dir per broker
   (AlterReplicaLogDirs accepts only that dir). No ELR (KIP-966 eligible leader replicas); unclean election only on
   request.
