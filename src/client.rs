@@ -6,7 +6,7 @@
 //! encode/decode via the kafka-protocol crate. Not a general client library.
 //!
 //! Limit: one connection; `vayu produce/consume` route to partition leaders themselves
-//! (cli.rs `Leaders`), with no retry on a leader change.
+//! (cli.rs `Leaders`, which also retries a leader change).
 
 use std::collections::HashMap;
 use std::sync::{Arc, OnceLock};
@@ -61,6 +61,8 @@ const CAPS: &[(ApiKey, i16)] = &[
     (ApiKey::RemoveRaftVoter, 0),
     (ApiKey::AlterPartitionReassignments, 0),
     (ApiKey::ListPartitionReassignments, 0),
+    // `vayu produce`: an idempotent producer id.
+    (ApiKey::InitProducerId, 4),
 ];
 
 /// Client-side security flags (global on every `vayu` client command). Kafka client.properties
@@ -423,6 +425,15 @@ impl Conn {
         ))
     }
 
+    /// An idempotent producer id and epoch (InitProducerId without a transactional id).
+    pub async fn init_producer_id(&mut self) -> Result<(i64, i16)> {
+        let r = self
+            .call(InitProducerIdRequest::default().with_transactional_id(None).with_transaction_timeout_ms(60_000))
+            .await?;
+        check(r.error_code, "init producer id")?;
+        Ok((r.producer_id.0, r.producer_epoch))
+    }
+
     /// Produce one batch to one partition; returns the base offset (or -1 for acks=0).
     pub async fn produce(&mut self, topic: &str, partition: i32, batch: Bytes, acks: i16) -> Result<i64> {
         let req = produce_request(topic, vec![(partition, batch)], acks);
@@ -512,23 +523,24 @@ pub fn encode_batch(
     encode_records(records.into_iter().map(|(k, v)| (k, v, Headers::new())), timestamp_ms)
 }
 
-/// Like `encode_batch`, with record headers.
-/// `encode_batch` with the same headers on every record (used by scheduled produce).
+/// `encode_batch` with the same headers on every record (used by scheduled produce), from an
+/// idempotent producer when `producer` is (id, epoch, base sequence).
 pub fn encode_batch_headers(
     records: impl IntoIterator<Item = (Option<Bytes>, Option<Bytes>)>,
     timestamp_ms: i64,
     headers: &[(&str, String)],
+    producer: Option<(i64, i16, i32)>,
 ) -> Result<Bytes> {
     let h: Headers =
         headers.iter().map(|(k, v)| (StrBytes::from_string(k.to_string()), Some(Bytes::from(v.clone())))).collect();
-    encode_records(records.into_iter().map(|(k, v)| (k, v, h.clone())), timestamp_ms)
+    encode_with_producer(records.into_iter().map(|(k, v)| (k, v, h.clone())), timestamp_ms, producer)
 }
 
 pub fn encode_records(
     records: impl IntoIterator<Item = (Option<Bytes>, Option<Bytes>, Headers)>,
     timestamp_ms: i64,
 ) -> Result<Bytes> {
-    encode_with_producer(records, timestamp_ms, -1)
+    encode_with_producer(records, timestamp_ms, None)
 }
 
 /// One batch from a fresh idempotent producer (Kafka epoch and base sequence both zero).
@@ -537,15 +549,15 @@ pub fn encode_idempotent_records(
     timestamp_ms: i64,
     pid: i64,
 ) -> Result<Bytes> {
-    encode_with_producer(records, timestamp_ms, pid)
+    encode_with_producer(records, timestamp_ms, Some((pid, 0, 0)))
 }
 
 fn encode_with_producer(
     records: impl IntoIterator<Item = (Option<Bytes>, Option<Bytes>, Headers)>,
     timestamp_ms: i64,
-    pid: i64,
+    producer: Option<(i64, i16, i32)>,
 ) -> Result<Bytes> {
-    let epoch = if pid < 0 { -1 } else { 0 };
+    let (pid, epoch, base) = producer.unwrap_or((-1, -1, -1));
     let records: Vec<Record> = records
         .into_iter()
         .enumerate()
@@ -558,9 +570,12 @@ fn encode_with_producer(
             producer_epoch: epoch,
             timestamp_type: TimestampType::Creation,
             offset: i as i64,
-            // The encoder splits batches where offset - sequence changes; i - 1 keeps
-            // it constant and writes base sequence -1 (no idempotence), as Java does.
-            sequence: i as i32 + i32::from(epoch),
+            // The encoder splits batches where offset - sequence changes; without a producer
+            // i - 1 keeps it constant and writes base sequence -1, as Java does. Sequences wrap
+            // at i32::MAX (DefaultRecordBatch.incrementSequence). ponytail: the encoder splits
+            // a batch that crosses the wrap in two, which a produce request refuses; that takes
+            // 2^31 records to one partition from one producer. Encode the header ourselves then.
+            sequence: if pid < 0 { i as i32 - 1 } else { base.wrapping_add(i as i32) & i32::MAX },
             timestamp: timestamp_ms,
             key,
             value,
@@ -667,6 +682,25 @@ fn api(key: i16) -> String {
     ApiKey::try_from(key).map(|k| format!("{k:?}")).unwrap_or_else(|_| key.to_string())
 }
 
+/// A broker's error code for a request; `error_code` finds it in an error chain.
+#[derive(Debug)]
+pub struct BrokerError {
+    pub code: i16,
+    msg: String,
+}
+
+impl std::fmt::Display for BrokerError {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str(&self.msg)
+    }
+}
+
+impl std::error::Error for BrokerError {}
+
+pub fn error_code(e: &anyhow::Error) -> Option<i16> {
+    e.chain().find_map(|c| c.downcast_ref::<BrokerError>()).map(|b| b.code)
+}
+
 pub fn check(code: i16, what: &str) -> Result<()> {
     if code == 0 {
         return Ok(());
@@ -675,8 +709,14 @@ pub fn check(code: i16, what: &str) -> Result<()> {
         1 => "OFFSET_OUT_OF_RANGE",
         2 => "CORRUPT_MESSAGE",
         3 => "UNKNOWN_TOPIC_OR_PARTITION",
+        5 => "LEADER_NOT_AVAILABLE",
         6 => "NOT_LEADER_OR_FOLLOWER",
         7 => "REQUEST_TIMED_OUT",
+        19 => "NOT_ENOUGH_REPLICAS",
+        20 => "NOT_ENOUGH_REPLICAS_AFTER_APPEND",
+        45 => "OUT_OF_ORDER_SEQUENCE_NUMBER",
+        74 => "FENCED_LEADER_EPOCH",
+        75 => "UNKNOWN_LEADER_EPOCH",
         10 => "MESSAGE_TOO_LARGE",
         17 => "INVALID_TOPIC_EXCEPTION",
         35 => "UNSUPPORTED_VERSION",
@@ -702,12 +742,31 @@ pub fn check(code: i16, what: &str) -> Result<()> {
         87 => "INVALID_RECORD",
         _ => "",
     };
-    bail!("{what}: broker error {code} {name}")
+    Err(BrokerError { code, msg: format!("{what}: broker error {code} {name}") }.into())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// One idempotent batch per call, starting at the given sequence. Broker error codes
+    /// survive `context`.
+    #[test]
+    fn idempotent_batches_and_error_codes() {
+        let recs = || [(None, Some(Bytes::from("a"))), (None, Some(Bytes::from("b"))), (None, Some(Bytes::from("c")))];
+        for (base, last) in [(0, 2), (7, 9), (i32::MAX - 2, i32::MAX)] {
+            let b = encode_batch_headers(recs(), 1, &[], Some((42, 3, base))).unwrap();
+            let infos = RecordBatchDecoder::decode_batch_info(&mut b.clone()).unwrap();
+            assert_eq!(infos.len(), 1);
+            let i = &infos[0];
+            assert_eq!((i.producer_id, i.producer_epoch, i.base_sequence, i.record_count), (42, 3, base, 3));
+            let seqs: Vec<i32> = decode(b).unwrap().iter().map(|r| r.sequence).collect();
+            assert_eq!(*seqs.last().unwrap(), last);
+        }
+        let e = check(6, "produce t-0").unwrap_err().context("retrying");
+        assert_eq!(error_code(&e), Some(6));
+        assert_eq!(error_code(&anyhow!("connection reset")), None);
+    }
 
     #[test]
     fn batch_roundtrip_and_truncated_tail() {

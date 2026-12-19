@@ -18,6 +18,11 @@ All notable changes to VayuMQ are listed here. The format follows
 
 ### Fixed
 
+- `vayu produce` and `vayu consume` stopped with an error when a partition's leader changed.
+  They now re-read the metadata (from any broker they know) and retry for up to 30 seconds.
+  `vayu produce` with acks=all is idempotent, as Kafka's console producer, so a retry never
+  writes a record twice; with acks=1 it retries only errors that prove nothing was written.
+
 - `__consumer_offsets` and `__transaction_state` in a cluster were never compacted: every offset
   commit stayed on disk forever. The coordinator now writes a snapshot of its live state once
   64 MiB (or more than the live state) has been written since the last one, and deletes the

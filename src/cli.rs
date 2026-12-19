@@ -170,28 +170,135 @@ pub async fn topic(bootstrap: &str, cmd: Topic) -> Result<()> {
 /// Lines from stdin, one record each. Lines that are already buffered go out
 /// together in one batch per partition; an interactive line goes out at once.
 /// Connections to partition leaders: the bootstrap connection on a single node, one per leader
-/// in a cluster (a Kafka client's metadata cache, minus the retries).
+/// in a cluster (a Kafka client's metadata cache). `refresh` re-reads it after a failure.
 pub(crate) struct Leaders {
     boot: Conn,
+    topic: String,
+    /// The bootstrap address, then every broker seen in metadata: where `refresh` looks.
+    known: Vec<String>,
     /// partition -> leader address; empty on a single node.
     leader: std::collections::HashMap<i32, String>,
     conns: std::collections::HashMap<String, Conn>,
 }
 
+/// How long a produce or fetch keeps retrying a leader change (a Kafka client's
+/// delivery.timeout.ms is 2 minutes; a VayuMQ failover takes seconds).
+const RETRY_FOR: Duration = Duration::from_secs(30);
+const BACKOFF: Duration = Duration::from_millis(250);
+
+/// Errors a broker returns before it appends anything: the partition is unknown, has no leader
+/// or another leader epoch. Not NOT_LEADER_OR_FOLLOWER: it also ends a write that leadership
+/// moved under while it waited for replicas, and that record can survive on the new leader.
+fn not_applied(code: i16) -> bool {
+    matches!(code, 3 | 5 | 74 | 75)
+}
+
+/// Errors worth retrying when a repeat is harmless (reads, idempotent writes): the leader
+/// changed or the write timed out, or the connection broke mid-request (no broker code).
+fn retriable(e: &anyhow::Error) -> bool {
+    client::error_code(e).is_none_or(|c| not_applied(c) || matches!(c, 6 | 7 | 19 | 20))
+}
+
 impl Leaders {
-    pub(crate) async fn new(mut boot: Conn, topic: &str) -> Result<Leaders> {
-        let md = boot.metadata(Some(&[topic])).await?;
-        let mut leader = std::collections::HashMap::new();
+    pub(crate) async fn new(boot: Conn, bootstrap: &str, topic: &str) -> Result<Leaders> {
+        let mut l = Leaders {
+            boot,
+            topic: topic.to_string(),
+            known: vec![bootstrap.to_string()],
+            leader: Default::default(),
+            conns: Default::default(),
+        };
+        let md = l.boot.metadata(Some(&[topic])).await?;
+        l.learn(md);
+        Ok(l)
+    }
+
+    fn learn(&mut self, md: MetadataResponse) {
+        self.leader.clear();
         if md.brokers.len() > 1 {
             let addr: std::collections::HashMap<i32, String> =
                 md.brokers.iter().map(|b| (b.node_id.0, format!("{}:{}", b.host, b.port))).collect();
             for p in md.topics.iter().flat_map(|t| &t.partitions) {
                 if let Some(a) = addr.get(&p.leader_id.0) {
-                    leader.insert(p.partition_index, a.clone());
+                    self.leader.insert(p.partition_index, a.clone());
+                }
+            }
+            for a in addr.into_values() {
+                if !self.known.contains(&a) {
+                    self.known.push(a);
                 }
             }
         }
-        Ok(Leaders { boot, leader, conns: Default::default() })
+    }
+
+    /// After a failure: drop the leader connections and read the metadata again, from the
+    /// bootstrap connection or else from any broker that answers.
+    async fn refresh(&mut self) -> Result<()> {
+        self.conns.clear();
+        let topic = self.topic.clone();
+        if let Ok(md) = self.boot.metadata(Some(&[&topic])).await {
+            self.learn(md);
+            return Ok(());
+        }
+        for addr in self.known.clone() {
+            let Ok(mut c) = Conn::connect(&addr).await else { continue };
+            if let Ok(md) = c.metadata(Some(&[&topic])).await {
+                self.boot = c;
+                self.learn(md);
+                return Ok(());
+            }
+        }
+        bail!("no broker answered ({})", self.known.join(", "))
+    }
+
+    /// Waits, then refreshes; Err when `since` is more than RETRY_FOR ago.
+    async fn back_off(&mut self, since: Instant, e: anyhow::Error) -> Result<()> {
+        if since.elapsed() > RETRY_FOR {
+            return Err(e.context(format!("still failing after {} s of retries", RETRY_FOR.as_secs())));
+        }
+        tokio::time::sleep(BACKOFF).await;
+        if let Err(r) = self.refresh().await {
+            tracing::debug!("refreshing metadata: {r:#}");
+        }
+        Ok(())
+    }
+
+    /// Produce one batch to partition `p`, retrying leader changes. An idempotent batch
+    /// (`idempotent`) is retried after any retriable error: the leader drops a repeat. Otherwise
+    /// only after errors that prove nothing was written, so a retry can't duplicate records.
+    async fn produce(&mut self, topic: &str, p: i32, batch: Bytes, acks: i16, idempotent: bool) -> Result<()> {
+        let since = Instant::now();
+        loop {
+            // `sent`: the request went out (a connect failure sent nothing).
+            let (e, sent) = match self.conn(p).await {
+                Err(e) => (e, false),
+                Ok(c) => match c.produce(topic, p, batch.clone(), acks).await {
+                    Ok(_) => return Ok(()),
+                    Err(e) => (e, true),
+                },
+            };
+            let safe = !sent || client::error_code(&e).is_some_and(not_applied) || (idempotent && retriable(&e));
+            if !safe || acks == 0 {
+                return Err(e);
+            }
+            self.back_off(since, e).await?;
+        }
+    }
+
+    /// The `ts` offset (-2 earliest, -1 latest) of partition `p`, retrying leader changes.
+    async fn list_offset(&mut self, topic: &str, p: i32, ts: i64) -> Result<i64> {
+        let since = Instant::now();
+        loop {
+            let r = match self.conn(p).await {
+                Ok(c) => c.list_offsets(topic, &[p], ts).await,
+                Err(e) => Err(e),
+            };
+            match r {
+                Ok(o) => return Ok(o[0]),
+                Err(e) if retriable(&e) => self.back_off(since, e).await?,
+                Err(e) => return Err(e),
+            }
+        }
     }
 
     pub(crate) async fn conn(&mut self, p: i32) -> Result<&mut Conn> {
@@ -225,7 +332,20 @@ pub async fn produce(bootstrap: &str, a: Produce) -> Result<()> {
     if !headers.is_empty() {
         n = c.partitions(&dest, false).await?;
     }
-    let mut route = Leaders::new(c, &dest).await?;
+    let mut route = Leaders::new(c, bootstrap, &dest).await?;
+    // Idempotent with acks=all, as Kafka's console producer (enable.idempotence): retries after
+    // a leader change can't duplicate. Without IDEMPOTENT_WRITE, plain batches.
+    let producer = match a.acks {
+        -1 => match route.boot.init_producer_id().await {
+            Ok(id) => Some(id),
+            Err(e) => {
+                eprintln!("warning: not idempotent ({e:#}); a send that may have been written is not retried");
+                None
+            }
+        },
+        _ => None,
+    };
+    let mut seq = vec![0i32; n as usize];
     let (tx, mut rx) = tokio::sync::mpsc::channel::<String>(10_000);
     std::thread::spawn(move || {
         for line in std::io::stdin().lines() {
@@ -270,8 +390,11 @@ pub async fn produce(bootstrap: &str, a: Produce) -> Result<()> {
         round_robin = (round_robin + 1) % n;
         for (p, recs) in by_part.into_iter().enumerate() {
             if !recs.is_empty() {
-                let batch = client::encode_batch_headers(recs, client::now_ms(), &headers)?;
-                route.conn(p as i32).await?.produce(&dest, p as i32, batch, a.acks).await?;
+                let count = recs.len() as i32;
+                let id = producer.map(|(pid, epoch)| (pid, epoch, seq[p]));
+                let batch = client::encode_batch_headers(recs, client::now_ms(), &headers, id)?;
+                route.produce(&dest, p as i32, batch, a.acks, id.is_some()).await?;
+                seq[p] = seq[p].wrapping_add(count) & i32::MAX;
             }
         }
     }
@@ -304,14 +427,15 @@ pub async fn consume(bootstrap: &str, a: Consume) -> Result<()> {
         Some(p) => vec![p],
         None => (0..n).collect(),
     };
-    let mut route = Leaders::new(c, &a.topic).await?;
+    let mut route = Leaders::new(c, bootstrap, &a.topic).await?;
     let mut offsets = vec![];
     for &p in &parts {
         offsets.push(match a.offset {
             Some(o) => o,
-            None => route.conn(p).await?.list_offsets(&a.topic, &[p], if a.from_beginning { -2 } else { -1 }).await?[0],
+            None => route.list_offset(&a.topic, p, if a.from_beginning { -2 } else { -1 }).await?,
         });
     }
+    let mut failing: Option<Instant> = None;
     let mut at: Vec<(i32, i64)> = parts.into_iter().zip(offsets).collect();
     let (mut seen, mut last) = (0u64, Instant::now());
     let mut out = io::stdout().lock();
@@ -319,7 +443,22 @@ pub async fn consume(bootstrap: &str, a: Consume) -> Result<()> {
         let mut got = vec![];
         for group in route.by_leader(&at) {
             let wait = if route.leader.is_empty() { 500 } else { 100 };
-            got.extend(route.conn(group[0].0).await?.fetch(&a.topic, &group, wait).await?);
+            let r = match route.conn(group[0].0).await {
+                Ok(c) => c.fetch(&a.topic, &group, wait).await,
+                Err(e) => Err(e),
+            };
+            match r {
+                Ok(recs) => {
+                    got.extend(recs);
+                    failing = None;
+                }
+                // A leader change: refresh and fetch again (the positions in `at` are kept).
+                Err(e) if retriable(&e) => {
+                    route.back_off(*failing.get_or_insert_with(Instant::now), e).await?;
+                    break;
+                }
+                Err(e) => return Err(e),
+            }
         }
         for (p, _hw, recs) in got {
             for r in recs {

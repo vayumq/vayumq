@@ -723,7 +723,7 @@ async fn put_config(c: &mut client::Conn, cfg: &Config) -> Result<()> {
 }
 
 pub async fn cli(bootstrap: &str, cmd: Cdc) -> Result<()> {
-    let mut route = crate::cli::Leaders::new(client::Conn::connect(bootstrap).await?, CONNECTORS).await?;
+    let mut route = crate::cli::Leaders::new(client::Conn::connect(bootstrap).await?, bootstrap, CONNECTORS).await?;
     let c = route.conn(0).await?;
     match cmd {
         Cdc::Add { name, url, tables, topic_prefix, snapshot, password_env, password_file } => {
@@ -772,7 +772,7 @@ pub async fn cli(bootstrap: &str, cmd: Cdc) -> Result<()> {
         }
         Cdc::List => {
             let cfgs = all_configs(c).await?;
-            let mut route = crate::cli::Leaders::new(client::Conn::connect(bootstrap).await?, STATE).await?;
+            let mut route = crate::cli::Leaders::new(client::Conn::connect(bootstrap).await?, bootstrap, STATE).await?;
             let status: HashMap<String, serde_json::Value> =
                 read_compacted(route.conn(0).await?, STATE, |k| k.starts_with("status:"))
                     .await?

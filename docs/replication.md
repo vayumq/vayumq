@@ -533,7 +533,6 @@ OffsetFetch and start reporting lag on the next commit.
   more than 64 MiB (or more than the live state, if larger) has been written since the last
   compaction, the coordinator appends a snapshot of its live state and moves the log start to it.
   Commits wait while the snapshot is written.
-- The `vayu` CLI routes produce/consume to partition leaders but does not retry on a leader change.
 - Followers don't serve consumers (no KIP-392 rack-aware fetching), no fetch sessions.
 - Fixed timings: heartbeat 500 ms, session timeout 5 s, replica lag 10 s, Raft election
   1-2 s. A leader failover takes about 5-9 s in the tests (fencing), Kafka's default is ~9 s.

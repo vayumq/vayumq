@@ -1977,6 +1977,7 @@ mod tests {
             [(None, Some(Bytes::from_static(b"fake")))],
             client::now_ms(),
             &[(schedule::H_TARGET, TOPIC.to_string()), (schedule::H_AFTER, "1".into())],
+            None,
         )
         .unwrap();
         let mut r = client::produce_request(schedule::TOPIC, vec![(0, batch)], -1);
