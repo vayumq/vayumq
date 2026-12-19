@@ -576,7 +576,9 @@ OffsetFetch and start reporting lag on the next commit.
   more than 64 MiB (or more than the live state, if larger) has been written since the last
   compaction, the coordinator appends a snapshot of its live state and moves the log start to it.
   Commits wait while the snapshot is written.
-- Followers don't serve consumers (no KIP-392 rack-aware fetching), no fetch sessions.
+- Followers don't serve consumers (no KIP-392 rack-aware fetching). Fetch sessions (KIP-227)
+  are kept per broker, at most 1000, least recently used evicted; a client whose session was
+  evicted or whose broker restarted gets `FETCH_SESSION_ID_NOT_FOUND` and starts a new one.
 - Fixed timings: heartbeat 500 ms, session timeout 5 s, replica lag 10 s, Raft election
   1-2 s. A leader failover takes about 5-9 s in the tests (fencing), Kafka's default is ~9 s.
 - Deterministic simulation and an independent Jepsen analysis are not done; the proof today is the

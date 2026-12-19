@@ -8,6 +8,9 @@ All notable changes to VayuMQ are listed here. The format follows
 
 ### Added
 
+- Incremental fetch sessions (KIP-227): Java and franz-go consumers send their partition list
+  once and then only what changed, and get back only partitions with news, which saves work
+  with many partitions. librdkafka-based clients don't use them and are unaffected.
 - `--queued-max-request-bytes` (default 512 MiB, Kafka's queued.max.request.bytes): requests
   held in memory over all connections are bounded; beyond it the broker stops reading new ones
   until replies go out. A flood of 64 connections sending oversized batches peaked at 805 MiB

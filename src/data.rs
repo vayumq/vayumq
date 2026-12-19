@@ -63,6 +63,7 @@ mod partition;
 mod producer_state;
 mod replica;
 mod segment;
+pub mod session;
 mod validate;
 
 use config::*;
@@ -681,7 +682,6 @@ fn fetch_once(b: &Broker, req: &FetchRequest) -> (FetchResponse, usize, bool) {
         }
         responses.push(FetchableTopicResponse::default().with_topic(t.topic.clone()).with_partitions(parts));
     }
-    // Limit: no fetch sessions (session_id 0 = client sends full fetches every time); add KIP-227 sessions if request size matters
     (FetchResponse::default().with_responses(responses), total, error)
 }
 

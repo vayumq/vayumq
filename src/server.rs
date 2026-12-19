@@ -526,6 +526,12 @@ pub(crate) async fn handle(b: &Arc<Broker>, sess: &auth::Session, conn: u64, mut
         RequestKind::Fetch(mut r) => {
             r.max_bytes = r.max_bytes.min(FETCH_MAX_BYTES);
             r.min_bytes = r.min_bytes.min(r.max_bytes);
+            // KIP-227: an incremental fetch becomes a plain one over its session's partitions.
+            let session = data::session::begin(&mut r, &az.principal);
+            if matches!(session, data::session::Ctx::Error(_)) {
+                r.topics.clear();
+                r.max_wait_ms = 0;
+            }
             let denied = apis::fetch(&az, &mut r);
             let client = header.client_id.as_deref().unwrap_or("").to_string();
             // Under a consumer_byte_rate quota a fetch returns at most one second of it (Kafka caps
@@ -540,6 +546,7 @@ pub(crate) async fn handle(b: &Arc<Broker>, sess: &auth::Session, conn: u64, mut
             Box::pin(async move {
                 let mut resp = data::fetch(&b, r, version).await;
                 resp.responses.extend(denied);
+                data::session::finish(&session, &mut resp);
                 // ClientQuotaManager: the response's bytes count against consumer_byte_rate.
                 let bytes: usize = resp
                     .responses
