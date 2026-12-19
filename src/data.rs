@@ -638,10 +638,31 @@ pub async fn fetch(b: &Broker, req: FetchRequest, _version: i16) -> FetchRespons
     }
 }
 
+/// `--replica-selector rack-aware` (Kafka's replica.selector.class RackAwareReplicaSelector):
+/// consumers that name a rack (client.rack) read from a replica in it (KIP-392).
+static FOLLOWER_FETCHING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub fn set_follower_fetching(on: bool) {
+    FOLLOWER_FETCHING.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// A partition this node follows, for a consumer that may read from followers (KIP-392).
+fn follower_partition(b: &Broker, name: &str, index: i32) -> Result<Arc<Partition>, i16> {
+    let topic = b.store.get(name).ok_or(UNKNOWN_TOPIC_OR_PARTITION)?;
+    topic.parts.get(index as usize).cloned().ok_or(UNKNOWN_TOPIC_OR_PARTITION)
+}
+
 fn fetch_once(b: &Broker, req: &FetchRequest) -> (FetchResponse, usize, bool) {
     let mut total = 0usize;
+    // An error or a redirect to another replica: answer at once, don't long-poll.
     let mut error = false;
     let mut responses = vec![];
+    let rack = req.rack_id.as_str();
+    let racks = match FOLLOWER_FETCHING.load(std::sync::atomic::Ordering::Relaxed) && !rack.is_empty() {
+        true => b.racks(),
+        false => HashMap::new(),
+    };
+    let in_rack = |id: i32| racks.get(&id).is_some_and(|r| r == rack);
     for t in &req.topics {
         let mut parts = vec![];
         for p in &t.partitions {
@@ -649,13 +670,26 @@ fn fetch_once(b: &Broker, req: &FetchRequest) -> (FetchResponse, usize, bool) {
             let remaining = (req.max_bytes.max(0) as usize).saturating_sub(total);
             let limit = remaining.min(p.partition_max_bytes.max(0) as usize);
             let committed = req.isolation_level == 1;
+            let mut preferred = None;
             let result = match client_partition(b, &t.topic, p.partition) {
+                Err(NOT_LEADER_OR_FOLLOWER) if !racks.is_empty() => follower_partition(b, &t.topic, p.partition)
+                    .and_then(|part| {
+                        part.check_follower(p.current_leader_epoch)
+                            .and_then(|_| part.fetch(p.fetch_offset, limit, total == 0, committed))
+                            .map(|r| (r, part.log_start()))
+                    }),
                 Err(code) => Err(code),
-                Ok(part) => part
-                    .check_leader(p.current_leader_epoch)
-                    .and_then(|_| part.fetch(p.fetch_offset, limit, total == 0, committed))
-                    .map(|r| (r, part.log_start())),
+                Ok(part) => part.check_leader(p.current_leader_epoch).and_then(|_| {
+                    // A replica in the consumer's rack: send it there, with no records.
+                    preferred = (!racks.is_empty()).then(|| part.preferred_replica(p.fetch_offset, in_rack)).flatten();
+                    let limit = if preferred.is_some() { 0 } else { limit };
+                    part.fetch(p.fetch_offset, limit, total == 0 && preferred.is_none(), committed)
+                        .map(|r| (r, part.log_start()))
+                }),
             };
+            if preferred.is_some() {
+                error = true;
+            }
             parts.push(match result {
                 Ok(((hw, lso, records, aborted), start)) => {
                     total += records.len();
@@ -673,6 +707,7 @@ fn fetch_once(b: &Broker, req: &FetchRequest) -> (FetchResponse, usize, bool) {
                         .with_log_start_offset(start)
                         .with_aborted_transactions(aborted)
                         .with_records(Some(records))
+                        .with_preferred_read_replica(preferred.map_or(BrokerId(-1), BrokerId))
                 }
                 Err(code) => {
                     error = true;

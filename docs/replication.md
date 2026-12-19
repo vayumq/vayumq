@@ -121,6 +121,16 @@ same striping as before. Brokers without a rack count as one more rack. Existing
 move; reassign them to spread them (`tests/rack.sh`). Surviving the loss of a whole zone also
 needs the Raft voters in at least three zones.
 
+**Reading from the nearest replica (KIP-392).** With `--replica-selector rack-aware` (Kafka's
+`replica.selector.class` = `RackAwareReplicaSelector`, also accepted by that name; off by
+default, as in Kafka), a consumer that sets `client.rack` is sent by the leader to the most
+caught-up ISR follower in its rack that holds the offset it asks for (`preferred_read_replica`),
+unless the leader is in that rack. The follower serves it up to its own high watermark, which
+only holds committed data, so a follower read may lag the leader by one replication round
+trip; it never shows uncommitted or later-truncated records. In `tests/rack.sh` an az2 consumer
+reads 12000 records almost entirely from the az2 node (12 MB from it, under 1 KB from each
+leader in az1).
+
 ## Partition reassignment (KIP-455)
 
 `kafka-reassign-partitions.sh --execute/--verify/--cancel` work as against Kafka.
@@ -576,7 +586,7 @@ OffsetFetch and start reporting lag on the next commit.
   more than 64 MiB (or more than the live state, if larger) has been written since the last
   compaction, the coordinator appends a snapshot of its live state and moves the log start to it.
   Commits wait while the snapshot is written.
-- Followers don't serve consumers (no KIP-392 rack-aware fetching). Fetch sessions (KIP-227)
+- Fetch sessions (KIP-227)
   are kept per broker, at most 1000, least recently used evicted; a client whose session was
   evicted or whose broker restarted gets `FETCH_SESSION_ID_NOT_FOUND` and starts a new one.
 - Fixed timings: heartbeat 500 ms, session timeout 5 s, replica lag 10 s, Raft election

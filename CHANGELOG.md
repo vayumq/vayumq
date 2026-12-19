@@ -8,6 +8,9 @@ All notable changes to VayuMQ are listed here. The format follows
 
 ### Added
 
+- Reading from the nearest replica (KIP-392): `--replica-selector rack-aware` sends consumers
+  that set `client.rack` to an in-sync replica in their rack, which serves them up to its high
+  watermark. Saves cross-zone traffic; off by default, as in Kafka.
 - Incremental fetch sessions (KIP-227): Java and franz-go consumers send their partition list
   once and then only what changed, and get back only partitions with news, which saves work
   with many partitions. librdkafka-based clients don't use them and are unaffected.

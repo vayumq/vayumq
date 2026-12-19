@@ -185,6 +185,11 @@ struct Start {
     /// replicas over as many racks as they can
     #[arg(long, env = "VAYUMQ_BROKER_RACK", value_parser = parse_rack)]
     broker_rack: Option<String>,
+    /// Which replica consumers read from (Kafka replica.selector.class): "leader", or "rack-aware"
+    /// (RackAwareReplicaSelector, KIP-392) to send a consumer with client.rack to a replica in its
+    /// rack
+    #[arg(long, env = "VAYUMQ_REPLICA_SELECTOR", default_value = "leader", value_parser = parse_selector)]
+    replica_selector: String,
     /// Move partition leadership back to each partition's preferred (first) replica when it
     /// drifted (Kafka auto.leader.rebalance.enable)
     #[arg(long, env = "VAYUMQ_AUTO_LEADER_REBALANCE_ENABLE", default_value_t = true, action = clap::ArgAction::Set)]
@@ -324,6 +329,15 @@ struct ConsoleCmd {
 
 /// Startup banner: the logo when stderr is a terminal (without colours under NO_COLOR), where
 /// the broker listens and where to find the community. Plain text when piped or logged.
+/// `leader`, or `rack-aware` (also given as Kafka's class name).
+fn parse_selector(s: &str) -> Result<String, String> {
+    match s.trim() {
+        "" | "leader" | "org.apache.kafka.common.replica.LeaderSelector" => Ok("leader".into()),
+        "rack-aware" | "org.apache.kafka.common.replica.RackAwareReplicaSelector" => Ok("rack-aware".into()),
+        o => Err(format!("unknown replica selector {o:?}: leader or rack-aware")),
+    }
+}
+
 /// A rack name: printable, no surrounding spaces, at most 255 bytes.
 fn parse_rack(s: &str) -> Result<String, String> {
     let r = s.trim();
@@ -456,6 +470,7 @@ async fn start(s: Start) -> anyhow::Result<()> {
         .validator(sasl && s.sasl_enabled_mechanisms.iter().any(|m| m == auth::oauthbearer::MECHANISM))
         .await?;
     server::set_queued_max_request_bytes(s.queued_max_request_bytes);
+    data::set_follower_fetching(s.replica_selector == "rack-aware");
     let sec = Arc::new(auth::Security::open(
         s.data_dir.as_ref(),
         auth::Config {

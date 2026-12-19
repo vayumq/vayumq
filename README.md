@@ -169,7 +169,7 @@ yet.
   In a cluster, the CDC state partition leader runs the connectors. A new leader takes over
   on failover. [CDC guide](docs/cdc.md)
 - Not supported yet: Kerberos (GSSAPI), delegation tokens, Kafka Streams groups (KIP-1071),
-  tiered storage, follower fetching (KIP-392), eligible leader replicas (KIP-966),
+  tiered storage, eligible leader replicas (KIP-966),
   `request_percentage` and `controller_mutation_rate` quotas. A cluster upgraded from 0.3 keeps
   one partition each in `__consumer_offsets` and `__transaction_state`. [Full list](docs/replication.md#not-done-yet-honest-list)
 

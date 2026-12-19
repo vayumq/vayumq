@@ -273,6 +273,37 @@ impl Partition {
         self.log.lock().unwrap().check_leader(client_epoch)
     }
 
+    /// KIP-392, a consumer fetching from this follower: allowed while metadata says it is one,
+    /// with the same leader epoch checks as on the leader. It reads up to its own high watermark,
+    /// which only ever holds committed data.
+    pub(super) fn check_follower(&self, client_epoch: i32) -> Result<(), i16> {
+        let log = self.log.lock().unwrap();
+        match &log.repl {
+            Some(r) if matches!(r.role, Role::Follower(_)) => match client_epoch {
+                e if e >= 0 && e < r.leader_epoch => Err(FENCED_LEADER_EPOCH),
+                e if e > r.leader_epoch => Err(UNKNOWN_LEADER_EPOCH),
+                _ => Ok(()),
+            },
+            _ => Err(NOT_LEADER_OR_FOLLOWER),
+        }
+    }
+
+    /// Kafka's ReplicaManager.findPreferredReadReplica with RackAwareReplicaSelector, on the
+    /// leader: None while the leader is in the consumer's rack, else the most caught-up ISR
+    /// follower in that rack that holds `offset` (log start <= offset <= log end).
+    pub(super) fn preferred_replica(&self, offset: i64, in_rack: impl Fn(i32) -> bool) -> Option<i32> {
+        let log = self.log.lock().unwrap();
+        let r = log.repl.as_ref().filter(|r| r.role == Role::Leader)?;
+        if in_rack(r.me) {
+            return None;
+        }
+        r.followers
+            .iter()
+            .filter(|(id, f)| r.isr.contains(id) && in_rack(**id) && f.leo >= offset && f.log_start <= offset)
+            .max_by_key(|(id, f)| (f.leo, -**id))
+            .map(|(id, _)| *id)
+    }
+
     /// Partition.makeLeader takes the log end on becoming leader, never on ISR-only changes.
     pub(super) fn set_state(&self, me: i32, st: &ReplicaState, saved_hw: Option<i64>) -> io::Result<()> {
         let mut log = self.log.lock().unwrap();
@@ -510,12 +541,15 @@ impl Partition {
             .fold(log.start, i64::min)
     }
 
-    pub(super) fn follow_hw(&self, leader_hw: i64) {
+    /// Returns whether the high watermark moved (consumers fetching from this follower wake up).
+    pub(super) fn follow_hw(&self, leader_hw: i64) -> bool {
         let mut log = self.log.lock().unwrap();
         let hw = leader_hw.min(log.durable);
-        if hw > log.hw {
+        let moved = hw > log.hw;
+        if moved {
             log.hw = hw;
         }
+        moved
     }
 
     /// Removes everything at and after `offset` (UnifiedLog.truncateTo), or, when `offset` is not
@@ -650,7 +684,9 @@ impl Store {
             let next = part.append_replica(&f.records)?;
             part.clone().make_durable(next).await;
         }
-        part.follow_hw(f.hw);
+        if part.follow_hw(f.hw) {
+            self.appended.notify_waiters(); // consumers fetching from this follower (KIP-392)
+        }
         part.follow_start(f.log_start);
         Ok(())
     }
