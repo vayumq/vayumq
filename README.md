@@ -89,7 +89,8 @@ metrics and upgrades.
 - **Queues.** Kafka share groups (KIP-932): each record goes to one consumer and is acknowledged on
   its own, with redelivery and a limit for poison messages. [Docs](docs/share-groups.md)
 - **Schema Registry.** `vayu start --schema-registry` serves Avro, Protobuf and JSON Schema.
-  It checks compatibility and resolves references from the replicated `_schemas` topic. [Guide](docs/schema-registry.md)
+  It checks compatibility and resolves references from the replicated `_schemas` topic. The console
+  shows subjects, versions and diffs, and decodes schema-encoded records. [Guide](docs/schema-registry.md)
 - **HTTP Proxy.** `vayu start --http-proxy` produces and consumes over HTTP with the REST Proxy v2
   API, in every schema format, as the logged-in user. [Guide](docs/http-proxy.md)
 - **Scheduled delivery.** Produce to `vayu.schedule` with a `vayu-deliver-after` header and the
@@ -98,6 +99,8 @@ metrics and upgrades.
   [Guide](https://vayumq.github.io/guides/scheduled-topics/)
 - **Postgres CDC.** `vayu cdc add` snapshots tables, then streams every committed change as
   Debezium-compatible JSON. No Kafka Connect needed, though Connect and Debezium work too.
+- **Kafka Connect and MirrorMaker 2** run against a 3-node cluster in the test suite, with a
+  broker killed and the worker restarted mid-run, and every record checked at the other end.
   [Guide](docs/cdc.md)
 - **Console.** Topics, a message browser, consumer lag, offset resets and ACLs. It also runs
   standalone against Apache Kafka and Redpanda. [Guide](https://vayumq.github.io/guides/console/)
@@ -192,9 +195,9 @@ to us: [vayumq.com/enterprise](https://vayumq.com/enterprise/).
 - **Scheduled delivery and Postgres CDC** run on a single node or a cluster; a new leader
   takes over on failover. [CDC guide](docs/cdc.md)
 - **Not proven yet:** every test runs on one machine, not yet across separate servers; there
-  is no independent Jepsen analysis; the longest soak so far is 16 hours, on an early 0.4
-  build. These come with 0.5.
-- **Not supported yet:** HTTP Proxy (coming in 0.5), Kerberos (GSSAPI), delegation tokens, Kafka Streams groups (KIP-1071),
+  is no independent Jepsen analysis (our own Jepsen runs pass on current code); the longest
+  soak so far is 16 hours, on an early 0.4 build.
+- **Not supported yet:** Kerberos (GSSAPI), delegation tokens, Kafka Streams groups (KIP-1071),
   tiered storage, eligible leader replicas (KIP-966), `request_percentage` and
   `controller_mutation_rate` quotas. A cluster upgraded from 0.3 keeps one partition each in
   `__consumer_offsets` and `__transaction_state`.
