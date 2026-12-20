@@ -1,4 +1,4 @@
-# Schema Registry for Avro and Protobuf
+# Schema Registry for Avro, Protobuf and JSON Schema
 
 Start the registry alongside the Kafka listener.
 
@@ -147,6 +147,57 @@ embedded in previously serialized Kafka values. Keep message order stable.
 Editions and descriptor sets are unsupported. Invalid schemas, undefined options
 and missing imports return 42201. Imports never read the broker's filesystem.
 
+## JSON Schema
+
+Set `schemaType` to `JSON`. The `schema` string must contain an object or a boolean.
+The registry validates it against the meta-schema for draft 4, 6, 7, 2019-09 or
+2020-12. Set `$schema` to the draft URI. Missing or unfamiliar URIs select draft 7,
+as in Karapace. Invalid JSON, invalid schemas and unresolved references return
+42201. Clients validate the records they send. The broker does not validate
+Kafka values against registered schemas.
+
+Register each dependency first. The following requests register a definition
+and then use it in a shipment.
+
+```sh
+curl -fsS -H 'Content-Type: application/json' \
+  -d '{"schemaType":"JSON","schema":"{\"definitions\":{\"city\":{\"type\":\"string\"}}}"}' \
+  "$url/subjects/addresses/versions"
+curl -fsS -H 'Content-Type: application/json' \
+  -d '{"schemaType":"JSON","schema":"{\"type\":\"object\",\"properties\":{\"city\":{\"$ref\":\"address.json#/definitions/city\"}}}","references":[{"name":"address.json","subject":"addresses","version":1}]}' \
+  "$url/subjects/shipments-value/versions"
+curl -fsS "$url/subjects/addresses/versions/1/referencedby"
+```
+
+A `$ref` can name an entire document, a local JSON Pointer such as `#/$defs/city`,
+or a pointer in a named reference. Names match exactly within each document.
+Resolution follows the stored references recursively without network or file
+access. Version `-1` pins the latest live version. Remove dependents first or
+deletion returns 42206. URI resolution against `$id`, named anchors and cycles
+made up solely of references are unsupported.
+
+Identity includes references and the complete schema with sorted object keys.
+Whitespace and key order have no effect on the ID. Array order matters. The
+registry keeps the submitted text unless `?normalize=true` requests compact,
+sorted JSON. Pointers and draft keywords keep their original spelling.
+
+Compatibility follows Karapace's structural checks. Under BACKWARD, widening
+`integer` to `number` passes. Narrowing it, tightening a bound, removing an enum
+choice or requiring a new property without a default fails. A typed optional
+property can be added to an open object. Closed and partially open objects also
+check property names against `patternProperties` and `additionalProperties`.
+The comparison follows references, matches union branches independently of order
+and compares `prefixItems` and `dependentRequired` with their draft 7 equivalents.
+Use `?verbose=true` on the compatibility endpoint for reasons and schema paths.
+
+These checks do not prove that every old record validates. For example, Karapace
+treats the boolean schemas `true` and `false` as compatible with each other.
+The comparison does not evaluate `const`, `format` or conditionals. It rejects
+comparisons involving `unevaluatedProperties`, `unevaluatedItems`, `$dynamicRef`,
+`$dynamicAnchor`, `$recursiveRef`, `$recursiveAnchor` or `$vocabulary`. Use NONE
+to skip compatibility checks. Comparisons stop at 64 nested schema pairs or
+100,000 pair comparisons per direction.
+
 ## Migrate a registry
 
 1. Stop writes to the source registry and back up its single-partition `_schemas` topic.
@@ -172,8 +223,7 @@ global settings.
   error 50002. Check the resulting state before retrying a delete.
 - Replay skips malformed `_schemas` records. Each node logs the skipped offset at
   most once per minute. Check the source data if you see this warning during migration.
-- JSON Schema registration returns 42201. Request bodies are
-  limited to 16 MiB. The API covers the endpoints in this guide and schema ID, subject,
+- Request bodies are limited to 16 MiB. The API covers the endpoints in this guide and schema ID, subject,
   version, configuration and mode lookups. Contexts, rules and per-subject ACLs are absent.
 - One request at a time updates each node's index. There is no snapshot. Startup cost
   depends on the retained log. Keep the topic at one partition with compact-only cleanup.

@@ -8,7 +8,7 @@ All notable changes to VayuMQ are listed here. The format follows
 
 ### Added
 
-- Optional [Schema Registry](docs/schema-registry.md) for Avro and Protobuf with the Confluent REST API,
+- Optional [Schema Registry](docs/schema-registry.md) for Avro, Protobuf and JSON Schema with the Confluent REST API,
   schema references, compatibility checks and a compacted `_schemas` topic. Enable it with
   `vayu start --schema-registry` on one or more brokers.
 

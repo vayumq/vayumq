@@ -15,6 +15,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use super::avro::Avro;
+use super::json::Json;
 use super::protobuf::Protobuf;
 use super::{Error, Result};
 
@@ -40,7 +41,7 @@ pub(super) struct Document {
 
 impl Document {
     // Karapace TypedSchema.normalize_schema_str. Keep all metadata and array order.
-    pub fn avro_identity(&self) -> Result<String> {
+    pub fn json_identity(&self) -> Result<String> {
         let mut schema: Value = serde_json::from_str(&self.schema).map_err(Error::invalid)?;
         schema.sort_all_objects();
         Ok(schema.to_string())
@@ -60,19 +61,20 @@ impl Document {
 
     pub fn parse(&self, store: &Store, deleted: bool) -> Result<Parsed> {
         match self.kind.as_str() {
+            "JSON" => Json::parse(self, store, deleted).map(Parsed::Json),
             "PROTOBUF" => Protobuf::parse(self, store, deleted).map(Parsed::Protobuf),
             _ => Avro::parse(self, store, deleted).map(Parsed::Avro),
         }
     }
 
     pub fn matcher(&self, parsed: &Parsed, store: &Store) -> Result<impl Fn(&Entry) -> bool> {
-        let identity = is_avro(&self.kind).then(|| self.avro_identity()).transpose()?;
+        let identity = matches!(self.kind.as_str(), "AVRO" | "JSON").then(|| self.json_identity()).transpose()?;
         Ok(move |entry: &Entry| {
             if self.kind != entry.doc.kind || self.references != entry.doc.references {
                 return false;
             }
             match parsed {
-                Parsed::Avro(_) => identity == entry.avro_identity,
+                Parsed::Avro(_) | Parsed::Json(_) => identity == entry.json_identity,
                 Parsed::Protobuf(new) => {
                     matches!(entry.parsed(store), Ok(Parsed::Protobuf(old)) if new.canonical == old.canonical)
                 }
@@ -83,12 +85,14 @@ impl Document {
 
 pub(super) enum Parsed {
     Avro(Avro),
+    Json(Json),
     Protobuf(Protobuf),
 }
 
 impl Parsed {
     pub fn check(&self, old: &Self, level: &str) -> std::result::Result<(), String> {
         match (self, old) {
+            (Self::Json(new), Self::Json(old)) => new.check(old, level),
             (Self::Avro(new), Self::Avro(old)) => new.check(old, level),
             (Self::Protobuf(new), Self::Protobuf(old)) => new.check(old, level),
             _ => Err("Schema type changed".into()),
@@ -109,7 +113,7 @@ pub(super) struct Entry {
     pub doc: Document,
     pub deleted: bool,
     pub key: Bytes,
-    avro_identity: Option<String>,
+    json_identity: Option<String>,
     parsed: OnceLock<Parsed>,
 }
 
@@ -284,9 +288,10 @@ impl Store {
                     let mut doc: Document = serde_json::from_value(v).map_err(Error::store)?;
                     doc.serialized = serialized;
                     doc.references.sort();
-                    let avro_identity = is_avro(&doc.kind).then(|| doc.avro_identity()).transpose()?;
+                    let json_identity =
+                        matches!(doc.kind.as_str(), "AVRO" | "JSON").then(|| doc.json_identity()).transpose()?;
                     self.max_id = self.max_id.max(id);
-                    Some(Entry { id, doc, deleted, key: raw, avro_identity, parsed: OnceLock::new() })
+                    Some(Entry { id, doc, deleted, key: raw, json_identity, parsed: OnceLock::new() })
                 } else {
                     None
                 };

@@ -80,7 +80,7 @@ impl Request {
         let deleted = self.flag("deleted");
         let plan = match (&self.method, path.as_slice()) {
             (&Method::GET, []) => reply(json!({})),
-            (&Method::GET, ["schemas", "types"]) => reply(json!(["AVRO", "PROTOBUF"])),
+            (&Method::GET, ["schemas", "types"]) => reply(json!(["JSON", "AVRO", "PROTOBUF"])),
             (&Method::GET, ["schemas", "ids", id, rest @ ..]) => {
                 let locations = id
                     .parse()
@@ -237,7 +237,7 @@ impl Request {
         let candidate = doc.parse(db, deleted)?;
         let normalize = self.flag("normalize");
         match &candidate {
-            Parsed::Avro(_) if normalize => doc.schema = doc.avro_identity()?,
+            Parsed::Avro(_) | Parsed::Json(_) if normalize => doc.schema = doc.json_identity()?,
             Parsed::Protobuf(schema) => schema.prepare(&mut doc, normalize, db, deleted)?,
             _ => {}
         }

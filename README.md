@@ -88,8 +88,8 @@ metrics and upgrades.
   [Compatibility guide](https://vayumq.github.io/guides/kafka-compatibility/)
 - **Queues.** Kafka share groups (KIP-932): each record goes to one consumer and is acknowledged on
   its own, with redelivery and a limit for poison messages. [Docs](docs/share-groups.md)
-- **Schema Registry.** `vayu start --schema-registry` serves Avro schemas, references and
-  compatibility checks from the replicated `_schemas` topic. [Guide](docs/schema-registry.md)
+- **Schema Registry.** `vayu start --schema-registry` serves Avro, Protobuf and JSON Schema.
+  It checks compatibility and resolves references from the replicated `_schemas` topic. [Guide](docs/schema-registry.md)
 - **Scheduled delivery.** Produce to `vayu.schedule` with a `vayu-deliver-after` header and the
   record arrives when due. In a cluster, new partition leaders resume exactly-once delivery from
   replicated intents after a crash or broker pause, within the producer ID expiration window.
@@ -192,7 +192,7 @@ to us: [vayumq.com/enterprise](https://vayumq.com/enterprise/).
 - **Not proven yet:** every test runs on one machine, not yet across separate servers; there
   is no independent Jepsen analysis; the longest soak so far is 16 hours, on an early 0.4
   build. These come with 0.5.
-- **Not supported yet:** Schema Registry and HTTP Proxy (coming in 0.5), Kerberos (GSSAPI), delegation tokens, Kafka Streams groups (KIP-1071),
+- **Not supported yet:** HTTP Proxy (coming in 0.5), Kerberos (GSSAPI), delegation tokens, Kafka Streams groups (KIP-1071),
   tiered storage, eligible leader replicas (KIP-966), `request_percentage` and
   `controller_mutation_rate` quotas. A cluster upgraded from 0.3 keeps one partition each in
   `__consumer_offsets` and `__transaction_state`.

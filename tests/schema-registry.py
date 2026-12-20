@@ -15,8 +15,9 @@ from urllib.parse import urlsplit
 from urllib.request import Request, urlopen
 
 from confluent_kafka import Consumer, Producer, TopicPartition
-from confluent_kafka.schema_registry import SchemaRegistryClient
+from confluent_kafka.schema_registry import Schema, SchemaReference, SchemaRegistryClient
 from confluent_kafka.schema_registry.avro import AvroDeserializer, AvroSerializer
+from confluent_kafka.schema_registry.json_schema import JSONDeserializer, JSONSerializer
 from confluent_kafka.schema_registry.protobuf import ProtobufDeserializer, ProtobufSerializer
 from confluent_kafka.serialization import MessageField, SerializationContext
 from google.protobuf import descriptor_pb2, descriptor_pool, message_factory, timestamp_pb2
@@ -124,6 +125,56 @@ def protobuf(url, broker):
     print("PASS ProtobufSerializer to Kafka to ProtobufDeserializer, imports, serialized descriptors and evolution")
 
 
+def json_roundtrip(url, broker):
+    registry = SchemaRegistryClient({"url": url})
+    draft = "https://json-schema.org/draft/2020-12/schema"
+    name = "address.json"
+    address = {"$schema": draft, "title": "Address", "type": "object",
+               "properties": {"city": {"type": "string"}}, "required": ["city"]}
+    registry.register_schema("addresses", Schema(json.dumps(address), "JSON"))
+    ref = SchemaReference(name, "addresses", 1)
+    properties = {"address": {"$ref": name}, "weight": {"type": "number"}}
+    schema = {"$schema": draft, "title": "Shipment", "type": "object", "properties": properties}
+    encode = JSONSerializer(Schema(json.dumps(schema), "JSON", [ref]), registry)
+    context = SerializationContext("shipments", MessageField.VALUE)
+    shipment = {"address": {"city": "Pune"}, "weight": 2.5}
+    producer = Producer({"bootstrap.servers": broker, "acks": "all"})
+    producer.produce("shipments", value=encode(shipment, context), partition=0)
+    assert producer.flush(15) == 0
+    consumer = Consumer({"bootstrap.servers": broker, "group.id": "shipments", "enable.auto.commit": False})
+    consumer.assign([TopicPartition("shipments", 0, 0)])
+    try:
+        message = consumer.poll(15)
+        assert message is not None and message.error() is None, message
+        decode = JSONDeserializer(None, schema_registry_client=SchemaRegistryClient({"url": url}))
+        assert decode(message.value(), context) == shipment
+    finally:
+        consumer.close()
+
+    versions = url + "/subjects/shipments-value/versions"
+    first = api(versions + "/1")
+    refs = [{"name": name, "subject": "addresses", "version": 1}]
+    assert first["schemaType"] == "JSON" and first["references"] == refs
+    assert api(url + "/subjects/addresses/versions/1/referencedby") == [first["id"]]
+    api(url + "/config/shipments-value", {"compatibility": "BACKWARD"}, "PUT")
+
+    def register(candidate):
+        return api(versions, {"schemaType": "JSON", "schema": json.dumps(candidate), "references": refs})
+
+    optional = dict(schema, properties=dict(properties, note={"type": "string"}))
+    for incompatible in [dict(optional, required=["note"]),
+                         dict(schema, properties=dict(properties, weight={"type": "integer"}))]:
+        try:
+            register(incompatible)
+        except HTTPError as err:
+            assert err.code == 409 and json.load(err)["error_code"] == 409
+        else:
+            raise AssertionError(f"BACKWARD accepted {incompatible}")
+    assert register(optional)["id"] != first["id"]
+    assert api(versions) == [1, 2]
+    print("PASS JSONSerializer to Kafka to JSONDeserializer, references and evolution")
+
+
 def copy(url, broker):
     # Karapace core/schema_registry.py send_schema_message and send_config_message.
     producer = Producer({"bootstrap.servers": broker, "acks": "all"})
@@ -215,4 +266,6 @@ def verify(*urls):
 
 
 if __name__ == "__main__":
-    {"roundtrip": roundtrip, "protobuf": protobuf, "copy": copy, "write": write, "verify": verify}[sys.argv[1]](*sys.argv[2:])
+    commands = {"roundtrip": roundtrip, "protobuf": protobuf, "json": json_roundtrip,
+                "copy": copy, "write": write, "verify": verify}
+    commands[sys.argv[1]](*sys.argv[2:])
