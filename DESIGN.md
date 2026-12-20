@@ -32,9 +32,37 @@ Short form: **Simple. Fast. Proven.**
 
 - AGPL-3.0, with a commercial license for companies that can't use the AGPL. Contributors sign a
   CLA, which is what makes the commercial license possible.
-- Basic security (TLS, SASL, ACLs) is part of the open-source broker and always will be.
 - Third-party code is only adapted from Apache-2.0/MIT projects, with their notices kept in
   [NOTICE](NOTICE).
+
+## Community and Enterprise
+
+Decided 2026-12-20 after comparing Apache Kafka (everything free, Apache-2.0), Confluent (Community
+License; charges for RBAC, audit logs, Cluster Linking, tiered storage, self-balancing, schema
+validation, its console and operator), Redpanda (own licence with a 50-core limit; 13 paid
+features, `src/v/features/enterprise_features.h`) and AutoMQ (whole broker Apache-2.0; charges
+for its control plane, migration and support).
+
+**The rule.** Community is everything one team needs to run VayuMQ in production, at any size,
+safely: if Apache Kafka gives it away, or it protects data or availability, it is Community.
+Enterprise is what an organisation buys on top: control across many clusters and teams,
+governance and compliance, cross-region and migration, a commercial licence, support and hosting.
+
+**Promises.**
+- Community stays AGPL-3.0, with no node, core or throughput limits, no licence keys and no
+  trial that expires.
+- A feature released in Community never moves to Enterprise.
+
+| | Community (AGPL-3.0, free) | Enterprise (paid) |
+|---|---|---|
+| Broker | Kafka protocol, replication, transactions, both consumer group protocols, share groups, quotas, compaction | |
+| Storage | Local disk; tiered storage on S3 | Iceberg topics |
+| Operations | Add/remove nodes, reassignment, leader rebalancing, auto-repair, maintenance mode, controlled shutdown, rolling upgrades, recovery when a majority is lost, Helm chart, Kubernetes operator | Continuous load balancing (disk, bytes/s, leaders), leader pinning to zones, plan-and-approve rebalances, fleet view of many clusters |
+| Security | TLS, mTLS with principal mapping, SASL PLAIN/SCRAM/OAUTHBEARER, Kerberos (when built), ACLs, topic deletion protection, audit events | SSO and RBAC for people, audit search with SIEM export and long retention, FIPS builds, field-level encryption, multi-tenancy |
+| Schemas | Schema Registry (Avro, Protobuf, JSON Schema, compatibility, `_schemas` in Confluent's format) | Schema Registry authorization, broker-side schema validation |
+| Data movement | Postgres and MySQL CDC, HTTP Proxy, works with Kafka Connect and MirrorMaker 2 | Oracle, SQL Server and DB2 CDC; offset-preserving migration and cluster linking; multi-region replication |
+| Built-ins | Scheduled topics, web console for one cluster, MCP server | |
+| Business | Community support (GitHub, Discord) | Commercial licence (no AGPL obligations), support with response times, BYOC, managed cloud, Indian compliance pack (RBI/SEBI) |
 
 ## How we build
 
@@ -74,8 +102,8 @@ Storage modes (later, chosen per topic): **fast** (local disk + Raft) and **chea
 | **0.4** | Partitioned `__consumer_offsets` and `__transaction_state` with compaction; rack-aware replica placement (`--broker-rack`); replacing a node that lost its disk; CLI retries across leader changes; rolling upgrade 0.2 -> 0.3 -> 0.4 and rollback tested; follower fetching (KIP-392); controlled shutdown; auto-repair of a broker that stays down (`--auto-repair-after-secs`); a bound on request memory; incremental fetch sessions (KIP-227); startup checks and a crash record |
 | **0.5** (now) | **Schema Registry** (Confluent-compatible REST API, Avro/Protobuf/JSON Schema with compatibility checks, stored in `_schemas` in Confluent's format); **HTTP Proxy** (produce and consume over REST); recovering a partition that lost its majority; `ssl.principal.mapping.rules`; maintenance mode; cancelling a decommission; Kafka Connect, MirrorMaker 2 and Kafka Streams end to end; testing across separate servers, a multi-day soak with racks, follower fetching and auto-repair on, Jepsen on 0.4 |
 | **0.6** | Tiered storage on S3; Kubernetes operator; deterministic simulation testing; scheduled delivery for share groups; MCP over OAuth for remote agents |
-| **Then** | Request-time and controller mutation quotas; cluster self-test (disk and network); migration tool; MySQL CDC; large payloads (claim-check to S3); an independent Jepsen analysis (we run Jepsen's test suite ourselves: [results](tests/jepsen/README.md)) |
-| **Enterprise** | SSO + RBAC, Schema Registry authorization and broker-side schema validation, audit search with SIEM export and long retention (audit events are Community), Iceberg topics, migration tool with offset preservation, multi-region replication, leader pinning to zones, topic deletion protection, continuous load balancing, BYOC control plane, Indian compliance pack (RBI/SEBI), **Oracle / SQL Server / DB2 CDC** |
+| **Then** | Kerberos (GSSAPI); topic deletion protection; Request-time and controller mutation quotas; cluster self-test (disk and network); migration tool; MySQL CDC; large payloads (claim-check to S3); an independent Jepsen analysis (we run Jepsen's test suite ourselves: [results](tests/jepsen/README.md)) |
+| **Enterprise** | See [Community and Enterprise](#community-and-enterprise) |
 
 ## New features beyond Kafka
 

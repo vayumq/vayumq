@@ -216,3 +216,7 @@ to others over a network, you must share those changes. A commercial license is 
 [vayumq.com/enterprise](https://vayumq.com/enterprise/).
 
 VayuMQ is developed by Cubiconix Technologies Private Limited.
+
+Community stays AGPL-3.0: no node, core or throughput limits, no licence keys, no expiring
+trials, and a feature released in Community never moves to Enterprise. What is in each:
+[Community and Enterprise](DESIGN.md#community-and-enterprise).
