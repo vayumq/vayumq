@@ -30,3 +30,5 @@ iy = "iy"
 fo = "fo"
 abd = "abd"       # test data
 edn = "edn"       # Clojure data files (Jepsen history.edn)
+DEFAUL = "DEFAUL" # a deliberately wrong principal mapping rule in a test
+SME = "SME"       # OU=SME, the distinguished name in Kafka's principal mapping example

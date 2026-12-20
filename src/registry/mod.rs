@@ -256,8 +256,12 @@ pub(crate) async fn register(subject: &str, kind: &str, schema: &str) -> Result<
         .ok_or_else(|| Error::store("no id in the registry reply"))
 }
 
-/// Runs `f` on schema `id` (parsed), after catching up with _schemas.
-async fn with_schema<T>(id: i32, f: impl FnOnce(&store::Parsed) -> std::result::Result<T, String>) -> Result<T> {
+/// Runs `f` on schema `id` (parsed, with a subject and version holding it and its type),
+/// after catching up with _schemas.
+async fn with_schema<T>(
+    id: i32,
+    f: impl FnOnce(&store::Parsed, &str, i32, &str) -> std::result::Result<T, String>,
+) -> Result<T> {
     let r = running()?;
     let mut replica = r.replica.lock().await;
     if let Err(e) = replica.catch_up(&r.broker).await {
@@ -270,18 +274,53 @@ async fn with_schema<T>(id: i32, f: impl FnOnce(&store::Parsed) -> std::result::
         .and_then(|s| s.iter().next())
         .ok_or_else(|| Error::new(40403, format!("Schema {id} not found")))?;
     let entry = &db.subjects[subject][version];
-    f(entry.parsed(db)?).map_err(|e| Error::new(42205, e))
+    f(entry.parsed(db)?, subject, *version, &entry.doc.kind).map_err(|e| Error::new(42205, e))
 }
 
 /// `value` as record bytes under schema `id` (Confluent wire format).
 pub(crate) async fn encode(id: i32, value: &serde_json::Value) -> Result<Vec<u8>> {
-    with_schema(id, |p| wire::encode(id, p, value)).await
+    with_schema(id, |p, _, _, _| wire::encode(id, p, value)).await
 }
 
 /// A wire-format record as JSON (Avro, Protobuf or JSON Schema, by its schema id).
 pub(crate) async fn decode(bytes: &[u8]) -> Result<serde_json::Value> {
+    Ok(describe(bytes).await?.0)
+}
+
+/// `decode`, plus the schema it used: {"id", "subject", "version", "type"}.
+pub(crate) async fn describe(bytes: &[u8]) -> Result<(serde_json::Value, serde_json::Value)> {
     let (id, payload) = wire::header(bytes).ok_or_else(|| Error::new(42205, "not in the schema wire format"))?;
-    with_schema(id, |p| wire::decode(p, payload)).await
+    with_schema(id, |p, subject, version, kind| {
+        let schema = json!({"id": id, "subject": subject, "version": version, "type": kind});
+        wire::decode(p, payload).map(|v| (v, schema))
+    })
+    .await
+}
+
+/// The REST API for the console: the same routes, validation and writes as over HTTP. Returns
+/// the HTTP status and the JSON body.
+pub(crate) async fn call(method: hyper::Method, uri: &hyper::Uri, body: &[u8]) -> (u16, String) {
+    let run = async {
+        let r = running()?;
+        let request = api::Request::new(method, uri, body)?;
+        tokio::time::timeout(Duration::from_secs(30), async {
+            r.replica.lock().await.execute(&r.broker, &request).await
+        })
+        .await
+        .map_err(|_| Error::timeout())?
+    };
+    match run.await {
+        Ok(body) => (200, body),
+        Err(e) => {
+            // 40801 here means no registry on this node.
+            let status = match e.code {
+                40801 => 404,
+                c if c >= 10000 => c / 100,
+                c => c,
+            };
+            (status, json!({"error_code": e.code, "message": e.message}).to_string())
+        }
+    }
 }
 
 async fn initialize(b: &Broker) -> anyhow::Result<Replica> {

@@ -369,10 +369,10 @@ impl<'a> Comparison<'a> {
         let (new, old) = (r.get("additionalProperties"), w.get("additionalProperties"));
         let extra = format!("{path}/additionalProperties");
         if !new.is_null() && old.is_null() {
-            self.issue(&extra, "additional_properties_narrowed", "additionalProperties instroduced");
+            self.issue(&extra, "additional_properties_narrowed", "additionalProperties introduced");
         } else if !new.is_null() && !old.is_null() && old != false && new != true {
             if new == false {
-                self.issue(&extra, "additional_properties_narrowed", "additionalProperties instroduced");
+                self.issue(&extra, "additional_properties_narrowed", "additionalProperties introduced");
             } else {
                 self.compare(r.child(new), w.child(old), &extra);
             }

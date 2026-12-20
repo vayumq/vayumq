@@ -24,6 +24,11 @@ All notable changes to VayuMQ are listed here. The format follows
   Avro, Protobuf and JSON Schema, consumer instances in real consumer groups (KIP-848), topic
   metadata. Requests run as the HTTP Basic user, so ACLs apply. Enable it with
   `vayu start --http-proxy`.
+- [Schemas in the console](docs/schema-registry.md#in-the-console): subjects, versions, a
+  diff between versions, references, registration after a compatibility check,
+  compatibility levels and deletes. The message browser decodes Avro, Protobuf and JSON
+  Schema records and names the schema that decoded them. Masking rules apply to decoded
+  values.
 
 ## [0.4.0] - 2026-12-20
 

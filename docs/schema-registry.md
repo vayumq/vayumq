@@ -198,6 +198,26 @@ comparisons involving `unevaluatedProperties`, `unevaluatedItems`, `$dynamicRef`
 to skip compatibility checks. Comparisons stop at 64 nested schema pairs or
 100,000 pair comparisons per direction.
 
+## In the console
+
+Start the broker with `--console` and `--schema-registry`. The **Schemas** page lists
+subjects with their type, latest version, ID and compatibility level. A subject page shows
+each version, a line diff between two versions, references, and the schemas that refer to
+the version. With `--console-allow-writes` you can register a version, change the
+compatibility level and delete. Registration runs the registry's compatibility check first
+and shows its messages when the check fails. A permanent delete asks you to type the
+subject name. A read-only console can still run compatibility checks.
+
+The message browser decodes records in the Schema Registry wire format (byte 0, then the
+schema ID) to JSON and names the schema ID, subject and version. Values up to 1 MiB are
+decoded. When a record does not decode, for example because its schema ID is unknown, the
+browser shows the stored bytes and the reason. Data masking rules (console Settings) also apply
+to the decoded JSON. If a pattern rule changes the stored bytes, the record is shown masked
+but not decoded. If a field rule hides part of a decoded value, the raw bytes are not shown.
+
+The console reaches the registry inside the broker process. A standalone `vayu console` or
+a console pointed at another cluster does not show schemas.
+
 ## Migrate a registry
 
 1. Stop writes to the source registry and back up its single-partition `_schemas` topic.

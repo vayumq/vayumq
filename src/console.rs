@@ -630,7 +630,10 @@ impl Console {
         };
         // Changes: writes must be allowed for this cluster, and the extension (RBAC) must agree.
         // A reset preview (dry run) is a read.
-        let preview = matches!(segs.as_slice(), ["api", "groups", _, "reset", "preview"]);
+        let preview = matches!(
+            segs.as_slice(),
+            ["api", "groups", _, "reset", "preview"] | ["api", "registry", "compatibility", ..]
+        );
         if method != Method::GET && method != Method::HEAD && !preview && !cluster.writes() {
             return err(
                 StatusCode::FORBIDDEN,
@@ -655,15 +658,22 @@ impl Console {
             return err(StatusCode::FORBIDDEN, "not allowed by your role");
         }
         let cid = cluster.id().to_string();
-        let resp = match cluster {
-            // Prometheus and the scheduler are per node; everything else needs the whole cluster.
-            Cluster::Local(l) => match l.cluster_view(&l.az(who.as_ref())) {
-                Some(r) if !matches!(segs.as_slice(), ["metrics"] | ["api", "schedule"]) => {
-                    self.remote_route(r, req, method, &segs, &query).await
-                }
-                _ => self.local_route(l, req, method, &segs, &query, who.as_ref(), &host, &may).await,
+        let resp = match (cluster, segs.as_slice()) {
+            (Cluster::Local(_), ["api", "registry", rest @ ..]) => registry_call(req, rest, &query).await,
+            (Cluster::Remote(_), ["api", "registry", ..]) => err(
+                StatusCode::NOT_FOUND,
+                "Schemas are shown for the built-in console (vayu start --console --schema-registry)",
+            ),
+            (cluster, _) => match cluster {
+                // Prometheus and the scheduler are per node; everything else needs the whole cluster.
+                Cluster::Local(l) => match l.cluster_view(&l.az(who.as_ref())) {
+                    Some(r) if !matches!(segs.as_slice(), ["metrics"] | ["api", "schedule"]) => {
+                        self.remote_route(r, req, method, &segs, &query).await
+                    }
+                    _ => self.local_route(l, req, method, &segs, &query, who.as_ref(), &host, &may).await,
+                },
+                Cluster::Remote(r) => self.remote_route(r, req, method, &segs, &query).await,
             },
-            Cluster::Remote(r) => self.remote_route(r, req, method, &segs, &query).await,
         };
         if let Some(a) = action {
             self.audit(who.as_ref(), a, &cid, target, &resp);
@@ -718,7 +728,9 @@ impl Console {
             (Method::GET, ["api", "topics", t]) => {
                 l.topic(t).await.map_or_else(|| err(StatusCode::NOT_FOUND, format!("no topic {t}")), ok)
             }
-            (Method::GET, ["api", "topics", t, "messages"]) => res(l.messages(t, query, &mask).await),
+            (Method::GET, ["api", "topics", t, "messages"]) => {
+                res(decode_wire(l.messages(t, query, &mask).await, t, &mask).await)
+            }
             (Method::GET, ["api", "topics", t, "tail"]) => {
                 tail(Cluster::Local(l.clone()), t.to_string(), query.clone(), mask)
             }
@@ -798,7 +810,9 @@ impl Console {
             }
             (Method::GET, ["api", "topics"]) => res(r.topics().await).map_status_gateway(),
             (Method::GET, ["api", "topics", t]) => opt(r.topic(t).await, &format!("topic {t}")),
-            (Method::GET, ["api", "topics", t, "messages"]) => res(r.messages(t, query, &mask).await),
+            (Method::GET, ["api", "topics", t, "messages"]) => {
+                res(decode_wire(r.messages(t, query, &mask).await, t, &mask).await)
+            }
             (Method::GET, ["api", "topics", t, "tail"]) => {
                 tail(Cluster::Remote(r.clone()), t.to_string(), query.clone(), mask)
             }
@@ -1021,6 +1035,8 @@ impl GatewayStatus for Response<Body> {
 /// What a change is called for RBAC and the audit log; None = a read.
 fn action_name(method: &Method, segs: &[&str]) -> Option<&'static str> {
     Some(match (method, segs) {
+        (&Method::POST, ["api", "registry", "compatibility", ..]) => return None,
+        (&Method::POST | &Method::PUT | &Method::DELETE, ["api", "registry", ..]) => "schema.change",
         (&Method::POST, ["api", "topics"]) => "topic.create",
         (&Method::DELETE, ["api", "topics", _]) => "topic.delete",
         (&Method::POST, ["api", "topics", _, "produce"]) => "topic.produce",
@@ -1035,6 +1051,66 @@ fn action_name(method: &Method, segs: &[&str]) -> Option<&'static str> {
         (&Method::POST, ["api", "acls", "delete"]) => "acl.delete",
         _ => return None,
     })
+}
+
+/// The built-in Schema Registry's REST API under /api/registry/ (the Schemas page). Errors come
+/// back as the console's {"error"} with the registry's status.
+async fn registry_call(req: Request<Incoming>, rest: &[&str], query: &HashMap<String, String>) -> Response<Body> {
+    use percent_encoding::{NON_ALPHANUMERIC, utf8_percent_encode};
+    let method = req.method().clone();
+    let path: String = rest.iter().map(|s| format!("/{}", utf8_percent_encode(s, NON_ALPHANUMERIC))).collect();
+    let q: Vec<String> = query
+        .iter()
+        .filter(|(k, _)| *k != "cluster")
+        .map(|(k, v)| {
+            format!("{}={}", utf8_percent_encode(k, NON_ALPHANUMERIC), utf8_percent_encode(v, NON_ALPHANUMERIC))
+        })
+        .collect();
+    let uri =
+        format!("{}{}{}", if path.is_empty() { "/" } else { &path }, if q.is_empty() { "" } else { "?" }, q.join("&"));
+    let Ok(uri) = uri.parse::<hyper::Uri>() else { return err(StatusCode::BAD_REQUEST, "bad registry path") };
+    let body = match Limited::new(req.into_body(), MAX_BODY).collect().await {
+        Ok(b) => b.to_bytes(),
+        Err(e) => return err(StatusCode::PAYLOAD_TOO_LARGE, e),
+    };
+    let (status, body) = crate::registry::call(method, &uri, &body).await;
+    if status < 300 {
+        return full(StatusCode::OK, "application/json", body);
+    }
+    let msg = serde_json::from_str::<Value>(&body).ok().and_then(|v| v["message"].as_str().map(str::to_owned));
+    err(StatusCode::from_u16(status).unwrap_or(StatusCode::BAD_GATEWAY), msg.unwrap_or(body))
+}
+
+/// Records in the Schema Registry wire format, decoded with this node's registry (ops::render
+/// marks them). The masking rules apply to the decoded JSON too. Without a registry, or for
+/// bytes that do not decode, the raw view stays and `decode_error` says why.
+async fn decode_wire(v: Result<Value>, topic: &str, mask: &Masker) -> Result<Value> {
+    let mut v = v?;
+    for r in v["records"].as_array_mut().into_iter().flatten() {
+        for k in ["key", "value"] {
+            let Some(wire) = r[k].as_object_mut().and_then(|o| o.remove("wire")) else { continue };
+            let Some(bytes) = wire.as_str().and_then(|s| base64::engine::general_purpose::STANDARD.decode(s).ok())
+            else {
+                continue;
+            };
+            match crate::registry::describe(&bytes).await {
+                Ok((json, schema)) => {
+                    let plain = Bytes::from(json.to_string());
+                    let text = mask.apply_value(topic, plain.clone());
+                    if text != plain {
+                        // A rule hid part of the decoded value: the raw bytes would show it.
+                        let o = r[k].as_object_mut().expect("invariant: wire is set on objects");
+                        o.remove("b64");
+                        o.insert("text".into(), json!("(raw bytes hidden by Data safety rules)"));
+                    }
+                    r[k]["decoded"] = json!({"text": String::from_utf8_lossy(&text), "schema": schema});
+                }
+                Err(e) if e.code == 40801 => {} // no registry on this node
+                Err(e) => r[k]["decode_error"] = json!(e.message),
+            }
+        }
+    }
+    Ok(v)
 }
 
 /// Topics and groups described in a diagnostics bundle (the lists themselves are complete up to

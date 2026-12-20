@@ -442,6 +442,13 @@ pre.code {
   margin: 0; padding: var(--s3) var(--s4); background: var(--sunk); border: 1px solid var(--line); border-radius: var(--r);
   max-height: 46vh; overflow: auto; white-space: pre; overflow-wrap: normal; font-size: 12.5px; line-height: 1.6; color: var(--ink);
 }
+.chips { display: flex; flex-wrap: wrap; gap: 4px; margin-bottom: var(--s3); }
+.chips .chip { text-decoration: none; color: var(--ink-2); }
+.chip.on { background: var(--sun-wash); box-shadow: inset 0 0 0 1px var(--sun); color: var(--sun-ink); }
+pre.diff span { display: block; }
+pre.diff .add { color: var(--ok); background: var(--ok-wash); }
+pre.diff .del { color: var(--bad); background: var(--bad-wash); }
+.field.inline { grid-auto-flow: column; align-items: center; }
 .j-k { color: var(--sky-ink); }
 .j-s { color: var(--ok); }
 .j-n { color: var(--sun-ink); }

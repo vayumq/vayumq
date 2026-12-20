@@ -483,6 +483,22 @@ impl Masker {
     }
 }
 
+impl Masker {
+    /// The value rules on one value alone (the JSON a schema-encoded record decodes to).
+    pub fn apply_value(&self, topic: &str, v: Bytes) -> Bytes {
+        let mut v = v;
+        for rule in self.rules.iter().filter(|x| x.topic.as_ref().is_none_or(|t| t.is_match(topic))) {
+            if let Some(path) = &rule.field {
+                v = mask_field(v, path);
+            }
+            if let Some(re) = &rule.pattern {
+                v = mask_re(re, v);
+            }
+        }
+        v
+    }
+}
+
 fn mask_re(re: &Regex, b: Bytes) -> Bytes {
     let mut out = Vec::with_capacity(b.len());
     let mut at = 0;

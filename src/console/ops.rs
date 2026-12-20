@@ -265,8 +265,16 @@ pub fn render(b: &[u8], max: usize) -> Value {
     if cut.len() < b.len() {
         v["cut"] = json!(true);
     }
+    // Maybe a Schema Registry record (magic 0, schema id): the whole bytes, for the console to
+    // decode with the registry (console::decode_wire), which removes this field.
+    if b.len() >= 5 && b[0] == 0 && b.len() <= MAX_WIRE {
+        v["wire"] = json!(base64::engine::general_purpose::STANDARD.encode(b));
+    }
     v
 }
+
+/// Largest record value the message browser decodes with the Schema Registry.
+const MAX_WIRE: usize = 1 << 20;
 
 pub fn value_bytes(q: &HashMap<String, String>) -> usize {
     q.get("value_bytes")

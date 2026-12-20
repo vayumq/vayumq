@@ -200,6 +200,7 @@ const I = {
   link: svg(html`<path d="M10 14a4.5 4.5 0 006.4 0l2.6-2.6a4.5 4.5 0 00-6.4-6.4L11.4 6.2M14 10a4.5 4.5 0 00-6.4 0L5 12.6A4.5 4.5 0 0011.4 19l1.2-1.2"/>`),
   trash: svg(html`<path d="M5 7h14M10 7V5h4v2M7 7l1 12.5h8L17 7"/>`),
   edit: svg(html`<path d="M5 19l1-4L16 5l3 3L9 18z"/><path d="M14 7l3 3"/>`),
+  schemas: svg(html`<path d="M9 4.5C7 4.5 6.5 5.5 6.5 7v2.5c0 1.2-.8 2-2 2.5 1.2.5 2 1.3 2 2.5V17c0 1.5.5 2.5 2.5 2.5M15 4.5c2 0 2.5 1 2.5 2.5v2.5c0 1.2.8 2 2 2.5-1.2.5-2 1.3-2 2.5V17c0 1.5-.5 2.5-2.5 2.5"/>`),
   rewind: svg(html`<path d="M4 12a8 8 0 108-8 8.2 8.2 0 00-5.7 2.4L4 8.5M4 4v4.5h4.5"/>`),
 };
 // Scheduled is a VayuMQ screen: listed only when the cluster runs VayuMQ.
@@ -210,6 +211,7 @@ const SCREENS = [
   ["topics", "Topics", "/topics"],
   ["messages", "Messages", "/messages"],
   ["groups", "Consumer groups", "/groups"],
+  ["schemas", "Schemas", "/schemas"],
   ["brokers", "Brokers", "/brokers"],
   ["schedule", "Scheduled", "/schedule"],
   ["security", "Security", "/security"],
@@ -224,6 +226,8 @@ const LEDE = {
   messages: "Read messages without joining a consumer group. Filters run on the server, so they search far more than one screen.",
   groups: "Apps that read topics together (a group.id), and how far behind each one is.",
   group: "Where this group has read up to in each partition, whether it is catching up, and who is reading.",
+  schemas: "Schemas in the Schema Registry: each subject's versions, how it may change, and what it refers to.",
+  subject: "One subject: its versions, the differences between them, and its compatibility rule.",
   brokers: "The servers that make up this cluster: what each one leads, how much it stores, and its settings.",
   schedule: "Messages waiting to be delivered later, and when each one is due.",
   security: "Who may connect and what each user may do. ACLs are the rules; Kafka-compatible clusters enforce them.",
@@ -1253,6 +1257,11 @@ function OffsetTable({ offsets, showTopic = true }) {
 // Bytes as shown: JSON pretty-printed, text as is, binary as base64.
 function show(v, mode) {
   if (!v) return { kind: "null", text: "null" };
+  if (v.decoded && mode !== "text") {
+    let text = v.decoded.text;
+    try { text = JSON.stringify(JSON.parse(text), null, 2); } catch {}
+    return { kind: "json", text };
+  }
   if (v.b64 != null) return { kind: "base64", text: v.b64 };
   if (mode !== "text") {
     const s = v.text.trim();
@@ -1262,7 +1271,7 @@ function show(v, mode) {
   }
   return { kind: "text", text: v.text };
 }
-const preview = (v) => (!v ? html`<span class="muted">null</span>` : v.b64 != null ? html`<span class="muted">base64 </span>${v.b64.slice(0, 120)}` : v.text.slice(0, 240));
+const preview = (v) => (!v ? html`<span class="muted">null</span>` : v.decoded ? v.decoded.text.slice(0, 240) : v.b64 != null ? html`<span class="muted">base64 </span>${v.b64.slice(0, 120)}` : v.text.slice(0, 240));
 // JSON syntax colours: keys, strings, numbers, literals.
 const JSON_RE = /("(?:\\.|[^"\\])*")(\s*:)?|(-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?)|\b(true|false|null)\b/g;
 function JsonText({ text }) {
@@ -1441,7 +1450,7 @@ function Messages({ query, info, fixed }) {
 }
 
 // Exports carry what the screen shows: text (or base64), already masked.
-const plainVal = (v) => (!v ? null : v.text != null ? v.text : `base64:${v.b64}`);
+const plainVal = (v) => (!v ? null : v.decoded ? v.decoded.text : v.text != null ? v.text : `base64:${v.b64}`);
 const plainRecord = (r) => ({ partition: r.partition, offset: r.offset, timestamp: r.timestamp, time: new Date(r.timestamp).toISOString(), key: plainVal(r.key), value: plainVal(r.value), headers: Object.fromEntries(r.headers.map(([k, v]) => [k, plainVal(v)])) });
 const csvCell = (v) => { const s = v == null ? "" : typeof v === "string" ? v : JSON.stringify(v); return /[",\n\r]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s; };
 const toCsv = (rs) => ["partition,offset,time,key,value,headers"].concat(rs.map(plainRecord).map((r) => [r.partition, r.offset, r.time, r.key, r.value, JSON.stringify(r.headers)].map(csvCell).join(","))).join("\r\n");
@@ -1486,7 +1495,8 @@ function MessageDetail({ r, topic, onClose, onMove, onResend }) {
       <div class="detail-bar">
         <${Seg} label="Value format" value=${mode} set=${setMode} options=${[["auto", "Formatted"], ["text", "Raw"]]} />
         <span class="badge">${v.kind}</span>
-        <span class="muted small">${r.value ? bytes(r.value.size) : ""}${r.value && r.value.cut ? ", cut at 4 KiB" : ""}</span>
+        <span class="muted small">${r.value ? bytes(r.value.size) : ""}${r.value && r.value.cut && !r.value.decoded ? ", cut at 4 KiB" : ""}</span>
+        <${SchemaNote} v=${r.value} />
         <span class="grow"></span>
         <${Copy} text=${v.text} label="Copy value" />
         <button class="icon-btn sm" onClick=${() => copyText(`${location.origin}/${location.search}#/topics/${enc(topic)}?tab=messages&partition=${r.partition}&from=offset&at=${r.offset}&limit=1`, "Link to this message copied")} aria-label="Copy a link to this message" title="Copy link">${I.link}</button>
@@ -1494,13 +1504,223 @@ function MessageDetail({ r, topic, onClose, onMove, onResend }) {
       </div>
       <pre class="code">${v.kind === "json" ? html`<${JsonText} text=${v.text} />` : v.text}</pre>
       <h4>Key</h4>
-      <div class="kvline"><code>${r.key ? show(r.key, "text").text : "null"}</code>${r.key && html`<${Copy} text=${show(r.key, "text").text} label="Copy" />`}</div>
+      <div class="kvline"><code>${r.key ? show(r.key, r.key.decoded ? "auto" : "text").text : "null"}</code>${r.key && html`<${Copy} text=${show(r.key, r.key.decoded ? "auto" : "text").text} label="Copy" />`}</div>
+      ${r.key && html`<${SchemaNote} v=${r.key} />`}
       <h4>Headers <span class="muted">${r.headers.length}</span></h4>
       ${r.headers.length ? html`<dl class="kv">${r.headers.map(([k, hv]) => html`<dt>${k}</dt><dd>${hv ? show(hv, "text").text : "null"}</dd>`)}</dl>` : html`<p class="muted small">No headers</p>`}
       <h4>Timestamp</h4>
       <dl class="kv"><dt>Epoch ms</dt><dd>${r.timestamp}</dd><dt>UTC</dt><dd>${new Date(r.timestamp).toISOString()}</dd></dl>
     </div>
   </aside>`;
+}
+
+// Which schema decoded a record (Schema Registry wire format), or why it did not decode.
+function SchemaNote({ v }) {
+  if (v && v.decoded) { const s = v.decoded.schema; return html`<span class="muted small">schema id ${s.id}, <a href=${`#/schemas/${enc(s.subject)}?v=${s.version}`}>${s.subject}</a> version ${s.version}</span>`; }
+  return v && v.decode_error ? html`<span class="lag small" title="Shown as stored">Not decoded: ${v.decode_error}</span>` : null;
+}
+
+// ---- schemas --------------------------------------------------------------------
+// The Schema Registry's own REST API, through the console (the same rules as over HTTP).
+const reg = (path) => `/api/registry${path}`;
+const LEVELS = ["BACKWARD", "BACKWARD_TRANSITIVE", "FORWARD", "FORWARD_TRANSITIVE", "FULL", "FULL_TRANSITIVE", "NONE"];
+const prettySchema = (doc) => {
+  if ((doc.schemaType || "AVRO") === "PROTOBUF") return doc.schema;
+  try { return JSON.stringify(JSON.parse(doc.schema), null, 2); } catch { return doc.schema; }
+};
+// Line diff by longest common subsequence: [" " | "-" | "+", line]. Null when too large to compare.
+function lineDiff(a, b) {
+  const x = a.split("\n"), y = b.split("\n"), n = x.length, m = y.length;
+  if (n * m > 4e6) return null;
+  const L = Array.from({ length: n + 1 }, () => new Uint32Array(m + 1));
+  for (let i = n - 1; i >= 0; i--) for (let j = m - 1; j >= 0; j--) L[i][j] = x[i] === y[j] ? L[i + 1][j + 1] + 1 : Math.max(L[i + 1][j], L[i][j + 1]);
+  const out = [];
+  let i = 0, j = 0;
+  while (i < n && j < m) {
+    if (x[i] === y[j]) { out.push([" ", x[i]]); i++; j++; }
+    else if (L[i + 1][j] >= L[i][j + 1]) out.push(["-", x[i++]]);
+    else out.push(["+", y[j++]]);
+  }
+  while (i < n) out.push(["-", x[i++]]);
+  while (j < m) out.push(["+", y[j++]]);
+  return out;
+}
+const registryOff = (e) => e && /--schema-registry|built-in console/.test(e);
+
+function Schemas({ info, query }) {
+  const [state, setState] = useState(null);
+  const [tick, setTick] = useState(0);
+  const [q, setQ] = useState(query.q || "");
+  const [deleted, setDeleted] = useState(false);
+  const [creating, setCreating] = useState(false);
+  const [th, sort] = useSort(["subject", 1]);
+  useEffect(() => {
+    let live = true;
+    (async () => {
+      try {
+        const [all, current, global] = await Promise.all([api(reg("/subjects?deleted=true")), api(reg("/subjects")), api(reg("/config"))]);
+        const rows = await Promise.all(all.map(async (subject) => {
+          const [v, c] = await Promise.all([api(reg(`/subjects/${enc(subject)}/versions/latest?deleted=true`)).catch(() => null), api(reg(`/config/${enc(subject)}?defaultToGlobal=true`)).catch(() => null)]);
+          return { subject, deleted: !current.includes(subject), type: v ? v.schemaType || "AVRO" : "", version: v ? v.version : null, id: v ? v.id : null, refs: v && v.references ? v.references.length : 0, level: c ? c.compatibilityLevel : "" };
+        }));
+        live && setState({ rows, global: global.compatibilityLevel });
+      } catch (e) { live && setState({ error: e.message }); }
+    })();
+    return () => { live = false; };
+  }, [tick]);
+  if (state && registryOff(state.error)) return html`<section class="panel"><${Empty} title="The Schema Registry is off">Start the broker with --schema-registry to keep Avro, Protobuf and JSON schemas here.<//></section>`;
+  const rows = state && state.rows ? sort(state.rows.filter((r) => (deleted || !r.deleted) && r.subject.toLowerCase().includes(q.toLowerCase())), (r, k) => r[k]) : [];
+  const hidden = state && state.rows ? state.rows.filter((r) => r.deleted).length : 0;
+  return html`<section class="panel">
+      <div class="toolbar">
+        <label class="search"><span class="sr">Filter subjects</span>${I.search}<input type="search" value=${q} onInput=${(e) => setQ(e.target.value)} placeholder="Filter subjects" data-slash /><kbd>/</kbd></label>
+        <label class="check"><input type="checkbox" checked=${deleted} onChange=${(e) => setDeleted(e.target.checked)} /> Show deleted${hidden ? ` (${hidden})` : ""}</label>
+        <span class="grow"></span>
+        ${info && info.writes && html`<button class="btn primary" onClick=${() => setCreating(true)}>${I.plus}Register schema</button>`}
+      </div>
+      ${state && state.error && html`<${ErrorNote} error=${state.error} retry=${() => setTick((n) => n + 1)} />`}
+      ${!state ? html`<${Skel} rows=${5} cols=${6} />` : state.rows && !rows.length ? html`<${Empty} title=${q ? "No subject matches" : "No schemas yet"}>${q ? "Clear the filter to see every subject." : "Serializers register schemas when they first write, under the subject topic-value or topic-key."}<//>` : state.rows && html`
+      <header class="panel-head"><h2>${plural(rows.length, "subject")}</h2><span class="muted">Default compatibility ${state.global}</span></header>
+      <div class="table-wrap"><table>
+        <thead><tr>${th("subject", "Subject")}${th("type", "Type")}${th("version", "Latest version", "num")}${th("id", "ID", "num")}${th("level", "Compatibility", "hide-sm")}${th("refs", "References", "num hide-sm")}</tr></thead>
+        <tbody>${rows.map((r) => html`<tr key=${r.subject} class="link" onClick=${() => go(`/schemas/${enc(r.subject)}`)}>
+          <td><a class="name" href=${`#/schemas/${enc(r.subject)}`}>${r.subject}</a>${r.deleted && html` <span class="badge">deleted</span>`}</td>
+          <td>${r.type}</td><td class="num">${r.version ?? ""}</td><td class="num">${r.id ?? ""}</td>
+          <td class="hide-sm">${r.level}</td><td class="num hide-sm">${r.refs || ""}</td></tr>`)}</tbody>
+      </table></div>`}
+    </section>
+    ${creating && html`<${RegisterSchema} onClose=${(done) => { setCreating(false); if (done) { setTick((n) => n + 1); go(`/schemas/${enc(done)}`); } }} />`}`;
+}
+
+function Subject({ name, info, query }) {
+  const s = enc(name);
+  const [versions, error, reload] = useApi(reg(`/subjects/${s}/versions?deleted=true`));
+  const [current] = useApi(reg(`/subjects/${s}/versions`));
+  const latest = versions && versions.length ? versions[versions.length - 1] : null;
+  const v = query.v || latest;
+  const [doc, docError] = useApi(v ? reg(`/subjects/${s}/versions/${v}?deleted=true`) : null);
+  const [refBy] = useApi(v ? reg(`/subjects/${s}/versions/${v}/referencedby`) : null);
+  const [cfg, , reloadCfg] = useApi(reg(`/config/${s}?defaultToGlobal=true`));
+  const [other] = useApi(query.cmp ? reg(`/subjects/${s}/versions/${query.cmp}?deleted=true`) : null);
+  const [modal, setModal] = useState(null);
+  const [level, setLevel] = useState("");
+  const [msg, setMsg] = useState(null);
+  const writes = info && info.writes;
+  const live = (n) => (current || []).includes(n);
+  const refresh = () => { reload(); reloadCfg(); };
+  if (registryOff(error)) return html`<section class="panel"><${Empty} title="The Schema Registry is off">Start the broker with --schema-registry to keep schemas here.<//></section>`;
+  if (error) return html`<section class="panel"><${ErrorNote} error=${error} retry=${reload} /></section>`;
+  if (!versions) return html`<section class="panel"><${Skel} rows=${6} cols=${3} /></section>`;
+  const text = doc ? prettySchema(doc) : "";
+  const diff = doc && other ? lineDiff(prettySchema(other), text) : null;
+  const href = (q) => `#/schemas/${s}?${new URLSearchParams(Object.entries({ v, ...q }).filter(([, x]) => x != null && x !== "")).toString()}`;
+  const saveLevel = async () => {
+    try { await api(reg(`/config/${s}`), { method: "PUT", body: JSON.stringify({ compatibility: level }) }); toast(`Compatibility of ${name} set to ${level}`); setLevel(""); reloadCfg(); } catch (e) { setMsg(e.message); }
+  };
+  return html`<section class="panel">
+      <header class="panel-head"><h2>Version ${v}${doc && html` <span class="muted">· id ${doc.id} · ${doc.schemaType || "AVRO"}</span>`}${!live(Number(v)) && html` <span class="badge">deleted</span>`}</h2>
+        <div class="actions">
+          <label class="field inline"><span>Compare with</span><select value=${query.cmp || ""} onChange=${(e) => go(href({ cmp: e.target.value }).slice(1))}><option value="">none</option>${versions.filter((n) => String(n) !== String(v)).map((n) => html`<option value=${n}>version ${n}</option>`)}</select></label>
+          <${Copy} text=${text} label="Copy schema" />
+          ${writes && html`<button class="btn sm" onClick=${() => setModal({ kind: "register" })}>${I.plus}New version</button>`}
+          ${writes && html`<button class="btn sm danger" onClick=${() => setModal({ kind: "delete", version: Number(v), permanent: !live(Number(v)) })}>${I.trash}${live(Number(v)) ? "Delete version" : "Delete permanently"}</button>`}
+        </div></header>
+      <div class="panel-body"><nav class="chips" aria-label="Versions">${versions.map((n) => html`<a class=${`chip${String(n) === String(v) ? " on" : ""}`} href=${href({ v: n, cmp: query.cmp })}>${n}${!live(n) ? " (deleted)" : ""}</a>`)}</nav>
+      ${docError && html`<${ErrorNote} error=${docError} />`}
+      ${diff ? html`<pre class="code diff">${diff.map(([op, line]) => html`<span class=${op === "+" ? "add" : op === "-" ? "del" : ""}>${op} ${line}
+</span>`)}</pre><div class="note">Lines marked - are only in version ${query.cmp}, + only in version ${v}.</div>`
+        : doc && html`<pre class="code">${(doc.schemaType || "AVRO") === "PROTOBUF" ? text : html`<${JsonText} text=${text} />`}</pre>`}
+      </div>
+    </section>
+    <section class="panel">
+      <header class="panel-head"><h2>References</h2></header>
+      <div class="panel-body">
+      ${doc && doc.references && doc.references.length ? html`<dl class="kv">${doc.references.map((r) => html`<dt>${r.name}</dt><dd><a href=${`#/schemas/${enc(r.subject)}?v=${r.version}`}>${r.subject} version ${r.version}</a></dd>`)}</dl>` : html`<p class="muted small">This version refers to no other schema.</p>`}
+      <h4>Referenced by</h4>
+      ${refBy && refBy.length ? html`<p>${refBy.map((id) => html`<${SchemaLink} id=${id} /> `)}</p>` : html`<p class="muted small">No other schema refers to this version.</p>`}
+      </div>
+    </section>
+    <section class="panel">
+      <header class="panel-head"><h2>Compatibility</h2><span class="muted">${cfg ? cfg.compatibilityLevel : ""}</span></header>
+      <div class="panel-body">
+      <p class="muted small">Which changes a new version may make. BACKWARD: new readers read old data. FORWARD: old readers read new data. FULL: both. TRANSITIVE checks every version, not only the latest.</p>
+      ${writes && html`<div class="actions"><label class="field inline"><span>Set to</span><select value=${level || (cfg && cfg.compatibilityLevel) || ""} onChange=${(e) => setLevel(e.target.value)}>${LEVELS.map((l) => html`<option value=${l}>${l}</option>`)}</select></label><button class="btn sm" disabled=${!level || (cfg && level === cfg.compatibilityLevel)} onClick=${saveLevel}>Save</button></div>`}
+      ${msg && html`<${ErrorNote} error=${msg} />`}
+      ${writes && current && !current.length && html`<div class="actions"><button class="btn sm danger" onClick=${() => setModal({ kind: "delete", permanent: true })}>${I.trash}Delete subject permanently</button></div>`}
+      ${writes && current && current.length > 0 && html`<div class="actions"><button class="btn sm danger" onClick=${() => setModal({ kind: "delete", permanent: false })}>${I.trash}Delete subject</button></div>`}
+      </div>
+    </section>
+    ${modal && modal.kind === "register" && html`<${RegisterSchema} subject=${name} doc=${doc} onClose=${(done) => { setModal(null); if (done) { refresh(); go(`/schemas/${s}`); } }} />`}
+    ${modal && modal.kind === "delete" && html`<${DeleteSchema} subject=${name} version=${modal.version} permanent=${modal.permanent} onClose=${(done) => { setModal(null); if (done) { refresh(); go(modal.version ? `/schemas/${s}` : "/schemas"); } }} />`}`;
+}
+
+function SchemaLink({ id }) {
+  const [where] = useApi(reg(`/schemas/ids/${id}/versions`));
+  const w = where && where[0];
+  return w ? html`<a class="chip" href=${`#/schemas/${enc(w.subject)}?v=${w.version}`}>${w.subject} version ${w.version}</a>` : html`<span class="chip">id ${id}</span>`;
+}
+
+// Register a version, after the registry's compatibility check passes (its messages shown if not).
+function RegisterSchema({ subject, doc, onClose }) {
+  const [form, setForm] = useState({ subject: subject || "", type: doc ? doc.schemaType || "AVRO" : "AVRO", schema: doc ? prettySchema(doc) : "", refs: doc && doc.references ? JSON.stringify(doc.references, null, 2) : "" });
+  const [check, setCheck] = useState(null);
+  const [err, setErr] = useState(null);
+  const [busy, setBusy] = useState(false);
+  const set = (k) => (e) => { setForm({ ...form, [k]: e.target.value }); setCheck(null); };
+  const body = () => {
+    const b = { schema: form.schema, schemaType: form.type };
+    if (form.refs.trim()) b.references = JSON.parse(form.refs);
+    return JSON.stringify(b);
+  };
+  const compatible = async () => {
+    try { return await api(reg(`/compatibility/subjects/${enc(form.subject)}/versions?verbose=true`), { method: "POST", body: body() }); }
+    catch (e) { if (/not found/i.test(e.message)) return { is_compatible: true, messages: [], first: true }; throw e; }
+  };
+  const run = async (register) => {
+    setErr(null); setBusy(true);
+    try {
+      const c = await compatible();
+      setCheck(c);
+      if (register && c.is_compatible) {
+        const r = await api(reg(`/subjects/${enc(form.subject)}/versions`), { method: "POST", body: body() });
+        toast(`Registered ${form.subject} with id ${r.id}`);
+        onClose(form.subject);
+      }
+    } catch (e) { setErr(e.message); }
+    setBusy(false);
+  };
+  return html`<${Modal} onClose=${() => onClose(false)}><form class="form wide" onSubmit=${(e) => { e.preventDefault(); run(true); }}>
+    <h2>${subject ? `New version of ${subject}` : "Register a schema"}</h2>
+    ${!subject && html`<label class="field"><span>Subject</span><input value=${form.subject} onInput=${set("subject")} placeholder="orders-value" required autofocus /></label>`}
+    <label class="field"><span>Type</span><select value=${form.type} onChange=${set("type")}>${[["AVRO", "Avro"], ["PROTOBUF", "Protobuf"], ["JSON", "JSON Schema"]].map(([v, l]) => html`<option value=${v}>${l}</option>`)}</select></label>
+    <label class="field"><span>Schema</span><textarea class="mono" rows="14" value=${form.schema} onInput=${set("schema")} required></textarea></label>
+    <label class="field"><span>References (optional JSON list of name, subject, version)</span><textarea class="mono" rows="3" value=${form.refs} onInput=${set("refs")}></textarea></label>
+    ${check && (check.is_compatible ? html`<p class="muted small">${I.check} ${check.first ? "New subject: nothing to check against." : "Compatible with the versions this subject checks against."}</p>` : html`<div class="note"><b>Not compatible</b>${(check.messages || []).map((m) => html`<div class="mono small">${m}</div>`)}</div>`)}
+    ${err && html`<${ErrorNote} error=${err} />`}
+    <div class="actions end"><button class="btn" type="button" onClick=${() => onClose(false)}>Cancel</button><button class="btn" type="button" disabled=${busy || !form.subject || !form.schema} onClick=${() => run(false)}>Check compatibility</button><button class="btn primary solid" disabled=${busy || !form.subject || !form.schema}>Register</button></div>
+  </form><//>`;
+}
+
+// Soft delete keeps the ids readable; permanent delete (only after soft) removes them.
+function DeleteSchema({ subject, version, permanent, onClose }) {
+  const [typed, setTyped] = useState("");
+  const [err, setErr] = useState(null);
+  const what = version ? `version ${version} of ${subject}` : subject;
+  const submit = async (e) => {
+    e.preventDefault();
+    try {
+      await api(reg(`/subjects/${enc(subject)}${version ? `/versions/${version}` : ""}${permanent ? "?permanent=true" : ""}`), { method: "DELETE" });
+      toast(`${permanent ? "Permanently deleted" : "Deleted"} ${what}`);
+      onClose(true);
+    } catch (x) { setErr(x.message); }
+  };
+  return html`<${Modal} onClose=${onClose}><form class="form" onSubmit=${submit}>
+    <h2>${permanent ? "Permanently delete" : "Delete"} ${what}?</h2>
+    <p class="muted">${permanent ? "The schema text and its id are removed. Messages written with it can no longer be decoded. This can't be undone." : "Readers can still fetch it by id, and it can be deleted permanently later."}</p>
+    ${permanent && html`<label class="field"><span>Type the subject name to confirm</span><input value=${typed} onInput=${(e) => setTyped(e.target.value)} autofocus /></label>`}
+    ${err && html`<${ErrorNote} error=${err} />`}
+    <div class="actions end"><button class="btn" type="button" onClick=${() => onClose(false)}>Cancel</button><button class="btn danger solid" disabled=${permanent && typed !== subject}>${permanent ? "Delete permanently" : "Delete"}</button></div>
+  </form><//>`;
 }
 
 // ---- groups ---------------------------------------------------------------------
@@ -1914,6 +2134,8 @@ function App() {
   else if (screen === "messages") body = html`<${Messages} query=${query} info=${info} />`;
   else if (screen === "groups" && parts[1]) { crumb = ["Consumer groups", "#/groups"]; title = parts[1]; body = html`<${Group} id=${parts[1]} info=${info} key=${parts[1]} />`; }
   else if (screen === "brokers") body = html`<${Brokers} info=${info} query=${query} />`;
+  else if (screen === "schemas" && parts[1]) { crumb = ["Schemas", "#/schemas"]; title = parts[1]; body = html`<${Subject} name=${parts[1]} info=${info} query=${query} key=${parts[1]} />`; }
+  else if (screen === "schemas") body = html`<${Schemas} info=${info} query=${query} />`;
   else if (screen === "settings") body = html`<${SettingsPage} query=${query} />`;
   else if (screen === "groups") body = html`<${Groups} />`;
   else if (screen === "schedule") body = html`<${Schedule} info=${info} />`;
@@ -1921,7 +2143,7 @@ function App() {
   else if (screen === "connect") body = html`<${Connect} info=${info} />`;
   else body = html`<section class="panel"><${Empty} title="No such page"><a href="#/">Go to the overview</a><//></section>`;
   if (!clusters.length && screen !== "settings") { title = "Welcome"; body = html`<${FirstCluster} />`; }
-  const lede = !clusters.length && screen !== "settings" ? null : LEDE[parts[1] && (screen === "topics" || screen === "groups") ? screen.slice(0, -1) : screen];
+  const lede = !clusters.length && screen !== "settings" ? null : LEDE[parts[1] && (screen === "topics" || screen === "groups") ? screen.slice(0, -1) : parts[1] && screen === "schemas" ? "subject" : screen];
   useEffect(() => { document.title = `${title} · ${info && info.name && !info.internals ? info.name + " · " : ""}VayuMQ`; }, [title, info && info.name]);
   const dark = effectiveTheme() === "dark";
   const user = session.user;
