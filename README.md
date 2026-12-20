@@ -90,6 +90,8 @@ metrics and upgrades.
   its own, with redelivery and a limit for poison messages. [Docs](docs/share-groups.md)
 - **Schema Registry.** `vayu start --schema-registry` serves Avro, Protobuf and JSON Schema.
   It checks compatibility and resolves references from the replicated `_schemas` topic. [Guide](docs/schema-registry.md)
+- **HTTP Proxy.** `vayu start --http-proxy` produces and consumes over HTTP with the REST Proxy v2
+  API, in every schema format, as the logged-in user. [Guide](docs/http-proxy.md)
 - **Scheduled delivery.** Produce to `vayu.schedule` with a `vayu-deliver-after` header and the
   record arrives when due. In a cluster, new partition leaders resume exactly-once delivery from
   replicated intents after a crash or broker pause, within the producer ID expiration window.

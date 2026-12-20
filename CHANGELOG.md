@@ -20,6 +20,10 @@ All notable changes to VayuMQ are listed here. The format follows
 - Optional [Schema Registry](docs/schema-registry.md) for Avro, Protobuf and JSON Schema with the Confluent REST API,
   schema references, compatibility checks and a compacted `_schemas` topic. Enable it with
   `vayu start --schema-registry` on one or more brokers.
+- Optional [HTTP Proxy](docs/http-proxy.md) with the REST Proxy v2 API: produce in binary, JSON,
+  Avro, Protobuf and JSON Schema, consumer instances in real consumer groups (KIP-848), topic
+  metadata. Requests run as the HTTP Basic user, so ACLs apply. Enable it with
+  `vayu start --http-proxy`.
 
 ## [0.4.0] - 2026-12-20
 

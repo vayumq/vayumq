@@ -54,6 +54,10 @@ impl Avro {
         Ok(Self { resolved })
     }
 
+    pub fn schema(&self) -> &Schema {
+        &self.resolved
+    }
+
     pub fn check(&self, old: &Self, level: &str) -> std::result::Result<(), String> {
         let reads = |reader: &Schema, writer: &Schema| {
             // apache-avro 0.22 also returns Ok for a partial match. Karapace

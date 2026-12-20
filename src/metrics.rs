@@ -62,6 +62,10 @@ impl Rates {
 pub static REGISTRY_SCHEMAS: AtomicU64 = AtomicU64::new(0);
 pub static REGISTRY_SUBJECTS: AtomicU64 = AtomicU64::new(0);
 pub static REGISTRY_ERRORS: AtomicU64 = AtomicU64::new(0);
+pub static PROXY_REQUESTS: AtomicU64 = AtomicU64::new(0);
+pub static PROXY_ERRORS: AtomicU64 = AtomicU64::new(0);
+pub static PROXY_RECORDS_IN: AtomicU64 = AtomicU64::new(0);
+pub static PROXY_RECORDS_OUT: AtomicU64 = AtomicU64::new(0);
 pub static AUDIT_EVENTS_DROPPED_TOTAL: AtomicU64 = AtomicU64::new(0);
 pub static TOTAL: Rates = Rates::new();
 pub static CONNECTIONS: AtomicI64 = AtomicI64::new(0);
@@ -555,6 +559,20 @@ fn write_broker(s: &mut String, b: &Broker, uptime: Duration, data_dir_bytes: u6
             "counter",
             "Schema Registry requests returning an error.",
             &REGISTRY_ERRORS,
+        ),
+        ("vayu_http_proxy_requests_total", "counter", "HTTP Proxy requests.", &PROXY_REQUESTS),
+        ("vayu_http_proxy_request_errors_total", "counter", "HTTP Proxy requests returning an error.", &PROXY_ERRORS),
+        (
+            "vayu_http_proxy_records_produced_total",
+            "counter",
+            "Records produced through the HTTP Proxy.",
+            &PROXY_RECORDS_IN,
+        ),
+        (
+            "vayu_http_proxy_records_consumed_total",
+            "counter",
+            "Records returned to HTTP Proxy consumers.",
+            &PROXY_RECORDS_OUT,
         ),
     ] {
         family(s, name, kind, help, vec![(String::new(), counter.load(Relaxed).to_string())]);

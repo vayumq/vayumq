@@ -19,10 +19,11 @@ mod protobuf;
 mod store;
 #[cfg(test)]
 mod tests;
+mod wire;
 
 use std::convert::Infallible;
 use std::net::IpAddr;
-use std::sync::{Arc, atomic::Ordering::Relaxed};
+use std::sync::{Arc, OnceLock, atomic::Ordering::Relaxed};
 use std::time::Duration;
 
 use anyhow::Context;
@@ -43,9 +44,9 @@ const CONTENT_TYPE: &str = "application/vnd.schemaregistry.v1+json";
 const ATTEMPTS: usize = 128;
 
 #[derive(Debug)]
-struct Error {
-    code: u16,
-    message: String,
+pub(crate) struct Error {
+    pub code: u16,
+    pub message: String,
 }
 type Result<T> = std::result::Result<T, Error>;
 
@@ -222,6 +223,67 @@ impl Registry {
     }
 }
 
+/// The registry `serve` runs, for the HTTP proxy and the console (embedded formats).
+static RUNNING: OnceLock<Arc<Registry>> = OnceLock::new();
+
+fn running() -> Result<&'static Arc<Registry>> {
+    RUNNING
+        .get()
+        .ok_or_else(|| Error::new(40801, "The Schema Registry is off: start the broker with --schema-registry"))
+}
+
+/// Registers `schema` (type AVRO, PROTOBUF or JSON) under `subject` like POST
+/// /subjects/{subject}/versions, or finds it if it is there; returns its id.
+pub(crate) async fn register(subject: &str, kind: &str, schema: &str) -> Result<i32> {
+    let r = running()?;
+    let uri: hyper::Uri = format!(
+        "/subjects/{}/versions",
+        percent_encoding::utf8_percent_encode(subject, percent_encoding::NON_ALPHANUMERIC)
+    )
+    .parse()
+    .map_err(Error::invalid)?;
+    let body = json!({"schema": schema, "schemaType": kind}).to_string();
+    let request = api::Request::new(hyper::Method::POST, &uri, body.as_bytes())?;
+    let reply = tokio::time::timeout(Duration::from_secs(30), async {
+        r.replica.lock().await.execute(&r.broker, &request).await
+    })
+    .await
+    .map_err(|_| Error::timeout())??;
+    serde_json::from_str::<serde_json::Value>(&reply)
+        .ok()
+        .and_then(|v| v["id"].as_i64())
+        .and_then(|id| i32::try_from(id).ok())
+        .ok_or_else(|| Error::store("no id in the registry reply"))
+}
+
+/// Runs `f` on schema `id` (parsed), after catching up with _schemas.
+async fn with_schema<T>(id: i32, f: impl FnOnce(&store::Parsed) -> std::result::Result<T, String>) -> Result<T> {
+    let r = running()?;
+    let mut replica = r.replica.lock().await;
+    if let Err(e) = replica.catch_up(&r.broker).await {
+        tracing::debug!("_schemas catch-up: {}", e.message);
+    }
+    let db = &replica.db;
+    let (subject, version) = db
+        .ids
+        .get(&id)
+        .and_then(|s| s.iter().next())
+        .ok_or_else(|| Error::new(40403, format!("Schema {id} not found")))?;
+    let entry = &db.subjects[subject][version];
+    f(entry.parsed(db)?).map_err(|e| Error::new(42205, e))
+}
+
+/// `value` as record bytes under schema `id` (Confluent wire format).
+pub(crate) async fn encode(id: i32, value: &serde_json::Value) -> Result<Vec<u8>> {
+    with_schema(id, |p| wire::encode(id, p, value)).await
+}
+
+/// A wire-format record as JSON (Avro, Protobuf or JSON Schema, by its schema id).
+pub(crate) async fn decode(bytes: &[u8]) -> Result<serde_json::Value> {
+    let (id, payload) = wire::header(bytes).ok_or_else(|| Error::new(42205, "not in the schema wire format"))?;
+    with_schema(id, |p| wire::decode(p, payload)).await
+}
+
 async fn initialize(b: &Broker) -> anyhow::Result<Replica> {
     // Leave room for the key and envelope even at the REST body limit.
     let configs =
@@ -276,6 +338,7 @@ pub async fn serve(
     let acceptor = tls.map(tokio_rustls::TlsAcceptor::from);
     let replica = Mutex::new(initialize(&broker).await?);
     let registry = Arc::new(Registry { broker, security, public, replica });
+    let _ = RUNNING.set(registry.clone());
     loop {
         let (socket, peer) = listener.accept().await?;
         let (registry, acceptor) = (registry.clone(), acceptor.clone());
