@@ -231,7 +231,7 @@ async fn initialize(b: &Broker) -> anyhow::Result<Replica> {
             let (voters, learners) = c.members();
             let rf = (voters.len() + learners.len()).min(3);
             if rf > 0
-                && c.meta().live().len() >= rf
+                && c.meta().eligible().len() >= rf
                 && let Err((code, message)) = c.create_topic(TOPIC, 1, rf as i32, configs.clone().into()).await
                 && code != 36
             {

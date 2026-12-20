@@ -31,7 +31,7 @@ node), simplified.
 | Internal transport | `src/cluster/rpc.rs` | the controller and inter-broker listeners |
 | Membership changes, rebalancing, replication throttle | `src/cluster.rs` (`add_node`, `remove_node`, `rebalance_leaders`, `Throttle`) | `KafkaRaftClient` AddVoterHandler/RemoveVoterHandler (KIP-853), `QuorumController` leader balancing, `ReplicationQuotaManager` |
 | Cluster-ops Kafka APIs | `src/cluster/apis.rs` | `ControllerApis` / `KafkaApis` (AlterPartitionReassignments, ListPartitionReassignments, ElectLeaders, AddRaftVoter, RemoveRaftVoter, DescribeQuorum, OffsetForLeaderEpoch, DescribeTopicPartitions, DescribeLogDirs, AlterReplicaLogDirs) |
-| `vayu cluster status/add-node/remove-node` | `src/cluster/cli.rs` | `kafka-metadata-quorum.sh`, `kafka-reassign-partitions.sh` |
+| `vayu cluster status/add-node/remove-node/cancel-remove/maintenance` | `src/cluster/cli.rs` | `kafka-metadata-quorum.sh`, `kafka-reassign-partitions.sh` |
 | Disk-full guard | `src/data/disk.rs` | none (Kafka takes the log dir offline) |
 
 ## Metadata quorum (openraft)
@@ -67,6 +67,7 @@ vayu start --node-id 4 --peers 4@host4:9193 --join --data-dir /data ...
 vayu cluster add-node 4 host4:9193 -b host1:9092     # AddRaftVoter
 vayu cluster status -b host1:9092                    # DescribeQuorum + Metadata
 vayu cluster remove-node 1 -b host2:9092 [--throttle BYTES/S]
+vayu cluster cancel-remove 1 -b host2:9092
 ```
 
 **Add** (`Cluster::add_node`, on the controller): the node must answer on its internal address
@@ -92,6 +93,38 @@ leaders shift as little as possible), optionally throttled, then it calls Remove
 it after an interruption and it continues. Stop the removed process afterwards. Re-adding the
 same id later works (`AdmitBroker`) with an empty data dir.
 
+### Cancelling a decommission
+
+During a drain or after Ctrl-C, run `vayu cluster cancel-remove 1 -b host2:9092`.
+The node stays a voter and broker. The command lists active reassignments and sends
+AlterPartitionReassignments with null replicas for every partition whose removing list
+contains node 1, including moves requested by another tool. A move that would require
+an unclean election to revert is refused. Recheck `vayu cluster status` and retry after
+the original replicas catch up.
+
+**Replicas already moved stay moved.** Use `kafka-reassign-partitions.sh` to redistribute
+replicas. The [preferred-leader rebalancer](#leader-elections-and-balancing) redistributes
+leadership within the current assignments. Ctrl-C stops the CLI. It cannot retract a
+RemoveRaftVoter already submitted. If the voter has left, start it with an empty data
+directory and `--join`, then use `vayu cluster add-node 1 host1:9193`.
+
+At level 6, the CLI stores a drain token and its optional bytes/s limit in the replicated
+broker setting `vayu.drain` (IncrementalAlterConfigs). A Kafka flexible request tag on
+the moves and RemoveRaftVoter carries the token so a cancelled CLI cannot restart moves
+or remove the voter. Cancellation invalidates the token under the membership lock.
+The limit uses separate leader and follower buckets per drain on each broker, only
+for out-of-sync replicas of partitions moving off that node. Cancellation and removal
+clear the limit without modifying operator-managed Kafka throttles. Running remove-node
+again replaces the token and rate. Use cluster ALTER, DESCRIBE, ALTER_CONFIGS and
+DESCRIBE_CONFIGS permissions and visibility of all topics for these operations.
+
+Use the level 6 CLI for both commands after the cluster finalizes level 6. An older
+remove-node process sends unguarded moves and writes shared Kafka throttles. Stop it
+before cancelling and check those settings separately. The old configs do not record
+who set them.
+
+### Replacing a node
+
 **A node that lost its disk** (a new, empty data dir under the same id and address): start it
 with its usual command line, then run `vayu cluster add-node <id> <addr>`. Raft assumes a voter's
 vote and log survive a restart, so a voter that forgot them could help elect a leader without
@@ -106,6 +139,39 @@ its partitions again from the leaders and rejoins each ISR once caught up, with 
 (`tests/disk-loss.sh`). The first start of a new cluster waits until another node of `--peers`
 answers, then bootstraps as before. During a rolling upgrade, add nodes only once the controller
 runs this version: an older controller never admits them.
+
+## Maintenance mode
+
+For a planned restart, keep the broker's replicas and quorum membership in place.
+
+```sh
+vayu cluster maintenance on 2 --timeout 60 -b host1:9092
+vayu cluster status -b host1:9092
+# After the safe-to-stop message, restart node 2 and wait for its replicas to catch up.
+vayu cluster maintenance off 2 -b host1:9092
+```
+
+Only one broker may enter maintenance at a time. Entry requires a live broker, another
+eligible in-sync replica for each of its partitions, and a live majority of the current
+Raft voters without it. Finish or cancel moves to or from that broker first. Check
+`min.insync.replicas` separately. A partition can still have a leader while too few
+replicas remain for acks=all writes.
+
+Kafka has no maintenance API. IncrementalAlterConfigs on a named BROKER resource
+sets `vayu.maintenance=true` or `false` as a single change. DescribeConfigs reads the
+replicated state through any node, even while the broker is down. These operations
+use cluster ALTER_CONFIGS and DESCRIBE_CONFIGS. The controller obtains lease resignation
+before committing the flag and clean leader transfers together. The CLI waits up to
+`--timeout` seconds (default 60) for the flag and zero partition leaders. A timeout does
+not roll back the operation. Check status before stopping the node.
+
+The broker keeps following and may rejoin ISRs. It receives no new replicas and cannot
+lead a partition, even in an explicit unclean election. It can still be Raft controller.
+Auto-repair leaves its replicas in place while it is fenced. The flag survives heartbeats,
+restarts and controller changes. Turning maintenance off allows the usual preferred-leader
+rebalancer to restore leadership once replicas are in sync, subject to its interval,
+threshold and enable flag. The console Brokers page and each broker's
+`vayu_broker_maintenance{node="2"}` gauge show the state (1 on, 0 off).
 
 ## Racks
 
@@ -221,10 +287,11 @@ check to `FeatureControlManager.reasonNotSupported`, which checks the ranges in
 `ClusterControlManager.processRegistrationFeature` refuses incompatible registrations.
 VayuMQ uses one range per broker, from zero to its advertised maximum.
 
-- `meta::LEVEL` is the newest metadata level a binary reads and writes (5: level 1 brought
+- `meta::LEVEL` is the newest metadata level a binary reads and writes (6: level 1 brought
   reassignment fields, the commands above and dynamic broker configs; level 2 client quotas;
   level 3 client-chosen replicas in `CreateTopic` and `AddPartitions`; level 4 enables leader
-  leases; level 5 creates the coordinator topics with 16 partitions and places replicas by rack). `Meta::version` is the
+  leases; level 5 creates the coordinator topics with 16 partitions and places replicas by rack.
+  Level 6 enables `Maintenance`, `SetDrain` and guarded `Reassign` commands). `Meta::version` is the
   cluster's finalized level, 0 for clusters made before levels existed.
 - A command above the finalized level is refused before it reaches the log (`Cluster::propose`
   and the controller both check, `UNSUPPORTED_VERSION`), so a node still on the old binary never
@@ -460,7 +527,7 @@ partition leader serves `read_committed` fetches correctly at once. Details:
 
 With `--cluster-ssl-cert/key/ca` (or the client `--ssl-*` certificates when all three are set),
 every internal connection is mutual TLS: both ends present a certificate the cluster CA signed.
-The server then checks the client's principal (`User:<subject DN>`) as Kafka checks
+The server applies [SSL principal mapping](security.md#ssl-principal-mapping) and checks the resulting principal as Kafka checks
 CLUSTER_ACTION on the cluster for inter-broker and controller requests (`KafkaApis`,
 `ControllerApis`): with `--authorizer` it must be a super user or allowed ClusterAction. All of
 this happens before the first frame is read, so an unauthenticated peer cannot make a node
@@ -549,6 +616,9 @@ OffsetFetch and start reporting lag on the next commit.
   a user added through node 2 logs in on nodes 1 and 3; an ACL added through node 3 is enforced
   through node 1 and, removed through node 2, stops applying; a deleted user stays deleted after
   the node that brought it restarts.
+- `tests/maintenance.sh` checks leader transfer, placement, fencing and restart under load,
+  then preferred leadership and every acknowledged record. `tests/cancel-remove.sh`
+  checks cancellation of running and interrupted throttled drains and reads back the data.
 - `tests/cluster-ops.sh` (Kafka 4.3.1's own tools against the cluster): under continuous
   idempotent acks=all load and a consuming group, a 4th node is added (`--join` + `add-node`),
   `kafka-reassign-partitions.sh --throttle` moves replicas onto it while a node is `kill -9`ed and
@@ -576,7 +646,8 @@ OffsetFetch and start reporting lag on the next commit.
 - Reassignment moves whole partitions between brokers; there is one log dir per broker
   (AlterReplicaLogDirs accepts only that dir). No ELR (KIP-966 eligible leader replicas); unclean election only on
   request.
-- The rebalancer's imbalance percentage counts partitions, not load.
+- The rebalancer's imbalance percentage counts partitions, not load. It cannot move
+  completed replica assignments back after a cancelled drain.
 - Scheduled topics use the cluster's default replication factor. A new cluster creates
   `vayu.schedule` and `__vayu_schedule_state` once enough brokers register to meet that factor.
   The schedule partition leader resumes delivery from replicated intents on failover.
@@ -598,7 +669,7 @@ OffsetFetch and start reporting lag on the next commit.
   cluster on empty data dirs.
 - `__consumer_offsets` and `__transaction_state` keep the partition count they were created
   with: a cluster upgraded from 0.3 keeps one partition each (one coordinator for all groups
-  and all transactional ids); only clusters created on 0.4 get 16. Both are compacted: once
+  and all transactional ids); new coordinator topics at level 5 or above get 16. Both are compacted: once
   more than 64 MiB (or more than the live state, if larger) has been written since the last
   compaction, the coordinator appends a snapshot of its live state and moves the log start to it.
   Commits wait while the snapshot is written.

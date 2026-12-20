@@ -98,8 +98,19 @@ const MAX_REPAIRS: usize = 16;
 /// A membership change, run by the controller.
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub enum Change {
-    Add { node: i32, addr: String },
-    Remove { node: i32 },
+    Add {
+        node: i32,
+        addr: String,
+    },
+    Remove {
+        node: i32,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        token: Option<Uuid>,
+    },
+    Drain {
+        node: i32,
+        drain: Option<meta::Drain>,
+    },
 }
 
 /// The controller's view of the metadata quorum (DescribeQuorum).
@@ -417,7 +428,7 @@ impl Cluster {
 
     /// Can an internal topic be created at the configured default replication factor yet?
     pub fn default_rf_available(&self) -> bool {
-        self.meta.lock().unwrap().brokers.values().filter(|b| !b.fenced).count() >= self.default_rf as usize
+        self.meta.lock().unwrap().eligible().len() >= self.default_rf as usize
     }
 
     /// A tombstone distinguishes deletion from a topic whose creation has not reached this node.
@@ -584,7 +595,7 @@ impl Cluster {
     ) -> Reply {
         let rf = match assignment.first() {
             Some(replicas) => replicas.len() as i32,
-            None if rf < 0 => self.default_rf.min(self.meta.lock().unwrap().live().len().max(1) as i32),
+            None if rf < 0 => self.default_rf.min(self.meta.lock().unwrap().eligible().len().max(1) as i32),
             None => rf,
         };
         if rf >= 2 {
@@ -726,6 +737,17 @@ impl Cluster {
             && voters.iter().chain(&learners).chain(m.brokers.keys()).all(|n| sessions.supports(term, n, level, now))
     }
 
+    /// Serialize the drain marker with membership changes, then catch this broker up
+    /// before the client lists moves. A stale empty list could miss an entire drain.
+    pub async fn set_drain(self: &Arc<Self>, node: i32, drain: Option<meta::Drain>, validate_only: bool) -> Reply {
+        let cmd = Cmd::SetDrain { node, drain: drain.clone() };
+        self.check_level(&cmd)?;
+        if validate_only {
+            return self.meta().apply(&cmd);
+        }
+        self.change(Change::Drain { node, drain }).await
+    }
+
     /// Adds or removes a node through the controller (forwarding to it when it is another node).
     pub async fn change(self: &Arc<Self>, ch: Change) -> Reply {
         let deadline = Instant::now() + CATCH_UP_TIMEOUT + PROPOSE_TIMEOUT;
@@ -737,12 +759,20 @@ impl Cluster {
                     if let Some(addr) = self.addr_of(l) {
                         let mut conn = rpc::Conn::new(addr);
                         let left = deadline.saturating_duration_since(Instant::now());
-                        if let Ok(out) = conn.call(rpc::MEMBERSHIP, &body, left).await
-                            && let Ok(r) = serde_json::from_slice::<Result<Reply, String>>(&out)
-                        {
-                            match r {
-                                Ok(reply) => return reply,
-                                Err(e) => tracing::debug!("membership change via {l}: {e}"),
+                        if let Ok(out) = conn.call(rpc::MEMBERSHIP, &body, left).await {
+                            if matches!(ch, Change::Drain { .. }) {
+                                let index = serde_json::from_slice::<Result<u64, (i16, String)>>(&out)
+                                    .map_err(|e| (REQUEST_TIMED_OUT, e.to_string()))??;
+                                return self
+                                    .raft
+                                    .wait(Some(PROPOSE_TIMEOUT))
+                                    .applied_index_at_least(Some(index), "drain marker")
+                                    .await
+                                    .map(drop)
+                                    .map_err(|e| (REQUEST_TIMED_OUT, e.to_string()));
+                            }
+                            if let Ok(Ok(reply)) = serde_json::from_slice::<Result<Reply, String>>(&out) {
+                                return reply;
                             }
                         }
                     }
@@ -759,9 +789,28 @@ impl Cluster {
     async fn run_change(self: &Arc<Self>, ch: Change) -> Reply {
         let _one = self.changing.lock().await;
         tracing::info!("controller: membership change {ch:?}");
+        self.raft
+            .ensure_linearizable(openraft::ReadPolicy::ReadIndex)
+            .await
+            .map_err(|e| (REQUEST_TIMED_OUT, e.to_string()))?;
         let r = match ch {
             Change::Add { node, addr } => self.add_node(node, addr).await,
-            Change::Remove { node } => self.remove_node(node).await,
+            Change::Remove { node, token } => self.remove_node(node, token).await,
+            Change::Drain { node, drain } => {
+                // Serialize cancellation with the final RemoveRaftVoter. Never clear a
+                // tombstone for an id that has already left the quorum.
+                if !self.members().0.contains(&node) {
+                    return Err((
+                        INVALID_REQUEST,
+                        format!(
+                            "node {node} is no longer a voter; start with --join and an empty data dir, then run vayu cluster add-node {node} HOST:PORT"
+                        ),
+                    ));
+                }
+                let cmd = Cmd::SetDrain { node, drain };
+                self.check_level(&cmd)?;
+                self.controller_write(cmd).await.unwrap_or_else(|e| Err((REQUEST_TIMED_OUT, e.to_string())))
+            }
         };
         if let Err((code, msg)) = &r {
             tracing::warn!("controller: membership change failed: {code} {msg}");
@@ -949,7 +998,12 @@ impl Cluster {
     /// registration goes first, so nothing is placed on it meanwhile) or when the voters left
     /// would not have a live majority. Removing the controller itself works: openraft hands
     /// leadership to the most up-to-date voter once the change commits. Safe to repeat.
-    async fn remove_node(self: &Arc<Self>, node: i32) -> Reply {
+    async fn remove_node(self: &Arc<Self>, node: i32, token: Option<Uuid>) -> Reply {
+        if let Some(token) = token
+            && self.meta.lock().unwrap().drains.get(&node).map(|d| d.token) != Some(token)
+        {
+            return Err((INVALID_REQUEST, format!("drain of node {node} cancelled or superseded")));
+        }
         let (voters, learners) = self.members();
         if voters.contains(&node) {
             self.check_majority_without(node)?;
@@ -958,8 +1012,11 @@ impl Cluster {
             let m = self.meta.lock().unwrap();
             m.brokers.contains_key(&node) || !m.removed.contains(&node)
         };
-        if registered {
-            self.propose(Cmd::RemoveBroker { node }).await?;
+        if registered || token.is_some() {
+            // Don't forward a stale removal to a new controller after losing the lock.
+            let cmd = Cmd::RemoveBroker { node };
+            self.check_level(&cmd)?;
+            self.controller_write(cmd).await.map_err(|e| (REQUEST_TIMED_OUT, e.to_string()))??;
         }
         let id = BTreeSet::from([node as u64]);
         if voters.contains(&node) {
@@ -1030,7 +1087,7 @@ impl Cluster {
         if m.version < 1 {
             return;
         }
-        let live: BTreeSet<i32> = m.live().into_iter().collect();
+        let live: BTreeSet<i32> = m.eligible().into_iter().collect();
         let mut per_broker: BTreeMap<i32, (usize, Vec<(String, i32)>)> = BTreeMap::new();
         for (name, t) in &m.topics {
             for (i, p) in t.parts.iter().enumerate() {
@@ -1078,9 +1135,9 @@ impl Cluster {
         let now = Instant::now();
         let dead: Vec<i32> = {
             let mut since = self.down_since.lock().unwrap();
-            since.retain(|b, _| m.brokers.get(b).is_some_and(|x| x.fenced));
+            since.retain(|b, _| m.maintenance != Some(*b) && m.brokers.get(b).is_some_and(|x| x.fenced));
             for (b, x) in &m.brokers {
-                if x.fenced {
+                if x.fenced && m.maintenance != Some(*b) {
                     since.entry(*b).or_insert(now);
                 }
             }
@@ -1089,7 +1146,7 @@ impl Cluster {
         if dead.is_empty() {
             return;
         }
-        let live = m.live();
+        let live = m.eligible();
         let mut load: BTreeMap<i32, usize> = live.iter().map(|b| (*b, 0)).collect();
         let mut moving = 0;
         for t in m.topics.values() {
@@ -1130,6 +1187,7 @@ impl Cluster {
                     partition: i as i32,
                     target: Some(target),
                     allow_rf_change: false,
+                    drain: None,
                 };
                 match self.propose(cmd).await {
                     Ok(()) => {
@@ -1153,6 +1211,9 @@ struct Throttle {
     follower: HashSet<(String, i32)>,
     leader_bucket: Bucket,
     follower_bucket: Bucket,
+    // Separate from operator-managed Kafka quotas. Only fetching a new replica
+    // of a partition moving off this node spends the drain's budget.
+    drains: HashMap<i32, [Bucket; 2]>,
 }
 
 #[derive(Default)]
@@ -1218,40 +1279,62 @@ impl Cluster {
         };
         let (leader, follower) = (listed(LEADER_REPLICAS), listed(FOLLOWER_REPLICAS));
         let mut t = self.throttle.lock().unwrap();
+        t.drains.retain(|id, _| m.drains.contains_key(id));
+        for (&node, d) in &m.drains {
+            for bucket in t.drains.entry(node).or_default() {
+                bucket.set_rate(d.rate);
+            }
+        }
         t.leader_bucket.set_rate(rate(LEADER_RATE));
         t.follower_bucket.set_rate(rate(FOLLOWER_RATE));
         (t.leader, t.follower) = (leader, follower);
     }
 
-    fn in_isr(&self, topic: &str, p: i32, replica: i32) -> bool {
-        let m = self.meta.lock().unwrap();
-        m.topics.get(topic).and_then(|t| t.parts.get(p as usize)).is_some_and(|p| p.isr.contains(&replica))
-    }
-
-    /// Leader or follower side of a throttled fetch: (delay before it, byte cap), or None when
-    /// it is not throttled.
-    fn throttle(&self, leader_side: bool, topic: &str, p: i32, replica: i32) -> Option<(Duration, usize)> {
+    /// ReplicationQuotaManager.shouldLeaderThrottle / shouldFollowerThrottle:
+    /// never delay an ISR member. Charge the same buckets when the fetch completes.
+    fn throttle(&self, leader_side: bool, topic: &str, p: i32, replica: i32) -> Option<(Duration, usize, Option<i32>)> {
+        let drain = {
+            let m = self.meta.lock().unwrap();
+            let part = m.topics.get(topic)?.parts.get(p as usize)?;
+            if part.isr.contains(&replica) {
+                return None;
+            }
+            part.removing.iter().copied().find(|id| m.drains.contains_key(id))
+        };
         let mut t = self.throttle.lock().unwrap();
         let key = (topic.to_string(), p);
         let listed = if leader_side { t.leader.contains(&key) } else { t.follower.contains(&key) };
-        let bucket = if leader_side { &mut t.leader_bucket } else { &mut t.follower_bucket };
-        if !listed || bucket.rate == 0 {
-            return None;
+        let mut delay = Duration::ZERO;
+        let mut cap = FETCH_MAX_BYTES;
+        let mut active = false;
+        let mut apply = |bucket: &mut Bucket| {
+            if bucket.rate > 0 {
+                active = true;
+                delay = delay.max(bucket.delay(Instant::now()));
+                cap = cap.min((bucket.rate as usize).max(64 << 10));
+            }
+        };
+        if listed {
+            apply(if leader_side { &mut t.leader_bucket } else { &mut t.follower_bucket });
         }
-        let rate = bucket.rate;
-        drop(t);
-        if self.in_isr(topic, p, replica) {
-            return None;
+        if let Some(buckets) = drain.and_then(|id| t.drains.get_mut(&id)) {
+            apply(&mut buckets[usize::from(leader_side)]);
         }
-        let mut t = self.throttle.lock().unwrap();
-        let bucket = if leader_side { &mut t.leader_bucket } else { &mut t.follower_bucket };
-        // One fetch carries at most a second of the rate (at least 64 KiB, so progress is made).
-        Some((bucket.delay(Instant::now()), (rate as usize).clamp(64 << 10, FETCH_MAX_BYTES)))
+        active.then_some((delay, cap, drain))
     }
 
-    fn throttled_bytes(&self, leader_side: bool, bytes: usize) {
+    fn throttled_bytes(&self, leader_side: bool, topic: &str, p: i32, drain: Option<i32>, bytes: usize) {
         let mut t = self.throttle.lock().unwrap();
-        if leader_side { t.leader_bucket.record(bytes) } else { t.follower_bucket.record(bytes) }
+        let key = (topic.to_string(), p);
+        if leader_side && t.leader.contains(&key) {
+            t.leader_bucket.record(bytes);
+        }
+        if !leader_side && t.follower.contains(&key) {
+            t.follower_bucket.record(bytes);
+        }
+        if let Some(buckets) = drain.and_then(|id| t.drains.get_mut(&id)) {
+            buckets[usize::from(leader_side)].record(bytes);
+        }
     }
 }
 
@@ -1574,6 +1657,20 @@ async fn handle(b: &Arc<Broker>, c: &Arc<Cluster>, kind: u8, body: Vec<u8>) -> i
         }
         rpc::MEMBERSHIP => {
             let ch: Change = serde_json::from_slice(&body).map_err(io::Error::other)?;
+            if matches!(ch, Change::Drain { .. }) {
+                // A follower must see the marker and all moves preceding it before
+                // answering ListPartitionReassignments on the same Kafka connection.
+                let result = match c.run_change(ch).await {
+                    Ok(()) => c
+                        .raft
+                        .ensure_linearizable(openraft::ReadPolicy::ReadIndex)
+                        .await
+                        .map(|read| read.index())
+                        .map_err(|e| (REQUEST_TIMED_OUT, e.to_string())),
+                    Err(e) => Err(e),
+                };
+                return Ok(json(&result));
+            }
             let r: Result<Reply, String> = if c.controller() == Some(c.me) {
                 Ok(c.run_change(ch).await)
             } else {
@@ -1585,13 +1682,13 @@ async fn handle(b: &Arc<Broker>, c: &Arc<Cluster>, kind: u8, body: Vec<u8>) -> i
         rpc::FETCH => {
             let mut f: ReplicaFetch = serde_json::from_slice(&body).map_err(io::Error::other)?;
             let throttled = c.throttle(true, &f.topic, f.partition, f.replica);
-            if let Some((delay, cap)) = throttled {
+            if let Some((delay, cap, _)) = throttled {
                 tokio::time::sleep(delay.min(FETCH_WAIT * 4)).await;
                 f.max_bytes = f.max_bytes.min(cap);
             }
             let r = b.store.serve_replica_fetch(&f, FETCH_WAIT).await;
-            if throttled.is_some() {
-                c.throttled_bytes(true, r.records.len());
+            if let Some((_, _, drain)) = throttled {
+                c.throttled_bytes(true, &f.topic, f.partition, drain, r.records.len());
             }
             let head = serde_json::to_vec(&r).map_err(io::Error::other)?;
             let mut out = Vec::with_capacity(4 + head.len() + r.records.len());
@@ -1790,7 +1887,12 @@ async fn follow(b: Arc<Broker>, c: Arc<Cluster>, topic: String, p: i32, id: Uuid
             continue;
         }
         let throttled = c.throttle(false, &topic, p, c.me);
-        if let Some((delay, _)) = throttled {
+        if let Some((delay, _, _)) = throttled {
+            // Recheck long debts so cancelling a slow drain promptly releases the fetcher.
+            if delay > FETCH_WAIT {
+                tokio::time::sleep(FETCH_WAIT).await;
+                continue;
+            }
             tokio::time::sleep(delay).await;
         }
         let req = ReplicaFetch {
@@ -1832,8 +1934,8 @@ async fn follow(b: Arc<Broker>, c: Arc<Cluster>, topic: String, p: i32, id: Uuid
             pause().await;
             continue;
         };
-        if throttled.is_some() {
-            c.throttled_bytes(false, f.records.len());
+        if let Some((_, _, drain)) = throttled {
+            c.throttled_bytes(false, &topic, p, drain, f.records.len());
         }
         let res = match f.error {
             0 if f.diverging.is_some() => b.store.follower_truncate(&topic, p, &f).map(drop),
@@ -2094,9 +2196,15 @@ pub(crate) mod tests {
         let b = leased_broker(&dir).await;
         let c = b.cluster.as_ref().unwrap();
         c.propose(Cmd::BrokerUp { node: 3, host: "h".into(), port: 9003 }).await.unwrap();
-        c.propose(Cmd::Reassign { topic: "t".into(), partition: 0, target: Some(vec![3]), allow_rf_change: false })
-            .await
-            .unwrap();
+        c.propose(Cmd::Reassign {
+            topic: "t".into(),
+            partition: 0,
+            target: Some(vec![3]),
+            allow_rf_change: false,
+            drain: None,
+        })
+        .await
+        .unwrap();
         let sent = tokio::time::Instant::now();
         let ack = c.on_heartbeat(2, "h".into(), 9002, LEVEL).await;
         let p = c.meta().topics["t"].parts[0].clone();
@@ -2359,6 +2467,53 @@ pub(crate) mod tests {
     }
 
     /// QuotaConfigs.ThrottledReplicaListValidator values, as one broker reads them.
+    /// A forwarded cancellation must fence a queued RemoveRaftVoter, even
+    /// after the marker is cleared and the operator's rate remains in effect.
+    #[tokio::test(start_paused = true)]
+    async fn cancel_releases_only_the_drain_quota() {
+        let dir = std::env::temp_dir().join(format!("vayu-throttle-{}", Uuid::new_v4()));
+        let b = leased_broker(&dir).await;
+        let c = b.cluster.as_ref().unwrap();
+        let drain = meta::Drain { token: Uuid::new_v4(), rate: 1024 };
+        c.propose(Cmd::BrokerUp { node: 3, host: "h".into(), port: 9003 }).await.unwrap();
+        c.propose(Cmd::SetBrokerConfigs { broker: -1, configs: [(LEADER_RATE.into(), "1000000".into())].into() })
+            .await
+            .unwrap();
+        c.propose(Cmd::SetConfigs { name: "t".into(), configs: [(LEADER_REPLICAS.into(), "*".into())].into() })
+            .await
+            .unwrap();
+        c.set_drain(2, Some(drain.clone()), false).await.unwrap();
+        c.propose(Cmd::Reassign {
+            topic: "t".into(),
+            partition: 0,
+            target: Some(vec![3]),
+            allow_rf_change: false,
+            drain: Some((2, Some(drain.token))),
+        })
+        .await
+        .unwrap();
+        c.update_throttle(&c.meta());
+        for leader in [false, true] {
+            assert!(c.throttle(leader, "t", 0, 2).is_none());
+            let (_, cap, id) = c.throttle(leader, "t", 0, 3).unwrap();
+            assert_eq!((cap, id), (65536, Some(2)));
+            c.throttled_bytes(leader, "t", 0, id, cap);
+            assert!(c.throttle(leader, "t", 0, 3).unwrap().0 > Duration::from_secs(1));
+        }
+        let change = Change::Drain { node: 2, drain: None };
+        let reply = handle(&b, c, rpc::MEMBERSHIP, json(&change)).await.unwrap();
+        let index = serde_json::from_slice::<Result<u64, (i16, String)>>(&reply).unwrap().unwrap();
+        assert!(index > 0);
+        c.update_throttle(&c.meta());
+        assert!(c.throttle(false, "t", 0, 3).is_none());
+        assert_eq!(c.throttle(true, "t", 0, 3), Some((Duration::ZERO, 1000000, None)));
+        let err = c.change(Change::Remove { node: 2, token: Some(drain.token) }).await.unwrap_err();
+        assert!(err.1.contains("cancelled"));
+        assert!(c.meta().brokers.contains_key(&2));
+        c.raft.shutdown().await.unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     #[test]
     fn throttled_replicas_config() {
         assert_eq!(throttled_parts("*", 2, 3), [0, 1, 2]);

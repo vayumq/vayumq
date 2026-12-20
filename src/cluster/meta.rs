@@ -40,8 +40,11 @@ pub const NO_LEADER: i32 = -1;
 /// leader elections, broker removal, dynamic broker configs (replication throttles). Level 2:
 /// client quotas. Level 3: manual replica assignment in CreateTopic and AddPartitions.
 /// Level 4: leader leases. Level 5: coordinator topics created with `COORDINATOR_PARTITIONS`,
-/// and rack-aware replica placement (`RACK`).
-pub const LEVEL: u32 = 5;
+/// and rack-aware replica placement (`RACK`). Level 6: maintenance and cancellable drains.
+pub const LEVEL: u32 = 6;
+const OPERATIONS_LEVEL: u32 = 6;
+pub const DRAIN: &str = "vayu.drain";
+pub const MAINTENANCE: &str = "vayu.maintenance";
 pub(super) const LEASE_LEVEL: u32 = 4;
 pub(super) const PARTITIONED_LEVEL: u32 = 5;
 pub(super) const RACK_LEVEL: u32 = 5;
@@ -102,6 +105,12 @@ pub struct Meta {
     /// Finalized metadata level (Kafka's metadata.version); 0 for clusters made before levels.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub version: u32,
+    /// A drain belongs to one invocation of remove-node. A retry supersedes it.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub drains: BTreeMap<i32, Drain>,
+    /// At most one broker may be in maintenance. Independent of heartbeat registration.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub maintenance: Option<i32>,
     /// Dynamic broker configs by broker id, -1 = every broker (Kafka's ConfigRecord for BROKER
     /// resources): the replication throttle rates.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -140,6 +149,12 @@ impl IsrChanges {
 
 fn is_zero(v: &u32) -> bool {
     *v == 0
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Drain {
+    pub token: Uuid,
+    pub rate: u64,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -278,6 +293,9 @@ pub enum Cmd {
         partition: i32,
         target: Option<Vec<i32>>,
         allow_rf_change: bool,
+        /// Level 6: only this drain may submit the move. A null token guards a cancellation.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        drain: Option<(i32, Option<Uuid>)>,
     },
     /// ElectLeaders, and the controller's preferred-leader rebalancing.
     Elect {
@@ -302,6 +320,14 @@ pub enum Cmd {
         broker: i32,
         configs: BTreeMap<String, String>,
     },
+    SetDrain {
+        node: i32,
+        drain: Option<Drain>,
+    },
+    Maintenance {
+        node: i32,
+        on: bool,
+    },
     /// Level 2: set or remove client quotas (AlterClientQuotas).
     AlterQuotas {
         ops: Vec<crate::quota::Op>,
@@ -313,6 +339,7 @@ impl Cmd {
     /// command above the finalized level never enters the log.
     pub fn level(&self) -> u32 {
         match self {
+            Cmd::Reassign { drain: Some(_), .. } | Cmd::SetDrain { .. } | Cmd::Maintenance { .. } => OPERATIONS_LEVEL,
             Cmd::Reassign { .. }
             | Cmd::Elect { .. }
             | Cmd::RemoveBroker { .. }
@@ -358,6 +385,42 @@ impl Meta {
         self.brokers.iter().filter(|(_, b)| !b.fenced).map(|(id, _)| *id).collect()
     }
 
+    /// Placement and election candidates. A maintenance follower is still live for ISR updates.
+    pub fn eligible(&self) -> Vec<i32> {
+        self.live().into_iter().filter(|id| Some(*id) != self.maintenance).collect()
+    }
+
+    fn check_maintenance(&self, node: i32) -> Reply {
+        if let Some(other) = self.maintenance
+            && other != node
+        {
+            return err(INVALID_REQUEST, format!("node {other} is already in maintenance"));
+        }
+        if self.drains.contains_key(&node) {
+            return err(INVALID_REQUEST, format!("cancel removal of broker {node} first"));
+        }
+        if self.brokers.get(&node).is_none_or(|b| b.fenced) {
+            return err(INVALID_REQUEST, format!("broker {node} is unknown or fenced"));
+        }
+        for (name, topic) in &self.topics {
+            for (i, p) in topic.parts.iter().enumerate() {
+                if !p.replicas.contains(&node) {
+                    continue;
+                }
+                if p.reassigning() && (p.removing.contains(&node) || p.adding.contains(&node)) {
+                    return err(INVALID_REQUEST, format!("{name}-{i} is moving to or from broker {node}"));
+                }
+                if !p.isr.iter().any(|r| *r != node && self.brokers.get(r).is_some_and(|b| !b.fenced)) {
+                    return err(
+                        ELIGIBLE_LEADERS_NOT_AVAILABLE,
+                        format!("{name}-{i} has no other eligible leader in its ISR"),
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Live leaders that must resign before this command. Run the same settlement
     /// rules as apply, including immediate completion, cancellation and the final ISR join.
     /// Ordinary ISR shrink must retain the leader. Fence has its own session barrier.
@@ -367,6 +430,15 @@ impl Meta {
             return BTreeSet::new();
         }
         let (name, index) = match cmd {
+            Cmd::Maintenance { node, on: true } => {
+                return if self.check_maintenance(*node).is_ok()
+                    && self.topics.values().any(|t| t.parts.iter().any(|p| p.leader == *node))
+                {
+                    BTreeSet::from([*node])
+                } else {
+                    BTreeSet::new()
+                };
+            }
             Cmd::DeleteTopic { name } => {
                 return self
                     .topics
@@ -400,6 +472,33 @@ impl Meta {
             return err(UNSUPPORTED_VERSION, self.level_error(cmd));
         }
         match cmd {
+            Cmd::SetDrain { node, drain } => {
+                if let Some(d) = drain {
+                    if self.maintenance == Some(*node) {
+                        return err(INVALID_REQUEST, format!("broker {node} is in maintenance"));
+                    }
+                    self.drains.insert(*node, d.clone());
+                } else {
+                    self.drains.remove(node);
+                    // The controller verified this is still a voter. Removal may have
+                    // stopped between RemoveBroker and the membership change.
+                    self.removed.remove(node);
+                }
+                Ok(())
+            }
+            Cmd::Maintenance { node, on } => {
+                if *on {
+                    self.check_maintenance(*node)?;
+                    self.maintenance = Some(*node);
+                } else if !self.brokers.contains_key(node) {
+                    return err(INVALID_REQUEST, format!("unknown broker {node}"));
+                } else if self.maintenance == Some(*node) {
+                    self.maintenance = None;
+                }
+                // As in PartitionChangeBuilder, keep valid leaders and the full ISR.
+                self.settle_all(|_| {});
+                Ok(())
+            }
             Cmd::BrokerUp { node, host, port } => {
                 if self.removed.contains(node) {
                     return err(INVALID_REQUEST, format!("broker {node} was removed from the cluster"));
@@ -476,7 +575,7 @@ impl Meta {
             },
             Cmd::AlterIsr { topic, partition, leader, leader_epoch, epoch, isr } => {
                 let fenced: BTreeSet<i32> = self.brokers.iter().filter(|(_, b)| b.fenced).map(|(id, _)| *id).collect();
-                let live: BTreeSet<i32> = self.live().into_iter().collect();
+                let live: BTreeSet<i32> = self.eligible().into_iter().collect();
                 let Some(p) = self.topics.get_mut(topic).and_then(|t| t.parts.get_mut(*partition as usize)) else {
                     return err(UNKNOWN_TOPIC_OR_PARTITION, format!("unknown partition {topic}-{partition}"));
                 };
@@ -539,11 +638,36 @@ impl Meta {
                 }
                 Ok(())
             }
-            Cmd::Reassign { topic, partition, target, allow_rf_change } => {
+            Cmd::Reassign { topic, partition, target, allow_rf_change, drain } => {
                 let registered: BTreeSet<i32> = self.brokers.keys().copied().collect();
-                let live: BTreeSet<i32> = self.live().into_iter().collect();
+                let live: BTreeSet<i32> = self.eligible().into_iter().collect();
                 let p = Self::part_mut(&mut self.topics, topic, *partition)?;
+                if let Some((id, token)) = drain {
+                    if self.drains.get(id).map(|d| d.token) != *token || target.is_some() != token.is_some() {
+                        return err(INVALID_REQUEST, format!("drain of node {id} cancelled or superseded"));
+                    }
+                    if target.is_none() && !p.removing.contains(id) {
+                        return err(NO_REASSIGNMENT_IN_PROGRESS, format!("no longer moving off node {id}"));
+                    }
+                    if let Some(to) = target
+                        && (p.reassigning()
+                            || !p.replicas.contains(id)
+                            || to.contains(id)
+                            || to.len() != p.replicas.len()
+                            || p.replicas.iter().zip(to).any(|(old, new)| old != id && old != new))
+                    {
+                        return err(INVALID_REQUEST, "partition changed during drain");
+                    }
+                }
                 let mut n = p.clone();
+                if let (Some(node), Some(target)) = (self.maintenance, target)
+                    && (target.contains(&node) != p.replicas.contains(&node) || target == &[node])
+                {
+                    return err(
+                        INVALID_REPLICA_ASSIGNMENT,
+                        format!("cannot move a replica to or from broker {node} in maintenance"),
+                    );
+                }
                 match target {
                     None => revert(&mut n)?,
                     Some(t) => reassign(&mut n, t, *allow_rf_change, &registered)?,
@@ -554,7 +678,7 @@ impl Meta {
                 Ok(())
             }
             Cmd::Elect { topic, partition, election } => {
-                let live: BTreeSet<i32> = self.live().into_iter().collect();
+                let live: BTreeSet<i32> = self.eligible().into_iter().collect();
                 let p = Self::part_mut(&mut self.topics, topic, *partition)?;
                 // ReplicationControlManager.electLeader
                 let needed = match election {
@@ -604,6 +728,10 @@ impl Meta {
                         format!("broker {node} still holds replicas (of {}); move them away first", holding.join(", ")),
                     );
                 }
+                if self.maintenance == Some(*node) {
+                    self.maintenance = None;
+                }
+                self.drains.remove(node);
                 self.brokers.remove(node);
                 self.broker_configs.remove(node);
                 self.removed.insert(*node);
@@ -658,7 +786,7 @@ impl Meta {
     /// Runs `change` on every partition, then settles each one that `change` or the brokers'
     /// state (fencing) affects.
     fn settle_all(&mut self, change: impl Fn(&mut Part)) {
-        let live: BTreeSet<i32> = self.live().into_iter().collect();
+        let live: BTreeSet<i32> = self.eligible().into_iter().collect();
         for p in self.topics.values_mut().flat_map(|t| &mut t.parts) {
             let before = p.clone();
             change(p);
@@ -695,7 +823,7 @@ impl Meta {
     /// more rack). Without racks: the live brokers by id.
     fn placement_order(&self) -> Vec<i32> {
         let mut racks: BTreeMap<Option<&str>, Vec<i32>> = BTreeMap::new();
-        for b in self.live() {
+        for b in self.eligible() {
             racks.entry(self.rack(b)).or_default().push(b);
         }
         let mut lists: Vec<std::collections::VecDeque<i32>> = racks.into_values().map(Into::into).collect();
@@ -771,6 +899,9 @@ impl Meta {
             .zip(assignment)
             .map(|(p, replicas)| {
                 check_manual(replicas, &registered, rf)?;
+                if let Some(node) = self.maintenance.filter(|n| replicas.contains(n)) {
+                    return Err((INVALID_REPLICA_ASSIGNMENT, format!("broker {node} is in maintenance")));
+                }
                 let isr: Vec<i32> = replicas.iter().copied().filter(|r| live.contains(r)).collect();
                 let Some(&leader) = isr.first() else {
                     return Err((
@@ -790,7 +921,7 @@ impl Meta {
 /// are already in `p` (`before` is the registration it replaces): complete the reassignment if its
 /// new replicas are in sync (completeReassignmentIfNeeded), elect (tryElection), then bump the
 /// leader epoch when the leader changes or a replica leaves (so removed replicas are fenced), and
-/// the partition epoch on any change. `live`: registered, unfenced brokers.
+/// the partition epoch on any change. `live`: eligible leaders.
 fn settle(p: &mut Part, before: &Part, live: &BTreeSet<i32>, election: Election) {
     if p.reassigning()
         && let Some((replicas, isr)) = completed(p)
@@ -1356,7 +1487,7 @@ mod tests {
     }
 
     fn reassign_cmd(t: &str, target: Option<Vec<i32>>) -> Cmd {
-        Cmd::Reassign { topic: t.into(), partition: 0, target, allow_rf_change: true }
+        Cmd::Reassign { topic: t.into(), partition: 0, target, allow_rf_change: true, drain: None }
     }
 
     fn elect(t: &str, election: Election) -> Cmd {
@@ -1513,9 +1644,15 @@ mod tests {
         assert_eq!(code(m.apply(&reassign_cmd("t", Some(vec![1, 2, 9])))), INVALID_REPLICA_ASSIGNMENT);
         assert_eq!(code(m.apply(&reassign_cmd("t", Some(vec![1, 2, 2])))), INVALID_REPLICA_ASSIGNMENT);
         assert_eq!(code(m.apply(&reassign_cmd("x", Some(vec![1])))), UNKNOWN_TOPIC_OR_PARTITION);
-        let p9 = Cmd::Reassign { topic: "t".into(), partition: 9, target: None, allow_rf_change: true };
+        let p9 = Cmd::Reassign { topic: "t".into(), partition: 9, target: None, allow_rf_change: true, drain: None };
         assert_eq!(code(m.apply(&p9)), UNKNOWN_TOPIC_OR_PARTITION);
-        let rf = Cmd::Reassign { topic: "t".into(), partition: 0, target: Some(vec![1, 2]), allow_rf_change: false };
+        let rf = Cmd::Reassign {
+            topic: "t".into(),
+            partition: 0,
+            target: Some(vec![1, 2]),
+            allow_rf_change: false,
+            drain: None,
+        };
         assert_eq!(code(m.apply(&rf)), INVALID_REPLICATION_FACTOR);
         assert_eq!(code(m.apply(&reassign_cmd("t", None))), NO_REASSIGNMENT_IN_PROGRESS);
         assert_eq!(m, before);
@@ -1613,7 +1750,7 @@ mod tests {
         let mut m = cluster(3);
         create(&mut m, "t", 1, 3).unwrap();
         let json = serde_json::to_string(&m).unwrap();
-        for key in ["version", "broker_configs", "removed", "adding", "removing", "quotas"] {
+        for key in ["version", "broker_configs", "removed", "adding", "removing", "quotas", "maintenance", "drains"] {
             assert!(!json.contains(key), "{key} in {json}");
         }
         let back: Meta = serde_json::from_str(&json).unwrap();
@@ -1647,5 +1784,105 @@ mod tests {
         assert_eq!(m.apply(&Cmd::DeleteTopic { name: "t".into() }).unwrap_err().0, UNKNOWN_TOPIC_OR_PARTITION);
         let json = serde_json::to_vec(&m).unwrap();
         assert_eq!(serde_json::from_slice::<Meta>(&json).unwrap(), m);
+    }
+
+    #[test]
+    fn maintenance_transfers_leadership_without_removing_followers() {
+        let mut m = upgraded(4);
+        on_123(&mut m);
+        let on = Cmd::Maintenance { node: 1, on: true };
+        assert_eq!(m.retiring(&on), BTreeSet::from([1]));
+        m.apply(&on).unwrap();
+        let p = part(&m, "t", 0);
+        assert_eq!((p.leader, p.leader_epoch, p.epoch), (2, 1, 1));
+        assert_eq!(p.isr, [1, 2, 3]);
+        assert_eq!(p.replicas, p.isr);
+        assert_eq!(m.isr_changes, IsrChanges::default());
+        assert_eq!(m.live(), [1, 2, 3, 4]);
+        assert_eq!(m.eligible(), [2, 3, 4]);
+        let snapshot = m.clone();
+        m.apply(&on).unwrap();
+        assert_eq!(code(m.apply(&Cmd::Maintenance { node: 2, on: true })), INVALID_REQUEST);
+        assert_eq!(code(m.apply(&elect("t", Election::Preferred))), PREFERRED_LEADER_NOT_AVAILABLE);
+        assert_eq!(code(m.apply(&reassign_cmd("t", Some(vec![4, 2, 3])))), INVALID_REPLICA_ASSIGNMENT);
+        assert_eq!(m, snapshot);
+        create(&mut m, "new", 3, 3).unwrap();
+        m.apply(&Cmd::AddPartitions { name: "new".into(), total: 6, assignment: vec![] }).unwrap();
+        assert!(m.topics["new"].parts.iter().all(|p| !p.replicas.contains(&1)));
+        assert_eq!(m.assign(0, &[vec![2, 1]], None).unwrap_err().0, INVALID_REPLICA_ASSIGNMENT);
+        assert_eq!(code(m.apply(&reassign_cmd("new", Some(vec![1, 2, 3])))), INVALID_REPLICA_ASSIGNMENT);
+        m.apply(&Cmd::Fence { node: 1 }).unwrap();
+        let mut m: Meta = serde_json::from_slice(&serde_json::to_vec(&m).unwrap()).unwrap();
+        m.apply(&Cmd::BrokerUp { node: 1, host: "h".into(), port: 9001 }).unwrap();
+        set_isr(&mut m, "t", vec![2, 3, 1]).unwrap();
+        assert_eq!(m.maintenance, Some(1));
+        assert_eq!(part(&m, "t", 0).leader, 2);
+        m.apply(&Cmd::Maintenance { node: 1, on: false }).unwrap();
+        m.apply(&elect("t", Election::Preferred)).unwrap();
+        assert_eq!(part(&m, "t", 0).leader, 1);
+    }
+
+    #[test]
+    fn maintenance_requires_an_alternate_isr_and_never_leads_even_unclean() {
+        let mut m = upgraded(3);
+        on_123(&mut m);
+        set_isr(&mut m, "t", vec![1]).unwrap();
+        let on = Cmd::Maintenance { node: 1, on: true };
+        let old = m.clone();
+        assert!(m.retiring(&on).is_empty());
+        assert_eq!(code(m.apply(&on)), ELIGIBLE_LEADERS_NOT_AVAILABLE);
+        assert_eq!(old, m);
+        set_isr(&mut m, "t", vec![1, 2, 3]).unwrap();
+        m.apply(&on).unwrap();
+        for node in [2, 3] {
+            m.apply(&Cmd::Fence { node }).unwrap();
+        }
+        assert_eq!(part(&m, "t", 0).leader, NO_LEADER);
+        assert_eq!(code(m.apply(&elect("t", Election::Unclean))), ELIGIBLE_LEADERS_NOT_AVAILABLE);
+        assert_eq!(code(m.apply(&on)), ELIGIBLE_LEADERS_NOT_AVAILABLE);
+        m.apply(&Cmd::Maintenance { node: 1, on: false }).unwrap();
+        assert_eq!(part(&m, "t", 0).leader, 1);
+    }
+
+    #[test]
+    fn cancellation_fences_queued_moves_and_preserves_unrelated_reassignments() {
+        let mut m = upgraded(4);
+        on_123(&mut m);
+        let d = Drain { token: Uuid::new_v4(), rate: 1024 };
+        let start = Cmd::SetDrain { node: 2, drain: Some(d.clone()) };
+        let movement = Cmd::Reassign {
+            topic: "t".into(),
+            partition: 0,
+            target: Some(vec![1, 4, 3]),
+            allow_rf_change: false,
+            drain: Some((2, Some(d.token))),
+        };
+        let cancel = Cmd::Reassign {
+            topic: "t".into(),
+            partition: 0,
+            target: None,
+            allow_rf_change: false,
+            drain: Some((2, None)),
+        };
+        m.version = 5;
+        for cmd in [&movement, &cancel, &start, &Cmd::Maintenance { node: 1, on: true }] {
+            assert_eq!(code(m.apply(cmd)), UNSUPPORTED_VERSION);
+        }
+        let legacy = reassign_cmd("t", None);
+        assert!(!serde_json::to_string(&legacy).unwrap().contains("drain"));
+        m.apply(&Cmd::SetVersion { level: 6 }).unwrap();
+        m.apply(&start).unwrap();
+        m.apply(&movement).unwrap();
+        assert_eq!(part(&m, "t", 0).removing, [2]);
+        let mut m: Meta = serde_json::from_slice(&serde_json::to_vec(&m).unwrap()).unwrap();
+        m.apply(&Cmd::SetDrain { node: 2, drain: None }).unwrap();
+        m.apply(&cancel).unwrap();
+        assert!(m.drains.is_empty());
+        assert!(m.brokers.contains_key(&2));
+        assert!(part(&m, "t", 0).replicas.contains(&2));
+        assert_eq!(code(m.apply(&movement)), INVALID_REQUEST);
+        m.apply(&reassign_cmd("t", Some(vec![1, 2, 4]))).unwrap();
+        assert_eq!(code(m.apply(&cancel)), NO_REASSIGNMENT_IN_PROGRESS);
+        assert_eq!(part(&m, "t", 0).removing, [3]);
     }
 }

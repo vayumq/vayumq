@@ -6,7 +6,6 @@
 # az2 reads every partition, even those led in az1, from node 3, and reads each record once.
 set -u
 source "$(dirname "$0")/lib-cluster.sh"
-VAYU=${VAYU_BIN:-$VAYU}
 WORK=$(mktemp -d "${TMPDIR:-/tmp}/vayumq-rack.XXXXXX") || exit 1
 DATA=$WORK/data
 TOPIC=rack-$$
@@ -15,12 +14,12 @@ trap 'exit 130' INT TERM
 fail() { echo "FAIL: $*"; for i in $NODES; do echo "--- n$i"; tail -n 8 "$WORK/n$i.log"; done; exit 1; }
 rack() { [ "$1" = 3 ] && echo az2 || echo az1; }
 
-(cd "$ROOT" && CARGO_INCREMENTAL=0 ~/.cargo/bin/cargo build -q --release) || exit 1
+ops_build || exit 1
 for i in $NODES; do START_ARGS="--broker-rack $(rack "$i") --replica-selector rack-aware" node_start "$i"; done
 for i in $NODES; do wait_port "localhost:$(client_port "$i")" 100 || fail "node $i did not start"; done
-# Racks count once the cluster runs at metadata level 5 and every node has recorded its rack.
+# Racks count once the cluster runs at metadata level 5 or later and every node has recorded its rack.
 for _ in $(seq 150); do
-  grep -q "metadata level 5" "$WORK"/n*.log && [ "$(grep -l "broker rack az" "$WORK"/n*.log | wc -l)" = 3 ] && break
+  ops_finalized && [ "$(grep -l "broker rack az" "$WORK"/n*.log | wc -l)" = 3 ] && break
   sleep 0.2
 done
 [ "$(grep -l "broker rack az" "$WORK"/n*.log | wc -l)" = 3 ] || fail "not every node recorded its rack"

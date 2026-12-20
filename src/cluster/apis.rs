@@ -45,6 +45,10 @@ pub const SUPPORTED: &[(ApiKey, i16, i16)] = &[
     (ApiKey::AlterReplicaLogDirs, 1, 2),
 ];
 
+/// Private flexible Kafka request tag ("VAYU") guarding moves and the final voter
+/// removal against an interrupted or superseded remove-node. Untagged clients are unchanged.
+pub(super) const DRAIN_TAG: i32 = 0x56415955;
+
 const UNKNOWN_TOPIC_OR_PARTITION: i16 = 3;
 const LEADER_NOT_AVAILABLE: i16 = 5;
 const NOT_LEADER_OR_FOLLOWER: i16 = 6;
@@ -81,6 +85,13 @@ pub async fn alter_reassignments(
     if !az.cluster(acl::ALTER) {
         return resp.with_error_code(auth::CLUSTER_AUTHORIZATION_FAILED);
     }
+    let drain = match r.unknown_tagged_fields.get(&DRAIN_TAG) {
+        Some(bytes) => match serde_json::from_slice(bytes) {
+            Ok(guard) => Some(guard),
+            Err(_) => return resp.with_error_code(INVALID_REQUEST),
+        },
+        None => None,
+    };
     let mut topics = vec![];
     for t in r.topics {
         let mut parts = vec![];
@@ -90,6 +101,7 @@ pub async fn alter_reassignments(
                 partition: p.partition_index,
                 target: p.replicas.map(|v| v.iter().map(|r| r.0).collect()),
                 allow_rf_change: r.allow_replication_factor_change,
+                drain,
             };
             let res = match &b.cluster {
                 Some(c) => c.propose(cmd).await,
@@ -245,9 +257,16 @@ pub async fn remove_raft_voter(b: &Broker, az: &Authz, r: RemoveRaftVoterRequest
     if !az.cluster(acl::ALTER) {
         return resp.with_error_code(auth::CLUSTER_AUTHORIZATION_FAILED);
     }
+    let token = match r.unknown_tagged_fields.get(&DRAIN_TAG) {
+        Some(bytes) => match uuid::Uuid::from_slice(bytes) {
+            Ok(token) => Some(token),
+            Err(_) => return resp.with_error_code(INVALID_REQUEST),
+        },
+        None => None,
+    };
     let res = match &b.cluster {
         None => Err(not_a_cluster()),
-        Some(c) => c.change(Change::Remove { node: r.voter_id }).await,
+        Some(c) => c.change(Change::Remove { node: r.voter_id, token }).await,
     };
     match res {
         Ok(()) => resp,

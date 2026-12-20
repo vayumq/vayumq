@@ -73,7 +73,7 @@ enum Cmd {
     /// Add, list and delete SASL/SCRAM users
     #[command(subcommand)]
     User(auth::cli::User),
-    /// Cluster operations: status, add a node, decommission a node
+    /// Show cluster status, manage maintenance and add, remove or retain a node
     #[command(subcommand)]
     Cluster(cluster::cli::ClusterCmd),
     /// Add, list and remove ACLs (like kafka-acls.sh)
@@ -106,6 +106,9 @@ struct Start {
     /// certificate's subject DN becomes the principal, e.g. User:CN=alice,O=Acme
     #[arg(long, env = "VAYUMQ_SSL_CLIENT_AUTH", value_enum, default_value = "none")]
     ssl_client_auth: auth::tls::ClientAuth,
+    /// SSL client and cluster certificate mapping (Kafka ssl.principal.mapping.rules)
+    #[arg(long, env = "VAYUMQ_SSL_PRINCIPAL_MAPPING_RULES", default_value = "DEFAULT")]
+    ssl_principal_mapping_rules: String,
     /// SASL mechanisms offered on SASL listeners (Kafka sasl.enabled.mechanisms): any of
     /// SCRAM-SHA-256, SCRAM-SHA-512, PLAIN, OAUTHBEARER. Use SASL_SSL for PLAIN and OAUTHBEARER.
     #[arg(
@@ -179,7 +182,7 @@ struct Start {
     #[arg(long, env = "VAYUMQ_CLUSTER_SSL_KEY", requires = "cluster_ssl_cert")]
     cluster_ssl_key: Option<String>,
     /// CA (PEM) that signs every node's certificate; only nodes with such a certificate connect.
-    /// With --authorizer, a node's principal (User:<certificate subject>) must also be in
+    /// With --authorizer, a node's principal (User:<mapped certificate subject>) must also be in
     /// --super-users or be allowed ClusterAction on the cluster, as in Kafka
     #[arg(long, env = "VAYUMQ_CLUSTER_SSL_CA", requires = "cluster_ssl_cert")]
     cluster_ssl_ca: Option<String>,
@@ -302,6 +305,7 @@ fn cluster_tls(s: &Start, sec: &Arc<auth::Security>) -> anyhow::Result<()> {
     cluster::rpc::use_tls(cluster::rpc::Tls {
         server: auth::tls::server_config(cert, key, Some(ca), auth::tls::ClientAuth::Required)?,
         client: auth::tls::client_config(ca, Some(cert), Some(key))?,
+        mapper: sec.cfg.ssl_mapper.clone(),
         authorize: Box::new(move |principal, ip| {
             sec.allowed(
                 principal,
@@ -462,6 +466,8 @@ async fn start(s: Start) -> anyhow::Result<()> {
     let port_of = |addr: &str| -> anyhow::Result<i32> {
         addr.rsplit(':').next().unwrap_or_default().parse().map_err(|_| anyhow::anyhow!("bad listen address {addr}"))
     };
+    let ssl_mapper = auth::principal::Mapper::parse(&s.ssl_principal_mapping_rules)
+        .map_err(|e| e.context("--ssl-principal-mapping-rules"))?;
     let parsed = server::parse_listeners(&s.listen)?;
     anyhow::ensure!(!parsed.is_empty(), "--listen is empty");
     let listeners = parsed
@@ -497,6 +503,7 @@ async fn start(s: Start) -> anyhow::Result<()> {
         s.data_dir.as_ref(),
         auth::Config {
             authorizer: s.authorizer,
+            ssl_mapper,
             super_users: s.super_users.iter().map(|u| u.trim().to_string()).filter(|u| !u.is_empty()).collect(),
             allow_if_no_acl: s.allow_everyone_if_no_acl_found,
             mechanisms: s.sasl_enabled_mechanisms.clone(),

@@ -8,6 +8,12 @@ All notable changes to VayuMQ are listed here. The format follows
 
 ### Added
 
+- [SSL principal mapping](docs/security.md#ssl-principal-mapping) for client certificates
+  and internal mutual TLS with `--ssl-principal-mapping-rules`.
+- [Maintenance mode](docs/replication.md#maintenance-mode) with `vayu cluster maintenance on|off`,
+  status, console and Prometheus reporting at metadata level 6.
+- [Cancel a decommission](docs/replication.md#cancelling-a-decommission) with
+  `vayu cluster cancel-remove` at level 6, including cleanup after Ctrl-C.
 - Optional [Schema Registry](docs/schema-registry.md) for Avro, Protobuf and JSON Schema with the Confluent REST API,
   schema references, compatibility checks and a compacted `_schemas` topic. Enable it with
   `vayu start --schema-registry` on one or more brokers.

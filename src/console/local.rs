@@ -558,7 +558,7 @@ impl Local {
                     json!({"id": id, "host": b.host, "port": b.port, "rack": null, "controller": *id == ctl,
                            "leaders": parts().filter(|p| p.leader == *id).count(),
                            "replicas": parts().filter(|p| p.replicas.contains(id)).count(),
-                           "bytes": bytes, "disk_total": null, "disk_usable": null, "fenced": b.fenced})
+                           "bytes": bytes, "disk_total": null, "disk_usable": null, "maintenance": m.maintenance == Some(*id), "fenced": b.fenced})
                 })
                 .collect();
             return json!({"cluster_id": "vayumq", "controller": ctl, "kind": "vayumq", "kind_label": "VayuMQ",

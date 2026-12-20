@@ -151,6 +151,24 @@ impl Cluster {
                 return Ok(Err((REQUEST_TIMED_OUT, format!("broker {node} session still active"))));
             }
         }
+        if let Cmd::Maintenance { node, on: true } = cmd {
+            // Stopping a voter must leave a majority of the *current* quorum.
+            let (voters, _) = self.members();
+            let m = self.meta.lock().unwrap();
+            let sessions = self.sessions.lock().unwrap();
+            let now = Instant::now();
+            let live = voters
+                .iter()
+                .filter(|id| {
+                    **id != node
+                        && m.brokers.get(id).is_some_and(|b| !b.fenced)
+                        && (**id == self.me || sessions.supports(read.committed_leader_id().term, id, m.version, now))
+                })
+                .count();
+            if live * 2 <= voters.len() {
+                return Ok(Err((INVALID_REQUEST, format!("stopping node {node} would lose the Raft majority"))));
+            }
+        }
         let retiring = self.meta.lock().unwrap().retiring(&cmd);
         for node in retiring {
             if node == self.me {
