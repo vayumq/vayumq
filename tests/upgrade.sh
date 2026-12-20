@@ -46,7 +46,6 @@ consumed() { cut -d' ' -f2 "$WORK/consumed" 2>/dev/null || echo 0; }
 if [ -z "${VAYU_BIN:-}" ]; then
   mkdir -p "$ROOT/target" || exit 1
   lock="$ROOT/target/build.lock"
-  if [ -f "$ROOT/../briefs/build.lock" ]; then lock=$(realpath "$ROOT/../briefs/build.lock"); fi
   (cd "$ROOT" && CARGO_INCREMENTAL=0 CARGO_BUILD_JOBS=2 flock "$lock" cargo build -q --release --locked) || exit 1
 fi
 [ -x "$NEW" ] || fail "missing binary $NEW"

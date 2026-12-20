@@ -3,7 +3,7 @@
 # Copyright (c) 2026 Cubiconix Technologies Private Limited
 # Like schedule-cluster.sh, use a prebuilt binary and kill only brokers we started.
 set -euo pipefail
-export TMPDIR=${TMPDIR:-/home/bhaskar/broker/work/briefs}
+export TMPDIR=${TMPDIR:-/tmp}
 WORK=$(mktemp -d "$TMPDIR/vayu-registry.XXXXXX")
 DATA=$WORK/cluster
 PORT_BASE=${PORT_BASE:-$((32000 + RANDOM % 27000))}
