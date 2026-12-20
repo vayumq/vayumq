@@ -174,20 +174,27 @@ machine. This is not an independent Jepsen analysis.
 
 ## Status
 
-VayuMQ is early. Use it for development, CI and internal tools, but not for critical production
-yet.
+**0.4.0 is ready for production pilots.** Use it for development, CI, internal tools and
+workloads you can pilot first. For business-critical production, start with a pilot and talk
+to us: [vayumq.com/enterprise](https://vayumq.com/enterprise/).
 
-- A single node is the most tested setup.
-- Clustering is new. It has been tested with crashes, network faults, a rolling upgrade and
-  Jepsen's test suite, all on one machine: not yet across separate servers, and not by an
-  independent Jepsen analysis. [Design and limits](docs/replication.md)
-- Scheduled delivery and built-in Postgres CDC both run on a single node or a cluster.
-  In a cluster, the CDC state partition leader runs the connectors. A new leader takes over
-  on failover. [CDC guide](docs/cdc.md)
-- Not supported yet: Kerberos (GSSAPI), delegation tokens, Kafka Streams groups (KIP-1071),
-  tiered storage, eligible leader replicas (KIP-966),
-  `request_percentage` and `controller_mutation_rate` quotas. A cluster upgraded from 0.3 keeps
-  one partition each in `__consumer_offsets` and `__transaction_state`. [Full list](docs/replication.md#not-done-yet-honest-list)
+- **Single node and clusters** are both tested for every release: crashes, `kill -9`
+  failover, network faults, controlled restarts, auto-repair, rack failover, rolling upgrades
+  with rollback, and Jepsen's Kafka test suite (valid on 0.3.0).
+  [Design and limits](docs/replication.md)
+- **Run clusters the usual way:** 3 or more nodes in separate racks or zones, `acks=all` and
+  `min.insync.replicas=2`, SIGTERM for restarts, and `--auto-repair-after-secs 900` for nodes
+  that die for good.
+- **Scheduled delivery and Postgres CDC** run on a single node or a cluster; a new leader
+  takes over on failover. [CDC guide](docs/cdc.md)
+- **Not proven yet:** every test runs on one machine, not yet across separate servers; there
+  is no independent Jepsen analysis; the longest soak so far is 16 hours, on an early 0.4
+  build. These come with 0.5.
+- **Not supported yet:** Kerberos (GSSAPI), delegation tokens, Kafka Streams groups (KIP-1071),
+  tiered storage, eligible leader replicas (KIP-966), `request_percentage` and
+  `controller_mutation_rate` quotas. A cluster upgraded from 0.3 keeps one partition each in
+  `__consumer_offsets` and `__transaction_state`.
+  [Full list](docs/replication.md#not-done-yet-honest-list)
 
 The roadmap is in [DESIGN.md](DESIGN.md#roadmap).
 
