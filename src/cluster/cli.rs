@@ -10,12 +10,16 @@
 //! live broker holding the fewest replicas (keeping the replica's position, so the preferred
 //! leader order stays), optionally throttled; once nothing is left on the node it is removed
 //! from the quorum. Re-running it after an interruption picks up where it stopped.
+//!
+//! `recover` and `force-quorum` are for brokers lost for good (docs/replication.md, "Recovering
+//! from losing nodes"): the first needs a working controller, the second (offline, on a stopped
+//! survivor) gives the survivors back a quorum when a majority of the voters is gone.
 
 use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
 
 use super::{
-    apis::DRAIN_TAG,
+    apis::{DRAIN_TAG, RECOVER_TAG},
     meta::{DRAIN, Drain, MAINTENANCE},
 };
 use anyhow::{Context, Result, bail, ensure};
@@ -47,6 +51,35 @@ pub enum ClusterCmd {
     },
     /// Cancel moves off a voter and clear its drain throttle. Completed moves stay in place
     CancelRemove { id: i32 },
+    /// Brokers lost for good (their disks are gone): give their partitions live replicas, then
+    /// remove them. Partitions that kept no in-sync replica can lose acknowledged records
+    Recover {
+        /// The lost brokers' ids, e.g. --dead 2,3. Each must have been down for a whole session
+        #[arg(long, value_delimiter = ',', required = true)]
+        dead: Vec<i32>,
+        /// Print what would happen and change nothing
+        #[arg(long)]
+        dry_run: bool,
+        /// Don't ask before possibly losing data
+        #[arg(long)]
+        yes: bool,
+    },
+    /// Offline, on a stopped node whose cluster lost a majority of its voters for good: make the
+    /// given surviving voters the whole quorum. Run it on the most up-to-date survivor
+    ForceQuorum {
+        /// The stopped node's --data-dir
+        #[arg(long)]
+        data_dir: std::path::PathBuf,
+        /// The stopped node's --node-id
+        #[arg(long)]
+        node_id: i32,
+        /// The surviving voters that form the new quorum (this node included), e.g. --voters 1
+        #[arg(long, value_delimiter = ',', required = true)]
+        voters: Vec<i32>,
+        /// Don't ask before rewriting the membership
+        #[arg(long)]
+        yes: bool,
+    },
     /// Decommission a node: move its replicas to the other brokers, then remove it from the quorum
     RemoveNode {
         id: i32,
@@ -82,7 +115,127 @@ async fn connect(bootstrap: &str) -> Result<Conn> {
 }
 
 pub async fn run(bootstrap: &str, cmd: ClusterCmd) -> Result<()> {
+    if let ClusterCmd::ForceQuorum { data_dir, node_id, voters, yes } = cmd {
+        return force_quorum(&data_dir, node_id, &voters, yes);
+    }
     run_on(&mut connect(bootstrap).await?, cmd).await
+}
+
+/// Asks on the terminal: anything but `yes` cancels.
+fn confirm(question: &str) -> Result<()> {
+    use std::io::{BufRead, Write};
+    print!("{question} Type yes to continue: ");
+    std::io::stdout().flush()?;
+    let mut line = String::new();
+    std::io::stdin().lock().read_line(&mut line)?;
+    ensure!(line.trim() == "yes", "cancelled; nothing was changed");
+    Ok(())
+}
+
+fn force_quorum(dir: &std::path::Path, me: i32, voters: &[i32], yes: bool) -> Result<()> {
+    let plan = super::raft::force_quorum_plan(&dir.join("raft"), me, voters)?;
+    println!("{plan}");
+    if !yes {
+        confirm(
+            "Metadata changes that only the lost voters committed are lost. The lost voters must never \
+             start again with their old data.",
+        )?;
+    }
+    super::raft::force_quorum(&dir.join("raft"), me, voters)?;
+    println!(
+        "Done. Start node {me} as before; it becomes the controller. Start the other survivors in --voters the same \
+         way after running this command on them too. Then: vayu cluster recover --dead <the lost ids>, and add new \
+         nodes with --join and vayu cluster add-node."
+    );
+    Ok(())
+}
+
+/// What `recover` does to each partition, from the metadata (live brokers only).
+async fn recover(c: &mut Conn, dead: &[i32], dry_run: bool, yes: bool) -> Result<()> {
+    let md = c.metadata(None).await?;
+    let live: Vec<i32> = md.brokers.iter().map(|b| b.node_id.0).collect();
+    if let Some(d) = dead.iter().find(|d| live.contains(d)) {
+        bail!("node {d} is alive (it is in the metadata's broker list); only declare brokers that are gone for good");
+    }
+    let (mut moved, mut unclean, mut waiting, mut lost) = (0, vec![], vec![], vec![]);
+    for t in &md.topics {
+        let name = t.name.as_ref().map(|n| n.to_string()).unwrap_or_default();
+        for p in &t.partitions {
+            let replicas: Vec<i32> = p.replica_nodes.iter().map(|r| r.0).collect();
+            if !replicas.iter().any(|r| dead.contains(r)) {
+                continue;
+            }
+            let id = format!("{name}-{}", p.partition_index);
+            let survivors: Vec<i32> = replicas.iter().copied().filter(|r| !dead.contains(r)).collect();
+            if p.isr_nodes.iter().any(|r| !dead.contains(&r.0) && live.contains(&r.0)) {
+                moved += 1;
+            } else if let Some(r) = survivors.iter().find(|r| live.contains(r)) {
+                unclean.push(format!("{id}: node {r} leads with what it has (it was not in sync)"));
+            } else if let Some(r) = survivors.first() {
+                waiting.push(format!("{id}: offline until node {r} returns"));
+            } else {
+                lost.push(format!("{id}: no replica survived; starts empty"));
+            }
+        }
+    }
+    println!("Recovering from losing node(s) {dead:?}:");
+    println!("  {moved} partition(s) keep an in-sync replica: new replicas copy from it, nothing is lost");
+    for (what, list) in
+        [("may lose acknowledged records", &unclean), ("stay offline", &waiting), ("lose all their records", &lost)]
+    {
+        if !list.is_empty() {
+            println!("  {} partition(s) {what}:", list.len());
+            for l in list {
+                println!("    {l}");
+            }
+        }
+    }
+    if dry_run {
+        println!("Dry run: nothing changed.");
+        return Ok(());
+    }
+    if !yes && !(unclean.is_empty() && lost.is_empty()) {
+        confirm("Records listed above will be lost.")?;
+    }
+    let r = c
+        .call(
+            RemoveRaftVoterRequest::default()
+                .with_voter_id(dead[0])
+                .with_unknown_tagged_field(RECOVER_TAG, serde_json::to_vec(dead)?.into()),
+        )
+        .await?;
+    check(r.error_code, r.error_message.as_deref().unwrap_or("recover"))?;
+    // Fewer live brokers than a replication factor: those partitions run with fewer replicas.
+    let after = c.metadata(None).await?;
+    let short: Vec<String> = after
+        .topics
+        .iter()
+        .flat_map(|t| {
+            let name = t.name.as_ref().map(|n| n.to_string()).unwrap_or_default();
+            let before = md.topics.iter().find(|b| b.name == t.name);
+            t.partitions.iter().filter_map(move |p| {
+                let rf =
+                    before?.partitions.iter().find(|b| b.partition_index == p.partition_index)?.replica_nodes.len();
+                (p.replica_nodes.len() < rf)
+                    .then(|| format!("{name}-{} ({} of {rf})", p.partition_index, p.replica_nodes.len()))
+            })
+        })
+        .collect();
+    if !short.is_empty() {
+        println!(
+            "{} partition(s) have fewer replicas than before, as fewer brokers are left: {}. Add brokers, then \
+             restore the replicas with kafka-reassign-partitions.sh. Until then acks=all fails where \
+             min.insync.replicas exceeds the replicas left.",
+            short.len(),
+            short.join(", ")
+        );
+    }
+    println!(
+        "Node(s) {dead:?} removed from the cluster and the quorum; their partitions have live replicas. \
+         Consumers whose committed offset is past a partition's new end follow auto.offset.reset. \
+         Never start the removed nodes with their old data: to reuse one, empty its data dir and add it with --join."
+    );
+    Ok(())
 }
 
 pub(crate) async fn run_on(c: &mut Conn, cmd: ClusterCmd) -> Result<()> {
@@ -109,6 +262,8 @@ pub(crate) async fn run_on(c: &mut Conn, cmd: ClusterCmd) -> Result<()> {
             }
         }
         ClusterCmd::CancelRemove { id } => cancel_remove(c, id).await,
+        ClusterCmd::Recover { dead, dry_run, yes } => recover(c, &dead, dry_run, yes).await,
+        ClusterCmd::ForceQuorum { .. } => bail!("force-quorum runs offline on a stopped node, not over the network"),
         ClusterCmd::Maintenance { mode, id, timeout } => {
             tokio::time::timeout(Duration::from_secs(timeout), maintenance(c, id, matches!(mode, Mode::On)))
                 .await

@@ -97,7 +97,7 @@ fn read_json<T: for<'de> Deserialize<'de>>(path: &Path) -> io::Result<Option<T>>
     }
 }
 
-fn frame(e: &EntryOf<C>) -> io::Result<Vec<u8>> {
+pub(super) fn frame(e: &EntryOf<C>) -> io::Result<Vec<u8>> {
     let json = serde_json::to_vec(e).map_err(io::Error::other)?;
     let mut b = Vec::with_capacity(json.len() + 8);
     b.extend((json.len() as u32).to_be_bytes());
@@ -175,6 +175,9 @@ impl LogStore {
             at += 8 + len;
         }
         let file = OpenOptions::new().create(true).append(true).open(&path)?;
+        // One process per data dir: a second broker, or force-quorum next to a running one.
+        file.try_lock()
+            .map_err(|_| io::Error::other(format!("{} is in use by another vayu process", path.display())))?;
         if (at as u64) < file.metadata()?.len() {
             tracing::warn!("raft log: dropping {} bytes of torn tail", file.metadata()?.len() - at as u64);
             file.set_len(at as u64)?;
@@ -198,7 +201,9 @@ impl LogInner {
             all.extend(frame(e)?);
         }
         write_atomic(&self.dir, "log", &all)?;
-        self.file = OpenOptions::new().append(true).open(self.dir.join("log"))?;
+        let file = OpenOptions::new().append(true).open(self.dir.join("log"))?;
+        file.try_lock().map_err(|_| io::Error::other("raft log locked by another process"))?;
+        self.file = file;
         Ok(())
     }
 }
@@ -279,6 +284,90 @@ impl RaftLogStorage<C> for LogStore {
         g.purged = Some(log_id);
         g.rewrite()
     }
+}
+
+// ---------------------------------------------------------------------------
+// force-quorum
+
+/// A stopped node's Raft state, locked (`LogStore::open`), and the new membership.
+struct Forced {
+    store: LogStore,
+    last: Option<LogIdOf<C>>,
+    vote: Option<VoteOf<C>>,
+    old: openraft::alias::MembershipOf<C>,
+    new: openraft::alias::MembershipOf<C>,
+}
+
+fn forced(dir: &Path, me: i32, voters: &[i32]) -> io::Result<Forced> {
+    let bad = |m: String| io::Error::new(io::ErrorKind::InvalidInput, m);
+    if !dir.join("log").exists() && !dir.join("snapshot").exists() {
+        return Err(bad(format!("{} holds no Raft state: wrong --data-dir?", dir.display())));
+    }
+    if !voters.contains(&me) {
+        return Err(bad(format!("--voters must include this node ({me})")));
+    }
+    let store = LogStore::open(dir)?;
+    let g = store.0.try_lock().map_err(|_| io::Error::other("log store busy"))?;
+    let last = g.entries.values().next_back().map(|e| e.log_id()).or(g.purged);
+    let vote = g.vote;
+    // The effective membership is the last one in the log, else the snapshot's.
+    let in_log = g.entries.values().rev().find_map(|e| match &e.payload {
+        EntryPayload::Membership(m) => Some(m.clone()),
+        _ => None,
+    });
+    drop(g);
+    let old = match in_log {
+        Some(m) => m,
+        None => read_json::<SnapshotFile>(&dir.join("snapshot"))?
+            .map(|s| s.meta.last_membership.membership().clone())
+            .ok_or_else(|| bad("no membership in the log or snapshot".into()))?,
+    };
+    let nodes: BTreeMap<u64, BasicNode> = old.nodes().map(|(id, n)| (*id, n.clone())).collect();
+    let mut keep = BTreeMap::new();
+    for v in voters {
+        let n = nodes.get(&(*v as u64)).ok_or_else(|| bad(format!("node {v} is not in the stored membership")))?;
+        keep.insert(*v as u64, n.clone());
+    }
+    let ids: std::collections::BTreeSet<u64> = keep.keys().copied().collect();
+    let new = openraft::Membership::new(vec![ids], keep).map_err(|e| bad(e.to_string()))?;
+    Ok(Forced { store, last, vote, old, new })
+}
+
+/// What `vayu cluster force-quorum` would do, for the operator to check first.
+pub fn force_quorum_plan(dir: &Path, me: i32, voters: &[i32]) -> io::Result<String> {
+    let f = forced(dir, me, voters)?;
+    let fmt = |m: &openraft::alias::MembershipOf<C>| format!("{:?}", m.get_joint_config());
+    Ok(format!(
+        "node {me}: last log id {}, vote {}\nvoters {} -> {}",
+        f.last.map_or("none".into(), |l| l.to_string()),
+        f.vote.map_or("none".into(), |v| v.to_string()),
+        fmt(&f.old),
+        fmt(&f.new)
+    ))
+}
+
+/// Appends a membership entry with only `voters`, in a term above any this node has seen, and
+/// votes for no one in that term. On start, the node's effective membership is that entry (the
+/// last one in the log, committed or not), so the survivors elect a controller among
+/// themselves, which commits it with everything before it. Nothing this node has is dropped;
+/// entries only the lost voters had are gone, as in any Raft cluster that lost a majority.
+// Limit: the lost voters' old data still holds a quorum of the old membership if enough of them
+// come back together; `recover` removes them from the metadata and survivors refuse their Raft
+// messages, but two of them alone can elect each other. They must never restart with old data.
+pub fn force_quorum(dir: &Path, me: i32, voters: &[i32]) -> io::Result<()> {
+    let f = forced(dir, me, voters)?;
+    let term = f.last.map_or(0, |l| l.leader_id.term).max(f.vote.map_or(0, |v| v.leader_id().term)) + 1;
+    let index = f.last.map_or(0, |l| l.index() + 1);
+    let log_id = LogIdOf::<C>::new(openraft::vote::leader_id_adv::LeaderId { term, node_id: me as u64 }, index);
+    let entry = EntryOf::<C>::new_membership(log_id, f.new);
+    let mut g = f.store.0.try_lock().map_err(|_| io::Error::other("log store busy"))?;
+    // The vote first: an entry from a term above the vote would be refused on start.
+    write_atomic(&g.dir, "vote", &serde_json::to_vec(&VoteOf::<C>::new(term, me as u64)).map_err(io::Error::other)?)?;
+    let bytes = frame(&entry)?;
+    g.file.write_all(&bytes)?;
+    g.file.sync_data()?;
+    g.entries.insert(index, entry);
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------

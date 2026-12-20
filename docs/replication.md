@@ -140,6 +140,65 @@ its partitions again from the leaders and rejoins each ISR once caught up, with 
 answers, then bootstraps as before. During a rolling upgrade, add nodes only once the controller
 runs this version: an older controller never admits them.
 
+### Recovering from losing nodes
+
+These are for nodes that are gone for good (disk and all). A node that only restarts, or comes
+back with an empty disk under the same id, needs neither: see above.
+
+**A minority of the voters is lost** (for example 2 of 5). The controller still works. Run
+
+```sh
+vayu cluster recover --dead 2,3 --dry-run   # what happens to each partition
+vayu cluster recover --dead 2,3             # asks before anything can lose records
+```
+
+Each listed node must have missed its heartbeats for a whole session (5 s), so it is fenced;
+the command refuses a node that is alive. Then, in one metadata change (`Cmd::Recover`, level 7):
+
+- A partition that still has a live in-sync replica keeps its leader and its data. The lost
+  replicas are replaced by the live brokers holding the fewest replicas; they copy from the
+  leader as after any reassignment. Nothing is lost.
+- A partition whose in-sync replicas were all on lost nodes elects a surviving replica that was
+  not in sync (an unclean election). Records it never received are lost.
+- A partition with a surviving replica that is only down (not listed) stays offline until that
+  node returns, then it leads.
+- A partition whose replicas were all on lost nodes starts empty on new brokers, at offset 0.
+  Consumers whose committed offset is past the new end follow their `auto.offset.reset`.
+
+With fewer live brokers than a partition's replication factor, it keeps the replicas it can;
+the command lists those partitions. Add brokers, then restore the replicas with
+`kafka-reassign-partitions.sh`; until then acks=all fails where `min.insync.replicas` (2 on
+clusters by default) exceeds the replicas left.
+
+The nodes are then removed from the brokers and from the quorum (refused unless the voters
+left have a live majority). Their ids can't register again until a node with that id is added
+with `--join` and `vayu cluster add-node`.
+
+**A majority of the voters is lost** (for example 2 of 3). The survivors can never commit
+again, so the controller is gone too. On the survivor with the most recent metadata (the
+command prints its last log id):
+
+```sh
+# stop node 1, then:
+vayu cluster force-quorum --data-dir /var/lib/vayu --node-id 1 --voters 1
+# start node 1 as before; it becomes the controller
+vayu cluster recover --dead 2,3
+# add new nodes with --join and vayu cluster add-node
+```
+
+`force-quorum` refuses while the node runs (each process locks its data dir). It appends a Raft
+membership entry with only the given voters, in a term above any the node has seen; on start
+that membership is in effect, the survivors elect a controller among themselves, and it commits
+every entry the node had. Metadata changes that only the lost voters had committed are lost:
+topics created or reconfigured in the last moments, for example. If several survivors remain,
+run it on each with the same `--voters`.
+
+**Never start a lost node with its old data.** Survivors refuse Raft messages from a node the
+cluster removed, and leader leases keep it from serving reads or writes, but lost voters that
+come back together still hold a quorum of the old membership and could elect each other. To
+reuse the machine, empty its data dir and add it again. `tests/majority-loss.sh` runs both
+procedures on 5 nodes, including the old node coming back.
+
 ## Maintenance mode
 
 For a planned restart, keep the broker's replicas and quorum membership in place.

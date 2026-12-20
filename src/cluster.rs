@@ -107,6 +107,10 @@ pub enum Change {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         token: Option<Uuid>,
     },
+    /// `vayu cluster recover` (level 7).
+    Recover {
+        dead: Vec<i32>,
+    },
     Drain {
         node: i32,
         drain: Option<meta::Drain>,
@@ -796,6 +800,7 @@ impl Cluster {
         let r = match ch {
             Change::Add { node, addr } => self.add_node(node, addr).await,
             Change::Remove { node, token } => self.remove_node(node, token).await,
+            Change::Recover { dead } => self.recover(dead).await,
             Change::Drain { node, drain } => {
                 // Serialize cancellation with the final RemoveRaftVoter. Never clear a
                 // tombstone for an id that has already left the quorum.
@@ -962,7 +967,7 @@ impl Cluster {
     /// old directory id, and the broker re-registering after an unclean shutdown.
     async fn replace_voter(self: &Arc<Self>, node: i32) -> Reply {
         tracing::info!("controller: node {node} lost its data; replacing it in the quorum");
-        self.check_majority_without(node)?;
+        self.check_majority_without(&[node])?;
         self.membership(openraft::ChangeMembers::RemoveVoters(BTreeSet::from([node as u64]))).await?;
         let unfenced = self.meta.lock().unwrap().brokers.get(&node).is_some_and(|b| !b.fenced);
         if unfenced {
@@ -971,10 +976,10 @@ impl Cluster {
         Ok(())
     }
 
-    /// Err unless a majority of the voters other than `node` have heartbeated within a session.
-    fn check_majority_without(&self, node: i32) -> Reply {
+    /// Err unless a majority of the voters other than `nodes` have heartbeated within a session.
+    fn check_majority_without(&self, nodes: &[i32]) -> Reply {
         let (voters, _) = self.members();
-        let rest: Vec<i32> = voters.iter().copied().filter(|v| *v != node).collect();
+        let rest: Vec<i32> = voters.iter().copied().filter(|v| !nodes.contains(v)).collect();
         let now = Instant::now();
         let seen = self.sessions.lock().unwrap().seen.clone();
         let alive =
@@ -986,7 +991,7 @@ impl Cluster {
             return Err((
                 INVALID_REQUEST,
                 format!(
-                    "only {alive} of the {} voters that would remain are alive: removing node {node} would leave no majority",
+                    "only {alive} of the {} voters that would remain are alive: removing node(s) {nodes:?} would leave no majority",
                     rest.len()
                 ),
             ));
@@ -1006,7 +1011,7 @@ impl Cluster {
         }
         let (voters, learners) = self.members();
         if voters.contains(&node) {
-            self.check_majority_without(node)?;
+            self.check_majority_without(&[node])?;
         }
         let registered = {
             let m = self.meta.lock().unwrap();
@@ -1025,6 +1030,54 @@ impl Cluster {
             self.membership(openraft::ChangeMembers::RemoveNodes(id)).await?;
         }
         self.sessions.lock().unwrap().levels.remove(&node);
+        Ok(())
+    }
+
+    /// `vayu cluster recover`: brokers lost for good. Each must be fenced (it missed its heartbeats
+    /// for a whole session) and unheard of in this term; the voters left need a live majority
+    /// (for openraft's joint consensus the old configuration needs one too, which the same
+    /// count gives). Then `Cmd::Recover` replaces their replicas and removes them, and they
+    /// leave the quorum. Like Redpanda's `rpk cluster partitions unsafe-recover`, losing
+    /// acknowledged records is possible and is the operator's decision. Safe to repeat.
+    async fn recover(self: &Arc<Self>, dead: Vec<i32>) -> Reply {
+        let cmd = Cmd::Recover { dead: dead.clone() };
+        self.check_level(&cmd)?;
+        if dead.contains(&self.me) {
+            return Err((INVALID_REQUEST, format!("node {} is the controller, so it is alive", self.me)));
+        }
+        let now = Instant::now();
+        let heard = self.sessions.lock().unwrap().seen.clone();
+        if let Some(d) = dead.iter().find(|d| heard.get(d).is_some_and(|t| now - *t < SESSION_TIMEOUT)) {
+            return Err((
+                INVALID_REQUEST,
+                format!("node {d} sent a heartbeat within {SESSION_TIMEOUT:?}: it is alive"),
+            ));
+        }
+        let (voters, learners) = self.members();
+        let ids = |set: &BTreeSet<i32>| -> BTreeSet<u64> {
+            dead.iter().filter(|d| set.contains(d)).map(|d| *d as u64).collect()
+        };
+        let (leaving, watching) = (ids(&voters), ids(&learners));
+        if !leaving.is_empty() {
+            self.check_majority_without(&dead)?;
+        }
+        let removed = {
+            let m = self.meta.lock().unwrap();
+            dead.iter().all(|d| m.removed.contains(d) && !m.brokers.contains_key(d))
+        };
+        if !removed {
+            self.controller_write(cmd).await.map_err(|e| (REQUEST_TIMED_OUT, e.to_string()))??;
+        }
+        if !leaving.is_empty() {
+            self.membership(openraft::ChangeMembers::RemoveVoters(leaving)).await?;
+        }
+        if !watching.is_empty() {
+            self.membership(openraft::ChangeMembers::RemoveNodes(watching)).await?;
+        }
+        let mut sessions = self.sessions.lock().unwrap();
+        for d in &dead {
+            sessions.levels.remove(d);
+        }
         Ok(())
     }
 
@@ -1573,6 +1626,32 @@ pub fn run(b: Arc<Broker>, listener: tokio::net::TcpListener, sec: Arc<crate::au
     });
 }
 
+impl Cluster {
+    /// A vote request or append from a node this cluster removed and no longer counts as a
+    /// member: an old voter restarted with its data after `recover` or `force-quorum`. Its
+    /// term may be high, so without this it could depose the controller; it can't be elected
+    /// or append either way. During remove-node the node stays a member until the membership
+    /// change commits, so its messages are still taken.
+    fn sent_by_removed(&self, body: &[u8]) -> bool {
+        #[derive(serde::Deserialize)]
+        struct Req {
+            vote: Vote,
+        }
+        #[derive(serde::Deserialize)]
+        struct Vote {
+            leader_id: Leader,
+        }
+        #[derive(serde::Deserialize)]
+        struct Leader {
+            node_id: u64,
+        }
+        let Ok(r) = serde_json::from_slice::<Req>(body) else { return false };
+        let node = r.vote.leader_id.node_id as i32;
+        let (voters, learners) = self.members();
+        !voters.contains(&node) && !learners.contains(&node) && self.meta.lock().unwrap().removed.contains(&node)
+    }
+}
+
 /// Internal RPC dispatch.
 async fn handle(b: &Arc<Broker>, c: &Arc<Cluster>, kind: u8, body: Vec<u8>) -> io::Result<Vec<u8>> {
     Ok(match kind {
@@ -1580,6 +1659,12 @@ async fn handle(b: &Arc<Broker>, c: &Arc<Cluster>, kind: u8, body: Vec<u8>) -> i
             if !c.admitted.load(std::sync::atomic::Ordering::SeqCst) =>
         {
             return Err(io::Error::other("not admitted to the quorum yet"));
+        }
+        rpc::RAFT_APPEND | rpc::RAFT_VOTE | rpc::RAFT_PRE_VOTE if c.sent_by_removed(&body) => {
+            return Err(io::Error::other(
+                "this node was removed from the cluster (vayu cluster recover or remove-node): \
+                 stop it, empty its data dir and add it again with --join and vayu cluster add-node",
+            ));
         }
         rpc::RAFT_APPEND => {
             let req = serde_json::from_slice(&body).map_err(io::Error::other)?;
@@ -2143,6 +2228,56 @@ pub(crate) mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 
+    /// force-quorum on the survivor of a 3-voter cluster whose other two voters are gone: it
+    /// refuses while the data dir is in use, then the survivor alone elects itself, keeps every
+    /// entry it had and serves metadata again.
+    #[tokio::test]
+    async fn force_quorum_gives_a_survivor_back_a_quorum() {
+        use openraft::entry::RaftEntry;
+        let dir = std::env::temp_dir().join(format!("vayu-force-{}", Uuid::new_v4()));
+        let raft_dir = dir.join("raft");
+        std::fs::create_dir_all(&raft_dir).unwrap();
+        let peers: BTreeMap<i32, String> = (1..=3).map(|i| (i, format!("127.0.0.1:{}", 1 + i))).collect();
+        let nodes: BTreeMap<u64, BasicNode> =
+            peers.iter().map(|(i, a)| (*i as u64, BasicNode { addr: a.clone() })).collect();
+        let ids: BTreeSet<u64> = nodes.keys().copied().collect();
+        let lid = |term, node| openraft::vote::leader_id_adv::LeaderId { term, node_id: node };
+        type C = raft::TypeConfig;
+        let entries = [
+            openraft::alias::EntryOf::<C>::new_membership(
+                openraft::alias::LogIdOf::<C>::new(lid(0, 1), 0),
+                openraft::Membership::new(vec![ids], nodes).unwrap(),
+            ),
+            openraft::alias::EntryOf::<C>::new_normal(
+                openraft::alias::LogIdOf::<C>::new(lid(3, 2), 1),
+                Cmd::BrokerUp { node: 1, host: "h".into(), port: 9001 },
+            ),
+        ];
+        let mut log = vec![];
+        for e in &entries {
+            log.extend(raft::frame(e).unwrap());
+        }
+        std::fs::write(raft_dir.join("log"), log).unwrap();
+        std::fs::write(raft_dir.join("vote"), r#"{"leader_id":{"term":3,"node_id":2},"committed":true}"#).unwrap();
+
+        let held = raft::LogStore::open(&raft_dir).unwrap();
+        assert!(raft::force_quorum(&raft_dir, 1, &[1]).is_err(), "data dir in use");
+        drop(held);
+        assert!(raft::force_quorum(&raft_dir, 1, &[2]).is_err(), "must include this node");
+        assert!(raft::force_quorum(&raft_dir, 1, &[1, 9]).is_err(), "unknown voter");
+        let plan = raft::force_quorum_plan(&raft_dir, 1, &[1]).unwrap();
+        assert!(plan.contains("[{1, 2, 3}] -> [{1}]"), "{plan}");
+        raft::force_quorum(&raft_dir, 1, &[1]).unwrap();
+
+        let rebalance = Rebalance { enable: false, interval: Duration::ZERO, imbalance_pct: 0, repair_after: None };
+        let c = Cluster::open_raft(1, peers, &dir, 1, false, rebalance).await.unwrap();
+        c.raft.wait(Some(Duration::from_secs(10))).current_leader(1, "forced survivor").await.unwrap();
+        assert_eq!(c.members().0, BTreeSet::from([1]));
+        c.wait_for(|m| m.brokers.contains_key(&1)).await;
+        c.raft.shutdown().await.unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     /// FeatureControlManagerTest.testApplyMetadataVersionChangeRecord and
     /// ClusterControlManagerTest.testRegistrationWithUnsupportedMetadataVersion.
     #[tokio::test(start_paused = true)]
@@ -2170,6 +2305,7 @@ pub(crate) mod tests {
             let (restored, _) = raft::StateMachine::open(&path).unwrap();
             assert_eq!(*restored.meta.lock().unwrap(), c.meta());
         }
+        drop(log); // releases the data dir lock, as the process exiting would
 
         let restarted = single_voter(&dir).await;
         restarted.wait_for(Meta::leases_enabled).await;

@@ -12,6 +12,9 @@ All notable changes to VayuMQ are listed here. The format follows
   and internal mutual TLS with `--ssl-principal-mapping-rules`.
 - [Maintenance mode](docs/replication.md#maintenance-mode) with `vayu cluster maintenance on|off`,
   status, console and Prometheus reporting at metadata level 6.
+- [Recovering from losing nodes](docs/replication.md#recovering-from-losing-nodes):
+  `vayu cluster recover --dead IDS` gives partitions on lost brokers live replicas (metadata level 7),
+  and `vayu cluster force-quorum` restores a quorum after a majority of the voters is lost.
 - [Cancel a decommission](docs/replication.md#cancelling-a-decommission) with
   `vayu cluster cancel-remove` at level 6, including cleanup after Ctrl-C.
 - Optional [Schema Registry](docs/schema-registry.md) for Avro, Protobuf and JSON Schema with the Confluent REST API,

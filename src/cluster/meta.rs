@@ -41,8 +41,10 @@ pub const NO_LEADER: i32 = -1;
 /// client quotas. Level 3: manual replica assignment in CreateTopic and AddPartitions.
 /// Level 4: leader leases. Level 5: coordinator topics created with `COORDINATOR_PARTITIONS`,
 /// and rack-aware replica placement (`RACK`). Level 6: maintenance and cancellable drains.
-pub const LEVEL: u32 = 6;
+/// Level 7: recovering from permanently lost brokers (`Recover`).
+pub const LEVEL: u32 = 7;
 const OPERATIONS_LEVEL: u32 = 6;
+const RECOVER_LEVEL: u32 = 7;
 pub const DRAIN: &str = "vayu.drain";
 pub const MAINTENANCE: &str = "vayu.maintenance";
 pub(super) const LEASE_LEVEL: u32 = 4;
@@ -328,6 +330,12 @@ pub enum Cmd {
         node: i32,
         on: bool,
     },
+    /// Level 7: brokers lost for good (`vayu cluster recover`). Every partition with a replica
+    /// on them gets live replicas instead; one that kept no ISR member elects a surviving replica
+    /// (unclean), one that kept no replica at all starts empty. Then the brokers are removed.
+    Recover {
+        dead: Vec<i32>,
+    },
     /// Level 2: set or remove client quotas (AlterClientQuotas).
     AlterQuotas {
         ops: Vec<crate::quota::Op>,
@@ -339,6 +347,7 @@ impl Cmd {
     /// command above the finalized level never enters the log.
     pub fn level(&self) -> u32 {
         match self {
+            Cmd::Recover { .. } => RECOVER_LEVEL,
             Cmd::Reassign { drain: Some(_), .. } | Cmd::SetDrain { .. } | Cmd::Maintenance { .. } => OPERATIONS_LEVEL,
             Cmd::Reassign { .. }
             | Cmd::Elect { .. }
@@ -741,6 +750,7 @@ impl Meta {
                 self.removed.remove(node);
                 Ok(())
             }
+            Cmd::Recover { dead } => self.recover(dead),
             Cmd::SetVersion { level } => {
                 if *level < self.version {
                     return err(
@@ -770,6 +780,84 @@ impl Meta {
                 Ok(())
             }
         }
+    }
+
+    /// `Cmd::Recover`. Deterministic, as every node applies it: replacements are the eligible
+    /// brokers holding the fewest replicas (ties by id), counted as they are handed out.
+    fn recover(&mut self, dead: &[i32]) -> Reply {
+        if dead.is_empty() {
+            return err(INVALID_REQUEST, "no broker given");
+        }
+        let known = |d: &i32| {
+            self.brokers.contains_key(d) || self.topics.values().flat_map(|t| &t.parts).any(|p| p.replicas.contains(d))
+        };
+        if let Some(d) = dead.iter().find(|d| !known(d)) {
+            return err(INVALID_REQUEST, format!("broker {d} is neither registered nor holds a replica"));
+        }
+        if let Some(d) = dead.iter().find(|d| self.brokers.get(d).is_some_and(|b| !b.fenced)) {
+            return err(INVALID_REQUEST, format!("broker {d} is not fenced: it is alive or was seen recently"));
+        }
+        let eligible: Vec<i32> = self.eligible().into_iter().filter(|b| !dead.contains(b)).collect();
+        let live: BTreeSet<i32> = eligible.iter().copied().collect();
+        let mut load: BTreeMap<i32, usize> = eligible.iter().map(|b| (*b, 0)).collect();
+        for p in self.topics.values().flat_map(|t| &t.parts) {
+            for r in &p.replicas {
+                if let Some(n) = load.get_mut(r) {
+                    *n += 1;
+                }
+            }
+        }
+        for p in self.topics.values_mut().flat_map(|t| &mut t.parts) {
+            if !p.replicas.iter().any(|r| dead.contains(r)) {
+                continue;
+            }
+            let before = p.clone();
+            // A move in progress ends here: keep the target's replication factor, preferring
+            // replicas that are in sync over ones still being added.
+            let rf = p.target().len();
+            let mut keep: Vec<i32> = p.replicas.iter().copied().filter(|r| !dead.contains(r)).collect();
+            while keep.len() > rf {
+                let drop = keep.iter().rposition(|r| !p.isr.contains(r)).unwrap_or(keep.len() - 1);
+                keep.remove(drop);
+            }
+            let survivors = keep.clone();
+            while keep.len() < rf {
+                let Some((&to, _)) = load.iter().filter(|(b, _)| !keep.contains(b)).min_by_key(|(b, n)| (**n, **b))
+                else {
+                    break; // fewer live brokers than the replication factor: run under-replicated
+                };
+                *load.get_mut(&to).expect("invariant: picked from load") += 1;
+                keep.push(to);
+            }
+            if keep.is_empty() {
+                return err(INVALID_REQUEST, "no live broker left to hold replicas");
+            }
+            p.adding.clear();
+            p.removing.clear();
+            p.isr.retain(|r| keep.contains(r));
+            if p.isr.is_empty() {
+                // Unclean: a surviving replica that is alive, else one that is only down (it leads
+                // once it returns), else (none survived) a new, empty one.
+                let r = survivors.iter().find(|r| live.contains(r)).or(survivors.first()).unwrap_or(&keep[0]);
+                p.isr = vec![*r];
+            }
+            p.replicas = keep;
+            if !p.replicas.contains(&p.leader) {
+                p.leader = NO_LEADER;
+            }
+            settle(p, &before, &live, Election::Online);
+            self.isr_changes.record(&before, p);
+        }
+        for d in dead {
+            if self.maintenance == Some(*d) {
+                self.maintenance = None;
+            }
+            self.drains.remove(d);
+            self.brokers.remove(d);
+            self.broker_configs.remove(d);
+            self.removed.insert(*d);
+        }
+        Ok(())
     }
 
     fn part_mut<'a>(
@@ -1295,6 +1383,111 @@ mod tests {
     }
 
     /// StripedReplicaPlacerTest-style: every partition gets rf distinct live replicas, leaders spread.
+    /// Recover: a partition with a live ISR member keeps its leader and gets a replacement; one
+    /// whose ISR died elects its surviving replica (unclean); one with no survivor starts empty
+    /// on new brokers. The dead brokers are removed and their ids can't register again.
+    #[test]
+    fn recover_from_lost_brokers() {
+        let mut m = cluster(5);
+        m.version = LEVEL;
+        let assign = |m: &mut Meta, name: &str, replicas: Vec<i32>| {
+            m.apply(&Cmd::CreateTopic {
+                name: name.into(),
+                id: Uuid::new_v4(),
+                partitions: 0,
+                replication_factor: 0,
+                configs: Default::default(),
+                assignment: vec![replicas],
+            })
+            .unwrap();
+        };
+        assign(&mut m, "kept", vec![2, 1, 3]);
+        assign(&mut m, "unclean", vec![2, 3, 4]);
+        assign(&mut m, "lost", vec![2, 3]);
+        assign(&mut m, "untouched", vec![1, 4]);
+        // Node 4 fell out of unclean's ISR before nodes 2 and 3 died.
+        let p = part(&m, "unclean", 0);
+        m.apply(&Cmd::AlterIsr {
+            topic: "unclean".into(),
+            partition: 0,
+            leader: 2,
+            leader_epoch: p.leader_epoch,
+            epoch: p.epoch,
+            isr: vec![2, 3],
+        })
+        .unwrap();
+        let untouched = part(&m, "untouched", 0);
+        assert!(m.apply(&Cmd::Recover { dead: vec![2, 3] }).is_err(), "2 and 3 are not fenced yet");
+        m.apply(&Cmd::Fence { node: 2 }).unwrap();
+        m.apply(&Cmd::Fence { node: 3 }).unwrap();
+        assert!(m.apply(&Cmd::Recover { dead: vec![9] }).is_err(), "unknown broker");
+        let before = part(&m, "kept", 0);
+        m.apply(&Cmd::Recover { dead: vec![2, 3] }).unwrap();
+
+        let kept = part(&m, "kept", 0);
+        assert_eq!(kept.leader, 1);
+        assert_eq!(kept.isr, vec![1]);
+        assert_eq!(kept.replicas.len(), 3);
+        assert!(kept.replicas.iter().all(|r| [1, 4, 5].contains(r)), "{:?}", kept.replicas);
+        assert!(kept.epoch > before.epoch);
+
+        let unclean = part(&m, "unclean", 0);
+        assert_eq!((unclean.leader, unclean.isr.clone()), (4, vec![4]));
+        assert!(unclean.replicas.iter().all(|r| [1, 4, 5].contains(r)) && unclean.replicas.len() == 3);
+
+        let lost = part(&m, "lost", 0);
+        assert_eq!(lost.replicas.len(), 2);
+        assert!(lost.replicas.iter().all(|r| [1, 4, 5].contains(r)));
+        assert_eq!(lost.isr, vec![lost.leader]);
+        assert_eq!(lost.leader, lost.replicas[0]);
+
+        assert_eq!(part(&m, "untouched", 0), untouched);
+        assert!(!m.brokers.contains_key(&2) && !m.brokers.contains_key(&3));
+        assert!(m.removed.contains(&2) && m.removed.contains(&3));
+        assert!(m.apply(&Cmd::BrokerUp { node: 2, host: "h".into(), port: 9002 }).is_err());
+        // Replacements spread: no broker got more than its share.
+        let mut load = BTreeMap::new();
+        for p in m.topics.values().flat_map(|t| &t.parts) {
+            for r in &p.replicas {
+                *load.entry(*r).or_insert(0) += 1;
+            }
+        }
+        assert!(load.values().max().unwrap() - load.values().min().unwrap() <= 1, "{load:?}");
+    }
+
+    /// A survivor that is only down (fenced, not declared dead) leads once it is back.
+    #[test]
+    fn recover_waits_for_a_down_survivor() {
+        let mut m = cluster(4);
+        m.version = LEVEL;
+        m.apply(&Cmd::CreateTopic {
+            name: "t".into(),
+            id: Uuid::new_v4(),
+            partitions: 0,
+            replication_factor: 0,
+            configs: Default::default(),
+            assignment: vec![vec![1, 2]],
+        })
+        .unwrap();
+        let p = part(&m, "t", 0);
+        m.apply(&Cmd::AlterIsr {
+            topic: "t".into(),
+            partition: 0,
+            leader: 1,
+            leader_epoch: p.leader_epoch,
+            epoch: p.epoch,
+            isr: vec![1],
+        })
+        .unwrap();
+        m.apply(&Cmd::Fence { node: 1 }).unwrap();
+        m.apply(&Cmd::Fence { node: 2 }).unwrap();
+        m.apply(&Cmd::Recover { dead: vec![1] }).unwrap();
+        let p = part(&m, "t", 0);
+        assert_eq!((p.leader, p.isr.clone()), (NO_LEADER, vec![2]));
+        m.apply(&Cmd::BrokerUp { node: 2, host: "h".into(), port: 9002 }).unwrap();
+        assert_eq!(part(&m, "t", 0).leader, 2);
+    }
+
     #[test]
     fn placement_spreads_leaders_and_checks_rf() {
         let mut m = cluster(3);
