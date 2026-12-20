@@ -4,6 +4,8 @@
 //! Behavior from Karapace tests/integration/test_schema.py, test_schema_compatibility.py
 //! and test_schema_registry_mode.py. Apply the exact planned Kafka bytes to the next read.
 
+mod json;
+
 use hyper::Method;
 use serde_json::{Value, json};
 
@@ -126,7 +128,7 @@ fn settings_and_readonly() {
     fails(db, Method::DELETE, "/subjects/b", Value::Null, 42205);
     fails(db, Method::PUT, "/config", json!({"compatibility":"FULL"}), 42205);
     put(db, "/mode", json!({"mode":"READWRITE"}));
-    for kind in ["JSON", "PROTOBUF"] {
+    for kind in ["UNKNOWN", "PROTOBUF"] {
         fails(db, Method::POST, "/subjects/a/versions", json!({"schemaType":kind,"schema":"{}"}), 42201);
     }
 }
@@ -466,7 +468,7 @@ fn protobuf_text_and_descriptor_identity() {
     use base64::{Engine, engine::general_purpose::STANDARD};
     use prost_reflect::prost::Message;
     let db = &mut Store::default();
-    assert_eq!(get(db, "/schemas/types"), json!(["AVRO", "PROTOBUF"]));
+    assert_eq!(get(db, "/schemas/types"), json!(["JSON", "AVRO", "PROTOBUF"]));
     let path = "/subjects/key/versions";
     let binary = concat!(
         "Cg5tZXNzYWdlcy5wcm90byIRCgNLZXkSCgoCaWQYASABKAUiMQoDRG9nEgwKBG5hbW",

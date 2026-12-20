@@ -27,8 +27,13 @@ for i in $NODES; do
     if (exec 3<>"/dev/tcp/127.0.0.1/$port") 2>/dev/null; then echo "Port $port busy" >&2; exit 1; fi
   done
 done
-py "$PY_IMAGE" sh -ec "python -c 'from confluent_kafka.schema_registry.avro import AvroSerializer; from confluent_kafka.schema_registry.protobuf import ProtobufSerializer' 2>/dev/null ||
-  pip install -q --root-user-action=ignore --target /deps 'confluent-kafka[avro,protobuf,schemaregistry]==$CONFLUENT_KAFKA'"
+py "$PY_IMAGE" sh -ec "python -c 'from confluent_kafka.schema_registry.avro import AvroSerializer; from confluent_kafka.schema_registry.protobuf import ProtobufSerializer; from confluent_kafka.schema_registry.json_schema import JSONSerializer, JSONDeserializer' 2>/dev/null ||
+  pip install -q --root-user-action=ignore --target /deps 'confluent-kafka[avro,json,protobuf,schemaregistry]==$CONFLUENT_KAFKA'"
+py "$PY_IMAGE" python -c '
+import importlib.metadata as metadata, sys
+package = metadata.metadata("confluent-kafka")
+assert package["Version"] == sys.argv[1] and "json" in package.get_all("Provides-Extra", [])
+' "$CONFLUENT_KAFKA"
 registry() { echo "http://127.0.0.1:$((PB + 100*$1 + 2))"; }
 ready() {
   for _ in {1..100}; do
@@ -62,6 +67,8 @@ echo 'PASS register, evolve, reject and soft delete'
 run_py roundtrip "$url" "$broker"
 "$VAYU" topic create orders --partitions 1 --replication-factor 1 -b "$broker"
 run_py protobuf "$url" "$broker"
+"$VAYU" topic create shipments --partitions 1 --replication-factor 1 -b "$broker"
+run_py json "$url" "$broker"
 node_kill 1 || true
 single single
 [ "$(curl -fsS "$p")" = '[2]' ]
@@ -71,6 +78,7 @@ single single
 [ "$(curl -fsS "$url/schemas/ids/2/schema")" = '"long"' ]
 curl -fsS "$url/subjects/events-value/versions/latest" | grep -q '"id":3'
 curl -fsS "$url/subjects/orders-value/versions/1?format=serialized" | grep -q '"schemaType":"PROTOBUF"'
+[ "$(curl -fsS "$url/subjects/shipments-value/versions")" = '[1,2]' ]
 echo 'PASS restart retained subjects, IDs, versions, deletion, config and mode'
 node_kill 1 || true
 single migrated

@@ -57,6 +57,7 @@ libc = "0.2"
 protox = "0.10"
 prost-types = "0.14"
 prost-reflect = "0.16"
+jsonschema = { version = "0.66.1", default-features = false }
 
 [profile.release]
 lto = "thin"
