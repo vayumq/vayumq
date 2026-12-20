@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-// Copyright (c) 2026 VayuMQ authors
+// Copyright (c) 2026 Cubiconix Technologies Private Limited
 
 // Kafka Java client against three loopback-only VayuMQ brokers and a local JWKS server.
 import com.sun.net.httpserver.HttpServer;

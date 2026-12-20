@@ -6,6 +6,15 @@ All notable changes to VayuMQ are listed here. The format follows
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-12-20
+
+Operations release: rack awareness and reading from the nearest replica, controlled shutdown,
+auto-repair of a broker that stays down, a bound on request memory, incremental fetch sessions,
+startup checks and a crash record, coordinator topics spread over the brokers. Rolling
+upgrade: the new features turn on (metadata level 5) once every node runs 0.4; until then a
+node can go back to 0.3 (`docs/replication.md`). 0.2.0 -> 0.3.1 -> 0.4.0 with rollbacks is
+tested under load.
+
 ### Added
 
 - Auto-repair: `--auto-repair-after-secs N` (off by default; 900 recommended). Partitions on a
@@ -45,6 +54,10 @@ All notable changes to VayuMQ are listed here. The format follows
 
 ### Fixed
 
+- Share groups: when a share coordinator was down or moving, a failed write of a share
+  partition's state after a lock expired or a member left was not retried, so the stored
+  state (what a new leader loads and `kafka-share-groups.sh --describe` shows) could stay
+  behind. The leader now writes it again every second until it succeeds.
 - A node that lost its disk and was started again with an empty data dir rejoined the Raft
   quorum and its ISRs with no state, which could lose committed metadata or records. It now
   takes no part until `vayu cluster add-node <id> <addr>` re-admits it; add-node replaces it in
@@ -370,7 +383,8 @@ First public release.
   directory per broker; rebalancing counts partitions, not load. Do not run critical production workloads on it yet.
 - Share groups have no scheduled (delayed) delivery yet.
 
-[Unreleased]: https://github.com/vayumq/vayumq/compare/v0.3.1...HEAD
+[Unreleased]: https://github.com/vayumq/vayumq/compare/v0.4.0...HEAD
+[0.4.0]: https://github.com/vayumq/vayumq/compare/v0.3.1...v0.4.0
 [0.3.1]: https://github.com/vayumq/vayumq/compare/v0.3.0...v0.3.1
 [0.3.0]: https://github.com/vayumq/vayumq/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/vayumq/vayumq/compare/v0.1.0...v0.2.0

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-// Copyright (c) 2026 VayuMQ authors
+// Copyright (c) 2026 Cubiconix Technologies Private Limited
 
 //! Decoding of the logical replication stream: the CopyData framing (XLogData 'w', primary
 //! keepalive 'k') from protocol-replication.html and the pgoutput messages (proto_version 1)

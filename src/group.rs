@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-// Copyright (c) 2026 VayuMQ authors
+// Copyright (c) 2026 Cubiconix Technologies Private Limited
 
 //! Consumer group coordinator: FindCoordinator, the classic protocol (Join/Sync/Heartbeat/Leave),
 //! the consumer protocol (KIP-848: ConsumerGroupHeartbeat, ConsumerGroupDescribe),

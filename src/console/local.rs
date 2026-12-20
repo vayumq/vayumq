@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-// Copyright (c) 2026 VayuMQ authors
+// Copyright (c) 2026 Cubiconix Technologies Private Limited
 
 //! The built-in cluster (`vayu start --console`): reads go straight to the Store / Coordinator /
 //! scheduler (no Kafka-client loopback); live traffic is a 1 s sample of the lock-free counters

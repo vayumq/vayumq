@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-// Copyright (c) 2026 VayuMQ authors
+// Copyright (c) 2026 Cubiconix Technologies Private Limited
 
 //! Console logic shared by both backends (the built-in broker and any Kafka-compatible cluster):
 //! message scanning with filters, consumer-group offset-reset planning, topic-config validation

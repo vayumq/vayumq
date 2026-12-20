@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-// Copyright (c) 2026 VayuMQ authors
+// Copyright (c) 2026 Cubiconix Technologies Private Limited
 
 //! Durable committed offsets and classic group metadata: an append-only, fsynced log
 //! `consumer_offsets.log` in the data dir, replayed into memory on open (the role of Kafka's

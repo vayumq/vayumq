@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-// Copyright (c) 2026 VayuMQ authors
+// Copyright (c) 2026 Cubiconix Technologies Private Limited
 
 // Share-group test client for tests/share-groups.sh (kafka-clients 4.x, run as a .java source).
 //   setup   <bootstrap> <topic> <group> <partitions> <rf>  create the topic, group configs

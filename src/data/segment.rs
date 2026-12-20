@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-// Copyright (c) 2026 VayuMQ authors
+// Copyright (c) 2026 Cubiconix Technologies Private Limited
 
 //! One log segment on disk: `<base>.log` (RecordBatches as received, base offset rewritten),
 //! `<base>.index` (sparse offset index) and `<base>.timeindex` (sparse time index), plus the

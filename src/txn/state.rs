@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-// Copyright (c) 2026 VayuMQ authors
+// Copyright (c) 2026 Cubiconix Technologies Private Limited
 
 //! The transaction state machine of one transactional id: pure functions from the current
 //! metadata and a request to the metadata to write next (or an error), no I/O. Kafka

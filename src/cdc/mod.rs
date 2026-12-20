@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-// Copyright (c) 2026 VayuMQ authors
+// Copyright (c) 2026 Cubiconix Technologies Private Limited
 
 //! Built-in change data capture: database changes stream into topics with no Kafka Connect or
 //! Debezium cluster. `vayu cdc add shop postgres://cdc@db/app --tables public.orders` and the

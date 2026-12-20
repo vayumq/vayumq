@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-// Copyright (c) 2026 VayuMQ authors
+// Copyright (c) 2026 Cubiconix Technologies Private Limited
 
 //! TCP listener, Kafka request framing, dispatch, and the cluster-level APIs
 //! (ApiVersions, Metadata, CreateTopics). Data-path APIs live in `data.rs`.

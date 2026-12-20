@@ -1,5 +1,5 @@
 {{/* SPDX-License-Identifier: AGPL-3.0-only
-     Copyright (c) 2026 VayuMQ authors */}}
+     Copyright (c) 2026 Cubiconix Technologies Private Limited */}}
 
 {{- define "vayumq.name" -}}
 {{- if not (regexMatch "^[a-z]([-a-z0-9]*[a-z0-9])?$" .Release.Name) -}}

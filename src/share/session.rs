@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-// Copyright (c) 2026 VayuMQ authors
+// Copyright (c) 2026 Cubiconix Technologies Private Limited
 
 //! Share sessions on a partition leader (KIP-932): which partitions a member fetches here and
 //! the epoch of its next request. Follows Kafka's SharePartitionManager.newContext /

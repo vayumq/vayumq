@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-// Copyright (c) 2026 VayuMQ authors
+// Copyright (c) 2026 Cubiconix Technologies Private Limited
 
 //! `vayu topic|produce|consume`: the everyday client commands. Flag names follow
 //! Kafka's kafka-topics / kafka-console-producer / kafka-console-consumer where

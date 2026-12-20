@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-// Copyright (c) 2026 VayuMQ authors
+// Copyright (c) 2026 Cubiconix Technologies Private Limited
 
 //! Server-side partition assignors of the consumer group protocol (KIP-848,
 //! `group.consumer.assignors`): `uniform` (assignor/UniformAssignor.java) and `range`

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-// Copyright (c) 2026 VayuMQ authors
+// Copyright (c) 2026 Cubiconix Technologies Private Limited
 
 //! Scheduled topics (delayed delivery). Any Kafka client schedules a record by producing it to
 //! `vayu.schedule` with headers `vayu-target` (topic) and `vayu-deliver-at` (epoch ms or

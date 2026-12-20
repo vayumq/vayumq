@@ -1,5 +1,5 @@
 {{/* SPDX-License-Identifier: AGPL-3.0-only
-     Copyright (c) 2026 VayuMQ authors */ -}}
+     Copyright (c) 2026 Cubiconix Technologies Private Limited */ -}}
 {{- $name := include "vayumq.name" . -}}
 {{- $bootstrap := printf "%s.%s.svc.%s:9092" $name .Release.Namespace .Values.clusterDomain -}}
 {{- $image := include "vayumq.image" . -}}

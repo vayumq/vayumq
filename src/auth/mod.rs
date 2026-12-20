@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-// Copyright (c) 2026 VayuMQ authors
+// Copyright (c) 2026 Cubiconix Technologies Private Limited
 
 //! Security: SASL authentication (PLAIN, SCRAM-SHA-256/512, OAUTHBEARER), the user store, Kafka ACLs and
 //! per-connection sessions. TLS lives in `tls.rs`, per-API authorization rules in `apis.rs`.

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-// Copyright (c) 2026 VayuMQ authors
+// Copyright (c) 2026 Cubiconix Technologies Private Limited
 
 //! Share groups (KIP-932, "queues for Kafka"): many consumers read the same partitions, each
 //! record is handed to one of them at a time and acknowledged one by one.
@@ -201,6 +201,10 @@ struct Slot {
     sp: Option<SharePartition>,
     cfg: Cfg,
     topic_id: Uuid,
+    /// The last write of `sp` failed (share coordinator down or moving): the tick writes it again
+    /// from this time, as Kafka's persister retries, or the stored state (what a new leader loads
+    /// and DescribeShareGroupOffsets reports) stays behind until the next change.
+    retry: Option<Instant>,
 }
 
 /// Coordinator: the live membership of share groups (not persisted, members rejoin after a move).
@@ -232,7 +236,9 @@ impl Shares {
             .lock()
             .unwrap()
             .entry(key.clone())
-            .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(Slot { sp: None, cfg: Cfg::default(), topic_id })))
+            .or_insert_with(|| {
+                Arc::new(tokio::sync::Mutex::new(Slot { sp: None, cfg: Cfg::default(), topic_id, retry: None }))
+            })
             .clone()
     }
 }
@@ -269,13 +275,13 @@ async fn tick(b: &Arc<Broker>) {
             s.sp = None; // no longer leader here: the new leader loads the persisted state
             continue;
         }
-        if sp.next_expiry().is_some_and(|t| t <= now) {
+        if s.retry.is_some_and(|t| t <= now) || sp.next_expiry().is_some_and(|t| t <= now) {
             let b = b.clone();
             tokio::spawn(async move {
                 let lim = s.cfg.limits();
                 let Some(sp) = s.sp.as_mut() else { return };
                 let (expired, due) = (sp.expire(now, &lim), sp.wake_due(now));
-                if expired {
+                if expired || s.retry.is_some() {
                     // Kafka goes ahead with the transition even when the write fails.
                     if let Err(code) = persist(&b, &key, &mut s).await {
                         tracing::debug!("share {key:?}: persisting lock expiry: error {code}");
@@ -512,6 +518,7 @@ async fn ensure_loaded(b: &Broker, key: &Key, s: &mut Slot) -> Result<(), i16> {
     let mut sp = SharePartition::load(&snap, epoch);
     let skipped = sp.skip_to(b.store.share_log_start(topic, p).unwrap_or(0));
     s.sp = Some(sp);
+    s.retry = None; // as stored
     if resolve || skipped {
         // Make the start offset durable now, so a new leader starts at the same place.
         persist(b, key, s).await?;
@@ -532,10 +539,12 @@ async fn persist(b: &Broker, key: &Key, s: &mut Slot) -> Result<(), i16> {
     match coord(b, w).await {
         Ok(reply) => {
             s.cfg = Cfg(reply.configs); // group config changes reach leaders with their next write
+            s.retry = None;
             Ok(())
         }
         Err((code, msg)) => {
             tracing::info!("share {key:?}: writing state: {code} {msg}");
+            s.retry = Some(Instant::now() + Duration::from_secs(1));
             if matches!(code, FENCED_LEADER_EPOCH | FENCED_STATE_EPOCH | INVALID_REQUEST) {
                 s.sp = None;
             }

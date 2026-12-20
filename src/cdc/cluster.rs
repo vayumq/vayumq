@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-// Copyright (c) 2026 VayuMQ authors
+// Copyright (c) 2026 Cubiconix Technologies Private Limited
 
 //! Cluster CDC ownership and replay. Like Kafka Connect's KafkaOffsetBackingStore, CDC progress
 //! lives in a replicated internal topic. Its partition leader serializes compare-and-appends.

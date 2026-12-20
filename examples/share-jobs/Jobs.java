@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-// Copyright (c) 2026 VayuMQ authors
+// Copyright (c) 2026 Cubiconix Technologies Private Limited
 
 // A delayed job queue with retries from a scheduled topic and a share group (single node).
 // Jobs are sent to `vayu.schedule` to run 3 s from now; VayuMQ appends them to `jobs` when due.

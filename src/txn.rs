@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-// Copyright (c) 2026 VayuMQ authors
+// Copyright (c) 2026 Cubiconix Technologies Private Limited
 
 //! Transaction coordinator (exactly-once): InitProducerId with a transactional id,
 //! AddPartitionsToTxn (v4+: the batched broker form, verify only or add), AddOffsetsToTxn, EndTxn,

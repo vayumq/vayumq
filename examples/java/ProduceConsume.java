@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-// Copyright (c) 2026 VayuMQ authors
+// Copyright (c) 2026 Cubiconix Technologies Private Limited
 // Produce 3 records to `hello-java` and read them back with the official kafka-clients library.
 //   java -cp 'kafka-clients.jar:slf4j-api.jar:...' ProduceConsume.java     (Java 11+ runs a single source file)
 //   BOOTSTRAP=host:port to use another broker.

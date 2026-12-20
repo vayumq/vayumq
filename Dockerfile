@@ -10,6 +10,7 @@ RUN cargo build --release --locked && mkdir /data
 
 # glibc + libgcc only, runs as uid 65532, no shell.
 FROM gcr.io/distroless/cc-debian13:nonroot
+LABEL org.opencontainers.image.vendor="Cubiconix Technologies Private Limited"
 COPY --from=build /src/target/release/vayu /usr/local/bin/vayu
 COPY --from=build --chown=65532:65532 /data /data
 ENV VAYUMQ_LISTEN=0.0.0.0:9092 VAYUMQ_DATA_DIR=/data VAYUMQ_ADVERTISED_HOST=localhost

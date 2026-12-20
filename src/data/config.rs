@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-// Copyright (c) 2026 VayuMQ authors
+// Copyright (c) 2026 Cubiconix Technologies Private Limited
 
 //! Topic configs and names: which configs VayuMQ accepts, their Kafka defaults and validation
 //! (Kafka's `LogConfig` / `TopicConfig`), the effective per-partition `LogConfig`, and topic-name

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-// Copyright (c) 2026 VayuMQ authors
+// Copyright (c) 2026 Cubiconix Technologies Private Limited
 
 //! Plain-language diagnosis for the MCP tools `cluster_health` and `diagnose_group`. Pure
 //! functions over metadata and group snapshots, so every rule is unit-tested here.

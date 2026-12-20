@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-// Copyright (c) 2026 VayuMQ authors
+// Copyright (c) 2026 Cubiconix Technologies Private Limited
 
 //! Cluster metadata: what every node replicates through Raft, and the pure rules that change it.
 //! The role of Kafka's KRaft metadata log (BrokerRegistrationRecord, TopicRecord, PartitionRecord,

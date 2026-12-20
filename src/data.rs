@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-// Copyright (c) 2026 VayuMQ authors
+// Copyright (c) 2026 Cubiconix Technologies Private Limited
 
 //! Storage and the data-path APIs (Produce, Fetch, ListOffsets, InitProducerId for idempotent
 //! producers, DescribeProducers) and the partition side of transactions (markers, verification).

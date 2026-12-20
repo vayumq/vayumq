@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-// Copyright (c) 2026 VayuMQ authors
+// Copyright (c) 2026 Cubiconix Technologies Private Limited
 
 //! One partition's log: its segments, the append path (validate, dedup, roll, write), durability
 //! (group-committed fsync, then the high watermark moves), reads, retention and crash recovery.

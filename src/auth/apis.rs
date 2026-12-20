@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-// Copyright (c) 2026 VayuMQ authors
+// Copyright (c) 2026 Cubiconix Technologies Private Limited
 
 //! Per-API authorization at the dispatch layer, mirroring where Kafka's KafkaApis /
 //! ControllerApis / AclApis / ConfigHelper check (reference/kafka/core/src/main/scala/kafka/server/):

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-// Copyright (c) 2026 VayuMQ authors
+// Copyright (c) 2026 Cubiconix Technologies Private Limited
 
 //! Multi-node mode: `vayu start --node-id N --peers 1@h1:9193,2@h2:9193,3@h3:9193`. Every node
 //! runs the same binary and the same roles; there is no separate controller service.

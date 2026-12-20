@@ -195,3 +195,5 @@ VayuMQ is licensed under [AGPL-3.0](LICENSE). Applications that talk to VayuMQ o
 separate programs, and the AGPL does not apply to them. If you change VayuMQ itself and offer it
 to others over a network, you must share those changes. A commercial license is available at
 [vayumq.com/enterprise](https://vayumq.com/enterprise/).
+
+VayuMQ is developed by Cubiconix Technologies Private Limited.

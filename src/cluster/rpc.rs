@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-// Copyright (c) 2026 VayuMQ authors
+// Copyright (c) 2026 Cubiconix Technologies Private Limited
 
 //! Node-to-node transport on the `--peers` address, one request at a time per connection.
 //! Request `u32 len | u8 kind | body`, reply `u32 len | body`. Bodies are JSON, except that a

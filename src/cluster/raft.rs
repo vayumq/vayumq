@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-// Copyright (c) 2026 VayuMQ authors
+// Copyright (c) 2026 Cubiconix Technologies Private Limited
 
 //! The metadata quorum on openraft (MIT OR Apache-2.0, `openraft` 0.10): the three pieces
 //! openraft leaves to the application, kept as small as the examples in its repo

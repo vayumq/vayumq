@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-// Copyright (c) 2026 VayuMQ authors
+// Copyright (c) 2026 Cubiconix Technologies Private Limited
 
 //! Kafka APIs for operating a cluster, as KafkaApis / ControllerApis answer them:
 //! AlterPartitionReassignments, ListPartitionReassignments (`kafka-reassign-partitions.sh`),

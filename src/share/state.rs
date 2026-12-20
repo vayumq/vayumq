@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-// Copyright (c) 2026 VayuMQ authors
+// Copyright (c) 2026 Cubiconix Technologies Private Limited
 
 //! Durable share-group state: the share coordinator's records and their in-memory view
 //! (Kafka's share-coordinator/ShareCoordinatorShard.java over `__share_group_state`, and the

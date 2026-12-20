@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: AGPL-3.0-only
-# Copyright (c) 2026 VayuMQ authors
+# Copyright (c) 2026 Cubiconix Technologies Private Limited
 """Scheduled delivery with a plain Kafka client: send a record now, VayuMQ delivers it in 5 s.
 
 Produce to the `vayu.schedule` topic with a `vayu-target` header (the destination topic) and

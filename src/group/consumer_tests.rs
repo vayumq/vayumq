@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-// Copyright (c) 2026 VayuMQ authors
+// Copyright (c) 2026 Cubiconix Technologies Private Limited
 
 //! Consumer group protocol tests: reconciliation, epochs, static members, upgrade from classic.
 //! Edge cases cite the Kafka test they follow (group-coordinator/src/test/.../GroupMetadataManagerTest,

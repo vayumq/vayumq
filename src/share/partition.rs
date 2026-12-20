@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-// Copyright (c) 2026 VayuMQ authors
+// Copyright (c) 2026 Cubiconix Technologies Private Limited
 
 //! One share partition on its partition leader: which records of a topic partition are
 //! available, acquired (and by which member, until when), acknowledged or archived for one share

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-// Copyright (c) 2026 VayuMQ authors
+// Copyright (c) 2026 Cubiconix Technologies Private Limited
 // kafkajs compat client. Usage: node compat.js <bootstrap> <topic>
 // Prints one "RESULT <scenario> PASS|FAIL <detail>" line per scenario.
 // kafkajs has no assign() API: its only consumer is a group consumer, so d-consume needs group APIs too.

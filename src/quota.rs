@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-// Copyright (c) 2026 VayuMQ authors
+// Copyright (c) 2026 Cubiconix Technologies Private Limited
 
 //! Client quotas (KIP-13, KIP-55; Kafka's ClientQuotaControlManager, ClientQuotasImage and
 //! ClientQuotaManager): `producer_byte_rate` and `consumer_byte_rate` per user, client id or both,

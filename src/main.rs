@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-// Copyright (c) 2026 VayuMQ authors
+// Copyright (c) 2026 Cubiconix Technologies Private Limited
 
 //! `vayu`: the broker (`vayu start`) and its client tools in one binary. This file parses the
 //! command line (clap) and wires the broker together: data dir -> `data::Store`, groups ->
@@ -35,7 +35,12 @@ use clap::{Parser, Subcommand};
 
 /// VayuMQ - Kafka-compatible streaming. One binary: broker, CLI and benchmark.
 #[derive(Parser)]
-#[command(name = "vayu", version, arg_required_else_help = true)]
+#[command(
+    name = "vayu",
+    version,
+    arg_required_else_help = true,
+    after_help = "© 2026 Cubiconix Technologies Private Limited · AGPL-3.0 · https://vayumq.com"
+)]
 struct Cli {
     /// Broker to connect to (client commands; default localhost:9092). `vayu console` takes it
     /// several times, one cluster each: [NAME=]host:port[,host:port...]
@@ -374,6 +379,7 @@ fn banner(listen: &str, console: Option<&str>, data_dir: &str) {
    {d}Kafka API{r}   {b}{listen}{r}{console}
    {d}Data dir{r}    {data_dir}
    {d}License{r}     AGPL-3.0
+   {d}By{r}          Cubiconix Technologies Private Limited
 
    {b}Welcome to the VayuMQ community!{r}
 

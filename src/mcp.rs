@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-// Copyright (c) 2026 VayuMQ authors
+// Copyright (c) 2026 Cubiconix Technologies Private Limited
 
 //! `vayu mcp`: a Model Context Protocol server so AI agents (Claude Code, Claude
 //! Desktop, Cursor, ...) can inspect and use topics. It is a Kafka client

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-// Copyright (c) 2026 VayuMQ authors
+// Copyright (c) 2026 Cubiconix Technologies Private Limited
 
 //! The durable log of one coordinator partition (group offsets `group/offsets.rs`, transactions
 //! `txn.rs`): an fsynced local file on a single node, the replicated partition in a cluster

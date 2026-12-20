@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-// Copyright (c) 2026 VayuMQ authors
+// Copyright (c) 2026 Cubiconix Technologies Private Limited
 // Produce 3 records to `hello-node` and read them back with kafkajs.
 //   npm install kafkajs
 //   node produce_consume.js            # BOOTSTRAP=host:port to use another broker

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-// Copyright (c) 2026 VayuMQ authors
+// Copyright (c) 2026 Cubiconix Technologies Private Limited
 
 //! TLS with rustls (pure Rust, ring provider): listener and client configs from PEM files,
 //! optional client certificates (Kafka ssl.client.auth = none | requested | required), and the

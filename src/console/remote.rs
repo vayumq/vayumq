@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-// Copyright (c) 2026 VayuMQ authors
+// Copyright (c) 2026 Cubiconix Technologies Private Limited
 
 //! A cluster the console reaches over the Kafka protocol only (`vayu console`, or extra clusters
 //! next to the built-in one): Apache Kafka, Redpanda, VayuMQ or anything else that speaks Kafka.

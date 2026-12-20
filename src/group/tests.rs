@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-// Copyright (c) 2026 VayuMQ authors
+// Copyright (c) 2026 Cubiconix Technologies Private Limited
 
 //! Group coordinator tests: rebalances, timeouts, static members, offset commits/fetches.
 //! Edge cases cite the Kafka test they follow (reference/kafka/group-coordinator/src/test/).

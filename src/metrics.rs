@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-// Copyright (c) 2026 VayuMQ authors
+// Copyright (c) 2026 Cubiconix Technologies Private Limited
 
 //! Prometheus `/metrics` and lock-free counters for the console. Kafka's BrokerTopicStats and
 //! RequestMetrics correspond to the traffic and request counters; partition health follows

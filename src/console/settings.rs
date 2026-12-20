@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-// Copyright (c) 2026 VayuMQ authors
+// Copyright (c) 2026 Cubiconix Technologies Private Limited
 
 //! Console settings file: the clusters the console connects to and the data-masking rules, in a
 //! small TOML file (`~/.config/vayu/console.toml`, or `--config PATH`) written with mode 0600

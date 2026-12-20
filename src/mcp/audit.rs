@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-// Copyright (c) 2026 VayuMQ authors
+// Copyright (c) 2026 Cubiconix Technologies Private Limited
 
 //! MCP argument redaction before queuing a shared audit event. Record contents
 //! never reach the log. Keep only key, value and header sizes.

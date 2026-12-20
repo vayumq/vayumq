@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-// Copyright (c) 2026 VayuMQ authors
+// Copyright (c) 2026 Cubiconix Technologies Private Limited
 
 //! Share-group membership on the group coordinator (pure, no I/O): ShareGroupHeartbeat's member
 //! epochs and the server-side assignment. Follows Kafka's GroupMetadataManager.shareGroupHeartbeat

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-// Copyright (c) 2026 VayuMQ authors
+// Copyright (c) 2026 Cubiconix Technologies Private Limited
 
 //! Log compaction: `cleanup.policy=compact` (and `compact,delete`) keeps the latest record of each
 //! key. Offsets never change; cleaned batches keep their base and last offset, so fetches see gaps.

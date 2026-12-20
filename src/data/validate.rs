@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-// Copyright (c) 2026 VayuMQ authors
+// Copyright (c) 2026 Cubiconix Technologies Private Limited
 
 //! Produce validation: the checks Kafka 4.x runs on a client's v2 batch, in Kafka's order and with
 //! Kafka's error codes. Kafka stops at the first failing check, so the order is part of the contract.

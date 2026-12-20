@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-// Copyright (c) 2026 VayuMQ authors
+// Copyright (c) 2026 Cubiconix Technologies Private Limited
 
 //! Replication inside one partition log. Kafka equivalents: `Partition` (leader/follower state,
 //! `updateFollowerFetchState`, `maybeIncrementLeaderHW`, `maybeExpandIsr`, `getOutOfSyncReplicas`,

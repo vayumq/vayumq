@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-// Copyright (c) 2026 VayuMQ authors
+// Copyright (c) 2026 Cubiconix Technologies Private Limited
 
 //! `vayu cluster status|add-node|remove-node`: operating a running cluster through standard
 //! Kafka APIs (DescribeQuorum, AddRaftVoter, RemoveRaftVoter, AlterPartitionReassignments,

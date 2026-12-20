@@ -1,5 +1,5 @@
 /* SPDX-License-Identifier: AGPL-3.0-only */
-/* Copyright (c) 2026 VayuMQ authors */
+/* Copyright (c) 2026 Cubiconix Technologies Private Limited */
 // VayuMQ console. Preact + htm, no build step: this file is served as-is from the binary.
 import { h, render } from "./vendor/preact.mjs";
 import { useState, useEffect, useLayoutEffect, useRef, useMemo } from "./vendor/hooks.mjs";
@@ -1939,6 +1939,7 @@ function App() {
         ${community() && html`<a class="ent-link" href=${ENT_URL} target="_blank" rel="noopener" title="Single sign-on, roles, audit log and support for teams">Enterprise: SSO, roles, support</a>`}
         ${community() && html`<p class="talk">${TALK.map(([n, u], i) => html`${i ? " · " : ""}<a href=${u} target="_blank" rel="noopener">${n}</a>`)}</p>`}
         <span class="ver">${info ? (info.internals ? `v${info.version}, up ${dur(info.uptime_s + (Date.now() - info._at) / 1000)}` : `${info.kind_label}, ${plural(info.brokers, "broker")}`) : ""}</span>
+        <span class="ver">© 2026 Cubiconix Technologies Private Limited</span>
       </div>
     </nav>
     <div class="scrim" onClick=${() => setMenu(false)}></div>
