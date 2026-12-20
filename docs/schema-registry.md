@@ -1,4 +1,4 @@
-# Avro Schema Registry
+# Schema Registry for Avro and Protobuf
 
 Start the registry alongside the Kafka listener.
 
@@ -35,7 +35,10 @@ direction, FULL checks both and NONE skips the check. The `_TRANSITIVE` suffix c
 all live versions. To preview a change, send the registration body to
 `POST /compatibility/subjects/{subject}/versions?verbose=true`.
 
-Registration and lookup compare the schema type, references and full schema JSON.
+## Avro
+
+Avro is the default schema type. Registration and lookup compare the schema type,
+references and full schema JSON.
 Whitespace and JSON object key order do not affect the ID. Changing a default, a
 `doc` string, aliases or field order changes the schema. Identical schemas share an
 ID across subjects. Percent-encode a subject as one URL path component, including any slash.
@@ -52,7 +55,7 @@ versions first. DELETE soft-deletes a version or subject and keeps the ID readab
 Repeat DELETE with `?permanent=true` to remove the records. A permanent deletion can
 make old messages undecodable.
 
-## Java
+### Java
 
 Use the Confluent `io.confluent:kafka-avro-serializer` artifact for your client version.
 For a producer with string keys and Avro values, set the following properties.
@@ -70,7 +73,7 @@ same registry URL. For Basic login set `basic.auth.credentials.source=USER_INFO`
 and `schema.registry.basic.auth.user.info` to the user's `name:password`. Use HTTPS and
 configure the registry truststore for a private CA.
 
-## Python
+### Python
 
 Install `confluent-kafka[avro,schemaregistry]==2.16.2`. This example sends a value to
 an existing `events` topic. The deserializer accepts the bytes from a consumed message.
@@ -95,6 +98,54 @@ producer.flush()
 For Basic login add `basic.auth.user.info` to the registry client settings. Use an
 HTTPS URL and set `ssl.ca.location` for a private CA. Kafka listener credentials are
 configured separately in both languages.
+
+## Protobuf
+
+Set `schemaType` to `PROTOBUF`. Submit either proto2 or proto3 text, as the Java
+`KafkaProtobufSerializer` does, or a base64-encoded binary `FileDescriptorProto`,
+as Python's `ProtobufSerializer` does. A descriptor represents one file. Register
+each dependency first. Set each reference's `name` to the exact import path.
+The subject can have a different name.
+
+```sh
+curl -fsS -H 'Content-Type: application/json' \
+  -d '{"schemaType":"PROTOBUF","schema":"syntax = \"proto3\"; package shop; message Customer { string name = 1; }"}' \
+  "$url/subjects/customers/versions"
+curl -fsS -H 'Content-Type: application/json' \
+  -d '{"schemaType":"PROTOBUF","schema":"syntax = \"proto3\"; import \"types/customer.proto\"; import \"google/protobuf/timestamp.proto\"; message Order { shop.Customer customer = 1; google.protobuf.Timestamp created = 2; }","references":[{"name":"types/customer.proto","subject":"customers","version":1}]}' \
+  "$url/subjects/orders-value/versions"
+curl -fsS "$url/subjects/orders-value/versions/latest?format=serialized"
+```
+
+The registry resolves references recursively from `_schemas`. Well-known types
+such as `google/protobuf/timestamp.proto` need only an import. With
+`confluent-kafka[protobuf,schemaregistry]==2.16.2`, set `skip.known.types` to
+`True` on the serializer to skip registering these files. Other imports, including
+`google/type/` files, need references. Version `-1` pins the latest live version.
+Use `GET /subjects/{subject}/versions/{version}/referencedby` to find dependent IDs.
+Delete live dependents first or deletion returns 42206.
+
+By default the registry preserves text and prints binary submissions as
+`.proto` text. The same compiled schema and references share an ID across both
+formats. Comments, whitespace and the root file name do not affect identity.
+With `?normalize=true` the registry stores printed text with options sorted by
+name, unambiguous local field types shortened and maps in `map<K, V>` syntax.
+
+Use `?format=serialized` on `GET /schemas/ids/{id}`,
+`GET /subjects/{subject}/versions/{version}` or `POST /subjects/{subject}`
+to get base64 in the response's `schema` field. Avro ignores this parameter.
+For binary submissions the record also retains the original descriptor bytes,
+including the file name. Text submissions compile with a generated file name.
+The response contains one descriptor, so imported schemas still require resolution.
+
+Compatibility follows Karapace. For example, adding a field is compatible under
+BACKWARD. Renumbering an existing field or changing it from `int32` to `string`
+is incompatible. The check follows message fields into referenced files.
+It does not check application semantics, service changes or message indexes
+embedded in previously serialized Kafka values. Keep message order stable.
+
+Editions and descriptor sets are unsupported. Invalid schemas, undefined options
+and missing imports return 42201. Imports never read the broker's filesystem.
 
 ## Migrate a registry
 
@@ -121,7 +172,7 @@ global settings.
   error 50002. Check the resulting state before retrying a delete.
 - Replay skips malformed `_schemas` records. Each node logs the skipped offset at
   most once per minute. Check the source data if you see this warning during migration.
-- Avro only. JSON Schema and Protobuf registration return 42201. Request bodies are
+- JSON Schema registration returns 42201. Request bodies are
   limited to 16 MiB. The API covers the endpoints in this guide and schema ID, subject,
   version, configuration and mode lookups. Contexts, rules and per-subject ACLs are absent.
 - One request at a time updates each node's index. There is no snapshot. Startup cost

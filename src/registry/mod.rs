@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Copyright (c) 2026 Cubiconix Technologies Private Limited
 
-//! Built-in Avro Schema Registry. REST follows the public Confluent reference
+//! Built-in Schema Registry for Avro and Protobuf. REST follows the public Confluent reference
 //! <https://docs.confluent.io/platform/current/schema-registry/develop/api.html>.
 //! Record formats and semantics follow Karapace core/schema_reader.py, api/controller.py
 //! and core/compatibility/schema_compatibility.py. Like Redpanda's pandaproxy/schema_registry/README.md,
@@ -14,6 +14,7 @@
 
 mod api;
 mod avro;
+mod protobuf;
 mod store;
 #[cfg(test)]
 mod tests;

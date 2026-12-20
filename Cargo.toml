@@ -54,6 +54,9 @@ openraft = { version = "=0.10.2", default-features = false, features = ["tokio-r
 futures-util = { version = "0.3", default-features = false }
 # statvfs for the disk-full guard (data/disk.rs); already in the tree via tokio.
 libc = "0.2"
+protox = "0.10"
+prost-types = "0.14"
+prost-reflect = "0.16"
 
 [profile.release]
 lto = "thin"

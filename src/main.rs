@@ -262,7 +262,7 @@ struct Start {
     /// Append one JSON line per MCP tool call (who, tool, arguments without record data, outcome)
     #[arg(long, value_name = "FILE", requires = "mcp", env = "VAYUMQ_MCP_AUDIT_LOG")]
     mcp_audit_log: Option<std::path::PathBuf>,
-    /// Serve the Avro Schema Registry (default 127.0.0.1:8081). HTTP Basic with SASL users.
+    /// Serve the Schema Registry for Avro and Protobuf (default 127.0.0.1:8081). HTTP Basic with SASL users.
     /// Non-loopback addresses require --ssl-cert, --ssl-key and a login
     #[arg(long, env = "VAYUMQ_SCHEMA_REGISTRY", value_name = "ADDR", num_args = 0..=1, default_missing_value = "127.0.0.1:8081")]
     schema_registry: Option<String>,

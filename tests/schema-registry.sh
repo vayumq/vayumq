@@ -27,8 +27,8 @@ for i in $NODES; do
     if (exec 3<>"/dev/tcp/127.0.0.1/$port") 2>/dev/null; then echo "Port $port busy" >&2; exit 1; fi
   done
 done
-py "$PY_IMAGE" sh -ec "python -c 'from confluent_kafka.schema_registry.avro import AvroSerializer' 2>/dev/null ||
-  pip install -q --root-user-action=ignore --target /deps 'confluent-kafka[avro,schemaregistry]==$CONFLUENT_KAFKA'"
+py "$PY_IMAGE" sh -ec "python -c 'from confluent_kafka.schema_registry.avro import AvroSerializer; from confluent_kafka.schema_registry.protobuf import ProtobufSerializer' 2>/dev/null ||
+  pip install -q --root-user-action=ignore --target /deps 'confluent-kafka[avro,protobuf,schemaregistry]==$CONFLUENT_KAFKA'"
 registry() { echo "http://127.0.0.1:$((PB + 100*$1 + 2))"; }
 ready() {
   for _ in {1..100}; do
@@ -60,6 +60,8 @@ curl -fsS -X DELETE "$p/1" >/dev/null
 echo 'PASS register, evolve, reject and soft delete'
 "$VAYU" topic create events --partitions 1 --replication-factor 1 -b "$broker"
 run_py roundtrip "$url" "$broker"
+"$VAYU" topic create orders --partitions 1 --replication-factor 1 -b "$broker"
+run_py protobuf "$url" "$broker"
 node_kill 1 || true
 single single
 [ "$(curl -fsS "$p")" = '[2]' ]
@@ -68,6 +70,7 @@ single single
 [ "$(curl -fsS "$url/mode/locked")" = '{"mode":"READONLY"}' ]
 [ "$(curl -fsS "$url/schemas/ids/2/schema")" = '"long"' ]
 curl -fsS "$url/subjects/events-value/versions/latest" | grep -q '"id":3'
+curl -fsS "$url/subjects/orders-value/versions/1?format=serialized" | grep -q '"schemaType":"PROTOBUF"'
 echo 'PASS restart retained subjects, IDs, versions, deletion, config and mode'
 node_kill 1 || true
 single migrated

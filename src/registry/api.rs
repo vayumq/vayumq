@@ -11,8 +11,7 @@ use hyper::{Method, Uri};
 use percent_encoding::percent_decode_str;
 use serde_json::{Value, json};
 
-use super::avro::Avro;
-use super::store::{Change, Document, Entry, Store, key, positive};
+use super::store::{Change, Document, Entry, Parsed, Store, key, positive};
 use super::{Error, Result};
 
 #[derive(Debug)]
@@ -64,12 +63,24 @@ impl Request {
         self.query.get(name).is_some_and(|v| v.eq_ignore_ascii_case("true") || v.is_empty())
     }
 
+    // Karapace api/controller.py serializes only Protobuf schema envelopes.
+    fn response(&self, db: &Store, entry: &Entry, mut body: Value) -> Result<Plan> {
+        if self.query.get("format").is_some_and(|v| v == "serialized") && entry.doc.kind == "PROTOBUF" {
+            if let Some(bytes) = &entry.doc.serialized {
+                body["schema"] = json!(bytes);
+            } else if let Parsed::Protobuf(schema) = entry.parsed(db)? {
+                body["schema"] = json!(schema.serialized()?);
+            }
+        }
+        Ok(reply(body))
+    }
+
     pub fn plan(&self, db: &Store) -> Result<Plan> {
         let path = self.path.iter().map(String::as_str).collect::<Vec<_>>();
         let deleted = self.flag("deleted");
         let plan = match (&self.method, path.as_slice()) {
             (&Method::GET, []) => reply(json!({})),
-            (&Method::GET, ["schemas", "types"]) => reply(json!(["AVRO"])),
+            (&Method::GET, ["schemas", "types"]) => reply(json!(["AVRO", "PROTOBUF"])),
             (&Method::GET, ["schemas", "ids", id, rest @ ..]) => {
                 let locations = id
                     .parse()
@@ -80,7 +91,7 @@ impl Request {
                 let entry = &db.subjects[s][n];
                 let visible = locations.iter().filter(|(s, n)| deleted || !db.subjects[s][n].deleted);
                 match rest {
-                    [] => reply(json!(entry.doc)),
+                    [] => self.response(db, entry, json!(entry.doc))?,
                     ["schema"] => raw(entry),
                     ["subjects"] => reply(json!(visible.map(|(s, _)| s).collect::<BTreeSet<_>>())),
                     ["versions"] => {
@@ -109,7 +120,7 @@ impl Request {
             (&Method::GET, ["subjects", s, "versions", v, rest @ ..]) => {
                 let (n, entry) = db.version(s, v, deleted)?;
                 match rest {
-                    [] => reply(entry.response(s, n)),
+                    [] => self.response(db, entry, entry.response(s, n))?,
                     ["schema"] => raw(entry),
                     ["referencedby"] => reply(json!(db.referenced_by(s, n))),
                     _ => return Err(Error::new(404, "Unknown version endpoint")),
@@ -118,14 +129,14 @@ impl Request {
             (&Method::POST, ["subjects", s, "versions"]) => self.register(db, s)?,
             (&Method::POST, ["subjects", s]) => {
                 let versions = db.versions(s, deleted)?;
-                let (doc, _) = self.document(db, deleted)?;
-                let matches = doc.matcher()?;
+                let (doc, candidate) = self.document(db, deleted)?;
+                let matches = doc.matcher(&candidate, db)?;
                 let (n, e) = versions
                     .iter()
                     .rev()
                     .find(|(_, e)| (deleted || !e.deleted) && matches(e))
                     .ok_or_else(|| Error::new(40403, "Schema not found."))?;
-                reply(e.response(s, *n))
+                self.response(db, e, e.response(s, *n))?
             }
             (&Method::POST, ["compatibility", "subjects", s, "versions", rest @ ..]) if rest.len() <= 1 => {
                 // Confluent API: /versions/{v} tests one version, /versions uses
@@ -214,7 +225,7 @@ impl Request {
         }
     }
 
-    fn document(&self, db: &Store, deleted: bool) -> Result<(Document, Avro)> {
+    fn document(&self, db: &Store, deleted: bool) -> Result<(Document, Parsed)> {
         let mut doc: Document = serde_json::from_value(self.body.clone()).map_err(Error::invalid)?;
         doc.kind.make_ascii_uppercase();
         for r in &mut doc.references {
@@ -223,11 +234,14 @@ impl Request {
             }
         }
         doc.references.sort();
-        if self.flag("normalize") {
-            doc.schema = doc.identity()?;
+        let candidate = doc.parse(db, deleted)?;
+        let normalize = self.flag("normalize");
+        match &candidate {
+            Parsed::Avro(_) if normalize => doc.schema = doc.avro_identity()?,
+            Parsed::Protobuf(schema) => schema.prepare(&mut doc, normalize, db, deleted)?,
+            _ => {}
         }
-        let avro = Avro::parse(&doc, db, deleted)?;
-        Ok((doc, avro))
+        Ok((doc, candidate))
     }
 
     fn register(&self, db: &Store, s: &str) -> Result<Plan> {
@@ -238,8 +252,8 @@ impl Request {
         {
             return Err(Error::new(42205, "Explicit IDs and versions require IMPORT mode and an ID"));
         }
-        let (doc, avro) = self.document(db, false)?;
-        let matches = doc.matcher()?;
+        let (doc, candidate) = self.document(db, false)?;
+        let matches = doc.matcher(&candidate, db)?;
         let versions = db.subjects.get(s);
         let existing = versions.into_iter().flatten().rev().find(|(_, e)| !e.deleted && matches(e));
         let next = || {
@@ -268,7 +282,7 @@ impl Request {
             if let Some((_, e)) = existing {
                 return Ok(reply(json!({"id":e.id})));
             }
-            if let Some(message) = conflict(db, s, &avro, None)? {
+            if let Some(message) = conflict(db, s, &candidate, None)? {
                 return Err(Error::new(409, message));
             }
             (0, next()?)
@@ -290,11 +304,7 @@ impl Request {
         if assigned == 0 {
             assigned = db.max_id.checked_add(1).ok_or_else(|| Error::store("Schema ID space exhausted"))?;
         }
-        let mut value = json!(doc);
-        value["subject"] = json!(s);
-        value["id"] = json!(assigned);
-        value["version"] = json!(version);
-        value["deleted"] = json!(false);
+        let value = doc.record(s, assigned, version, false);
         let key = versions
             .and_then(|vs| vs.get(&version))
             .map(|e| e.key.clone())
@@ -355,8 +365,7 @@ impl Request {
             Ok(plan)
         } else if version.is_some() {
             let e = &versions[&last];
-            let mut record = e.response(s, last);
-            record["deleted"] = json!(true);
+            let record = e.doc.record(s, e.id, last, true);
             Ok(write(body, Change::put(e.key.clone(), record)))
         } else {
             Ok(write(body, Change::put(key("DELETE_SUBJECT", Some(s), None), json!({"subject":s,"version":last}))))
@@ -371,7 +380,7 @@ fn writable(db: &Store, s: &str) -> Result<()> {
     Ok(())
 }
 
-fn conflict(db: &Store, s: &str, proposed: &Avro, selected: Option<(i32, &Entry)>) -> Result<Option<String>> {
+fn conflict(db: &Store, s: &str, proposed: &Parsed, selected: Option<(i32, &Entry)>) -> Result<Option<String>> {
     let level = db.level(s);
     if level == "NONE" {
         return Ok(None);

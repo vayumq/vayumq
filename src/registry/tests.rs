@@ -453,3 +453,233 @@ async fn stale_writer_replans_and_restart_replays_the_committed_prefix() {
     }
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+fn protobuf(source: &str) -> Value {
+    json!({"schemaType":"PROTOBUF","schema":source})
+}
+
+// Karapace tests/integration/test_schema_protobuf.py: test_protobuf_binary_serialized,
+// test_protobuf_schema_with_blank_documentation_lines, test_protobuf_customer_update,
+// test_protobuf_schema_normalization, test_protobuf_update_ordering.
+#[test]
+fn protobuf_text_and_descriptor_identity() {
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    use prost_reflect::prost::Message;
+    let db = &mut Store::default();
+    assert_eq!(get(db, "/schemas/types"), json!(["AVRO", "PROTOBUF"]));
+    let path = "/subjects/key/versions";
+    let binary = concat!(
+        "Cg5tZXNzYWdlcy5wcm90byIRCgNLZXkSCgoCaWQYASABKAUiMQoDRG9nEgwKBG5hbW",
+        "UYASABKAkSDgoGd2VpZ2h0GAIgASgFEgwKBHRveXMYBCADKAliBnByb3RvMw=="
+    );
+    let source = "syntax = \"proto3\";\n\nmessage Key {\n  int32 id = 1;\n}\nmessage Dog {\n  string name = 1;\n  int32 weight = 2;\n  repeated string toys = 4;\n}\n";
+    assert_eq!(post(db, path, protobuf(binary))["id"], 1);
+    assert_eq!(get(db, "/schemas/ids/1"), protobuf(source));
+    let commented = format!("// Dog\n//\n// Key\n{}", source.replace(" = ", "="));
+    assert_eq!(post(db, path, protobuf(&commented))["id"], 1);
+    assert_eq!(post(db, "/subjects/text/versions", protobuf(&commented))["id"], 1);
+    assert_eq!(get(db, "/subjects/text/versions/1")["schema"], commented);
+    assert_eq!(post(db, "/subjects/text", protobuf(binary))["version"], 1);
+    for result in [
+        get(db, "/schemas/ids/1?format=serialized"),
+        get(db, "/subjects/key/versions/latest?format=serialized"),
+        post(db, "/subjects/key?format=serialized", protobuf(source)),
+    ] {
+        assert_eq!(result["schema"], binary);
+        assert!(result.get("vayuProtobuf").is_none());
+    }
+    let text = get(db, "/subjects/text/versions/latest?format=serialized");
+    let bytes = STANDARD.decode(text["schema"].as_str().unwrap()).unwrap();
+    let descriptor = prost_types::FileDescriptorProto::decode(bytes.as_slice()).unwrap();
+    assert_eq!(descriptor.message_type[1].name(), "Dog");
+    assert!(descriptor.source_code_info.is_none());
+    assert_eq!(post(db, path, protobuf(text["schema"].as_str().unwrap()))["id"], 1);
+    let evolved = protobuf(&source.replace("toys = 4;", "toys = 4; string id = 5;"));
+    assert_eq!(post(db, path, evolved.clone())["id"], 2);
+    assert_eq!(post(db, path, protobuf(source))["id"], 1);
+    assert_eq!(post(db, "/subjects/key", evolved)["version"], 2);
+    delete(db, "/subjects/key/versions/1");
+    assert_eq!(get(db, "/schemas/ids/1?format=serialized")["schema"], binary);
+    post(db, "/subjects/av/versions", schema(json!("int")));
+    assert_eq!(get(db, "/schemas/ids/3?format=serialized"), schema(json!("int")));
+    fails(db, Method::POST, path, schema(json!("int")), 409);
+}
+
+// Karapace test_registering_normalized_schema, test_normalized_schema_idempotence_produce_and_fetch.
+#[test]
+fn protobuf_normalization_and_validation() {
+    let db = &mut Store::default();
+    let path = "/subjects/p/versions";
+    let source = r#"syntax = "proto3"; package example;
+        import "google/protobuf/timestamp.proto";
+        option java_package = "com.example";
+        option java_multiple_files = true;
+        message Foo { message Nested {} .example.Foo.Nested value = 2;
+          .google.protobuf.Timestamp created = 1; map<string,int32> counts = 3; }
+    "#;
+    let normalized = "/subjects/p/versions?normalize=true";
+    let body = protobuf(source);
+    assert_eq!(post(db, normalized, body.clone())["id"], 1);
+    let stored = get(db, "/subjects/p/versions/latest")["schema"].as_str().unwrap().to_string();
+    assert!(stored.find("option java_multiple_files").unwrap() < stored.find("option java_package").unwrap());
+    assert!(stored.contains("Foo.Nested value = 2;"));
+    assert!(stored.contains("google.protobuf.Timestamp created = 1;"));
+    assert!(stored.contains("map<string, int32> counts = 3;"));
+    assert_eq!(post(db, "/subjects/p?normalize=true", body)["version"], 1);
+    assert_eq!(post(db, normalized, protobuf(&stored))["id"], 1);
+    let binary = get(db, "/schemas/ids/1?format=serialized");
+    assert_eq!(post(db, normalized, binary)["id"], 1);
+    // test_protobuf_missing_google_import, test_references (invalid schema, missing reference).
+    for invalid in [
+        "syntax=\"proto3\"; message Bad {",
+        "syntax=\"proto3\"; message M {google.type.PostalAddress x = 1;}",
+        "syntax=\"proto3\"; import \"missing.proto\"; message M {}",
+        "edition = \"2023\"; message M {}",
+        "!!!",
+        "AA==",
+        "",
+    ] {
+        fails(db, Method::POST, path, protobuf(invalid), 42201);
+    }
+    let error = request(db, Method::POST, path, protobuf("syntax=\"proto3\"; message M { Missing x=1; }")).unwrap_err();
+    assert!(error.message.contains("Missing"), "{}", error.message);
+}
+
+// Karapace test_protobuf_schema_references, test_protobuf_schema_jjaakola_one,
+// test_protobuf_schema_verifier, test_references, test_reference_update_creates_new_schema_version,
+// test_protobuf_error. A diamond importing a nested type, with the same file
+// name on both edges. Subject names are independent of import paths.
+#[test]
+fn protobuf_reference_graph() {
+    let db = &mut Store::default();
+    let p = "/subjects/root/versions";
+    let leaf = |ty: &str| {
+        protobuf(&format!(
+            "syntax=\"proto3\"; package shop; message Other {{}} message Item {{message Inner {{{ty} id=1;}}}}"
+        ))
+    };
+    let branch = |name: &str, n: i32| {
+        json!({"schemaType":"PROTOBUF",
+        "schema":format!("syntax=\"proto3\"; import \"types/item.proto\"; message {name} {{ shop.Item.Inner item=1; }}"),
+        "references":[{"subject":"items","name":"types/item.proto","version":n}]})
+    };
+    let root = |n: i32| {
+        json!({"schemaType":"PROTOBUF",
+        "schema":"syntax=\"proto3\"; import \"left.proto\"; import \"right.proto\"; message Root { Left l=1; Right r=2; }",
+        "references":[{"subject":"right","name":"right.proto","version":n},{"subject":"left","name":"left.proto","version":n}]})
+    };
+    fails(db, Method::POST, p, root(1), 42201);
+    fails(db, Method::POST, "/subjects/left/versions", branch("Left", 1), 42201);
+    for s in ["items", "left", "right"] {
+        put(db, &format!("/config/{s}"), json!({"compatibility":"NONE"}));
+    }
+    for (n, ty) in [(1, "string"), (2, "bytes"), (3, "int32")] {
+        post(db, "/subjects/items/versions", leaf(ty));
+        for name in ["Left", "Right"] {
+            let path = format!("/subjects/{}/versions", name.to_lowercase());
+            post(db, &path, branch(name, -1));
+        }
+        if n == 3 {
+            fails(db, Method::POST, p, root(n), 409);
+            let detail = post(db, "/compatibility/subjects/root/versions?verbose=true", root(n));
+            assert!(detail["messages"][0].as_str().unwrap().contains("FIELD_KIND_ALTER"));
+        } else {
+            let result = post(db, p, root(-1));
+            assert_eq!(post(db, "/subjects/root", root(n))["id"], result["id"]);
+            assert_eq!(get(db, "/subjects/root/versions/latest")["references"][0]["version"], n);
+        }
+    }
+    assert_eq!(get(db, p), json!([1, 2]));
+    assert_eq!(get(db, "/subjects/items/versions/1/referencedby"), json!([2, 3]));
+    for path in ["/subjects/items", "/subjects/items/versions/1", "/subjects/left/versions/2"] {
+        fails(db, Method::DELETE, path, Value::Null, 42206);
+    }
+    let mut conflict = root(1);
+    conflict["references"][0]["version"] = json!(2);
+    fails(db, Method::POST, p, conflict, 42201);
+    let mut no_import = root(1);
+    no_import["references"].as_array_mut().unwrap().pop();
+    fails(db, Method::POST, p, no_import, 42201);
+    assert_eq!(post(db, p, protobuf("syntax=\"proto3\"; message Root {}"))["id"], 12);
+    delete(db, "/subjects/root");
+    for path in ["/subjects/left", "/subjects/right", "/subjects/items"] {
+        delete(db, path);
+    }
+}
+
+#[test]
+fn protobuf_levels_and_live_versions() {
+    let db = &mut Store::default();
+    let path = "/subjects/p/versions";
+    let check = "/compatibility/subjects/p/versions";
+    put(db, "/config", json!({"compatibility":"NONE"}));
+    for types in ["message First {}", "message Second {}", "message Deleted {}"] {
+        post(db, path, protobuf(types));
+    }
+    delete(db, "/subjects/p/versions/3");
+    for (candidate, backward, forward) in [
+        ("message Second {} message Extra {}", true, false),
+        ("message Second {optional int32 n=2;}", true, true),
+        ("enum E { A=0; }", false, true),
+    ] {
+        for level in ["BACKWARD", "FORWARD", "FULL", "BACKWARD_TRANSITIVE", "FORWARD_TRANSITIVE", "FULL_TRANSITIVE"] {
+            put(db, "/config", json!({"compatibility":level}));
+            let latest = if level.starts_with("BACKWARD") {
+                backward
+            } else if level.starts_with("FORWARD") {
+                forward
+            } else {
+                backward && forward
+            };
+            let all = if level.ends_with("_TRANSITIVE") {
+                level.starts_with("FORWARD") && candidate.starts_with("enum")
+            } else {
+                latest
+            };
+            assert_eq!(post(db, &format!("{check}/latest"), protobuf(candidate))["is_compatible"], latest, "{level}");
+            assert_eq!(post(db, check, protobuf(candidate))["is_compatible"], all, "{level}");
+        }
+    }
+    let both = protobuf("message First {} message Second {}");
+    put(db, "/config", json!({"compatibility":"BACKWARD_TRANSITIVE"}));
+    assert_eq!(post(db, check, both.clone())["is_compatible"], true);
+    post(db, path, both);
+}
+
+// Karapace test_protobuf_schema_verifier: the option definition lives in
+// another subject. Replay the importer first, as after Kafka compaction.
+#[test]
+fn protobuf_imported_options_after_replay() {
+    let db = &mut Store::default();
+    let definition = protobuf(
+        r#"syntax="proto2"; package annotations; import "google/protobuf/descriptor.proto";
+        extend google.protobuf.FieldOptions {optional string label=51000;}"#,
+    );
+    let source = json!({"schemaType":"PROTOBUF","references":[{"name":"tags.proto","subject":"tags","version":1}],
+        "schema":r#"syntax="proto3"; import "tags.proto";
+        message M { string value=1 [(annotations.label)="ok"]; }"#});
+    let plan = |db: &Store, path: &str, body: &Value| {
+        Request::new(Method::POST, &path.parse().unwrap(), &serde_json::to_vec(body).unwrap())
+            .unwrap()
+            .plan(db)
+            .unwrap()
+            .changes
+            .pop()
+            .unwrap()
+    };
+    let dep = plan(db, "/subjects/tags/versions", &definition);
+    db.apply(dep.key.clone(), dep.value.as_deref()).unwrap();
+    let root = plan(db, "/subjects/main/versions", &source);
+    let fresh = &mut Store::default();
+    for change in [root, dep] {
+        fresh.apply(change.key, change.value.as_deref()).unwrap();
+    }
+    let bytes = get(fresh, "/schemas/ids/2?format=serialized");
+    assert_eq!(post(fresh, "/subjects/main", bytes.clone())["id"], 2);
+    assert_eq!(post(fresh, "/subjects/other/versions", bytes)["id"], 2);
+    let printed = get(fresh, "/subjects/other/versions/1");
+    assert!(printed["schema"].as_str().unwrap().contains("(annotations.label) = \"ok\""));
+    let mut different = source;
+    different["schema"] = json!(different["schema"].as_str().unwrap().replace("ok", "changed"));
+    assert_eq!(post(fresh, "/subjects/other/versions", different)["id"], 3);
+}

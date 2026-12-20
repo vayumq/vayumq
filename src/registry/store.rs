@@ -4,7 +4,7 @@
 //! Replay of a compacted _schemas partition. See Karapace core/schema_reader.py,
 //! core/schema_registry.py and core/key_format.py. Kafka compaction compares *bytes*,
 //! so preserve the original key on updates, even for older key orders and magic values.
-//! Parse Avro lazily. Compaction can put a referenced definition after its users.
+//! Parse schemas lazily. Compaction can put a referenced definition after its users.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::OnceLock;
@@ -15,6 +15,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use super::avro::Avro;
+use super::protobuf::Protobuf;
 use super::{Error, Result};
 
 #[derive(Clone, Debug, Deserialize, Serialize, Eq, PartialEq, Ord, PartialOrd)]
@@ -31,24 +32,67 @@ pub(super) struct Document {
     pub kind: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub references: Vec<Reference>,
+    // File name, source info and explicit presence of default values cannot be
+    // reconstructed from .proto. Only accept these bytes from the log, never REST.
+    #[serde(skip)]
+    pub serialized: Option<String>,
 }
 
 impl Document {
     // Karapace TypedSchema.normalize_schema_str. Keep all metadata and array order.
-    pub fn identity(&self) -> Result<String> {
-        if self.kind != "AVRO" {
-            return Ok(self.schema.clone());
-        }
+    pub fn avro_identity(&self) -> Result<String> {
         let mut schema: Value = serde_json::from_str(&self.schema).map_err(Error::invalid)?;
         schema.sort_all_objects();
         Ok(schema.to_string())
     }
 
-    pub fn matcher(&self) -> Result<impl Fn(&Entry) -> bool> {
-        let identity = self.identity()?;
+    pub fn record(&self, subject: &str, id: i32, version: i32, deleted: bool) -> Value {
+        let mut value = json!(self);
+        value["subject"] = json!(subject);
+        value["id"] = json!(id);
+        value["version"] = json!(version);
+        value["deleted"] = json!(deleted);
+        if let Some(bytes) = &self.serialized {
+            value["vayuProtobuf"] = json!(bytes);
+        }
+        value
+    }
+
+    pub fn parse(&self, store: &Store, deleted: bool) -> Result<Parsed> {
+        match self.kind.as_str() {
+            "PROTOBUF" => Protobuf::parse(self, store, deleted).map(Parsed::Protobuf),
+            _ => Avro::parse(self, store, deleted).map(Parsed::Avro),
+        }
+    }
+
+    pub fn matcher(&self, parsed: &Parsed, store: &Store) -> Result<impl Fn(&Entry) -> bool> {
+        let identity = is_avro(&self.kind).then(|| self.avro_identity()).transpose()?;
         Ok(move |entry: &Entry| {
-            self.kind == entry.doc.kind && self.references == entry.doc.references && identity == entry.identity
+            if self.kind != entry.doc.kind || self.references != entry.doc.references {
+                return false;
+            }
+            match parsed {
+                Parsed::Avro(_) => identity == entry.avro_identity,
+                Parsed::Protobuf(new) => {
+                    matches!(entry.parsed(store), Ok(Parsed::Protobuf(old)) if new.canonical == old.canonical)
+                }
+            }
         })
+    }
+}
+
+pub(super) enum Parsed {
+    Avro(Avro),
+    Protobuf(Protobuf),
+}
+
+impl Parsed {
+    pub fn check(&self, old: &Self, level: &str) -> std::result::Result<(), String> {
+        match (self, old) {
+            (Self::Avro(new), Self::Avro(old)) => new.check(old, level),
+            (Self::Protobuf(new), Self::Protobuf(old)) => new.check(old, level),
+            _ => Err("Schema type changed".into()),
+        }
     }
 }
 
@@ -65,16 +109,16 @@ pub(super) struct Entry {
     pub doc: Document,
     pub deleted: bool,
     pub key: Bytes,
-    identity: String,
-    parsed: OnceLock<Avro>,
+    avro_identity: Option<String>,
+    parsed: OnceLock<Parsed>,
 }
 
 impl Entry {
-    pub fn parsed(&self, store: &Store) -> Result<&Avro> {
+    pub fn parsed(&self, store: &Store) -> Result<&Parsed> {
         if let Some(parsed) = self.parsed.get() {
             return Ok(parsed);
         }
-        let parsed = Avro::parse(&self.doc, store, true)?;
+        let parsed = self.doc.parse(store, true)?;
         Ok(self.parsed.get_or_init(|| parsed))
     }
 
@@ -233,11 +277,16 @@ impl Store {
                     if let Some(fields) = v.as_object_mut() {
                         fields.retain(|k, value| !value.is_null() || (k != "references" && k != "schemaType"));
                     }
+                    let serialized = match v.get_mut("vayuProtobuf").map(Value::take) {
+                        Some(Value::String(bytes)) => Some(bytes),
+                        _ => None,
+                    };
                     let mut doc: Document = serde_json::from_value(v).map_err(Error::store)?;
+                    doc.serialized = serialized;
                     doc.references.sort();
-                    let identity = doc.identity()?;
+                    let avro_identity = is_avro(&doc.kind).then(|| doc.avro_identity()).transpose()?;
                     self.max_id = self.max_id.max(id);
-                    Some(Entry { id, doc, deleted, key: raw, identity, parsed: OnceLock::new() })
+                    Some(Entry { id, doc, deleted, key: raw, avro_identity, parsed: OnceLock::new() })
                 } else {
                     None
                 };

@@ -51,6 +51,14 @@ Apache Kafka
   Kafka test name).
   Apache License 2.0: https://www.apache.org/licenses/LICENSE-2.0
 
+Karapace
+  Copyright (c) 2023-2024 Aiven Ltd.
+  src/registry/ follows Karapace's schema registry and ports Protobuf
+  descriptor printing, normalization, compatibility rules and tests.
+  The corresponding Python files are named in source comments.
+  https://github.com/Aiven-Open/karapace
+  Apache License 2.0: https://www.apache.org/licenses/LICENSE-2.0
+
 Apache Iggy
   Copyright The Apache Software Foundation.
   This product includes software developed at The Apache Software Foundation
