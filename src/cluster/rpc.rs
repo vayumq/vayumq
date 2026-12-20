@@ -80,6 +80,7 @@ const TLS_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 pub struct Tls {
     pub server: Arc<rustls::ServerConfig>,
     pub client: Arc<rustls::ClientConfig>,
+    pub mapper: crate::auth::principal::Mapper,
     /// May this principal, connecting from this address, act as a broker?
     pub authorize: Box<dyn Fn(&str, IpAddr) -> bool + Send + Sync>,
 }
@@ -204,8 +205,14 @@ async fn accept(t: &Tls, sock: TcpStream, ip: IpAddr) -> io::Result<impl Io + us
     let tls = tokio::time::timeout(TLS_HANDSHAKE_TIMEOUT, acceptor.accept(sock))
         .await
         .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "TLS handshake timed out"))??;
-    let dn = tls.get_ref().1.peer_certificates().and_then(|c| c.first()).and_then(|c| crate::auth::tls::subject_dn(c));
-    let principal = format!("User:{}", dn.ok_or_else(|| io::Error::other("no client certificate subject"))?);
+    // Kafka SslChannelBuilder uses the same mapper on inter-broker SSL listeners.
+    let cert = tls
+        .get_ref()
+        .1
+        .peer_certificates()
+        .and_then(|c| c.first())
+        .ok_or_else(|| io::Error::other("no client certificate"))?;
+    let principal = t.mapper.principal(cert).map_err(io::Error::other)?;
     if !(t.authorize)(&principal, ip) {
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,

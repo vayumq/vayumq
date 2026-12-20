@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Copyright (c) 2026 Cubiconix Technologies Private Limited
 
-//! `vayu cluster status|add-node|remove-node`: operating a running cluster through standard
+//! `vayu cluster`: operating a running cluster through standard
 //! Kafka APIs (DescribeQuorum, AddRaftVoter, RemoveRaftVoter, AlterPartitionReassignments,
 //! ListPartitionReassignments, IncrementalAlterConfigs), the way `kafka-metadata-quorum.sh` and
 //! `kafka-reassign-partitions.sh` do.
@@ -14,23 +14,39 @@
 use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
 
-use anyhow::{Result, bail};
+use super::{
+    apis::DRAIN_TAG,
+    meta::{DRAIN, Drain, MAINTENANCE},
+};
+use anyhow::{Context, Result, bail, ensure};
 use clap::Subcommand;
 use kafka_protocol::messages::add_raft_voter_request::Listener;
 use kafka_protocol::messages::alter_partition_reassignments_request::{ReassignablePartition, ReassignableTopic};
 use kafka_protocol::messages::incremental_alter_configs_request::{AlterConfigsResource, AlterableConfig};
 use kafka_protocol::messages::*;
 use kafka_protocol::protocol::StrBytes;
+use uuid::Uuid;
 
 use crate::client::{Conn, check};
 
 #[derive(Subcommand)]
 pub enum ClusterCmd {
     /// Show the controller, the quorum's voters and learners with their log ends, the brokers
-    /// and any partition being reassigned
+    /// with their maintenance state, drain rates and active reassignments
     Status,
     /// Add a node that was started with --join: its id and internal (--peers) address
     AddNode { id: i32, addr: String },
+    /// Turn maintenance on (wait for zero leaders) or off (allow preferred leadership again)
+    Maintenance {
+        #[arg(value_enum)]
+        mode: Mode,
+        id: i32,
+        /// Maximum seconds to wait for the change and leadership transfers
+        #[arg(long, default_value_t = 60)]
+        timeout: u64,
+    },
+    /// Cancel moves off a voter and clear its drain throttle. Completed moves stay in place
+    CancelRemove { id: i32 },
     /// Decommission a node: move its replicas to the other brokers, then remove it from the quorum
     RemoveNode {
         id: i32,
@@ -41,6 +57,12 @@ pub enum ClusterCmd {
         #[arg(long, default_value_t = 3600)]
         timeout_secs: u64,
     },
+}
+
+#[derive(Clone, Copy, clap::ValueEnum)]
+pub enum Mode {
+    On,
+    Off,
 }
 
 fn s(v: impl Into<String>) -> StrBytes {
@@ -60,9 +82,12 @@ async fn connect(bootstrap: &str) -> Result<Conn> {
 }
 
 pub async fn run(bootstrap: &str, cmd: ClusterCmd) -> Result<()> {
-    let mut c = connect(bootstrap).await?;
+    run_on(&mut connect(bootstrap).await?, cmd).await
+}
+
+pub(crate) async fn run_on(c: &mut Conn, cmd: ClusterCmd) -> Result<()> {
     match cmd {
-        ClusterCmd::Status => status(&mut c).await,
+        ClusterCmd::Status => status(c).await,
         ClusterCmd::AddNode { id, addr } => {
             let (host, port) = addr.rsplit_once(':').ok_or_else(|| anyhow::anyhow!("address needs host:port"))?;
             let l = Listener::default()
@@ -78,7 +103,16 @@ pub async fn run(bootstrap: &str, cmd: ClusterCmd) -> Result<()> {
             Ok(())
         }
         ClusterCmd::RemoveNode { id, throttle, timeout_secs } => {
-            remove_node(&mut c, id, throttle, Duration::from_secs(timeout_secs)).await
+            tokio::select! {
+                result = remove_node(c, id, throttle, Duration::from_secs(timeout_secs)) => result,
+                _ = tokio::signal::ctrl_c() => bail!("remove-node interrupted. Run vayu cluster cancel-remove {id} to cancel pending moves and clear the throttle, or rerun remove-node to continue. Check cluster status if voter removal was already submitted."),
+            }
+        }
+        ClusterCmd::CancelRemove { id } => cancel_remove(c, id).await,
+        ClusterCmd::Maintenance { mode, id, timeout } => {
+            tokio::time::timeout(Duration::from_secs(timeout), maintenance(c, id, matches!(mode, Mode::On)))
+                .await
+                .context("maintenance timed out. Check vayu cluster status before stopping the node")?
         }
     }
 }
@@ -96,12 +130,20 @@ async fn status(c: &mut Conn) -> Result<()> {
     let md = c.metadata(None).await?;
     let brokers: BTreeMap<i32, String> =
         md.brokers.iter().map(|b| (b.node_id.0, format!("{}:{}", b.host, b.port))).collect();
-    println!("{:<6} {:<8} {:<22} {:>9}  broker", "node", "role", "internal", "log-end");
+    let states = broker_states(c, p.current_voters.iter().chain(&p.observers).map(|r| r.replica_id.0)).await?;
+    println!("{:<6} {:<8} {:<22} {:>9}  broker  maintenance  drain", "node", "role", "internal", "log-end");
     for (role, list) in [("voter", &p.current_voters), ("learner", &p.observers)] {
         for r in list {
             let id = r.replica_id.0;
+            let state = states.get(&id);
+            let maintenance = match state.and_then(|s| s.maintenance) {
+                Some(true) => "on",
+                Some(false) => "off",
+                None => "unknown",
+            };
+            let drain = state.and_then(|s| s.drain.as_ref()).map_or_else(|| "-".into(), |d| format!("{} B/s", d.rate));
             println!(
-                "{id:<6} {role:<8} {:<22} {:>9}  {}",
+                "{id:<6} {role:<8} {:<22} {:>9}  {}  maintenance={maintenance}  drain={drain}",
                 addr.get(&id).map_or("?", String::as_str),
                 r.log_end_offset,
                 brokers.get(&id).map_or("not serving", String::as_str)
@@ -126,44 +168,153 @@ async fn status(c: &mut Conn) -> Result<()> {
     Ok(())
 }
 
-/// Sets (Some) or clears (None) the throttle: rates on every broker, and "*" throttled replicas
-/// on the given topics.
-async fn set_throttle(c: &mut Conn, rate: Option<u64>, topics: &[String]) -> Result<()> {
-    let op = |name: &str, v: Option<String>| {
-        AlterableConfig::default()
-            .with_name(s(name))
-            .with_config_operation(if v.is_some() { 0 } else { 1 })
-            .with_value(v.map(s))
-    };
-    let rate = rate.map(|r| r.to_string());
-    let mut res = vec![
-        AlterConfigsResource::default()
-            .with_resource_type(4)
-            .with_resource_name(s(""))
-            .with_configs(vec![op(super::LEADER_RATE, rate.clone()), op(super::FOLLOWER_RATE, rate.clone())]),
-    ];
-    for t in topics {
-        let all = rate.as_ref().map(|_| "*".to_string());
-        res.push(
-            AlterConfigsResource::default()
-                .with_resource_type(2)
-                .with_resource_name(s(t))
-                .with_configs(vec![op(super::LEADER_REPLICAS, all.clone()), op(super::FOLLOWER_REPLICAS, all)]),
-        );
+#[derive(Default)]
+struct BrokerState {
+    maintenance: Option<bool>,
+    drain: Option<Drain>,
+}
+
+async fn broker_states(c: &mut Conn, ids: impl Iterator<Item = i32>) -> Result<BTreeMap<i32, BrokerState>> {
+    let resources = ids
+        .map(|id| {
+            describe_configs_request::DescribeConfigsResource::default()
+                .with_resource_type(4)
+                .with_resource_name(s(id.to_string()))
+                .with_configuration_keys(Some(vec![s(MAINTENANCE), s(DRAIN)]))
+        })
+        .collect();
+    let r = c.call(DescribeConfigsRequest::default().with_resources(resources)).await?;
+    let mut states = BTreeMap::new();
+    for res in r.results {
+        if res.error_code != 0 {
+            continue;
+        } // Older brokers or no DESCRIBE_CONFIGS.
+        let mut state = BrokerState::default();
+        for cfg in res.configs {
+            match (cfg.name.as_str(), cfg.value.as_deref()) {
+                (MAINTENANCE, Some(v)) => state.maintenance = Some(v.parse()?),
+                (DRAIN, Some(v)) => state.drain = Some(serde_json::from_str(v)?),
+                _ => {}
+            }
+        }
+        states.insert(res.resource_name.parse()?, state);
     }
-    let r = c.call(IncrementalAlterConfigsRequest::default().with_resources(res)).await?;
-    for x in r.responses {
-        check(x.error_code, x.error_message.as_deref().unwrap_or("set throttle"))?;
+    Ok(states)
+}
+
+async fn set_broker(c: &mut Conn, id: i32, key: &str, value: Option<String>) -> Result<()> {
+    let op = AlterableConfig::default()
+        .with_name(s(key))
+        .with_config_operation(if value.is_some() { 0 } else { 1 })
+        .with_value(value.map(s));
+    let res = AlterConfigsResource::default()
+        .with_resource_type(4)
+        .with_resource_name(s(id.to_string()))
+        .with_configs(vec![op]);
+    let r = c.call(IncrementalAlterConfigsRequest::default().with_resources(vec![res])).await?;
+    let result = r.responses.first().context("missing broker config response")?;
+    check(result.error_code, result.error_message.as_deref().unwrap_or(key))
+}
+
+async fn maintenance(c: &mut Conn, id: i32, on: bool) -> Result<()> {
+    set_broker(c, id, MAINTENANCE, Some(on.to_string())).await?;
+    loop {
+        let states = broker_states(c, std::iter::once(id)).await?;
+        let active = states
+            .get(&id)
+            .and_then(|s| s.maintenance)
+            .context("cannot read vayu.maintenance (requires DESCRIBE_CONFIGS on the cluster)")?;
+        if active == on {
+            if !on {
+                println!("node {id} is out of maintenance and eligible for preferred leadership");
+                return Ok(());
+            }
+            // The flag and all elections commit together, including topics hidden by ACLs.
+            let md = c.metadata(None).await?;
+            if md.topics.iter().flat_map(|t| &t.partitions).all(|p| p.leader_id.0 != id) {
+                println!("node {id} is in maintenance and leads 0 partitions. It is safe to stop it.");
+                return Ok(());
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
     }
+}
+
+async fn reassign(c: &mut Conn, id: i32, token: Option<Uuid>, topics: Vec<ReassignableTopic>) -> Result<()> {
+    let guard = serde_json::to_vec(&(id, token))?;
+    let r = c
+        .call(
+            AlterPartitionReassignmentsRequest::default()
+                .with_timeout_ms(30_000)
+                .with_unknown_tagged_field(DRAIN_TAG, guard.into())
+                .with_topics(topics),
+        )
+        .await?;
+    check(r.error_code, r.error_message.as_deref().unwrap_or("reassign"))?;
+    for t in r.responses {
+        for p in t.partitions {
+            // Completion between list and cancel is success.
+            if token.is_none() && matches!(p.error_code, 3 | 85) {
+                continue;
+            }
+            check(p.error_code, p.error_message.as_deref().unwrap_or("reassignment refused"))
+                .with_context(|| format!("{}-{}", t.name.as_str(), p.partition_index))?;
+        }
+    }
+    Ok(())
+}
+
+async fn cancel_remove(c: &mut Conn, id: i32) -> Result<()> {
+    // Invalidate running clients before taking the list. The controller checks
+    // membership under the same lock as RemoveRaftVoter.
+    set_broker(c, id, DRAIN, None).await?;
+    let lr = c.call(ListPartitionReassignmentsRequest::default().with_timeout_ms(30_000)).await?;
+    check(lr.error_code, "list reassignments")?;
+    let topics: Vec<_> = lr
+        .topics
+        .into_iter()
+        .filter_map(|t| {
+            let parts: Vec<_> = t
+                .partitions
+                .into_iter()
+                .filter(|p| p.removing_replicas.contains(&BrokerId(id)))
+                .map(|p| ReassignablePartition::default().with_partition_index(p.partition_index).with_replicas(None))
+                .collect();
+            (!parts.is_empty()).then(|| ReassignableTopic::default().with_name(t.name).with_partitions(parts))
+        })
+        .collect();
+    if !topics.is_empty() {
+        reassign(c, id, None, topics).await?;
+    }
+    println!(
+        "Removal cancelled. Node {id} remains a voter. Replicas already moved stay moved. Use kafka-reassign-partitions.sh to rebalance replicas. The preferred-leader rebalancer balances leadership."
+    );
     Ok(())
 }
 
 async fn remove_node(c: &mut Conn, id: i32, throttle: Option<u64>, timeout: Duration) -> Result<()> {
     let deadline = Instant::now() + timeout;
-    let mut throttled: Vec<String> = vec![];
+    let drain = Drain { token: Uuid::new_v4(), rate: throttle.unwrap_or(0) };
+    let mut started = false;
     let mut last_print = None;
     loop {
         let md = c.metadata(None).await?;
+        let states = broker_states(
+            c,
+            md.brokers
+                .iter()
+                .map(|b| b.node_id.0)
+                .chain(std::iter::once(id))
+                .collect::<std::collections::BTreeSet<_>>()
+                .into_iter(),
+        )
+        .await?;
+        if started {
+            ensure!(
+                states.get(&id).and_then(|s| s.drain.as_ref()) == Some(&drain),
+                "drain of node {id} cancelled or superseded"
+            );
+        }
         let lr = c.call(ListPartitionReassignmentsRequest::default().with_timeout_ms(30_000)).await?;
         check(lr.error_code, "list reassignments")?;
         let moving: Vec<(String, i32)> = lr
@@ -174,8 +325,13 @@ async fn remove_node(c: &mut Conn, id: i32, throttle: Option<u64>, timeout: Dura
         // Limit: load = replica count (not bytes, not racks); a plan file and kafka-reassign-partitions.sh
         // give full control.
         // Replicas per live broker, to place each moved replica on the least loaded one.
-        let mut load: BTreeMap<i32, usize> =
-            md.brokers.iter().map(|b| b.node_id.0).filter(|b| *b != id).map(|b| (b, 0)).collect();
+        let mut load: BTreeMap<i32, usize> = md
+            .brokers
+            .iter()
+            .map(|b| b.node_id.0)
+            .filter(|b| *b != id && !states.get(b).is_some_and(|s| s.maintenance == Some(true)))
+            .map(|b| (b, 0))
+            .collect();
         for t in &md.topics {
             for p in &t.partitions {
                 for r in &p.replica_nodes {
@@ -211,42 +367,27 @@ async fn remove_node(c: &mut Conn, id: i32, throttle: Option<u64>, timeout: Dura
                 );
             }
         }
+        if !started {
+            set_broker(c, id, DRAIN, Some(serde_json::to_string(&drain)?)).await?;
+            started = true;
+        }
         if !moves.is_empty() {
-            if let Some(rate) = throttle {
-                let new: Vec<String> = moves.keys().filter(|t| !throttled.contains(t)).cloned().collect();
-                set_throttle(c, Some(rate), &new).await?;
-                throttled.extend(new);
-            }
             let n: usize = moves.values().map(Vec::len).sum();
             let topics = moves
                 .into_iter()
                 .map(|(t, ps)| ReassignableTopic::default().with_name(TopicName(s(t))).with_partitions(ps));
-            let r = c
-                .call(
-                    AlterPartitionReassignmentsRequest::default().with_timeout_ms(30_000).with_topics(topics.collect()),
-                )
-                .await?;
-            check(r.error_code, r.error_message.as_deref().unwrap_or("reassign"))?;
-            for t in &r.responses {
-                for p in &t.partitions {
-                    if p.error_code != 0 {
-                        eprintln!(
-                            "{}-{}: {}",
-                            t.name.as_str(),
-                            p.partition_index,
-                            p.error_message.as_deref().unwrap_or("reassignment refused")
-                        );
-                    }
-                }
-            }
+            reassign(c, id, Some(drain.token), topics.collect()).await?;
             println!("moving {n} replica(s) off node {id}");
         }
         if left == 0 {
-            let r = c.call(RemoveRaftVoterRequest::default().with_voter_id(id)).await?;
+            let r = c
+                .call(
+                    RemoveRaftVoterRequest::default()
+                        .with_voter_id(id)
+                        .with_unknown_tagged_field(DRAIN_TAG, bytes::Bytes::copy_from_slice(drain.token.as_bytes())),
+                )
+                .await?;
             if r.error_code == 0 {
-                if !throttled.is_empty() {
-                    set_throttle(c, None, &throttled).await?;
-                }
                 println!("node {id} holds no replicas and is out of the quorum: stop it now");
                 return Ok(());
             }

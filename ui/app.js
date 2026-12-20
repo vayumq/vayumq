@@ -2310,7 +2310,7 @@ function Brokers({ info, query }) {
           <td class="num">${int(b.leaders)}</td><td class="hide-sm bar-col"><${Meter} value=${b.leaders} max=${maxL} tone="ink" /></td>
           <td class="num hide-sm">${int(b.replicas)}</td><td class="num">${bytes(b.bytes)}</td>
           <td class="hide-sm">${b.disk_total ? html`<${Meter} value=${b.disk_total - b.disk_usable} max=${b.disk_total} tone=${b.disk_usable / b.disk_total < 0.1 ? "sun" : "ok"} label=${`${Math.round((1 - b.disk_usable / b.disk_total) * 100)}% used`} /><span class="muted small"> ${bytes(b.disk_usable)} free</span>` : html`<span class="muted">–</span>`}</td>
-          <td>${b.fenced ? html`<span class="pill warn"><i></i>Fenced</span>` : html`<span class="pill ok"><i></i>Online</span>`}</td></tr>`)}</tbody>
+          <td>${b.maintenance && html`<span class="pill warn">Maintenance</span>`}${b.fenced ? html`<span class="pill warn"><i></i>Fenced</span>` : html`<span class="pill ok"><i></i>Online</span>`}</td></tr>`)}</tbody>
       </table></div>
       <div class="note">Select a broker to see its settings.${info && info.internals ? " A single VayuMQ node leads every partition." : ""}</div>
     </section>

@@ -804,6 +804,16 @@ fn write_detail(s: &mut String, b: &Broker, remote: RemoteLag) -> bool {
         r.expands = r.expands.max(EXPANDS.fetch_max(r.expands, Relaxed));
     }
     write_replication(s, b.node_id, &r);
+    family(
+        s,
+        "vayu_broker_maintenance",
+        "gauge",
+        "1 if this broker is in maintenance.",
+        vec![(
+            format!("{{node=\"{}\"}}", b.node_id),
+            u8::from(meta.is_some_and(|m| m.maintenance == Some(b.node_id))).to_string(),
+        )],
+    );
     if let Some((rows, truncated)) = consumer_lag(b, meta, remote) {
         family(
             s,

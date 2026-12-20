@@ -1,7 +1,42 @@
 # Security
 
-Sections: [SASL/OAUTHBEARER](#sasloauthbearer), [ACLs](#acls), [Connection limits](#connection-limits),
+Sections: [SSL principal mapping](#ssl-principal-mapping), [SASL/OAUTHBEARER](#sasloauthbearer), [ACLs](#acls), [Connection limits](#connection-limits),
 [Audit events](#audit-events).
+
+## SSL principal mapping
+
+On an `SSL` listener, VayuMQ uses the verified client certificate's RFC 2253 subject DN
+as the user name. Use `--ssl-principal-mapping-rules` or
+`VAYUMQ_SSL_PRINCIPAL_MAPPING_RULES` to change it before ACL, super-user and user quota
+checks. For example, this rule maps `CN=alice,OU=eng,O=Acme` to `User:alice`.
+
+```sh
+vayu start --listen SSL://0.0.0.0:9093 \
+  --ssl-cert broker.pem --ssl-key broker.key --ssl-ca clients.pem \
+  --ssl-client-auth required --ssl-principal-mapping-rules 'RULE:^CN=(.*?),OU=.*$/$1/L'
+```
+
+Quote the value so the shell leaves `$1` intact. Kafka's `SslPrincipalMapper` tries entries
+in order. Separate them with commas or newlines. Empty entries are ignored.
+
+- `RULE:pattern/replacement/` matches the **whole** DN. Commas inside either field are
+  data. Escape a slash as `\/`. In the replacement, `$0` means the full match, `$1`, `$2`
+  and so on select captures, and `\$` quotes a dollar sign. Append `L` or `U` after the
+  last slash to lowercase or uppercase the result.
+- `DEFAULT` returns the unchanged DN. It is the default setting when no rules are configured.
+  The first match wins, even if the resulting name is empty. Without a match the broker
+  closes the connection before answering Kafka requests.
+- Invalid rules fail startup. Patterns use the broker's Rust regex engine. Java-only
+  features such as lookaround and backreferences inside the pattern are unsupported.
+  Use a CA and rules that distinguish identities across all trusted organizations.
+
+With `--ssl-client-auth requested`, a client without a certificate remains `User:ANONYMOUS`.
+`SASL_SSL` gets its identity from SASL. Kafka's `SslChannelBuilder` also uses the mapper
+for inter-broker SSL. VayuMQ therefore applies the same rules to mutual TLS on the
+internal cluster port before checking `ClusterAction`. Include a rule for **every broker**
+and grant the mapped names access before rolling out the change. For example,
+`RULE:^CN=(node-[0-9]+)$/$1/,RULE:^CN=(.*?),OU=.*$/$1/L` maps `CN=node-2` to
+`User:node-2`. A missing broker rule can prevent the quorum from forming.
 
 ## SASL/OAUTHBEARER
 

@@ -19,6 +19,7 @@ pub mod acl;
 pub mod apis;
 pub mod cli;
 pub mod oauthbearer;
+pub mod principal;
 pub mod scram;
 pub mod tls;
 
@@ -77,6 +78,7 @@ pub struct Config {
     pub super_users: Vec<String>,
     /// allow.everyone.if.no.acl.found
     pub allow_if_no_acl: bool,
+    pub ssl_mapper: principal::Mapper,
     /// sasl.enabled.mechanisms
     pub mechanisms: Vec<String>,
     /// connections.max.reauth.ms (0 = no broker limit, OAuth tokens still expire).
@@ -494,7 +496,7 @@ pub struct Session {
 }
 
 impl Session {
-    /// `principal`: User:ANONYMOUS, or the client certificate DN on SSL listeners.
+    /// `principal`: User:ANONYMOUS, or the mapped client certificate DN on SSL listeners.
     pub fn new(sec: Arc<Security>, principal: String, ip: IpAddr, port: i32, sasl: bool) -> Session {
         let az = Authz { sec, principal: principal.into(), host: ip.to_string().into() };
         Session {

@@ -407,6 +407,7 @@ impl Remote {
         let sizes = self.sizes(&m).await;
         let cfgs = self
             .configs_of(
+                2,
                 &m.topics.iter().take(MAX_LISTED).map(|t| t.name.as_str()).collect::<Vec<_>>(),
                 &["retention.ms", "retention.bytes", "cleanup.policy"],
             )
@@ -431,17 +432,22 @@ impl Remote {
         Ok(json!({"topics": list, "total": m.topics.len()}))
     }
 
-    /// A few configs of many topics in one DescribeConfigs.
-    async fn configs_of(&self, topics: &[&str], keys: &[&str]) -> HashMap<String, HashMap<String, String>> {
-        if topics.is_empty() {
+    /// A few configs of many resources in one DescribeConfigs.
+    async fn configs_of(
+        &self,
+        resource_type: i8,
+        names: &[&str],
+        keys: &[&str],
+    ) -> HashMap<String, HashMap<String, String>> {
+        if names.is_empty() {
             return HashMap::new();
         }
         let req = DescribeConfigsRequest::default().with_resources(
-            topics
+            names
                 .iter()
                 .map(|t| {
                     describe_configs_request::DescribeConfigsResource::default()
-                        .with_resource_type(2)
+                        .with_resource_type(resource_type)
                         .with_resource_name(StrBytes::from_string(t.to_string()))
                         .with_configuration_keys(Some(
                             keys.iter().map(|k| StrBytes::from_string(k.to_string())).collect(),
@@ -970,6 +976,17 @@ impl Remote {
             }
         }
         let parts: Vec<&PartMeta> = m.topics.iter().flat_map(|t| &t.parts).collect();
+        let maintenance = if self.kind(&m) == "vayumq" {
+            let ids: Vec<_> = m.brokers.iter().map(|b| b.id.to_string()).collect();
+            self.configs_of(
+                4,
+                &ids.iter().map(String::as_str).collect::<Vec<_>>(),
+                &[crate::cluster::meta::MAINTENANCE],
+            )
+            .await
+        } else {
+            HashMap::new()
+        };
         let brokers: Vec<Value> = m
             .brokers
             .iter()
@@ -978,6 +995,7 @@ impl Remote {
                 json!({"id": b.id, "host": b.host, "port": b.port, "rack": b.rack, "controller": b.id == m.controller,
                        "leaders": parts.iter().filter(|p| p.leader == b.id).count(), "replicas": parts.iter().filter(|p| p.replicas.contains(&b.id)).count(),
                        "bytes": d.map(|d| d.0), "disk_total": d.map(|d| d.1).filter(|x| *x > 0), "disk_usable": d.map(|d| d.2).filter(|x| *x > 0),
+                       "maintenance": maintenance.get(&b.id.to_string()).and_then(|c| c.get(crate::cluster::meta::MAINTENANCE)).map(|v| v == "true"),
                        "fenced": fenced.get(&b.id)})
             })
             .collect();

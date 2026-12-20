@@ -228,16 +228,20 @@ pub async fn run(
                             Err(_) => Err(anyhow::anyhow!("TLS handshake timed out")),
                             Ok(Err(e)) => Err(anyhow::anyhow!("TLS handshake: {e}")),
                             Ok(Ok(tls)) => {
-                                // SSL listeners: the client certificate's DN is the principal (Kafka DefaultKafkaPrincipalBuilder).
-                                let dn = tls
-                                    .get_ref()
-                                    .1
-                                    .peer_certificates()
-                                    .and_then(|c| c.first())
-                                    .and_then(|c| auth::tls::subject_dn(c));
-                                let principal = dn.filter(|_| !sasl).map_or_else(anon, |d| format!("User:{d}"));
-                                let (rd, wr) = tokio::io::split(tls);
-                                serve(broker, rd, wr, auth::Session::new(sec, principal, peer.ip(), port, sasl)).await
+                                // DefaultKafkaPrincipalBuilder uses the SASL identity on SASL_SSL.
+                                let cert = tls.get_ref().1.peer_certificates().and_then(|c| c.first());
+                                let principal = match cert.filter(|_| !sasl) {
+                                    Some(cert) => sec.cfg.ssl_mapper.principal(cert),
+                                    None => Ok(anon()),
+                                };
+                                match principal {
+                                    Err(e) => Err(e),
+                                    Ok(name) => {
+                                        let (rd, wr) = tokio::io::split(tls);
+                                        serve(broker, rd, wr, auth::Session::new(sec, name, peer.ip(), port, sasl))
+                                            .await
+                                    }
+                                }
                             }
                         },
                     };
@@ -1310,7 +1314,7 @@ async fn create_topics(b: &Broker, req: CreateTopicsRequest) -> CreateTopicsResp
         Some(m) => data::colliding_name(m.topics.keys(), n),
         None => b.store.colliding_topic(n),
     };
-    let live = cm.as_ref().map_or(1, |m| m.live().len() as i16);
+    let live = cm.as_ref().map_or(1, |m| m.eligible().len() as i16);
     let default_rf = b.cluster.as_ref().map_or(1, |c| (c.default_rf as i16).min(live.max(1)));
     let mut topics = vec![];
     for t in req.topics {
@@ -1716,6 +1720,49 @@ mod tests {
         let r = ListOffsetsResponse::decode(&mut Bytes::copy_from_slice(&bytes[8..]), 1).unwrap();
         let p = &r.topics[0].partitions[0];
         (p.error_code, p.offset)
+    }
+
+    /// ControllerApis and the actual cluster CLI over an in-memory Kafka connection.
+    /// The voter is 2. Broker 3 never fetches, keeping the reassignment in flight.
+    #[tokio::test(start_paused = true)]
+    async fn maintenance_and_cancel_remove_over_kafka() {
+        use cluster::cli::{ClusterCmd, Mode, run_on};
+        let dir = std::env::temp_dir().join(format!("vayu-ops-{}", uuid::Uuid::new_v4()));
+        let b = cluster::tests::leased_broker(&dir).await;
+        let c = b.cluster.as_ref().unwrap();
+        c.propose(cluster::Cmd::BrokerUp { node: 3, host: "h".into(), port: 9003 }).await.unwrap();
+        let (client, server) = tokio::io::duplex(65536);
+        let (rd, wr) = tokio::io::split(server);
+        let session = auth::Session::new(
+            Arc::new(Security::disabled()),
+            "User:admin".into(),
+            std::net::Ipv4Addr::LOCALHOST.into(),
+            9002,
+            false,
+        );
+        let task = tokio::spawn(serve(b.clone(), rd, wr, session));
+        let (rd, wr) = tokio::io::split(client);
+        let mut conn = Conn::over(Box::new(rd), Box::new(wr), &client::Security::default(), "local").await.unwrap();
+        let maintenance = |mode| ClusterCmd::Maintenance { mode, id: 3, timeout: 30 };
+        run_on(&mut conn, maintenance(Mode::On)).await.unwrap();
+        assert_eq!(c.meta().maintenance, Some(3));
+        run_on(&mut conn, maintenance(Mode::Off)).await.unwrap();
+        let remove = ClusterCmd::RemoveNode { id: 2, throttle: Some(1024), timeout_secs: 0 };
+        assert!(run_on(&mut conn, remove).await.unwrap_err().to_string().contains("still holds replicas"));
+        let m = c.meta();
+        assert_eq!(m.drains[&2].rate, 1024);
+        assert_eq!(m.topics["t"].parts[0].removing, [2]);
+        run_on(&mut conn, ClusterCmd::Status).await.unwrap();
+        run_on(&mut conn, ClusterCmd::CancelRemove { id: 2 }).await.unwrap();
+        let m = c.meta();
+        assert!(m.drains.is_empty());
+        assert!(m.brokers.contains_key(&2) && c.members().0.contains(&2));
+        assert_eq!(m.topics["t"].parts[0].replicas, [2]);
+        let err = run_on(&mut conn, ClusterCmd::CancelRemove { id: 3 }).await.unwrap_err();
+        assert!(err.to_string().contains("add-node 3"), "{err}");
+        drop(conn);
+        task.await.unwrap().unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     /// FeatureControlManagerTest.testUpdateFeatures: until finalization a 0.2

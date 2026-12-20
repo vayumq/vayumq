@@ -16,6 +16,10 @@ use kafka_protocol::messages::*;
 use kafka_protocol::protocol::StrBytes;
 use uuid::Uuid;
 
+use crate::cluster::{
+    Cmd,
+    meta::{DRAIN, Drain, MAINTENANCE},
+};
 use crate::data::{self, TOPIC_CONFIGS, config_note, validate_config};
 use crate::server::Broker;
 use crate::txn;
@@ -73,6 +77,8 @@ fn s(v: impl Into<String>) -> StrBytes {
 
 fn config_type(name: &str) -> i8 {
     match name {
+        DRAIN => STRING,
+        MAINTENANCE => 1, // BOOLEAN
         "cleanup.policy"
         | "log.cleanup.policy"
         | "leader.replication.throttled.replicas"
@@ -156,6 +162,10 @@ fn topic_entry(name: &str, value: &str, overridden: bool, docs: bool) -> Describ
 
 pub async fn describe_configs(b: &Broker, mut r: DescribeConfigsRequest, _v: i16) -> DescribeConfigsResponse {
     let (docs, synonyms) = (r.include_documentation, r.include_synonyms);
+    // Replicated broker settings are readable through any broker, even while the
+    // requested node is down. Static settings still require the broker itself.
+    let meta =
+        b.cluster.as_ref().filter(|_| r.resources.iter().any(|res| res.resource_type == BROKER)).map(|c| c.meta());
     let groups = crate::share::take_group_configs(&mut r);
     let results = r
         .resources
@@ -177,6 +187,17 @@ pub async fn describe_configs(b: &Broker, mut r: DescribeConfigsRequest, _v: i16
                     }
                     Some(cs) => cs.iter().map(|(k, v, default)| topic_entry(k, v, !*default, docs)).collect(),
                 },
+                BROKER
+                    if !name.is_empty()
+                        && name != b.node_id.to_string()
+                        && meta.is_some()
+                        && res.configuration_keys.as_ref().is_some_and(|keys| {
+                            !keys.is_empty() && keys.iter().all(|k| matches!(k.as_str(), MAINTENANCE | DRAIN))
+                        })
+                        && name.parse::<i32>().is_ok_and(|id| id >= 0) =>
+                {
+                    vec![]
+                }
                 BROKER if name.is_empty() || name == b.node_id.to_string() => {
                     // Broker settings are fixed at startup: read-only, and never "dynamic".
                     let mut cs = vec![
@@ -234,8 +255,7 @@ pub async fn describe_configs(b: &Broker, mut r: DescribeConfigsRequest, _v: i16
                             .map(|(k, v)| entry(&k, &v, DEFAULT_CONFIG, true, docs)),
                     );
                     // Dynamic configs (cluster): this broker's own, else the cluster-wide default.
-                    if let Some(c) = &b.cluster {
-                        let m = c.meta();
+                    if let (Some(c), Some(m)) = (&b.cluster, &meta) {
                         for key in BROKER_DYNAMIC {
                             let own = m.broker_configs.get(&b.node_id).and_then(|c| c.get(*key));
                             let default = m.broker_configs.get(&-1).and_then(|c| c.get(*key));
@@ -261,6 +281,23 @@ pub async fn describe_configs(b: &Broker, mut r: DescribeConfigsRequest, _v: i16
                         .with_error_message(Some(s(format!("unsupported resource type {t} / name {name:?}"))));
                 }
             };
+            let mut configs = configs;
+            if res.resource_type == BROKER
+                && let (Some(m), Ok(id)) = (&meta, name.parse::<i32>())
+            {
+                if let Some(drain) = m.drains.get(&id) {
+                    let value = serde_json::to_string(drain).expect("invariant: Drain serializes");
+                    configs.push(entry(DRAIN, &value, DYNAMIC_BROKER_CONFIG, false, docs));
+                }
+                let on = m.maintenance == Some(id);
+                configs.push(entry(
+                    MAINTENANCE,
+                    if on { "true" } else { "false" },
+                    if on { DYNAMIC_BROKER_CONFIG } else { DEFAULT_CONFIG },
+                    false,
+                    docs,
+                ));
+            }
             let configs = configs.into_iter().filter(|c| wanted(&c.name));
             // Synonyms only when asked (DescribeConfigsRequest.includeSynonyms).
             out.with_configs(configs.map(|c| if synonyms { c } else { c.with_synonyms(vec![]) }).collect())
@@ -432,6 +469,41 @@ async fn alter_broker(
             _ => return (INVALID_REQUEST, Some(format!("bad broker id {n:?}"))),
         },
     };
+    if let [op] = res.configs.as_slice()
+        && op.name.as_str() == DRAIN
+    {
+        if broker < 0 {
+            return (INVALID_REQUEST, Some(format!("{DRAIN} needs a broker id")));
+        }
+        let drain = match (op.config_operation, op.value.as_deref()) {
+            (DELETE, None) => None,
+            (SET, Some(v)) => match serde_json::from_str::<Drain>(v) {
+                Ok(d) => Some(d),
+                Err(e) => return (INVALID_CONFIG, Some(format!("invalid {DRAIN}: {e}"))),
+            },
+            _ => return (INVALID_CONFIG, Some(format!("invalid operation for {DRAIN}"))),
+        };
+        let result = c.set_drain(broker, drain, validate_only).await;
+        return result.map_or_else(|(code, msg)| (code, Some(msg)), |_| (0, None));
+    }
+    if let [op] = res.configs.as_slice()
+        && op.name.as_str() == MAINTENANCE
+    {
+        if broker < 0 {
+            return (INVALID_REQUEST, Some(format!("{MAINTENANCE} needs a broker id")));
+        }
+        let on = match (op.config_operation, op.value.as_deref()) {
+            (SET, Some("true")) => true,
+            (SET, Some("false")) | (DELETE, None) => false,
+            _ => return (INVALID_CONFIG, Some(format!("{MAINTENANCE} expects true or false"))),
+        };
+        let cmd = Cmd::Maintenance { node: broker, on };
+        let result = if validate_only { c.meta().apply(&cmd) } else { c.propose(cmd).await };
+        return match result {
+            Ok(()) => (0, None),
+            Err((code, msg)) => (code, Some(msg)),
+        };
+    }
     let mut configs = c.meta().broker_configs.get(&broker).cloned().unwrap_or_default();
     for op in &res.configs {
         let key = op.name.to_string();

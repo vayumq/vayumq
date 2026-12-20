@@ -341,18 +341,25 @@ pub fn incremental_alter_configs(
     r: &mut IncrementalAlterConfigsRequest,
 ) -> Vec<AlterConfigsResourceResponse> {
     let mut out = vec![];
-    r.resources.retain(|res| match config_denied(az, acl::ALTER_CONFIGS, res.resource_type, &res.resource_name) {
-        Some(code) => {
-            out.push(
-                AlterConfigsResourceResponse::default()
-                    .with_resource_type(res.resource_type)
-                    .with_resource_name(res.resource_name.clone())
-                    .with_error_code(code)
-                    .with_error_message(None),
-            );
-            false
+    r.resources.retain(|res| {
+        match config_denied(az, acl::ALTER_CONFIGS, res.resource_type, &res.resource_name).or_else(|| {
+            (res.resource_type == CONFIG_BROKER
+                && res.configs.iter().any(|op| op.name.as_str() == crate::cluster::meta::DRAIN)
+                && !az.cluster(acl::ALTER))
+            .then_some(CLUSTER_AUTHORIZATION_FAILED)
+        }) {
+            Some(code) => {
+                out.push(
+                    AlterConfigsResourceResponse::default()
+                        .with_resource_type(res.resource_type)
+                        .with_resource_name(res.resource_name.clone())
+                        .with_error_code(code)
+                        .with_error_message(None),
+                );
+                false
+            }
+            None => true,
         }
-        None => true,
     });
     out
 }

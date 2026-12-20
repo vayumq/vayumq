@@ -111,3 +111,28 @@ replicas_identical() { # topic
   [ $first = 0 ] || { echo "  no partitions of $1 found"; out=1; }
   return $out
 }
+
+# VAYU_BIN: a prebuilt broker instead of building this tree.
+ops_build() {
+  if [ -n "${VAYU_BIN:-}" ]; then VAYU=$VAYU_BIN; return; fi
+  (cd "$ROOT" && CARGO_INCREMENTAL=0 ~/.cargo/bin/cargo build -q --release)
+}
+
+ops_wait() {
+  local start=$SECONDS
+  until "$@" >/dev/null 2>&1; do
+    if ((SECONDS - start >= 60)); then echo "Timed out waiting for $*" >&2; return 1; fi
+    sleep 0.3
+  done
+}
+
+ops_ready() {
+  "$VAYU" cluster status -b "$1" | grep "^$2 .*voter .*localhost:.*maintenance=off" >/dev/null
+}
+
+# As in upgrade.sh, wait for this tree's finalized metadata level.
+ops_finalized() {
+  local level
+  level=$(sed -n 's/^pub const LEVEL: u32 = \([0-9]*\);$/\1/p' "$ROOT/src/cluster/meta.rs")
+  [ -n "$level" ] && grep -q "cluster: metadata level [0-9]* -> $level\b" "$WORK/n1.log"
+}
