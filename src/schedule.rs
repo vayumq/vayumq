@@ -283,7 +283,7 @@ pub fn add_rejected(
 // ---------------------------------------------------------------------------
 // Broker-internal client helpers: the same log validation, durability and dedup as clients.
 
-fn target_info(b: &Broker, topic: &str) -> Option<(Uuid, i32)> {
+pub(crate) fn target_info(b: &Broker, topic: &str) -> Option<(Uuid, i32)> {
     match &b.cluster {
         Some(c) => c.topic_info(topic),
         None => b.store.topic(topic).map(|t| (t.id, t.partitions)),
@@ -291,7 +291,7 @@ fn target_info(b: &Broker, topic: &str) -> Option<(Uuid, i32)> {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-struct Owner {
+pub(crate) struct Owner {
     id: Uuid,
     p: i32,
     node: i32,
@@ -326,7 +326,7 @@ struct Rpc<'a> {
 
 #[derive(Serialize, Deserialize)]
 enum Op {
-    Append { owner: Owner, expect_next: Option<i64>, due: Option<i64>, replay: bool },
+    Append { owner: Option<Owner>, expect_next: Option<i64>, due: Option<i64>, replay: bool },
     Read { at: i64, max_bytes: i32 },
     Bounds,
 }
@@ -373,10 +373,20 @@ async fn serve_local(b: &Broker, req: Rpc<'_>, batch: &[u8], wait_ms: i32) -> Re
     if let Op::Append { owner, expect_next, due, replay } = op {
         let c = b.cluster.as_ref().context("scheduler RPC requires cluster mode")?;
         let started = Instant::now();
-        let meta = c.schedule_metadata(owner.p, &[(topic, p)]).await.with_context(|| {
-            format!("{TOPIC}-{} epoch {}: checking scheduler fence for {topic}-{p}", owner.p, owner.epoch)
-        })?;
-        let code = if owner.matches(meta.owner) && dest.matches(meta.destinations.first().and_then(|d| d.leader)) {
+        // Registry writes have a single owner (the destination). Scheduler writes also
+        // fence the source, which can be led by a different broker.
+        if owner.is_none()
+            && (topic != crate::registry::TOPIC || p != 0 || expect_next.is_none() || replay || due.is_some())
+        {
+            bail!("invalid internal compare-and-append");
+        }
+        let meta = c
+            .schedule_metadata(owner.map_or(p, |o| o.p), &[(topic, p)])
+            .await
+            .with_context(|| format!("checking ownership of {topic}-{p}"))?;
+        let code = if owner.is_none_or(|o| o.matches(meta.owner))
+            && dest.matches(meta.destinations.first().and_then(|d| d.leader))
+        {
             b.store
                 .append_scheduled(
                     (topic, dest.id, p),
@@ -385,7 +395,7 @@ async fn serve_local(b: &Broker, req: Rpc<'_>, batch: &[u8], wait_ms: i32) -> Re
                     replay,
                     |epoch| {
                         if started.elapsed() >= FENCE_TIMEOUT
-                            || !owner.matches(c.partition_leader(TOPIC, owner.p))
+                            || owner.is_some_and(|o| !o.matches(c.partition_leader(TOPIC, o.p)))
                             || !dest.matches(c.partition_leader(topic, p))
                             || epoch != Some(dest.epoch)
                             || dest.node != b.node_id
@@ -428,6 +438,18 @@ pub(crate) async fn read(
     max_bytes: i32,
     wait_ms: i32,
 ) -> Result<Vec<Record>> {
+    let records = read_batches(b, topic, p, at, max_bytes, wait_ms).await?;
+    Ok(client::decode(records)?.into_iter().filter(|r| r.offset >= at).collect())
+}
+
+pub(crate) async fn read_batches(
+    b: &Broker,
+    topic: &str,
+    p: i32,
+    at: i64,
+    max_bytes: i32,
+    wait_ms: i32,
+) -> Result<Bytes> {
     let records = match route(b, topic, p)? {
         None => read_local(b, topic, p, at, max_bytes, wait_ms, -1).await?,
         Some((dest, addr)) => {
@@ -439,7 +461,7 @@ pub(crate) async fn read(
             .into()
         }
     };
-    Ok(client::decode(records)?.into_iter().filter(|r| r.offset >= at).collect())
+    Ok(records)
 }
 
 async fn read_local(
@@ -469,7 +491,7 @@ async fn read_local(
 }
 
 /// (log start, high watermark).
-async fn bounds(b: &Broker, topic: &str, p: i32) -> Result<(i64, i64)> {
+pub(crate) async fn bounds(b: &Broker, topic: &str, p: i32) -> Result<(i64, i64)> {
     let Some((dest, addr)) = route(b, topic, p)? else { return bounds_local(b, topic, p, -1).await };
     let req = Rpc { topic, dest, op: Op::Bounds };
     let reply = match addr {
@@ -541,21 +563,32 @@ fn check_owner(b: &Broker, owner: Option<Owner>) -> Result<()> {
     Ok(())
 }
 
+/// Append one batch only if the durable prefix used to plan it is still the entire
+/// log. The partition checks expect_next under its append lock, before waiting for all ISR.
+pub(crate) async fn compare_append(
+    b: &Broker,
+    target: (&str, i32, Option<Uuid>),
+    end: i64,
+    batch: &[u8],
+    owner: Option<Owner>,
+) -> Result<i16> {
+    let (topic, p, _) = target;
+    if b.cluster.is_none() {
+        if let Some(id) = target.2 {
+            return Ok(b
+                .store
+                .append_scheduled((topic, id, p), batch, Some(end), false, |_| Ok(()), WRITE_TIMEOUT)
+                .await);
+        }
+        return Ok(b.store.append_replicated_at(topic, p, batch, Some(end), WRITE_TIMEOUT).await);
+    }
+    append_cluster(b, target, Op::Append { owner, expect_next: Some(end), due: None, replay: false }, batch).await
+}
+
 async fn write_state(b: &Arc<Broker>, p: i32, end: i64, value: Bytes, now: i64, owner: Option<Owner>) -> Result<()> {
     let batch = client::encode_batch([(None, Some(value))], now)?;
     check_owner(b, owner)?;
-    let code = match owner {
-        Some(owner) => {
-            append_cluster(
-                b,
-                (STATE_TOPIC, p, None),
-                Op::Append { owner, expect_next: Some(end), due: None, replay: false },
-                &batch,
-            )
-            .await?
-        }
-        None => b.store.append_replicated_at(STATE_TOPIC, p, &batch, Some(end), WRITE_TIMEOUT).await,
-    };
+    let code = compare_append(b, (STATE_TOPIC, p, None), end, &batch, owner).await?;
     if code != 0 {
         bail!("{TOPIC}-{p}: writing scheduler state at {STATE_TOPIC}-{p}@{end}: error {code}");
     }
@@ -1038,7 +1071,12 @@ impl Sched {
                 append_cluster(
                     b,
                     (&g.topic, g.part, g.id),
-                    Op::Append { owner, expect_next: None, due: Some(due), replay: replay && g.id.is_some() },
+                    Op::Append {
+                        owner: Some(owner),
+                        expect_next: None,
+                        due: Some(due),
+                        replay: replay && g.id.is_some(),
+                    },
                     &batch,
                 )
                 .await

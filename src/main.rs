@@ -4,7 +4,7 @@
 //! `vayu`: the broker (`vayu start`) and its client tools in one binary. This file parses the
 //! command line (clap) and wires the broker together: data dir -> `data::Store`, groups ->
 //! `group::Coordinator`, security -> `auth::Security`, then `server::run` for the Kafka
-//! listeners plus the optional scheduler, console and MCP server. See CONTRIBUTING.md for the
+//! listeners plus the optional scheduler, registry, console and MCP server. See CONTRIBUTING.md for the
 //! code map (file -> responsibility -> Kafka class).
 
 mod admin;
@@ -23,6 +23,7 @@ mod group;
 mod mcp;
 mod metrics;
 mod quota;
+mod registry;
 mod schedule;
 mod server;
 mod share;
@@ -261,6 +262,10 @@ struct Start {
     /// Append one JSON line per MCP tool call (who, tool, arguments without record data, outcome)
     #[arg(long, value_name = "FILE", requires = "mcp", env = "VAYUMQ_MCP_AUDIT_LOG")]
     mcp_audit_log: Option<std::path::PathBuf>,
+    /// Serve the Avro Schema Registry (default 127.0.0.1:8081). HTTP Basic with SASL users.
+    /// Non-loopback addresses require --ssl-cert, --ssl-key and a login
+    #[arg(long, env = "VAYUMQ_SCHEMA_REGISTRY", value_name = "ADDR", num_args = 0..=1, default_missing_value = "127.0.0.1:8081")]
+    schema_registry: Option<String>,
     /// Serve the web console (live traffic, topics, messages, groups) and /metrics at http://ADDR.
     /// Requires a login once SASL users exist; a non-loopback ADDR needs that login plus
     /// --ssl-cert (HTTPS), or --console-insecure-no-auth
@@ -358,7 +363,7 @@ fn parse_rack(s: &str) -> Result<String, String> {
     Ok(r.to_string())
 }
 
-fn banner(listen: &str, console: Option<&str>, data_dir: &str) {
+fn banner(listen: &str, console: Option<&str>, registry: Option<&str>, data_dir: &str) {
     use std::io::Write;
     let (tty, b, d, r) = style();
     let mut err = std::io::stderr().lock();
@@ -370,13 +375,14 @@ fn banner(listen: &str, console: Option<&str>, data_dir: &str) {
         }
     }
     let ver = env!("CARGO_PKG_VERSION");
+    let registry = registry.map(|url| format!("\n   {d}Schema Reg{r}  {b}{url}{r}")).unwrap_or_default();
     let console = console.map(|c| format!("\n   {d}Console{r}     {b}{c}{r}")).unwrap_or_default();
     let _ = writeln!(
         err,
         r#"
    {b}VayuMQ {ver}{r} {d}·{r} Kafka-compatible streaming
 
-   {d}Kafka API{r}   {b}{listen}{r}{console}
+   {d}Kafka API{r}   {b}{listen}{r}{console}{registry}
    {d}Data dir{r}    {data_dir}
    {d}License{r}     AGPL-3.0
    {d}By{r}          Cubiconix Technologies Private Limited
@@ -522,9 +528,12 @@ async fn start(s: Start) -> anyhow::Result<()> {
         let a = a.replace("0.0.0.0:", "localhost:");
         format!("{}://{a}", if tls.is_some() { "https" } else { "http" })
     });
-    banner(&s.listen, console_url.as_deref(), &s.data_dir);
+    let registry_url =
+        s.schema_registry.as_ref().map(|addr| format!("{}://{addr}", if tls.is_some() { "https" } else { "http" }));
+    banner(&s.listen, console_url.as_deref(), registry_url.as_deref(), &s.data_dir);
     let mut ready: Vec<String> = listeners.iter().map(|l| l.addr.clone()).collect();
     ready.extend(s.console.clone());
+    ready.extend(s.schema_registry.clone());
     tokio::spawn(announce_ready(ready, port));
     if sasl && !sec.has_users() && s.sasl_enabled_mechanisms.iter().any(|m| m != auth::oauthbearer::MECHANISM) {
         tracing::warn!(
@@ -660,8 +669,15 @@ async fn start(s: Start) -> anyhow::Result<()> {
             None => std::future::pending().await,
         }
     };
+    let registry = async {
+        match s.schema_registry.as_deref() {
+            Some(addr) => registry::serve(broker.clone(), addr, sec.clone(), tls.clone()).await,
+            None => std::future::pending().await,
+        }
+    };
     let serve = async {
-        tokio::try_join!(server::run(broker.clone(), listeners, sec.clone(), tls.clone()), mcp, console).map(|_| ())
+        tokio::try_join!(server::run(broker.clone(), listeners, sec.clone(), tls.clone()), mcp, console, registry)
+            .map(|_| ())
     };
     use tokio::signal::unix::{SignalKind, signal};
     let (mut term, mut int) = (signal(SignalKind::terminate())?, signal(SignalKind::interrupt())?);
@@ -736,6 +752,18 @@ async fn console_cmd(c: ConsoleCmd, bootstrap: &[String], security: &client::Sec
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn registry_flags() {
+        for (args, expected) in [
+            (vec!["--schema-registry"], "127.0.0.1:8081"),
+            (vec!["--schema-registry", "127.0.0.1:39531"], "127.0.0.1:39531"),
+        ] {
+            let cli = Cli::try_parse_from(["vayu", "start"].into_iter().chain(args)).unwrap();
+            let Cmd::Start(start) = cli.cmd else { unreachable!() };
+            assert_eq!(start.schema_registry.as_deref(), Some(expected));
+        }
+    }
 
     #[test]
     fn audit_flags() {

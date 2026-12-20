@@ -593,12 +593,24 @@ fn encode_with_producer(
 
 /// Decode the complete batches in a fetch response, dropping a truncated tail batch
 /// (brokers may cut the last batch at the partition byte limit) and control records.
-pub fn decode(mut data: Bytes) -> Result<Vec<Record>> {
+pub fn decode(data: Bytes) -> Result<Vec<Record>> {
+    Ok(decode_with_end(data)?.0)
+}
+
+/// Return the next fetch offset even for compacted batches with no surviving records.
+/// Kafka DefaultRecordBatch.lastOffset is baseOffset + lastOffsetDelta.
+pub(crate) fn decode_with_end(mut data: Bytes) -> Result<(Vec<Record>, Option<i64>)> {
+    let mut next = None;
     let mut whole = 0;
     while data.len() - whole >= 12 {
-        let len = (&data[whole + 8..whole + 12]).get_i32() as usize;
+        let len = usize::try_from((&data[whole + 8..whole + 12]).get_i32())?;
         if whole + 12 + len > data.len() {
             break;
+        }
+        if len >= 15 {
+            let base = (&data[whole..]).get_i64();
+            let delta = (&data[whole + 23..]).get_i32();
+            next = base.checked_add(i64::from(delta) + 1);
         }
         whole += 12 + len;
     }
@@ -608,7 +620,7 @@ pub fn decode(mut data: Bytes) -> Result<Vec<Record>> {
         let set = RecordBatchDecoder::decode_with_custom_compression(&mut data, Some(decompress))?;
         out.extend(set.records.into_iter().filter(|r| !r.control));
     }
-    Ok(out)
+    Ok((out, next))
 }
 
 /// Every record of the whole batches in a produce request, decompressing any codec clients use
@@ -766,6 +778,23 @@ mod tests {
         let e = check(6, "produce t-0").unwrap_err().context("retrying");
         assert_eq!(error_code(&e), Some(6));
         assert_eq!(error_code(&anyhow!("connection reset")), None);
+    }
+
+    // Kafka DefaultRecordBatch.writeEmptyHeader, also kept by data/compact.rs
+    // for the last batch of an idempotent producer.
+    #[test]
+    fn registry_empty_batch_position() {
+        let mut b = encode_batch([(None, Some(Bytes::from("value")))], 1).unwrap().to_vec();
+        b.truncate(61);
+        b[..8].copy_from_slice(&20_i64.to_be_bytes());
+        b[8..12].copy_from_slice(&49_i32.to_be_bytes());
+        b[23..27].copy_from_slice(&7_i32.to_be_bytes());
+        b[57..61].fill(0);
+        let crc = crc32c::crc32c(&b[21..]);
+        b[17..21].copy_from_slice(&crc.to_be_bytes());
+        let (records, next) = decode_with_end(b.into()).unwrap();
+        assert!(records.is_empty());
+        assert_eq!(next, Some(28));
     }
 
     #[test]

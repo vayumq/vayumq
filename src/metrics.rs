@@ -59,6 +59,9 @@ impl Rates {
     }
 }
 
+pub static REGISTRY_SCHEMAS: AtomicU64 = AtomicU64::new(0);
+pub static REGISTRY_SUBJECTS: AtomicU64 = AtomicU64::new(0);
+pub static REGISTRY_ERRORS: AtomicU64 = AtomicU64::new(0);
 pub static AUDIT_EVENTS_DROPPED_TOTAL: AtomicU64 = AtomicU64::new(0);
 pub static TOTAL: Rates = Rates::new();
 pub static CONNECTIONS: AtomicI64 = AtomicI64::new(0);
@@ -544,6 +547,18 @@ fn write_broker(s: &mut String, b: &Broker, uptime: Duration, data_dir_bytes: u6
         "Kafka client connections accepted.",
         vec![(String::new(), CONNECTIONS_TOTAL.load(Relaxed).to_string())],
     );
+    for (name, kind, help, counter) in [
+        ("vayu_schema_registry_schemas", "gauge", "Distinct schema IDs retained by the registry.", &REGISTRY_SCHEMAS),
+        ("vayu_schema_registry_subjects", "gauge", "Subjects with live schema versions.", &REGISTRY_SUBJECTS),
+        (
+            "vayu_schema_registry_request_errors_total",
+            "counter",
+            "Schema Registry requests returning an error.",
+            &REGISTRY_ERRORS,
+        ),
+    ] {
+        family(s, name, kind, help, vec![(String::new(), counter.load(Relaxed).to_string())]);
+    }
     family(
         s,
         "vayu_audit_events_dropped_total",

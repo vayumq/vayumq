@@ -6,6 +6,12 @@ All notable changes to VayuMQ are listed here. The format follows
 
 ## [Unreleased]
 
+### Added
+
+- Optional [Avro Schema Registry](docs/schema-registry.md) with the Confluent REST API,
+  schema references, compatibility checks and a compacted `_schemas` topic. Enable it with
+  `vayu start --schema-registry` on one or more brokers.
+
 ## [0.4.0] - 2026-12-20
 
 Operations release: rack awareness and reading from the nearest replica, controlled shutdown,

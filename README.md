@@ -88,6 +88,8 @@ metrics and upgrades.
   [Compatibility guide](https://vayumq.github.io/guides/kafka-compatibility/)
 - **Queues.** Kafka share groups (KIP-932): each record goes to one consumer and is acknowledged on
   its own, with redelivery and a limit for poison messages. [Docs](docs/share-groups.md)
+- **Schema Registry.** `vayu start --schema-registry` serves Avro schemas, references and
+  compatibility checks from the replicated `_schemas` topic. [Guide](docs/schema-registry.md)
 - **Scheduled delivery.** Produce to `vayu.schedule` with a `vayu-deliver-after` header and the
   record arrives when due. In a cluster, new partition leaders resume exactly-once delivery from
   replicated intents after a crash or broker pause, within the producer ID expiration window.

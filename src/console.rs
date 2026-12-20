@@ -268,7 +268,7 @@ fn opt(r: Result<Option<Value>>, what: &str) -> Response<Body> {
 }
 
 /// Host header names this server may be reached by (DNS rebinding defense).
-fn host_ok(host: &str) -> bool {
+pub(crate) fn host_ok(host: &str) -> bool {
     let name = match host.strip_prefix('[') {
         Some(v6) => v6.split(']').next().unwrap_or(""),
         None => host.rsplit_once(':').map_or(host, |(h, _)| h),
@@ -278,10 +278,27 @@ fn host_ok(host: &str) -> bool {
 
 /// Origin allowed: absent (non-browser clients) or a loopback page; on a non-loopback bind
 /// also the page this server was reached as.
-fn origin_ok(origin: Option<&str>, host: &str, remote: bool) -> bool {
+pub(crate) fn origin_ok(origin: Option<&str>, host: &str, remote: bool) -> bool {
     let Some(o) = origin else { return true };
     let Some(rest) = o.strip_prefix("http://").or_else(|| o.strip_prefix("https://")) else { return false };
     host_ok(rest) || (remote && rest == host)
+}
+
+pub(crate) async fn basic_login(
+    headers: &hyper::HeaderMap,
+    ip: std::net::IpAddr,
+    sec: &Arc<Security>,
+) -> Option<String> {
+    let basic = headers.get(header::AUTHORIZATION).and_then(|v| v.to_str().ok()).and_then(|v| v.strip_prefix("Basic "));
+    if let Some((u, p)) = basic
+        .and_then(|b| base64::engine::general_purpose::STANDARD.decode(b.trim()).ok())
+        .and_then(|b| String::from_utf8(b).ok())
+        .and_then(|s| s.split_once(':').map(|(u, p)| (u.to_string(), p.to_string())))
+        && sec.login(ip, &u, &p).await
+    {
+        return Some(u);
+    }
+    None
 }
 
 fn cookie(req: &Request<Incoming>, name: &str) -> Option<String> {
@@ -401,17 +418,7 @@ impl Console {
         if !self.login_required() {
             return Ok(None);
         }
-        let basic = req
-            .headers()
-            .get(header::AUTHORIZATION)
-            .and_then(|v| v.to_str().ok())
-            .and_then(|v| v.strip_prefix("Basic "));
-        if let Some((u, p)) = basic
-            .and_then(|b| base64::engine::general_purpose::STANDARD.decode(b.trim()).ok())
-            .and_then(|b| String::from_utf8(b).ok())
-            .and_then(|s| s.split_once(':').map(|(u, p)| (u.to_string(), p.to_string())))
-            && self.opts.sec.login(ip, &u, &p).await
-        {
+        if let Some(u) = basic_login(req.headers(), ip, &self.opts.sec).await {
             return Ok(Some(az(format!("User:{u}").into())));
         }
         Err(())
