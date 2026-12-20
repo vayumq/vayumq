@@ -190,7 +190,7 @@ to us: [vayumq.com/enterprise](https://vayumq.com/enterprise/).
 - **Not proven yet:** every test runs on one machine, not yet across separate servers; there
   is no independent Jepsen analysis; the longest soak so far is 16 hours, on an early 0.4
   build. These come with 0.5.
-- **Not supported yet:** Kerberos (GSSAPI), delegation tokens, Kafka Streams groups (KIP-1071),
+- **Not supported yet:** Schema Registry and HTTP Proxy (coming in 0.5), Kerberos (GSSAPI), delegation tokens, Kafka Streams groups (KIP-1071),
   tiered storage, eligible leader replicas (KIP-966), `request_percentage` and
   `controller_mutation_rate` quotas. A cluster upgraded from 0.3 keeps one partition each in
   `__consumer_offsets` and `__transaction_state`.
