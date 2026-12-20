@@ -1,7 +1,8 @@
 #!/bin/bash
 # Share groups (KIP-932) under failures: produce N records, consume them with several Java
 # KafkaShareConsumers in one share group while nodes are killed -9 and restarted, then check:
-#   - every "ok" record was accepted (no loss) and never accepted twice or delivered after its accept;
+#   - every "ok" record was accepted (no loss), no delivery was accepted twice, and no delivery came
+#     after the accepted one (a late ACCEPT of an older, expired delivery succeeds as in Kafka);
 #   - records held by consumers that crashed without acknowledging were delivered again;
 #   - "reject" records were not delivered again after a successful REJECT;
 #   - "poison" records (always released) stopped after share.delivery.count.limit (5) deliveries;
@@ -131,13 +132,28 @@ path, n, kills, work = sys.argv[1], int(sys.argv[2]), int(sys.argv[3]), sys.argv
 got, ok, unknown = defaultdict(int), defaultdict(list), defaultdict(int)
 maxcount = defaultdict(int)
 after_ok = []
+# A worker logs GOT when it processes a record, possibly long after fetching it (and after its
+# lock ran out and the record went elsewhere), so order deliveries by delivery count, not log time.
+# The record is done at its highest successfully acknowledged delivery d: no delivery above d may
+# exist. A late ACCEPT/REJECT of an older delivery after that succeeds without effect, as in Kafka
+# (SharePartition skips batches below the start offset); it is counted, not failed.
+done, finals = {}, defaultdict(list)
+for log in glob.glob(f"{work}/w*.log") + glob.glob(f"{work}/c*.log"):
+    last = {}
+    for line in open(log):
+        f = line.split()[1:]
+        if len(f) >= 3 and f[0] == "GOT":
+            last[f[1]] = int(f[2])
+        elif len(f) >= 4 and f[0] == "ACK" and f[3] == "ok" and f[2] != "RELEASE" and f[1] in last:
+            done[f[1]] = max(done.get(f[1], 0), last[f[1]])
+            finals[f[1]].append(last[f[1]])
 for line in open(path):
     f = line.split()[1:]
     if not f:
         continue
     if f[0] == "GOT":
         k = f[1]
-        if any(t != "RELEASE" for t in ok[k]):
+        if k in done and int(f[2]) > done[k] and k not in after_ok:
             after_ok.append(k)
         got[k] += 1
         maxcount[k] = max(maxcount[k], int(f[2]))
@@ -158,14 +174,12 @@ for i in range(n):
     counts[kind(i)] += 1
     if got[k] > 1:
         redelivered += 1
+    if len(finals[k]) != len(set(finals[k])):
+        bad.append(f"{k}: one delivery acknowledged twice {sorted(finals[k])}")
     if kind(i) == "ok":
-        if len(acc) > 1:
-            bad.append(f"{k} accepted {len(acc)} times")
         if not acc and not unknown[k]:
             bad.append(f"{k} never accepted (delivered {got[k]} times)")
     elif kind(i) == "reject":
-        if len(rej) > 1:
-            bad.append(f"{k} rejected twice")
         if not rej and not unknown[k]:
             bad.append(f"{k} never rejected")
     else:
@@ -175,7 +189,8 @@ for i in range(n):
         if maxcount[k] != 5:
             bad.append(f"poison {k}: last delivery count {maxcount[k]}, want 5")
 ack_unknown = sum(1 for k in unknown if not ok[k])
-print(f"records: {dict(counts)}; delivered more than once: {redelivered}; acks with unknown outcome only: {ack_unknown}")
+stale = sum(len(v) - 1 for v in finals.values() if v)
+print(f"records: {dict(counts)}; delivered more than once: {redelivered}; acks with unknown outcome only: {ack_unknown}; late acks of expired deliveries: {stale}")
 print(f"poison: deliveries seen {sorted(set(got[f'k{i}'] for i in range(n) if kind(i) == 'poison'))}, last delivery count {sorted(set(maxcount[f'k{i}'] for i in range(n) if kind(i) == 'poison'))}")
 # Records a crashed consumer received but never acknowledged went to another consumer.
 crashed_held = set()
