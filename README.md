@@ -103,6 +103,13 @@ metrics and upgrades.
   leader stops answering before another is elected. Initial
   [coordinator discovery](docs/replication.md#consumer-groups) waits for enough brokers to
   replicate the coordinator topic. [Guide](https://vayumq.github.io/guides/cluster/)
+- **Cluster operations.** Racks or availability zones (`--broker-rack`) spread each partition's
+  replicas, and consumers can read from a replica in their own zone (KIP-392) to save
+  cross-zone traffic. SIGTERM moves a node's partitions away before it stops, so a rolling
+  restart pauses each partition for about a second. With `--auto-repair-after-secs`, the
+  partitions of a node that stays down get a new replica on a live node without manual steps.
+  Request memory is capped (`--queued-max-request-bytes`), and Java and Go consumers use
+  incremental fetch sessions (KIP-227). [Replication design](docs/replication.md)
 - **Security.** TLS, SASL PLAIN, SCRAM and OAUTHBEARER, and Kafka ACLs on every resource type, with
   CIDR hosts. Per-IP and broker connection limits and `connection_creation_rate` quotas.
   [ACLs and connection limits](docs/security.md#acls). Use SASL_SSL for bearer tokens.
@@ -138,7 +145,10 @@ below is a script you can run yourself.
 | [`tests/transactions.sh`](tests/transactions.sh) | `kill -9` the transaction coordinator and leaders | 6,000 of 6,000 read exactly once |
 | [`compat/run.sh`](compat/) | 25 scenarios across 5 Kafka clients, plus a perf test | 26 of 26 pass |
 | [`compat/admin-scripts.sh`](compat/README.md#admin-scripts) | Apache Kafka 4.3.1 admin tools against a 3-node cluster, output checked | 18 of 18 scenarios pass |
-| [`tests/upgrade.sh`](tests/upgrade.sh) | Rolling upgrade 0.2.0 → 0.3.0 under load | 60,334 acked, 0 lost, 0 duplicated |
+| [`tests/upgrade.sh`](tests/upgrade.sh) | Rolling upgrade 0.2.0 → 0.3.1 → 0.4.0 under load, with a rollback mid-way | 226,858 acked, 0 lost, 0 duplicated |
+| [`tests/controlled-shutdown.sh`](tests/controlled-shutdown.sh) | SIGTERM each node of a 3-node cluster in turn under load | longest pause 1.9 s; 54,050 acked, 0 lost, 0 duplicated |
+| [`tests/auto-repair.sh`](tests/auto-repair.sh) | `kill -9` a node and leave it down | full replicas again 20 s after the kill (10 s timeout); 30,306 acked, 0 lost |
+| [`tests/rack.sh`](tests/rack.sh) | Two zones; a consumer in zone 2, then its replica killed | 12.2 MB read in-zone, under 1 KB from other zones; every record read once after the kill |
 | [`tests/fuzz.rs`](tests/fuzz.rs) | 25,000 malformed requests | no crash, no hang |
 
 Raw output for these runs is in [`docs/proof/raw/`](docs/proof/raw/). How the tests work is
