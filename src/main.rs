@@ -375,7 +375,7 @@ fn banner(listen: &str, console: Option<&str>, registry: Option<&str>, data_dir:
         }
     }
     let ver = env!("CARGO_PKG_VERSION");
-    let registry = registry.map(|url| format!("\n   {d}Schema Reg{r}  {b}{url}{r}")).unwrap_or_default();
+    let registry = registry.map(|url| format!("\n   {d}Registry{r}    {b}{url}{r}")).unwrap_or_default();
     let console = console.map(|c| format!("\n   {d}Console{r}     {b}{c}{r}")).unwrap_or_default();
     let _ = writeln!(
         err,
