@@ -47,7 +47,7 @@ const CAPS: &[(ApiKey, i16)] = &[
     (ApiKey::AlterUserScramCredentials, 0),
     // Standalone console (`vayu console`): admin views and edits of any Kafka-compatible cluster.
     (ApiKey::FindCoordinator, 4),
-    (ApiKey::OffsetCommit, 8),
+    (ApiKey::OffsetCommit, 9), // 9: commits by KIP-848 members (HTTP Proxy)
     (ApiKey::DeleteGroups, 2),
     (ApiKey::IncrementalAlterConfigs, 1),
     (ApiKey::CreatePartitions, 3),
@@ -63,6 +63,8 @@ const CAPS: &[(ApiKey, i16)] = &[
     (ApiKey::ListPartitionReassignments, 0),
     // `vayu produce`: an idempotent producer id.
     (ApiKey::InitProducerId, 4),
+    // HTTP Proxy consumer instances: group membership through the coordinator (KIP-848).
+    (ApiKey::ConsumerGroupHeartbeat, 1),
 ];
 
 /// Client-side security flags (global on every `vayu` client command). Kafka client.properties

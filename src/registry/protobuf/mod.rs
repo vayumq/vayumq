@@ -139,6 +139,10 @@ impl Protobuf {
         Ok(())
     }
 
+    pub fn file(&self) -> &FileDescriptor {
+        &self.file
+    }
+
     pub fn serialized(&self) -> Result<String> {
         // Keep extension bytes. prost_types alone would discard custom options.
         let mut proto = DynamicMessage::decode(

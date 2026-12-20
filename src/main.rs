@@ -22,6 +22,7 @@ mod data;
 mod group;
 mod mcp;
 mod metrics;
+mod proxy;
 mod quota;
 mod registry;
 mod schedule;
@@ -269,6 +270,11 @@ struct Start {
     /// Non-loopback addresses require --ssl-cert, --ssl-key and a login
     #[arg(long, env = "VAYUMQ_SCHEMA_REGISTRY", value_name = "ADDR", num_args = 0..=1, default_missing_value = "127.0.0.1:8081")]
     schema_registry: Option<String>,
+    /// Serve the HTTP Proxy (REST Proxy v2 API: produce, consume, metadata) at ADDR (default 127.0.0.1:8082).
+    /// HTTP Basic with SASL users; requests run as that user, so ACLs apply. Non-loopback addresses
+    /// require --ssl-cert, --ssl-key and a login
+    #[arg(long, env = "VAYUMQ_HTTP_PROXY", value_name = "ADDR", num_args = 0..=1, default_missing_value = "127.0.0.1:8082")]
+    http_proxy: Option<String>,
     /// Serve the web console (live traffic, topics, messages, groups) and /metrics at http://ADDR.
     /// Requires a login once SASL users exist; a non-loopback ADDR needs that login plus
     /// --ssl-cert (HTTPS), or --console-insecure-no-auth
@@ -367,7 +373,7 @@ fn parse_rack(s: &str) -> Result<String, String> {
     Ok(r.to_string())
 }
 
-fn banner(listen: &str, console: Option<&str>, registry: Option<&str>, data_dir: &str) {
+fn banner(listen: &str, console: Option<&str>, registry: Option<&str>, proxy: Option<&str>, data_dir: &str) {
     use std::io::Write;
     let (tty, b, d, r) = style();
     let mut err = std::io::stderr().lock();
@@ -380,13 +386,14 @@ fn banner(listen: &str, console: Option<&str>, registry: Option<&str>, data_dir:
     }
     let ver = env!("CARGO_PKG_VERSION");
     let registry = registry.map(|url| format!("\n   {d}Registry{r}    {b}{url}{r}")).unwrap_or_default();
+    let proxy = proxy.map(|url| format!("\n   {d}HTTP Proxy{r}  {b}{url}{r}")).unwrap_or_default();
     let console = console.map(|c| format!("\n   {d}Console{r}     {b}{c}{r}")).unwrap_or_default();
     let _ = writeln!(
         err,
         r#"
    {b}VayuMQ {ver}{r} {d}·{r} Kafka-compatible streaming
 
-   {d}Kafka API{r}   {b}{listen}{r}{console}{registry}
+   {d}Kafka API{r}   {b}{listen}{r}{console}{registry}{proxy}
    {d}Data dir{r}    {data_dir}
    {d}License{r}     AGPL-3.0
    {d}By{r}          Cubiconix Technologies Private Limited
@@ -537,10 +544,13 @@ async fn start(s: Start) -> anyhow::Result<()> {
     });
     let registry_url =
         s.schema_registry.as_ref().map(|addr| format!("{}://{addr}", if tls.is_some() { "https" } else { "http" }));
-    banner(&s.listen, console_url.as_deref(), registry_url.as_deref(), &s.data_dir);
+    let proxy_url =
+        s.http_proxy.as_ref().map(|addr| format!("{}://{addr}", if tls.is_some() { "https" } else { "http" }));
+    banner(&s.listen, console_url.as_deref(), registry_url.as_deref(), proxy_url.as_deref(), &s.data_dir);
     let mut ready: Vec<String> = listeners.iter().map(|l| l.addr.clone()).collect();
     ready.extend(s.console.clone());
     ready.extend(s.schema_registry.clone());
+    ready.extend(s.http_proxy.clone());
     tokio::spawn(announce_ready(ready, port));
     if sasl && !sec.has_users() && s.sasl_enabled_mechanisms.iter().any(|m| m != auth::oauthbearer::MECHANISM) {
         tracing::warn!(
@@ -682,9 +692,21 @@ async fn start(s: Start) -> anyhow::Result<()> {
             None => std::future::pending().await,
         }
     };
+    let http_proxy = async {
+        match s.http_proxy.as_deref() {
+            Some(addr) => proxy::serve(broker.clone(), addr, sec.clone(), tls.clone()).await,
+            None => std::future::pending().await,
+        }
+    };
     let serve = async {
-        tokio::try_join!(server::run(broker.clone(), listeners, sec.clone(), tls.clone()), mcp, console, registry)
-            .map(|_| ())
+        tokio::try_join!(
+            server::run(broker.clone(), listeners, sec.clone(), tls.clone()),
+            mcp,
+            console,
+            registry,
+            http_proxy
+        )
+        .map(|_| ())
     };
     use tokio::signal::unix::{SignalKind, signal};
     let (mut term, mut int) = (signal(SignalKind::terminate())?, signal(SignalKind::interrupt())?);

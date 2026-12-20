@@ -22,6 +22,7 @@ allow = [
     "ISC",
     "Zlib",
     "0BSD",
+    "MIT-0", # borrow-or-share, via jsonschema (JSON Schema registry)
     "Unicode-3.0",
     "Unlicense",
     "CDLA-Permissive-2.0", # webpki-roots: Mozilla root certificates, for HTTPS JWKS fetches

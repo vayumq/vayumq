@@ -132,6 +132,16 @@ impl Json {
         Ok(Self { files, unsupported })
     }
 
+    /// A validator for record values; references resolve by name, never over the network.
+    pub fn validator(&self) -> std::result::Result<jsonschema::Validator, String> {
+        let named = self
+            .files
+            .iter()
+            .flat_map(|f| f.imports.iter().map(|(name, &i)| (name.clone(), self.files[i].root.clone())))
+            .collect();
+        jsonschema::options().with_retriever(Named(named)).build(&self.files[0].root).map_err(|e| e.to_string())
+    }
+
     fn root(&self) -> Node<'_> {
         Node::new(&self.files, &self.files[0], &self.files[0].root)
     }
@@ -157,6 +167,22 @@ impl Json {
             issues.extend(compare::check(old.root(), self.root()));
         }
         if issues.is_empty() { Ok(()) } else { Err(issues.join(", ")) }
+    }
+}
+
+struct Named(BTreeMap<String, Value>);
+
+impl jsonschema::Retrieve for Named {
+    fn retrieve(
+        &self,
+        uri: &jsonschema::Uri<String>,
+    ) -> std::result::Result<Value, Box<dyn std::error::Error + Send + Sync>> {
+        let path = uri.path().as_str().trim_start_matches('/');
+        self.0
+            .get(path)
+            .or_else(|| self.0.get(uri.as_str()))
+            .cloned()
+            .ok_or_else(|| format!("unresolved reference {}", uri.as_str()).into())
     }
 }
 
