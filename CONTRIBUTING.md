@@ -7,8 +7,10 @@ side. This page is the map.
 ## Before you start
 
 - **CLA.** VayuMQ is AGPL-3.0 and also sold under a commercial license, so every contributor signs
-  a Contributor License Agreement once, before the first pull request is merged. A maintainer (or
-  the CLA bot) will comment on your first pull request with the link.
+  the [Contributor License Agreement](CLA.md) once, before the first pull request is merged: you
+  keep your copyright, and Cubiconix Technologies Private Limited may ship your change under both
+  licenses. The CLA bot asks on your first pull request; you sign by replying with one comment.
+  Contributing for your employer? See the [Corporate CLA](CORPORATE_CLA.md).
 - **Branches.** Work happens on `dev`; open pull requests against `dev`. `main` holds released
   code only: `dev` is merged into it and tagged for each release.
 - Bigger changes: open an issue or a discussion first, so we can agree on the approach.
