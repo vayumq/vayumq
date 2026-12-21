@@ -102,8 +102,8 @@ is archived ([tests/share-backoff.sh](../tests/share-backoff.sh) checks this wit
 `KafkaShareConsumer`). A new partition leader after a failover redelivers waiting jobs at once
 (the wait is not persisted; delivery counts are).
 
-See [`examples/share-jobs/`](../examples/share-jobs/). Scheduled topics work on a single node
-only for now (see [replication.md](replication.md)); share groups work on both.
+See [`examples/share-jobs/`](../examples/share-jobs/). Scheduled topics and share groups both
+work on a single node and in a cluster.
 
 ## Kafka compatibility
 
