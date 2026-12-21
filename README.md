@@ -194,9 +194,12 @@ to us: [vayumq.com/enterprise](https://vayumq.com/enterprise/).
   that die for good.
 - **Scheduled delivery and Postgres CDC** run on a single node or a cluster; a new leader
   takes over on failover. [CDC guide](docs/cdc.md)
-- **Not proven yet:** every test runs on one machine, not yet across separate servers; there
-  is no independent Jepsen analysis (our own Jepsen runs pass on current code); the longest
-  soak so far is 16 hours, on an early 0.4 build.
+- **Across separate servers:** 3 VMs on AWS, one node each, a producer on a fourth. 12 rounds
+  of kill -9, 30-second network cuts (iptables) and restarts per run: 3,698,766 and 3,702,657
+  records acknowledged with acks=all, every one read back, 0 lost, 0 duplicated, 0 out of order.
+- **Not proven yet:** there is no independent Jepsen analysis (our own Jepsen runs pass on
+  current code); the longest finished soak is 16 hours, on an early 0.4 build (a 3-day soak is
+  running on AWS).
 - **Not supported yet:** Kerberos (GSSAPI), delegation tokens, Kafka Streams groups (KIP-1071),
   tiered storage, eligible leader replicas (KIP-966), `request_percentage` and
   `controller_mutation_rate` quotas. A cluster upgraded from 0.3 keeps one partition each in
