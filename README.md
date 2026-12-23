@@ -129,10 +129,11 @@ metrics and upgrades.
   [OAUTHBEARER setup and flags](docs/security.md) · [Security guide](https://vayumq.github.io/guides/security/)
 - **[Audit events](docs/security.md#audit-events).** Off by default. Use `vayu start --audit-log events.jsonl`
   to append JSON lines or `vayu start --audit-topic` for the internal `__vayu_audit` topic.
-  Both record SASL login results, denied permissions, admin changes and built-in MCP calls.
+  Both record SASL login results, denied permissions and admin changes.
   Monitor `vayu_audit_events_dropped_total` for delivery failures.
-- **MCP.** `vayu mcp` lets AI agents inspect any Kafka-compatible cluster. It is read-only unless
-  you allow writes. [Guide](https://vayumq.github.io/guides/mcp/)
+- **MCP.** `vayu mcp` lets AI agents inspect any Kafka-compatible cluster, over stdio or with
+  `--http 127.0.0.1:9090` as a separate process. It is read-only unless you allow writes.
+  [Guide](https://vayumq.github.io/guides/mcp/)
 - **Monitoring.** The built-in console serves Prometheus `/metrics`. The Grafana 11+ overview
   covers cluster health, traffic, request latency, consumer lag and replication.
   Scrape each broker under the same Prometheus job.

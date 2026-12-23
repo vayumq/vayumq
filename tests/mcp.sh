@@ -1,6 +1,6 @@
 #!/bin/bash
 # MCP end-to-end test with the official MCP Inspector CLI (an independent MCP client) against a
-# real broker started with `vayu start --mcp`:
+# real broker, served by `vayu mcp --http`:
 #   1. tools/list shows all 12 tools (writes enabled).
 #   2. create_topic, produce and consume work; a masking rule from the console settings hides a
 #      card number in what the agent reads, and search_messages finds records by JSON field.
@@ -9,8 +9,9 @@
 #      then reports the group's lag with no consumers running as critical.
 #   5. delete_topic refuses a wrong confirm and deletes with the right one.
 #   6. The audit log has one line per call, with record data redacted.
+#   7. With a SASL login, HTTP requests need that user and password (Basic).
 #   tests/mcp.sh            builds target/release/vayu first; needs Docker (node:22-slim)
-# Env: PORT (default 38092; MCP on PORT+1, console on PORT+2), INSPECTOR (npm version, pinned).
+# Env: PORT (default 38092; MCP on PORT+1), INSPECTOR (npm version, pinned).
 # The npm cache lives in the Docker volume vayu-mcp-test-npm (docker volume rm it to clear).
 set -u
 cd "$(dirname "$0")/.."
@@ -20,8 +21,8 @@ PORT=${PORT:-38092}
 MCP_URL=http://127.0.0.1:$((PORT + 1))/mcp
 INSPECTOR=${INSPECTOR:-2.17.0}
 WORK=$(mktemp -d "${TMPDIR:-/tmp}/vayumq-mcp.XXXXXX")
-PID=
-cleanup() { [ -n "$PID" ] && kill "$PID" 2>/dev/null && wait "$PID" 2>/dev/null; }
+PIDS=()
+cleanup() { for p in "${PIDS[@]}"; do kill "$p" 2>/dev/null && wait "$p" 2>/dev/null; done; }
 trap cleanup EXIT
 trap 'exit 130' INT TERM
 fail() { echo "FAIL: $*"; echo "logs kept in $WORK"; exit 1; }
@@ -35,11 +36,15 @@ topic = "orders"
 EOF
 chmod 600 "$WORK/console.toml"
 
-"$VAYU" start --listen "127.0.0.1:$PORT" --advertised-host 127.0.0.1 --data-dir "$WORK/data" \
-  --mcp "127.0.0.1:$((PORT + 1))" --mcp-allow-writes --mcp-audit-log "$WORK/audit.log" \
-  --console "127.0.0.1:$((PORT + 2))" --console-config "$WORK/console.toml" > "$WORK/broker.log" 2>&1 &
-PID=$!
-for _ in $(seq 100); do (exec 3<>"/dev/tcp/127.0.0.1/$((PORT + 1))") 2>/dev/null && break; sleep 0.1; done
+"$VAYU" start --listen "127.0.0.1:$PORT" --advertised-host 127.0.0.1 --data-dir "$WORK/data" > "$WORK/broker.log" 2>&1 &
+PIDS+=($!)
+"$VAYU" mcp --http "127.0.0.1:$((PORT + 1))" -b "127.0.0.1:$PORT" --allow-writes --audit-log "$WORK/audit.log" \
+  --config "$WORK/console.toml" > "$WORK/mcp.log" 2>&1 &
+PIDS+=($!)
+for p in $PORT $((PORT + 1)); do
+  for _ in $(seq 100); do (exec 3<>"/dev/tcp/127.0.0.1/$p") 2>/dev/null && break; sleep 0.1; done
+done
+"$VAYU" start --mcp 2>&1 | grep -q "vayu mcp --http" || fail "vayu start --mcp not refused with a hint"
 
 # One MCP call through the Inspector: mcp METHOD [tool [json-args]] -> the JSON result on stdout.
 mcp() {
@@ -117,4 +122,17 @@ PY
 grep -q -e 4111-0000-0000-0031 -e '"order": 31' "$WORK/audit.log" && fail "record data in the audit log"
 [ "$(stat -c %a "$WORK/audit.log")" = 600 ] || fail "audit log is not mode 600"
 pass "audit log: $lines entries, refusals included, no record data, mode 600"
+
+# With a SASL login, every HTTP request must send that same user and password as Basic auth.
+VAYU_PASSWORD=s3cret "$VAYU" mcp --http "127.0.0.1:$((PORT + 2))" -b "127.0.0.1:$PORT" \
+  --sasl-mechanism PLAIN --username agent > "$WORK/mcp-auth.log" 2>&1 &
+PIDS+=($!)
+for _ in $(seq 100); do (exec 3<>"/dev/tcp/127.0.0.1/$((PORT + 2))") 2>/dev/null && break; sleep 0.1; done
+init='{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"t","version":"1"}}}'
+status() { curl -s -o /dev/null -w '%{http_code}' "$@" -H 'Content-Type: application/json' \
+  -H 'Accept: application/json, text/event-stream' -d "$init" "http://127.0.0.1:$((PORT + 2))/mcp"; }
+[ "$(status)" = 401 ] || fail "no login accepted"
+[ "$(status -u agent:wrong)" = 401 ] || fail "wrong password accepted"
+[ "$(status -u agent:s3cret)" = 200 ] || fail "right login refused"
+pass "HTTP login: none and wrong refused (401), the configured SASL user accepted"
 rm -rf "$WORK"

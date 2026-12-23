@@ -11,7 +11,7 @@
 //! Both can hold several clusters (Settings → Clusters, saved to a 0600 TOML file by
 //! console/settings.rs); the browser names one with `?cluster=ID` on every API call.
 //!
-//! Safety follows `vayu start --mcp` (mcp.rs `serve_http`): Host and Origin are checked against
+//! Safety follows `vayu mcp --http` (mcp.rs `serve_http`): Host and Origin are checked against
 //! DNS rebinding and cross-site requests; writes are off unless allowed (built-in:
 //! `--console-allow-writes`; other clusters: their "writes allowed" setting). Every read is
 //! capped in records and bytes like the MCP `consume` tool.
@@ -68,8 +68,6 @@ pub struct Opts {
     /// Built-in cluster: let the console create/delete topics, produce, edit and reset.
     pub allow_writes: bool,
     pub insecure_no_auth: bool,
-    /// For the Connect panel.
-    pub mcp: Option<String>,
     /// Login users (built-in: the broker's; standalone: the config directory's).
     pub sec: Arc<Security>,
     /// Serve HTTPS with this certificate.
@@ -197,7 +195,7 @@ pub async fn serve(b: Option<Arc<Broker>>, opts: Opts) -> Result<()> {
         }
     }
     let scheme = if opts.tls.is_some() { "https" } else { "http" };
-    let local = b.map(|b| Local::start(b, opts.allow_writes, opts.mcp.clone(), opts.sec.clone()));
+    let local = b.map(|b| Local::start(b, opts.allow_writes, opts.sec.clone()));
     tracing::info!(
         "console on {scheme}://{}{}, {} other cluster(s), settings in {}",
         opts.addr,

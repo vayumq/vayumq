@@ -5,7 +5,7 @@
 //! Desktop, Cursor, ...) can inspect and use topics. It is a Kafka client
 //! (`client.rs`) against `--bootstrap`, so it works with VayuMQ and with any
 //! Kafka-compatible broker. Transports: stdio (`vayu mcp`) and Streamable HTTP on
-//! loopback (`vayu start --mcp`), both from the official `rmcp` SDK.
+//! loopback (`vayu mcp --http ADDR`), both from the official `rmcp` SDK.
 //!
 //! Safe by default: write tools (create_topic, delete_topic, produce, reset_group_offsets) are
 //! not even listed unless `--allow-writes` is given; delete_topic also needs the topic name
@@ -52,6 +52,9 @@ const MAX_SAMPLE_SECS: u64 = 60;
 
 #[derive(clap::Args)]
 pub struct Mcp {
+    /// Serve Streamable HTTP at http://ADDR/mcp instead of stdio; loopback only
+    #[arg(long, value_name = "ADDR")]
+    http: Option<String>,
     /// Enable the write tools: create_topic, delete_topic, produce, reset_group_offsets
     #[arg(long)]
     allow_writes: bool,
@@ -65,16 +68,15 @@ pub struct Mcp {
 }
 
 /// What every MCP session shares: the write switch, the audit log and the masking rules.
-#[derive(Clone)]
 pub struct Opts {
-    pub allow_writes: bool,
-    pub audit: Option<Arc<Audit>>,
-    pub mask: Masker,
+    allow_writes: bool,
+    audit: Option<Arc<Audit>>,
+    mask: Masker,
 }
 
 impl Opts {
     /// `config`: the console settings file (missing = no masking rules).
-    pub fn new(allow_writes: bool, audit_log: Option<&Path>, config: &Path) -> Result<Opts> {
+    fn new(allow_writes: bool, audit_log: Option<&Path>, config: &Path) -> Result<Opts> {
         let audit = audit_log.map(Audit::file).transpose()?.map(Arc::new);
         let mask = Masker::new(&crate::console::settings::load(config)?.masks)?;
         if let Some(path) = audit_log {
@@ -84,13 +86,21 @@ impl Opts {
     }
 }
 
-/// stdio transport: the agent launches `vayu mcp` and talks JSON-RPC on stdin/stdout.
-/// Nothing else may be written to stdout.
+/// stdio transport (default): the agent launches `vayu mcp` and talks JSON-RPC on stdin/stdout.
+/// Nothing else may be written to stdout. With `--http ADDR`, Streamable HTTP instead.
 pub async fn run(bootstrap: &str, a: Mcp) -> Result<()> {
     let config = a.config.clone().unwrap_or_else(crate::console::default_config_path);
     let opts = Opts::new(a.allow_writes, a.audit_log.as_deref(), &config)?;
     let sec = client::security();
     let who = sec.sasl.as_ref().map_or_else(|| "ANONYMOUS".to_string(), |s| format!("User:{}", s.1));
+    if let Some(addr) = &a.http {
+        tracing_subscriber::fmt()
+            .with_env_filter(tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()))
+            .with_writer(std::io::stderr)
+            .with_ansi(std::io::IsTerminal::is_terminal(&std::io::stderr()))
+            .init();
+        return serve_http(addr, Vayu::new(bootstrap, &opts, sec.clone(), &who, "http"), sec).await;
+    }
     let service = Vayu::new(bootstrap, &opts, sec, &who, "stdio").serve(rmcp::transport::stdio()).await?;
     service.waiting().await?;
     if let Some(audit) = opts.audit.and_then(Arc::into_inner) {
@@ -99,19 +109,12 @@ pub async fn run(bootstrap: &str, a: Mcp) -> Result<()> {
     Ok(())
 }
 
-/// Streamable HTTP transport at `http://<addr>/mcp`, for `vayu start --mcp`.
+/// Streamable HTTP transport at `http://<addr>/mcp`, for `vayu mcp --http`.
 ///
-/// Once SASL users exist every request needs `Authorization: Basic` with a user's password
-/// (checked against the broker's user store). Each user gets its own MCP service whose broker
-/// connection logs in as that user (when `sasl`: the loopback listener is SASL_PLAINTEXT), so the
-/// broker's ACLs apply to what the agent does; sessions of one user are invisible to another.
-pub async fn serve_http(
-    addr: &str,
-    bootstrap: String,
-    opts: Opts,
-    sec: Arc<crate::auth::Security>,
-    sasl: bool,
-) -> Result<()> {
+/// Calls run as the cluster login from the global flags, so the cluster's ACLs apply. When that
+/// login is SASL, every request needs `Authorization: Basic` with the same user and password;
+/// otherwise any local process may call it (loopback only).
+async fn serve_http(addr: &str, server: Vayu, sec: client::Security) -> Result<()> {
     use hyper_util::rt::{TokioExecutor, TokioIo};
     use hyper_util::server::conn::auto::Builder;
     use rmcp::transport::streamable_http_server::{
@@ -119,36 +122,24 @@ pub async fn serve_http(
     };
 
     let listener = tokio::net::TcpListener::bind(addr).await.with_context(|| format!("MCP listen on {addr}"))?;
-    // Limit: loopback only (spec: transports/streamable-http "Security"), Basic auth once users
-    // exist; add the spec's OAuth authorization (and TLS) before allowing other interfaces.
+    // Limit: loopback only (spec: transports/streamable-http "Security"); add the spec's OAuth
+    // authorization (and TLS) before allowing other interfaces.
     if !listener.local_addr()?.ip().is_loopback() {
-        anyhow::bail!("--mcp must bind a loopback address such as 127.0.0.1:9093, got {addr}");
+        anyhow::bail!("--http must bind a loopback address such as 127.0.0.1:9090, got {addr}");
     }
     // rmcp validates Host against loopback names by default (DNS rebinding); we also
     // validate Origin (spec MUST): only local pages, others get 403.
     let config = StreamableHttpServerConfig::default()
         .with_allowed_origins(["http://localhost:*", "http://127.0.0.1:*"])
         .enforce_origin_validation();
-    type Svc = Arc<StreamableHttpService<Vayu, LocalSessionManager>>;
-    let make = move |server: Vayu| -> Svc {
-        Arc::new(StreamableHttpService::new(
-            move || Ok(server.clone()),
-            LocalSessionManager::default().into(),
-            config.clone(),
-        ))
-    };
-    let anon = make(Vayu::new(&bootstrap, &opts, client::Security::default(), "ANONYMOUS", "http"));
-    // The broker-side mechanism for per-user connections: the strongest one enabled.
-    let mech = ["SCRAM-SHA-512", "SCRAM-SHA-256", "PLAIN"]
-        .into_iter()
-        .find(|m| sec.cfg.mechanisms.iter().any(|e| e == m))
-        .unwrap_or("PLAIN");
-    // One MCP service per (user, password hash), so each user's calls run as that user.
-    type PerUser = std::sync::Mutex<std::collections::HashMap<(String, Vec<u8>), Svc>>;
-    let per_user: Arc<PerUser> = Arc::default();
+    let allow_writes = server.allow_writes;
+    let svc =
+        Arc::new(StreamableHttpService::new(move || Ok(server.clone()), LocalSessionManager::default().into(), config));
+    let login: Option<Arc<(String, String)>> = sec.sasl.map(|(_, u, p)| Arc::new((u, p)));
     tracing::info!(
-        "MCP (Streamable HTTP) on http://{addr}/mcp, writes {}",
-        if opts.allow_writes { "enabled" } else { "disabled" }
+        "MCP (Streamable HTTP) on http://{addr}/mcp, writes {}, login {}",
+        if allow_writes { "enabled" } else { "disabled" },
+        if login.is_some() { "required" } else { "not required" }
     );
     loop {
         // An accept error (out of fds, peer reset) must not end the MCP server (Kafka's Acceptor).
@@ -160,42 +151,20 @@ pub async fn serve_http(
                 continue;
             }
         };
-        let (sec, anon, per_user, make, bootstrap, opts) =
-            (sec.clone(), anon.clone(), per_user.clone(), make.clone(), bootstrap.clone(), opts.clone());
+        let (svc, login) = (svc.clone(), login.clone());
         let svc = hyper::service::service_fn(move |mut req: hyper::Request<hyper::body::Incoming>| {
             req.extensions_mut().insert(peer.ip());
-            let (sec, anon, per_user, make, bootstrap, opts) =
-                (sec.clone(), anon.clone(), per_user.clone(), make.clone(), bootstrap.clone(), opts.clone());
+            let (svc, login) = (svc.clone(), login.clone());
             async move {
-                if !sec.has_users() {
-                    return Ok::<_, std::convert::Infallible>(anon.handle(req).await);
+                if let Some(login) = &login {
+                    let header = req.headers().get(hyper::header::AUTHORIZATION).and_then(|v| v.to_str().ok());
+                    if !basic_matches(header, &login.0, &login.1) {
+                        tokio::time::sleep(crate::auth::FAILED_AUTH_DELAY).await;
+                        return Ok::<_, std::convert::Infallible>(unauthorized(
+                            "send Authorization: Basic with the user and password vayu mcp logs in with",
+                        ));
+                    }
                 }
-                let creds = req
-                    .headers()
-                    .get(hyper::header::AUTHORIZATION)
-                    .and_then(|v| v.to_str().ok())
-                    .and_then(|v| v.strip_prefix("Basic "))
-                    .and_then(|b| base64::engine::general_purpose::STANDARD.decode(b.trim()).ok())
-                    .and_then(|b| String::from_utf8(b).ok())
-                    .and_then(|s| s.split_once(':').map(|(u, p)| (u.to_string(), p.to_string())));
-                let Some((user, pass)) = creds else {
-                    return Ok(unauthorized("send Authorization: Basic (a VayuMQ user)"));
-                };
-                if !sec.login(peer.ip(), &user, &pass).await {
-                    return Ok(unauthorized("wrong user name or password"));
-                }
-                let key =
-                    (user.clone(), ring::digest::digest(&ring::digest::SHA256, pass.as_bytes()).as_ref().to_vec());
-                let svc = per_user
-                    .lock()
-                    .unwrap()
-                    .entry(key)
-                    .or_insert_with(|| {
-                        let who = format!("User:{user}");
-                        let sasl = sasl.then(|| (mech.to_string(), user, pass));
-                        make(Vayu::new(&bootstrap, &opts, client::Security { tls: None, sasl }, &who, "http"))
-                    })
-                    .clone();
                 Ok(svc.handle(req).await)
             }
         });
@@ -203,6 +172,16 @@ pub async fn serve_http(
             let _ = Builder::new(TokioExecutor::new()).serve_connection(TokioIo::new(sock), svc).await;
         });
     }
+}
+
+/// Whether an `Authorization` header is Basic with exactly this user and password.
+fn basic_matches(header: Option<&str>, user: &str, pass: &str) -> bool {
+    let sent = header
+        .and_then(|v| v.strip_prefix("Basic "))
+        .and_then(|b| base64::engine::general_purpose::STANDARD.decode(b.trim()).ok());
+    let digest = |b: &[u8]| ring::digest::digest(&ring::digest::SHA256, b).as_ref().to_vec();
+    // Compare hashes so the time taken says nothing about the password, not even its length.
+    sent.is_some_and(|s| crate::auth::scram::ct_eq(&digest(&s), &digest(format!("{user}:{pass}").as_bytes())))
 }
 
 fn unauthorized(msg: &str) -> hyper::Response<http_body_util::combinators::BoxBody<Bytes, std::convert::Infallible>> {
@@ -729,7 +708,7 @@ impl ServerHandler for Vayu {
         let mode = if self.allow_writes {
             "Write tools are enabled."
         } else {
-            "Read-only: create_topic, delete_topic, produce and reset_group_offsets are disabled; the user can enable them with `vayu mcp --allow-writes` (or `vayu start --mcp-allow-writes`)."
+            "Read-only: create_topic, delete_topic, produce and reset_group_offsets are disabled; the user can enable them with `vayu mcp --allow-writes`."
         };
         ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
             .with_server_info(Implementation::new("vayu", env!("CARGO_PKG_VERSION")))
@@ -1071,5 +1050,25 @@ mod tests {
         assert!(ro.contains(&"consume".into()) && !ro.iter().any(|n| WRITE_TOOLS.contains(&n.as_str())));
         assert_eq!(ro.len(), 8);
         assert_eq!(names(&mk(true)).len(), 12);
+    }
+
+    #[test]
+    fn http_flag_and_basic_login() {
+        #[derive(clap::Parser)]
+        struct Cli {
+            #[command(flatten)]
+            mcp: Mcp,
+        }
+        let parse = |a: &[&str]| <Cli as clap::Parser>::try_parse_from(std::iter::once("mcp").chain(a.iter().copied()));
+        assert_eq!(parse(&["--http", "127.0.0.1:9090"]).unwrap().mcp.http.as_deref(), Some("127.0.0.1:9090"));
+        assert!(parse(&[]).unwrap().mcp.http.is_none()); // stdio
+        assert!(parse(&["--http"]).is_err());
+
+        let basic = |s: &str| format!("Basic {}", base64::engine::general_purpose::STANDARD.encode(s));
+        assert!(basic_matches(Some(&basic("alice:pa:ss")), "alice", "pa:ss"));
+        for bad in [basic("alice:pa"), basic("bob:pa:ss"), basic("alice"), "Bearer x".into(), "Basic !!".into()] {
+            assert!(!basic_matches(Some(&bad), "alice", "pa:ss"), "{bad}");
+        }
+        assert!(!basic_matches(None, "alice", "pa:ss"));
     }
 }

@@ -123,9 +123,9 @@ Database changes stream into topics without running a Kafka Connect cluster: `va
 - Postgres (logical replication, pgoutput) is built in today; MySQL (binlog) is planned. Enterprise: Oracle, SQL Server, DB2, which banks run.
 - Snapshot then stream, Debezium-compatible JSON, exactly once across crashes; details in [docs/cdc.md](docs/cdc.md).
 
-### Built-in MCP server
+### MCP server
 
-`vayu start --mcp` exposes Model Context Protocol tools so AI agents can list/create topics, produce, consume from an offset or time, and inspect consumer lag, with no extra service. Study first: the official MCP specification and SDKs, Confluent's open-source MCP server tool set (behaviour only). Safe by default: read-only unless write tools are enabled explicitly.
+`vayu mcp` (stdio, or Streamable HTTP with `--http`) exposes Model Context Protocol tools so AI agents can list/create topics, produce, consume from an offset or time, and inspect consumer lag. It runs as its own process, a Kafka client of any cluster, never inside the broker. Study first: the official MCP specification and SDKs, Confluent's open-source MCP server tool set (behaviour only). Safe by default: read-only unless write tools are enabled explicitly.
 
 ### Web console
 

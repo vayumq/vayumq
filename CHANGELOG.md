@@ -30,6 +30,16 @@ All notable changes to VayuMQ are listed here. The format follows
   Schema records and names the schema that decoded them. Masking rules apply to decoded
   values.
 
+### Changed
+
+- MCP no longer runs inside the broker. `vayu start --mcp`, `--mcp-allow-writes` and
+  `--mcp-audit-log` are gone and `vayu start` refuses them. Run
+  `vayu mcp --http 127.0.0.1:9090 --bootstrap HOST:9092` instead, with `--allow-writes` and
+  `--audit-log FILE`. It connects with the global TLS and SASL flags; with a SASL login every
+  HTTP request needs that user and password as Basic auth, and all calls run as that user.
+  MCP tool calls no longer go to the broker's `--audit-log` or `__vayu_audit` topic, only to
+  `vayu mcp --audit-log`. The console no longer shows an MCP address.
+
 ## [0.4.0] - 2026-12-20
 
 Operations release: rack awareness and reading from the nearest replica, controlled shutdown,

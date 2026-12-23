@@ -1890,7 +1890,7 @@ function Connect({ info }) {
       ${info.internals && card("Prometheus", "The same counters as this page, in Prometheus text format.", `scrape_configs:\n  - job_name: vayu\n    static_configs:\n      - targets: ["${location.host}"]`)}
       ${!info.internals && (info.sasl || info.tls) && card("Client security settings", "This console connects with these settings; your apps need the same (and their own password).", [`security.protocol=${info.sasl ? (info.tls ? "SASL_SSL" : "SASL_PLAINTEXT") : "SSL"}`, info.sasl && `sasl.mechanism=${info.sasl}`, info.sasl && `sasl.username=${info.user || ""}`].filter(Boolean).join("\n"))}
       ${card("Cursor and Claude Desktop", html`Add to <code>.cursor/mcp.json</code> or <code>claude_desktop_config.json</code>.`, mcpStdio)}
-      ${info.mcp ? card("MCP over HTTP", "This broker also serves MCP at:", `http://${info.mcp}/mcp`) : info.internals && card("Metrics endpoint", "Scrape or curl it directly.", `curl ${location.origin}/metrics`)}
+      ${info.internals && card("Metrics endpoint", "Scrape or curl it directly.", `curl ${location.origin}/metrics`)}
     </div>
     ${info.kind !== "vayumq" && html`<p class="note">Scheduled messages, change capture and the live durability check are VayuMQ features, so they don't appear for this ${info.kind_label} cluster.</p>`}`;
 }

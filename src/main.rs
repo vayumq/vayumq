@@ -65,7 +65,7 @@ enum Cmd {
     Produce(cli::Produce),
     /// Print records of a topic to stdout
     Consume(cli::Consume),
-    /// MCP server on stdio so AI agents can use topics (read-only unless --allow-writes)
+    /// MCP server for AI agents on stdio, or Streamable HTTP with --http (read-only unless --allow-writes)
     Mcp(mcp::Mcp),
     /// Load-test any Kafka-compatible broker: throughput and latency percentiles
     Bench(bench::Bench),
@@ -257,15 +257,10 @@ struct Start {
     /// Write broker audit events to the internal __vayu_audit topic
     #[arg(long, env = "VAYUMQ_AUDIT_TOPIC")]
     audit_topic: bool,
-    /// Also serve MCP (Streamable HTTP) at http://ADDR/mcp; loopback only
-    #[arg(long, value_name = "ADDR", num_args = 0..=1, default_missing_value = "127.0.0.1:9093")]
-    mcp: Option<String>,
-    /// Enable MCP write tools (create_topic, delete_topic, produce, reset_group_offsets)
-    #[arg(long, requires = "mcp")]
-    mcp_allow_writes: bool,
-    /// Append one JSON line per MCP tool call (who, tool, arguments without record data, outcome)
-    #[arg(long, value_name = "FILE", requires = "mcp", env = "VAYUMQ_MCP_AUDIT_LOG")]
-    mcp_audit_log: Option<std::path::PathBuf>,
+    /// Removed in 0.5 (MCP runs as `vayu mcp --http`); kept only to refuse it with that hint
+    #[arg(long = "mcp", hide = true, aliases = ["mcp-allow-writes", "mcp-audit-log"], num_args = 0..=1,
+          default_missing_value = "", action = clap::ArgAction::Append)]
+    removed_mcp: Vec<String>,
     /// Serve the Schema Registry for Avro, Protobuf and JSON Schema (default 127.0.0.1:8081). HTTP Basic with SASL users.
     /// Non-loopback addresses require --ssl-cert, --ssl-key and a login
     #[arg(long, env = "VAYUMQ_SCHEMA_REGISTRY", value_name = "ADDR", num_args = 0..=1, default_missing_value = "127.0.0.1:8081")]
@@ -463,6 +458,7 @@ async fn main() -> anyhow::Result<()> {
 }
 
 async fn start(s: Start) -> anyhow::Result<()> {
+    refuse_removed(&s)?;
     // openraft logs every vote and heartbeat at info.
     tracing_subscriber::fmt()
         .with_env_filter(
@@ -644,29 +640,6 @@ async fn start(s: Start) -> anyhow::Result<()> {
     }
     cdc::spawn(broker.clone())?;
     txn::spawn(broker.clone());
-    // The MCP server is a Kafka client of this broker over loopback, on a listener without TLS.
-    let mcp_listener = listeners
-        .iter()
-        .find(|l| !l.protocol.tls())
-        .map(|l| (format!("127.0.0.1:{}", port_of(&l.addr).unwrap_or(9092)), l.protocol.sasl()));
-    if s.mcp.is_some() && mcp_listener.is_none() {
-        anyhow::bail!(
-            "--mcp needs a PLAINTEXT or SASL_PLAINTEXT listener to talk to the broker over loopback, e.g. --listen ...,SASL_PLAINTEXT://127.0.0.1:9094"
-        );
-    }
-    let mcp = async {
-        match (&s.mcp, mcp_listener) {
-            (Some(addr), Some((bootstrap, sasl))) => {
-                let config = s.console_config.clone().unwrap_or_else(console::default_config_path);
-                let mut opts = mcp::Opts::new(s.mcp_allow_writes, s.mcp_audit_log.as_deref(), &config)?;
-                if opts.audit.is_none() {
-                    opts.audit = sec.audit.get().cloned();
-                }
-                mcp::serve_http(addr, bootstrap, opts, sec.clone(), sasl).await
-            }
-            _ => std::future::pending().await,
-        }
-    };
     let console = async {
         match s.console.clone() {
             Some(addr) => {
@@ -674,7 +647,6 @@ async fn start(s: Start) -> anyhow::Result<()> {
                     addr,
                     allow_writes: s.console_allow_writes,
                     insecure_no_auth: s.console_insecure_no_auth,
-                    mcp: s.mcp.clone(),
                     sec: sec.clone(),
                     tls: tls.clone(),
                     config: s.console_config.clone().unwrap_or_else(console::default_config_path),
@@ -701,7 +673,6 @@ async fn start(s: Start) -> anyhow::Result<()> {
     let serve = async {
         tokio::try_join!(
             server::run(broker.clone(), listeners, sec.clone(), tls.clone()),
-            mcp,
             console,
             registry,
             http_proxy
@@ -768,7 +739,6 @@ async fn console_cmd(c: ConsoleCmd, bootstrap: &[String], security: &client::Sec
         addr: c.listen,
         allow_writes: false,
         insecure_no_auth: c.insecure_no_auth,
-        mcp: None,
         sec,
         tls,
         config,
@@ -776,6 +746,15 @@ async fn console_cmd(c: ConsoleCmd, bootstrap: &[String], security: &client::Sec
         ext: None,
     };
     console::serve(None, opts).await
+}
+
+/// `vayu start --mcp` and its flags were removed when MCP moved out of the broker process.
+fn refuse_removed(s: &Start) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        s.removed_mcp.is_empty(),
+        "MCP now runs separately: vayu mcp --http 127.0.0.1:9090 --bootstrap HOST:9092"
+    );
+    Ok(())
 }
 
 #[cfg(test)]
@@ -805,9 +784,27 @@ mod tests {
         assert!(!off.audit_topic && off.audit_log.is_none());
         let file = parse(&["--audit-log", "events.jsonl"]).unwrap();
         assert_eq!(file.audit_log.unwrap(), std::path::Path::new("events.jsonl"));
-        let topic = parse(&["--audit-topic", "--mcp", "--mcp-audit-log", "mcp.jsonl"]).unwrap();
-        assert!(topic.audit_topic && topic.mcp_audit_log.is_some());
+        assert!(parse(&["--audit-topic"]).unwrap().audit_topic);
         assert!(parse(&["--audit-log", "events", "--audit-topic"]).is_err());
         assert!(parse(&["--audit-log"]).is_err());
+    }
+
+    #[test]
+    fn start_refuses_mcp_flags() {
+        let start = |args: &[&str]| {
+            let cli = Cli::try_parse_from(["vayu", "start"].into_iter().chain(args.iter().copied())).unwrap();
+            let Cmd::Start(start) = cli.cmd else { unreachable!() };
+            refuse_removed(&start)
+        };
+        assert!(start(&["--listen", "127.0.0.1:9092"]).is_ok());
+        for args in [
+            &["--mcp"][..],
+            &["--mcp", "127.0.0.1:9093", "--listen", "127.0.0.1:9092"],
+            &["--mcp", "--mcp-allow-writes"],
+            &["--mcp-audit-log", "mcp.jsonl"],
+        ] {
+            let e = start(args).unwrap_err().to_string();
+            assert_eq!(e, "MCP now runs separately: vayu mcp --http 127.0.0.1:9090 --bootstrap HOST:9092", "{args:?}");
+        }
     }
 }

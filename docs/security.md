@@ -225,7 +225,7 @@ A denied permission check produces a line like this one.
 ```
 
 - `ts_ms` is Unix time in milliseconds. The address is the peer IP as seen by the broker,
-  which can be loopback for forwarded requests. Standalone MCP uses `stdio`.
+  which can be loopback for forwarded requests. MCP tool calls over stdio use `stdio`.
 - `sasl_login` records success or failure, including reauthentication. The resource is
   the negotiated mechanism or `unknown`. Failures use the established principal
   (`User:ANONYMOUS` before login) and a broker-defined reason. SASL credentials, proofs
@@ -239,12 +239,11 @@ A denied permission check produces a line like this one.
   requests and failed resources produce no change event. Configuration and credential
   values are omitted. Offline edits to a stopped broker are outside this stream.
 
-Built-in MCP tool calls use the broker destination unless `--mcp-audit-log FILE`
-(`VAYUMQ_MCP_AUDIT_LOG`) selects a separate file for them. Standalone `vayu mcp` keeps
-`--audit-log FILE` (`VAYU_MCP_AUDIT_LOG`). Tool events have `reason` set to `mcp` and keep
-`tool`, `transport`, `args`, `ok`, `error`, `ms` and `result_bytes`. Produce keys, values
-and header values are replaced by sizes. Other tool arguments, including search text,
-are logged. A tool call can also cause a broker change or permission check.
+`vayu mcp` runs outside the broker and writes its tool calls only to its own
+`--audit-log FILE` (`VAYU_MCP_AUDIT_LOG`), never to the broker's destination. Tool events
+have `reason` set to `mcp` and keep `tool`, `transport`, `args`, `ok`, `error`, `ms` and
+`result_bytes`. Produce keys, values and header values are replaced by sizes. Other tool
+arguments, including search text, are logged. A tool call can also cause a broker change or permission check.
 
 Delivery is best effort. Each destination has a 1,024-event queue and a background writer.
 Requests never wait for space or storage. A full queue or write failure increments

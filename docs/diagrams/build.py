@@ -265,7 +265,7 @@ def overview():
     # side services
     y2 = top + hh + 58
     d.panel(40, y2, 1120, 120, "saffron", "Built in, same binary", "layers")
-    side = [("Web console", "`--console` · live traffic over SSE, login", "chart"), ("MCP server", "`--mcp` HTTP or `vayu mcp` stdio", "bot"),
+    side = [("Web console", "`--console` · live traffic over SSE, login", "chart"), ("MCP server", "`vayu mcp` stdio or `--http`", "bot"),
             ("/metrics", "Prometheus text, lock-free counters", "pulse"), ("vayu bench", "load-test any Kafka broker", "terminal")]
     for i, (n, s, ic) in enumerate(side):
         d.box(60 + i * 275, y2 + 40, 260, 66, "saffron", n, [s], icon=ic, title_size=14)

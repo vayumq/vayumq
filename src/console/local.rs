@@ -34,7 +34,6 @@ const SAMPLE_TOPICS: usize = 200;
 pub struct Local {
     pub b: Arc<Broker>,
     pub allow_writes: bool,
-    pub mcp: Option<String>,
     pub sec: Arc<Security>,
     started: Instant,
     started_ms: i64,
@@ -47,12 +46,11 @@ pub struct Local {
 }
 
 impl Local {
-    pub fn start(b: Arc<Broker>, allow_writes: bool, mcp: Option<String>, sec: Arc<Security>) -> Arc<Local> {
+    pub fn start(b: Arc<Broker>, allow_writes: bool, sec: Arc<Security>) -> Arc<Local> {
         let (tx, rx) = watch::channel(Arc::<str>::from("{}"));
         let l = Arc::new(Local {
             b,
             allow_writes,
-            mcp,
             sec,
             started: Instant::now(),
             started_ms: client::now_ms(),
@@ -127,7 +125,6 @@ impl Local {
             "fsync_before_ack": true,
             "writes": self.allow_writes,
             "bootstrap": format!("{}:{}", self.b.host, self.b.port),
-            "mcp": self.mcp,
             "schedule_topic": schedule::TOPIC,
             "node_id": self.b.node_id,
         })
@@ -802,7 +799,7 @@ mod tests {
         let sec = Arc::new(Security::disabled());
         let audit = Arc::new(crate::audit::Audit::file(&path).unwrap());
         assert!(sec.audit.set(audit).is_ok());
-        let local = Local::start(b, true, None, sec.clone());
+        let local = Local::start(b, true, sec.clone());
         let az = Authz { sec, principal: "User:alice".into(), host: "::1".into() };
         local.create(json!({"name":"orders","configs":{"retention.ms":10000}}), &az).await.unwrap();
         local.alter_configs(2, "orders", &json!({"delete":["retention.ms"]}), &az).await.unwrap();
