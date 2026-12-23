@@ -36,8 +36,8 @@ spec:
     - name: kafka
       port: 9092
       targetPort: kafka
-    {{- if .Values.console.enabled }}
-    - name: console
-      port: 9080
-      targetPort: console
+    {{- if .Values.admin.enabled }}
+    - name: admin
+      port: 9644
+      targetPort: admin
     {{- end }}

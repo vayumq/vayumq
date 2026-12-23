@@ -46,13 +46,13 @@ handing its partitions to other replicas first.
 ## Get started
 
 ```sh
-vayu start --console
+vayu start --admin
 echo hello | vayu produce demo
 vayu consume demo --from-beginning --max-messages 1
 ```
 
-The broker listens on `localhost:9092` and the console on <http://127.0.0.1:9080>. Any Kafka client
-works too; there are examples for Python, Go, Node and Java in [`examples/`](examples/).
+The broker listens on `localhost:9092` and serves Prometheus `/metrics` on <http://127.0.0.1:9644>.
+Any Kafka client works too; there are examples for Python, Go, Node and Java in [`examples/`](examples/).
 
 ### A three-node cluster
 
@@ -89,8 +89,7 @@ metrics and upgrades.
 - **Queues.** Kafka share groups (KIP-932): each record goes to one consumer and is acknowledged on
   its own, with redelivery and a limit for poison messages. [Docs](docs/share-groups.md)
 - **Schema Registry.** `vayu start --schema-registry` serves Avro, Protobuf and JSON Schema.
-  It checks compatibility and resolves references from the replicated `_schemas` topic. The console
-  shows subjects, versions and diffs, and decodes schema-encoded records. [Guide](docs/schema-registry.md)
+  It checks compatibility and resolves references from the replicated `_schemas` topic. [Guide](docs/schema-registry.md)
 - **HTTP Proxy.** `vayu start --http-proxy` produces and consumes over HTTP with the REST Proxy v2
   API, in every schema format, as the logged-in user. [Guide](docs/http-proxy.md)
 - **Scheduled delivery.** Produce to `vayu.schedule` with a `vayu-deliver-after` header and the
@@ -102,8 +101,8 @@ metrics and upgrades.
 - **Kafka Connect and MirrorMaker 2** run against a 3-node cluster in the test suite, with a
   broker killed and the worker restarted mid-run, and every record checked at the other end.
   [Guide](docs/cdc.md)
-- **Console.** Topics, a message browser, consumer lag, offset resets and ACLs. It also runs
-  standalone against Apache Kafka and Redpanda. [Guide](https://vayumq.github.io/guides/console/)
+- **Console.** Topics, a message browser, consumer lag, offset resets and ACLs, for VayuMQ,
+  Apache Kafka and Redpanda. It runs as its own program, not inside the broker. [Guide](https://vayumq.github.io/guides/console/)
 - **Clustering.** A Raft metadata quorum with Kafka-style replication, mutual TLS between nodes,
   and adding or removing nodes online. Leaders serve clients only while they hold a
   [heartbeat lease](docs/replication.md#client-read-and-write-leases), so a paused or cut-off
@@ -133,7 +132,7 @@ metrics and upgrades.
   Monitor `vayu_audit_events_dropped_total` for delivery failures.
 - **MCP.** `vayu mcp` lets AI agents inspect any Kafka-compatible cluster. It is read-only unless
   you allow writes. [Guide](https://vayumq.github.io/guides/mcp/)
-- **Monitoring.** The built-in console serves Prometheus `/metrics`. The Grafana 11+ overview
+- **Monitoring.** `vayu start --admin` serves Prometheus `/metrics`. The Grafana 11+ overview
   covers cluster health, traffic, request latency, consumer lag and replication.
   Scrape each broker under the same Prometheus job.
   [Dashboard and metric reference](deploy/grafana/README.md)

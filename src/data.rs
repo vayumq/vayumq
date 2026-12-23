@@ -864,7 +864,6 @@ pub struct PartStats {
     pub start: i64,
     pub end: i64,
     pub bytes: u64,
-    pub segments: usize,
     pub offline: bool,
     /// [in msgs, in bytes, out msgs, out bytes] since start.
     pub rates: [u64; 4],
@@ -890,7 +889,6 @@ impl Store {
                         start: log.start,
                         end: log.hw,
                         bytes,
-                        segments: log.segs.len(),
                         offline: log.offline || log.deleted,
                         rates: p.rates.get(),
                     }
@@ -906,22 +904,6 @@ impl Store {
         let log = t.parts.get(usize::try_from(partition).ok()?)?.log.lock().unwrap();
         let epoch = log.leader_check(false).ok()?;
         (id == t.info.id && expected == epoch && !log.hw_behind_epoch_start()).then_some(log.hw)
-    }
-
-    /// Per partition: segment base offsets (empty above 200 segments) and, for compacted logs,
-    /// the cleaner checkpoint (offsets below it are cleaned). For the console's log picture.
-    pub fn partition_layout(&self, topic: &str) -> Option<Vec<(Vec<i64>, Option<i64>)>> {
-        let t = self.get(topic)?;
-        Some(
-            t.parts
-                .iter()
-                .map(|p| {
-                    let log = p.log.lock().unwrap();
-                    let bases = if log.segs.len() > 200 { vec![] } else { log.segs.iter().map(|s| s.base).collect() };
-                    (bases, compact::read_offset(&p.dir))
-                })
-                .collect(),
-        )
     }
 
     /// Traffic counters of every topic (atomics only, no log locks), summed over partitions.

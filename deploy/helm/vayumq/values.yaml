@@ -40,8 +40,9 @@ sasl:
     existingSecret: ""
     passwordKey: password
 
-console:
-  # A non-loopback console needs TLS and a SASL user for login.
+admin:
+  # Read-only HTTP admin API on port 9644 of each broker: Prometheus /metrics and JSON node
+  # facts. A non-loopback admin API needs TLS and a SASL user for login.
   enabled: false
   # Use only inside a trusted cluster network.
   insecureNoAuth: false

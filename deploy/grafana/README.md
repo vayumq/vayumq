@@ -1,8 +1,8 @@
 # VayuMQ in Grafana
 
-Enable the built-in console on each broker with `vayu start --console` to serve
-`GET /metrics`. Configure one Prometheus scrape job per cluster and list each
-broker's console address as a target. For a standalone broker, use one target.
+Start each broker with the admin API, `vayu start --admin` (127.0.0.1:9644 by default), to
+serve `GET /metrics`. Configure one Prometheus scrape job per cluster and list each
+broker's admin address as a target. For a standalone broker, use one target.
 
 ```yaml
 scrape_configs:
@@ -11,13 +11,14 @@ scrape_configs:
     scrape_interval: 15s
     static_configs:
       - targets:
-          - '127.0.0.1:9080'
+          - '127.0.0.1:9644'
 ```
 
-Use addresses reachable by Prometheus. If the console requires login, configure
-Prometheus `basic_auth` with a console user. With the broker authorizer enabled,
+Use addresses reachable by Prometheus: a non-loopback `--admin` address needs `--ssl-cert` and
+`--ssl-key` and a login, or `--admin-insecure-no-auth` on a trusted network. Once SASL users
+exist, configure Prometheus `basic_auth` with a SASL user. With the broker authorizer enabled,
 that principal needs `Describe` on the cluster. The scrape includes topic and
-consumer group names. For an HTTPS console, set `scheme: https` and configure
+consumer group names. For an HTTPS admin API, set `scheme: https` and configure
 Prometheus to trust its certificate.
 
 1. Add Prometheus as a data source in Grafana 11 or later.
@@ -70,7 +71,7 @@ to counters for rates, and aggregate request histogram buckets by
 | Metric | Type | Labels | Meaning |
 |---|---|---|---|
 | `vayu_up` | Gauge | `version` | 1 on a responding broker. Prometheus's own `up` measures scrape success. |
-| `vayu_uptime_seconds` | Gauge | | Seconds since the built-in console started. |
+| `vayu_uptime_seconds` | Gauge | | Seconds since the admin API started (with the broker). |
 | `vayu_messages_in_total` | Counter | | Records accepted for append by the produce path, including internal produce calls and accepted retries. |
 | `vayu_bytes_in_total` | Counter | | Record-batch bytes accepted by the produce path, with the same scope as messages in. |
 | `vayu_messages_out_total` | Counter | | Records in Kafka Fetch responses, including any records before the requested offset in the first returned batch. |

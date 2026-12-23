@@ -634,19 +634,10 @@ merges its files into the cluster once, when it first catches up (what the clust
 wins). A node that restarts with an old file therefore cannot bring back a user or ACL deleted
 in the meantime. Only salted SCRAM keys are stored, and log lines name users, never keys.
 
-## The built-in console on a cluster
+## Metrics on a cluster
 
-`vayu start --peers ... --console` serves the console from one node, but partitions are led and
-groups coordinated all over the cluster. Every console view and change except Prometheus
-`/metrics` and the scheduler page (both per node) is therefore a normal Kafka request sent to the
-node that owns the data, over the internal port as `rpc::FORWARD`: the request plus the console
-user's principal, answered by that node exactly as if it had come in on its own listener with
-that principal (Kafka's EnvelopeRequest, KIP-590). So every broker applies the user's ACLs, and
-the console needs no client credentials or listener of its own. It trusts the internal port the
-same way Raft and metadata proposals do: with cluster certificates only brokers can connect.
-
-Scrape every broker for [Prometheus metrics](../deploy/grafana/README.md). The active controller
-reports partition health, and each broker reports its own traffic and leader count. Each broker
+Start every node with `--admin` and scrape each one for
+[Prometheus metrics](../deploy/grafana/README.md). The active controller reports partition health, and each broker reports its own traffic and leader count. Each broker
 reports the lag of the groups it coordinates (the `__consumer_offsets` partitions it leads and has
 loaded) from committed offsets and batches high-watermark lookups
 to the relevant leaders on the internal ports. Each scrape makes fresh calls with a shared

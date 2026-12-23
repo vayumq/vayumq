@@ -10,7 +10,7 @@
 #   5. delete_topic refuses a wrong confirm and deletes with the right one.
 #   6. The audit log has one line per call, with record data redacted.
 #   tests/mcp.sh            builds target/release/vayu first; needs Docker (node:22-slim)
-# Env: PORT (default 38092; MCP on PORT+1, console on PORT+2), INSPECTOR (npm version, pinned).
+# Env: PORT (default 38092; MCP on PORT+1), INSPECTOR (npm version, pinned).
 # The npm cache lives in the Docker volume vayu-mcp-test-npm (docker volume rm it to clear).
 set -u
 cd "$(dirname "$0")/.."
@@ -27,17 +27,18 @@ trap 'exit 130' INT TERM
 fail() { echo "FAIL: $*"; echo "logs kept in $WORK"; exit 1; }
 pass() { echo "PASS: $*"; }
 
-cat > "$WORK/console.toml" <<'EOF'
+# The MCP server reads masking rules from $XDG_CONFIG_HOME/vayu/console.toml.
+mkdir -p "$WORK/vayu"
+cat > "$WORK/vayu/console.toml" <<'EOF'
 [[mask]]
 pattern = ''
 field = "card"
 topic = "orders"
 EOF
-chmod 600 "$WORK/console.toml"
+chmod 600 "$WORK/vayu/console.toml"
 
-"$VAYU" start --listen "127.0.0.1:$PORT" --advertised-host 127.0.0.1 --data-dir "$WORK/data" \
-  --mcp "127.0.0.1:$((PORT + 1))" --mcp-allow-writes --mcp-audit-log "$WORK/audit.log" \
-  --console "127.0.0.1:$((PORT + 2))" --console-config "$WORK/console.toml" > "$WORK/broker.log" 2>&1 &
+XDG_CONFIG_HOME=$WORK "$VAYU" start --listen "127.0.0.1:$PORT" --advertised-host 127.0.0.1 --data-dir "$WORK/data" \
+  --mcp "127.0.0.1:$((PORT + 1))" --mcp-allow-writes --mcp-audit-log "$WORK/audit.log" > "$WORK/broker.log" 2>&1 &
 PID=$!
 for _ in $(seq 100); do (exec 3<>"/dev/tcp/127.0.0.1/$((PORT + 1))") 2>/dev/null && break; sleep 0.1; done
 

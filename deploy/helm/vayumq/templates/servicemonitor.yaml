@@ -2,11 +2,11 @@
 # Copyright (c) 2026 Cubiconix Technologies Private Limited
 {{- $monitor := .Values.metrics.serviceMonitor }}
 {{- if $monitor.enabled }}
-{{- if not .Values.console.enabled }}
-{{- fail "metrics.serviceMonitor.enabled requires console.enabled" }}
+{{- if not .Values.admin.enabled }}
+{{- fail "metrics.serviceMonitor.enabled requires admin.enabled" }}
 {{- end }}
-{{- if and (not .Values.console.insecureNoAuth) (not $monitor.basicAuth) }}
-{{- fail "authenticated console metrics require metrics.serviceMonitor.basicAuth" }}
+{{- if and (not .Values.admin.insecureNoAuth) (not $monitor.basicAuth) }}
+{{- fail "authenticated admin metrics require metrics.serviceMonitor.basicAuth" }}
 {{- end }}
 apiVersion: monitoring.coreos.com/v1
 kind: ServiceMonitor
@@ -22,7 +22,7 @@ spec:
     matchLabels:
       {{- include "vayumq.selectorLabels" . | nindent 6 }}
   endpoints:
-    - port: console
+    - port: admin
       path: /metrics
       interval: {{ $monitor.interval | quote }}
       scheme: {{ ternary "https" "http" (not (empty .Values.tls.existingSecret)) }}

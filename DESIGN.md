@@ -61,7 +61,7 @@ governance and compliance, cross-region and migration, a commercial licence, sup
 | Security | TLS, mTLS with principal mapping, SASL PLAIN/SCRAM/OAUTHBEARER, Kerberos (when built), ACLs, topic deletion protection, audit events | SSO and RBAC for people, audit search with SIEM export and long retention, FIPS builds, field-level encryption, multi-tenancy |
 | Schemas | Schema Registry (Avro, Protobuf, JSON Schema, compatibility, `_schemas` in Confluent's format) | Schema Registry authorization, broker-side schema validation |
 | Data movement | Postgres and MySQL CDC, HTTP Proxy, works with Kafka Connect and MirrorMaker 2 | Oracle, SQL Server and DB2 CDC; offset-preserving migration and cluster linking; multi-region replication |
-| Built-ins | Scheduled topics, web console for one cluster, MCP server | |
+| Built-ins | Scheduled topics, HTTP admin API (`/metrics`), MCP server; web console as a separate program | |
 | Business | Community support (GitHub, Discord) | Commercial licence (no AGPL obligations), support with response times, BYOC, managed cloud, Indian compliance pack (RBI/SEBI) |
 
 ## How we build
@@ -84,7 +84,8 @@ governance and compliance, cross-region and migration, a commercial licence, sup
 | Built-in Postgres CDC (`vayu cdc add`): pgoutput logical replication, consistent exported snapshot, Debezium-compatible JSON, exactly-once via per-record position headers | `src/cdc/` | Postgres protocol docs; Debezium `PgOutputMessageDecoder`, `PostgresChangeRecordEmitter`, `WalPositionLocator` (Apache-2.0) |
 | Admin APIs: DescribeConfigs, IncrementalAlterConfigs, DeleteTopics, CreatePartitions, DescribeCluster | `src/admin.rs` | Kafka message specs, Tansu config handling |
 | `vayu` CLI (start, topic, produce, consume, bench, version) and its minimal Kafka client | `src/main.rs`, `src/cli.rs`, `src/client.rs`, `src/bench.rs` | Kafka tools, Iggy bench, OMB metrics |
-| Web console: built in (`vayu start --console`) or standalone for any Kafka-compatible cluster (`vayu console -b host:9092`, VayuMQ / Apache Kafka / Redpanda, several clusters switchable). Live traffic over SSE, topics (partitions, config editing), message browser (server-side filters, live tail, export), produce, groups/lag with offset reset (dry-run preview), brokers, ACL editor, Settings (clusters, display, server-side data masking) in a 0600 TOML file; enterprise hook trait (`docs/enterprise-console.md`); Prometheus `/metrics` | `src/console.rs` (HTTP, auth, routing, settings API), `src/console/{local,remote,ops,settings}.rs` (built-in backend, Kafka-protocol backend, shared scan/reset/ACL logic, settings + masking), `src/metrics.rs`, `ui/` (Preact + htm vendored, no build step) | Kafka UI (Kafbat) and AKHQ screens; MCP HTTP safety model |
+| Web console: a separate program for any Kafka-compatible cluster (`vayu console -b host:9092`, being rewritten as vayumq/console; VayuMQ / Apache Kafka / Redpanda, several clusters switchable). Live traffic over SSE, topics (partitions, config editing), message browser (server-side filters, live tail, export), produce, groups/lag with offset reset (dry-run preview), brokers, ACL editor, Settings (clusters, display, server-side data masking) in a 0600 TOML file; enterprise hook trait (`docs/enterprise-console.md`) | `src/console.rs` (HTTP, auth, routing, settings API), `src/console/{remote,ops,settings}.rs` (Kafka-protocol backend, scan/reset/ACL logic, settings + masking), `ui/` (Preact + htm vendored, no build step) | Kafka UI (Kafbat) and AKHQ screens; MCP HTTP safety model |
+| HTTP admin API (`vayu start --admin`): Prometheus `/metrics`, node overview, scheduler state and 1 s live samples, read-only | `src/admin_api.rs`, `src/metrics.rs` | Redpanda Admin API |
 | Kafka message encode/decode | `crates/vayumq-protocol` (our copy of kafka-protocol-rs, MIT/Apache) | vendored, see its README |
 | Replication: Raft metadata quorum (openraft), Kafka-style ISR / high watermark / leader epochs, failover, replicated consumer groups (docs/replication.md) | `src/cluster.rs`, `src/cluster/` (`apis.rs` reassignment and elections, `cli.rs` `vayu cluster`), `src/data/replica.rs`, `src/data/disk.rs` | KRaft `ReplicationControlManager`, `Partition.scala`, `ReplicaFetcherThread`, `LeaderEpochFileCache`, `ReassignPartitionsCommand`, `ReplicationQuotaManager` |
 
@@ -129,7 +130,7 @@ Database changes stream into topics without running a Kafka Connect cluster: `va
 
 ### Web console
 
-A modern, very lightweight UI built into the same binary: `vayu start --console` serves it, so there's no separate service like Kafka UI or AKHQ.
+A modern, very lightweight UI that runs as its own program, like Redpanda Console; the broker carries no UI. Since 0.6 it is being rewritten in a separate repository (vayumq/console), and each broker serves what the Kafka protocol does not carry (Prometheus `/metrics`, scheduler state, live samples) on its read-only admin API, `vayu start --admin`.
 
 - Lightweight: no heavy SPA framework; small bundle (target under 200 KB), fast on low-end laptops and phones; live updates over Server-Sent Events.
 - Modern look: clean, light and dark themes, keyboard-first, saffron accent from the logo.

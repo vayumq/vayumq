@@ -4,7 +4,7 @@ VayuMQ streams database changes into topics by itself: no Kafka Connect cluster,
 deployment, no extra process. One command adds a source; the broker snapshots the tables,
 then streams every committed change, as Debezium-compatible JSON.
 
-The built-in console exports [Postgres WAL lag](../deploy/grafana/README.md#metric-reference)
+The admin API's `/metrics` (`vayu start --admin`) exports [Postgres WAL lag](../deploy/grafana/README.md#metric-reference)
 for streaming connectors once the source and confirmed positions are available.
 
 ```sh

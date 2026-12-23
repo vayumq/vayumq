@@ -4,10 +4,11 @@
 //! `vayu`: the broker (`vayu start`) and its client tools in one binary. This file parses the
 //! command line (clap) and wires the broker together: data dir -> `data::Store`, groups ->
 //! `group::Coordinator`, security -> `auth::Security`, then `server::run` for the Kafka
-//! listeners plus the optional scheduler, registry, console and MCP server. See CONTRIBUTING.md for the
+//! listeners plus the optional scheduler, registry, HTTP Proxy, admin API and MCP server. See CONTRIBUTING.md for the
 //! code map (file -> responsibility -> Kafka class).
 
 mod admin;
+mod admin_api;
 mod audit;
 mod auth;
 mod banner_art;
@@ -94,7 +95,7 @@ struct Start {
     /// e.g. SASL_SSL://0.0.0.0:9093,PLAINTEXT://127.0.0.1:9092
     #[arg(long, env = "VAYUMQ_LISTEN", default_value = "0.0.0.0:9092")]
     listen: String,
-    /// TLS certificate chain (PEM) for SSL / SASL_SSL listeners and an HTTPS console
+    /// TLS certificate chain (PEM) for SSL / SASL_SSL listeners and the HTTPS servers
     #[arg(long, env = "VAYUMQ_SSL_CERT", requires = "ssl_key")]
     ssl_cert: Option<String>,
     /// TLS private key (PEM: PKCS#8, PKCS#1 or SEC1)
@@ -275,21 +276,18 @@ struct Start {
     /// require --ssl-cert, --ssl-key and a login
     #[arg(long, env = "VAYUMQ_HTTP_PROXY", value_name = "ADDR", num_args = 0..=1, default_missing_value = "127.0.0.1:8082")]
     http_proxy: Option<String>,
-    /// Serve the web console (live traffic, topics, messages, groups) and /metrics at http://ADDR.
-    /// Requires a login once SASL users exist; a non-loopback ADDR needs that login plus
-    /// --ssl-cert (HTTPS), or --console-insecure-no-auth
-    #[arg(long, value_name = "ADDR", num_args = 0..=1, default_missing_value = "127.0.0.1:9080")]
-    console: Option<String>,
-    /// Let the console create/delete topics and produce test messages
-    #[arg(long, requires = "console")]
-    console_allow_writes: bool,
-    /// Serve the console without login or TLS, on any address (trusted networks only)
-    #[arg(long, requires = "console")]
-    console_insecure_no_auth: bool,
-    /// Console settings file: other clusters to show and data-masking rules
-    /// (default ~/.config/vayu/console.toml)
-    #[arg(long, value_name = "PATH", env = "VAYU_CONSOLE_CONFIG", requires = "console")]
-    console_config: Option<std::path::PathBuf>,
+    /// Serve the read-only HTTP admin API at ADDR (default 127.0.0.1:9644): Prometheus /metrics and
+    /// JSON /v1/overview, /v1/schedule, /v1/live. HTTP Basic with SASL users once users exist; a
+    /// non-loopback ADDR needs --ssl-cert (HTTPS) and a login, or --admin-insecure-no-auth
+    #[arg(long, env = "VAYUMQ_ADMIN", value_name = "ADDR", num_args = 0..=1, default_missing_value = "127.0.0.1:9644")]
+    admin: Option<String>,
+    /// Serve the admin API without login or TLS, on any address (trusted networks only)
+    #[arg(long, requires = "admin")]
+    admin_insecure_no_auth: bool,
+    /// Removed in 0.6 (the console runs separately); kept only to refuse it with that hint
+    #[arg(long = "console", hide = true, aliases = ["console-allow-writes", "console-insecure-no-auth", "console-config"],
+          num_args = 0..=1, default_missing_value = "", action = clap::ArgAction::Append)]
+    removed_console: Vec<String>,
 }
 
 /// Mutual TLS on the internal port when cluster certificates are given; else a loud warning.
@@ -373,7 +371,7 @@ fn parse_rack(s: &str) -> Result<String, String> {
     Ok(r.to_string())
 }
 
-fn banner(listen: &str, console: Option<&str>, registry: Option<&str>, proxy: Option<&str>, data_dir: &str) {
+fn banner(listen: &str, admin: Option<&str>, registry: Option<&str>, proxy: Option<&str>, data_dir: &str) {
     use std::io::Write;
     let (tty, b, d, r) = style();
     let mut err = std::io::stderr().lock();
@@ -387,13 +385,13 @@ fn banner(listen: &str, console: Option<&str>, registry: Option<&str>, proxy: Op
     let ver = env!("CARGO_PKG_VERSION");
     let registry = registry.map(|url| format!("\n   {d}Registry{r}    {b}{url}{r}")).unwrap_or_default();
     let proxy = proxy.map(|url| format!("\n   {d}HTTP Proxy{r}  {b}{url}{r}")).unwrap_or_default();
-    let console = console.map(|c| format!("\n   {d}Console{r}     {b}{c}{r}")).unwrap_or_default();
+    let admin = admin.map(|c| format!("\n   {d}Admin API{r}   {b}{c}{r}")).unwrap_or_default();
     let _ = writeln!(
         err,
         r#"
    {b}VayuMQ {ver}{r} {d}·{r} Kafka-compatible streaming
 
-   {d}Kafka API{r}   {b}{listen}{r}{console}{registry}{proxy}
+   {d}Kafka API{r}   {b}{listen}{r}{admin}{registry}{proxy}
    {d}Data dir{r}    {data_dir}
    {d}License{r}     AGPL-3.0
    {d}By{r}          Cubiconix Technologies Private Limited
@@ -463,6 +461,7 @@ async fn main() -> anyhow::Result<()> {
 }
 
 async fn start(s: Start) -> anyhow::Result<()> {
+    refuse_removed(&s, std::env::var_os("VAYU_CONSOLE_CONFIG").is_some())?;
     // openraft logs every vote and heartbeat at info.
     tracing_subscriber::fmt()
         .with_env_filter(
@@ -538,7 +537,7 @@ async fn start(s: Start) -> anyhow::Result<()> {
             );
         }
     }
-    let console_url = s.console.as_deref().map(|a| {
+    let admin_url = s.admin.as_deref().map(|a| {
         let a = a.replace("0.0.0.0:", "localhost:");
         format!("{}://{a}", if tls.is_some() { "https" } else { "http" })
     });
@@ -546,9 +545,9 @@ async fn start(s: Start) -> anyhow::Result<()> {
         s.schema_registry.as_ref().map(|addr| format!("{}://{addr}", if tls.is_some() { "https" } else { "http" }));
     let proxy_url =
         s.http_proxy.as_ref().map(|addr| format!("{}://{addr}", if tls.is_some() { "https" } else { "http" }));
-    banner(&s.listen, console_url.as_deref(), registry_url.as_deref(), proxy_url.as_deref(), &s.data_dir);
+    banner(&s.listen, admin_url.as_deref(), registry_url.as_deref(), proxy_url.as_deref(), &s.data_dir);
     let mut ready: Vec<String> = listeners.iter().map(|l| l.addr.clone()).collect();
-    ready.extend(s.console.clone());
+    ready.extend(s.admin.clone());
     ready.extend(s.schema_registry.clone());
     ready.extend(s.http_proxy.clone());
     tokio::spawn(announce_ready(ready, port));
@@ -657,7 +656,7 @@ async fn start(s: Start) -> anyhow::Result<()> {
     let mcp = async {
         match (&s.mcp, mcp_listener) {
             (Some(addr), Some((bootstrap, sasl))) => {
-                let config = s.console_config.clone().unwrap_or_else(console::default_config_path);
+                let config = console::default_config_path();
                 let mut opts = mcp::Opts::new(s.mcp_allow_writes, s.mcp_audit_log.as_deref(), &config)?;
                 if opts.audit.is_none() {
                     opts.audit = sec.audit.get().cloned();
@@ -667,21 +666,10 @@ async fn start(s: Start) -> anyhow::Result<()> {
             _ => std::future::pending().await,
         }
     };
-    let console = async {
-        match s.console.clone() {
+    let admin = async {
+        match s.admin.as_deref() {
             Some(addr) => {
-                let opts = console::Opts {
-                    addr,
-                    allow_writes: s.console_allow_writes,
-                    insecure_no_auth: s.console_insecure_no_auth,
-                    mcp: s.mcp.clone(),
-                    sec: sec.clone(),
-                    tls: tls.clone(),
-                    config: s.console_config.clone().unwrap_or_else(console::default_config_path),
-                    extra: vec![],
-                    ext: None,
-                };
-                console::serve(Some(broker.clone()), opts).await
+                admin_api::serve(broker.clone(), addr, sec.clone(), tls.clone(), s.admin_insecure_no_auth).await
             }
             None => std::future::pending().await,
         }
@@ -702,7 +690,7 @@ async fn start(s: Start) -> anyhow::Result<()> {
         tokio::try_join!(
             server::run(broker.clone(), listeners, sec.clone(), tls.clone()),
             mcp,
-            console,
+            admin,
             registry,
             http_proxy
         )
@@ -764,18 +752,19 @@ async fn console_cmd(c: ConsoleCmd, bootstrap: &[String], security: &client::Sec
         (Some(cert), Some(key)) => Some(auth::tls::server_config(cert, key, None, auth::tls::ClientAuth::None)?),
         _ => None,
     };
-    let opts = console::Opts {
-        addr: c.listen,
-        allow_writes: false,
-        insecure_no_auth: c.insecure_no_auth,
-        mcp: None,
-        sec,
-        tls,
-        config,
-        extra,
-        ext: None,
-    };
-    console::serve(None, opts).await
+    let opts =
+        console::Opts { addr: c.listen, insecure_no_auth: c.insecure_no_auth, sec, tls, config, extra, ext: None };
+    console::serve(opts).await
+}
+
+/// `vayu start --console`, its flags and `VAYU_CONSOLE_CONFIG` were removed when the console
+/// moved out of the broker process. Refuse them so nobody silently loses the console or metrics.
+fn refuse_removed(s: &Start, console_config_env: bool) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        s.removed_console.is_empty() && !console_config_env,
+        "The console now runs separately (vayumq/console); broker metrics are on --admin ADDR"
+    );
+    Ok(())
 }
 
 #[cfg(test)]
@@ -791,6 +780,31 @@ mod tests {
             let cli = Cli::try_parse_from(["vayu", "start"].into_iter().chain(args)).unwrap();
             let Cmd::Start(start) = cli.cmd else { unreachable!() };
             assert_eq!(start.schema_registry.as_deref(), Some(expected));
+        }
+    }
+
+    #[test]
+    fn admin_flags_and_console_refused() {
+        let parse = |args: &[&str]| {
+            let cli = Cli::try_parse_from(["vayu", "start"].into_iter().chain(args.iter().copied()))?;
+            let Cmd::Start(start) = cli.cmd else { unreachable!() };
+            Ok::<_, clap::Error>(start)
+        };
+        assert_eq!(parse(&["--admin"]).unwrap().admin.as_deref(), Some("127.0.0.1:9644"));
+        assert!(parse(&["--admin", "0.0.0.0:9644", "--admin-insecure-no-auth"]).unwrap().admin_insecure_no_auth);
+        assert!(parse(&["--admin-insecure-no-auth"]).is_err());
+        let plain = parse(&["--listen", "127.0.0.1:9092"]).unwrap();
+        assert!(refuse_removed(&plain, false).is_ok());
+        let msg = "The console now runs separately (vayumq/console); broker metrics are on --admin ADDR";
+        assert_eq!(refuse_removed(&plain, true).unwrap_err().to_string(), msg);
+        for args in [
+            &["--console"][..],
+            &["--console", "127.0.0.1:9080", "--listen", "127.0.0.1:9092"],
+            &["--console", "--console-allow-writes"],
+            &["--console-insecure-no-auth"],
+            &["--console-config", "console.toml"],
+        ] {
+            assert_eq!(refuse_removed(&parse(args).unwrap(), false).unwrap_err().to_string(), msg, "{args:?}");
         }
     }
 

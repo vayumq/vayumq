@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
-# Scrape a three-broker cluster through partition and coordinator SIGKILL failover, then check
-# scheduled delivery across a standalone restart. Follows tests/failover.sh's per-node PID tracking.
+# Scrape a three-broker cluster's admin API (/metrics) through partition and coordinator SIGKILL
+# failover, then check scheduled delivery across a standalone restart. Follows tests/failover.sh's
+# per-node PID tracking.
 # Run after cargo build (override VAYU_BIN to use another binary). Needs curl and Python 3.
 set -euo pipefail
 source "$(dirname "$0")/lib-cluster.sh"
@@ -45,7 +46,7 @@ PY
 )
 client_port() { echo "${ports[3 * ($1 - 1)]}"; }
 internal_port() { echo "${ports[3 * ($1 - 1) + 1]}"; }
-console_port() { echo "${ports[3 * ($1 - 1) + 2]}"; }
+admin_port() { echo "${ports[3 * ($1 - 1) + 2]}"; }
 bootstrap() { echo "127.0.0.1:$(client_port "$1")"; }
 PEERS="1@127.0.0.1:$(internal_port 1),2@127.0.0.1:$(internal_port 2),3@127.0.0.1:$(internal_port 3)"
 
@@ -53,12 +54,11 @@ start_node() {
   local i=$1
   shift
   "$VAYU" start --listen "$(bootstrap "$i")" --advertised-host 127.0.0.1 \
-    --data-dir "$WORK/data-$i" --console "127.0.0.1:$(console_port "$i")" \
-    --console-config "$WORK/console.toml" "$@" >>"$WORK/node-$i.log" 2>&1 &
+    --data-dir "$WORK/data-$i" --admin "127.0.0.1:$(admin_port "$i")" "$@" >>"$WORK/node-$i.log" 2>&1 &
   PID[$i]=$!
 }
 start_cluster_node() { start_node "$1" --node-id "$1" --peers "$PEERS"; }
-scrape() { curl --noproxy '*' -fsS --max-time 3 "http://127.0.0.1:$(console_port "$1")/metrics" 2>/dev/null; }
+scrape() { curl --noproxy '*' -fsS --max-time 3 "http://127.0.0.1:$(admin_port "$1")/metrics" 2>/dev/null; }
 sample() { scrape "$1" | awk -v sample="$2" 'index($0, sample " ") == 1 { print $NF }'; }
 value_is() { local value; value=$(sample "$1" "$2") && [ "$value" = "$3" ]; }
 value_over() { local value; value=$(sample "$1" "$2") && [ "${value:-0}" -gt "$3" ]; }

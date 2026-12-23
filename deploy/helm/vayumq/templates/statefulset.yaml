@@ -4,12 +4,15 @@
 {{- $tls := .Values.tls }}
 {{- $sasl := .Values.sasl }}
 {{- $bootstrap := $sasl.bootstrap }}
-{{- $console := .Values.console }}
+{{- $admin := .Values.admin }}
 {{- if lt $replicas 1 }}
 {{- fail "replicas must be at least 1" }}
 {{- end }}
-{{- if and $console.enabled (not $console.insecureNoAuth) (not $tls.existingSecret) }}
-{{- fail "console.enabled requires tls.existingSecret or console.insecureNoAuth" }}
+{{- if (.Values.console).enabled }}
+{{- fail "console.* was removed: the console now runs separately (vayumq/console); broker metrics are on admin.enabled" }}
+{{- end }}
+{{- if and $admin.enabled (not $admin.insecureNoAuth) (not $tls.existingSecret) }}
+{{- fail "admin.enabled requires tls.existingSecret or admin.insecureNoAuth" }}
 {{- end }}
 {{- if and $bootstrap.existingSecret (not $bootstrap.username) }}
 {{- fail "sasl.bootstrap.existingSecret requires sasl.bootstrap.username" }}
@@ -99,11 +102,11 @@ spec:
             {{- include "vayumq.securityContext" . | nindent 12 }}
           args:
             - start
-            {{- if $console.enabled }}
-            - --console
-            - "0.0.0.0:9080"
-            {{- if $console.insecureNoAuth }}
-            - --console-insecure-no-auth
+            {{- if $admin.enabled }}
+            - --admin
+            - "0.0.0.0:9644"
+            {{- if $admin.insecureNoAuth }}
+            - --admin-insecure-no-auth
             {{- end }}
             {{- end }}
             {{- with .Values.extraArgs }}
@@ -180,10 +183,6 @@ spec:
             - name: VAYUMQ_SUPER_USERS
               value: {{ . | quote }}
             {{- end }}
-            {{- if $console.enabled }}
-            - name: VAYU_CONSOLE_CONFIG
-              value: /data/console.toml
-            {{- end }}
             {{- with .Values.extraEnv }}
             {{- toYaml . | nindent 12 }}
             {{- end }}
@@ -194,9 +193,9 @@ spec:
             - name: cluster
               containerPort: 9193
             {{- end }}
-            {{- if $console.enabled }}
-            - name: console
-              containerPort: 9080
+            {{- if $admin.enabled }}
+            - name: admin
+              containerPort: 9644
             {{- end }}
           startupProbe:
             tcpSocket:

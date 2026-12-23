@@ -24,7 +24,7 @@ it on first build), and Docker for the compatibility and crash tests.
 
 ```sh
 cargo build --release              # target/release/vayu
-target/release/vayu start --data-dir /tmp/vayu-dev --console   # broker on :9092, console on http://127.0.0.1:9080
+target/release/vayu start --data-dir /tmp/vayu-dev --admin   # broker on :9092, /metrics on http://127.0.0.1:9644
 ```
 
 Optional helpers: [`just`](https://github.com/casey/just) (`just` lists the tasks in `justfile`),
@@ -64,10 +64,11 @@ New source files start with the two-line SPDX header used everywhere else
 | `src/auth/` | SASL (PLAIN, SCRAM), ACLs, per-API authorization, TLS | `SaslServerAuthenticator`, `StandardAuthorizer`, `AclApis` |
 | `src/schedule.rs` | Scheduled (delayed) delivery through `vayu.schedule` | none in Kafka (Pulsar's delayed delivery) |
 | `src/cdc/` | Built-in Postgres CDC: replication client, pgoutput decoder, Debezium-style events, exactly-once resume | Debezium PostgreSQL connector (Kafka Connect) |
-| `src/console.rs`, `src/console/*.rs`, `ui/` | Web console (built-in and standalone `vayu console`) | Kafka UI / AKHQ |
+| `src/console.rs`, `src/console/*.rs`, `ui/` | Web console (`vayu console`, moving to the separate vayumq/console) | Kafka UI / AKHQ |
+| `src/admin_api.rs` | Read-only HTTP admin API (`vayu start --admin`): `/metrics`, node facts | Redpanda Admin API |
 | `src/mcp.rs` | MCP server for AI agents | none |
 | `src/client.rs`, `src/cli.rs`, `src/bench.rs` | Small Kafka client, CLI commands, load generator | `kafka-console-*`, `kafka-producer-perf-test` |
-| `src/metrics.rs` | Lock-free counters for the console and `/metrics` | Kafka metrics |
+| `src/metrics.rs` | Lock-free counters for the admin API and `/metrics` | Kafka metrics |
 | `examples/`, `compat/`, `tests/`, `bench/`, `docs/proof/` | Example clients, client matrix, crash/fuzz tests, scoreboard, proof scripts and raw output | |
 
 Every source file starts with a `//!` comment: what it does, which Kafka classes it follows and
