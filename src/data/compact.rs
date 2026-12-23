@@ -338,7 +338,7 @@ pub(super) fn read_offset(dir: &Path) -> Option<i64> {
 /// One cleaning pass over the partition if it is dirty enough (Cleaner.doClean). Returns whether it cleaned.
 fn clean(p: &Partition, now: i64) -> io::Result<bool> {
     // Never past the segment the recovery checkpoint names: it may be resumed mid-file after a crash.
-    let ckpt_base = p.ckpt.lock().unwrap().1;
+    let ckpt_base = p.ckpt.lock().unwrap().2;
     let (cfg, segs, hw, last_batches, aborted_txns) = {
         let log = p.log.lock().unwrap();
         if log.deleted || !log.cfg.compact {

@@ -317,7 +317,7 @@ impl Store {
         for (i, p) in t.parts.iter().enumerate() {
             // Stop in-flight appends and checkpoints from writing into the dir (or a recreated one).
             p.log.lock().unwrap().deleted = true;
-            *p.ckpt.lock().unwrap() = (i64::MAX, i64::MAX);
+            *p.ckpt.lock().unwrap() = (i64::MAX, i64::MAX, i64::MAX);
             fs::remove_dir_all(self.dir.join(format!("{name}-{i}")))?;
         }
         Ok(())

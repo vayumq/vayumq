@@ -512,6 +512,37 @@ async fn retention_deletes_segments_and_moves_log_start() {
     fs::remove_dir_all(&dir).unwrap();
 }
 
+/// UnifiedLog.truncateTo resets the recovery point under the log lock. `checkpoint` captures
+/// under the log lock, then fsyncs and writes without it; a follower truncation in between used
+/// to let the stale checkpoint land (its guard compared offsets, and truncation lowers them). After
+/// a crash the log resumed inside a different batch: offsets 1..4 lost, the log end past garbage.
+#[tokio::test]
+async fn checkpoint_captured_before_a_truncation_is_not_written() {
+    let dir = tmpdir("ckpt-truncated");
+    let p = Arc::new(Partition::open(&dir, cfg(1 << 20)).unwrap());
+    for _ in 0..3 {
+        append(&p, &batch(-1, -1, -1, 1, 100)).await.unwrap();
+    }
+    let (key, stale, _) = p.capture_checkpoint().unwrap();
+    p.truncate_to(1).unwrap(); // a diverged tail; the new leader's batches are bigger
+    for _ in 0..4 {
+        append(&p, &batch(-1, -1, -1, 3, 100)).await.unwrap();
+    }
+    p.write_checkpoint(key, &stale).unwrap(); // checkpoint() resumes after its fsync
+    let end = p.log.lock().unwrap().next;
+    drop(p);
+    let p = Partition::open(&dir, cfg(1 << 20)).unwrap(); // crash + restart
+    let (_, data) = p.read_upto(0, 1 << 20, true, Upto::End).unwrap();
+    let mut offsets = vec![];
+    let mut at = 0;
+    while at + HEADER <= data.len() {
+        offsets.push(i64_at(&data, at));
+        at += 12 + i32_at(&data, at + 8) as usize;
+    }
+    assert_eq!((p.log.lock().unwrap().next, offsets), (end, vec![0, 1, 4, 7, 10]));
+    fs::remove_dir_all(&dir).unwrap();
+}
+
 #[tokio::test]
 async fn recovery_scans_only_after_checkpoint() {
     let dir = tmpdir("ckpt");

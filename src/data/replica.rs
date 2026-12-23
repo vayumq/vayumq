@@ -642,6 +642,10 @@ impl Partition {
         }
         log.epochs.retain(|e| e.1 < offset);
         save_epochs(&self.dir, &log.epochs)?;
+        // Held until the reopen: a checkpoint captured before this point (fsyncing outside the
+        // log lock) is refused, and none lands between removing the file and reopening.
+        let mut ckpt = self.ckpt.lock().unwrap();
+        ckpt.0 += 1;
         match fs::remove_file(self.dir.join(CHECKPOINT)) {
             Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
             _ => File::open(&self.dir)?.sync_all()?,
@@ -651,7 +655,8 @@ impl Partition {
         new.repl = log.repl.take();
         new.hw = log.hw.min(new.next);
         *log = new;
-        *self.ckpt.lock().unwrap() = fresh.ckpt.into_inner().unwrap();
+        let (_, next, base) = fresh.ckpt.into_inner().unwrap();
+        (ckpt.1, ckpt.2) = (next, base);
         Ok(())
     }
 }

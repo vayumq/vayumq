@@ -34,6 +34,8 @@ All notable changes to VayuMQ are listed here. The format follows
 
 - Replication: while a replica was joining the ISR, the leader's high watermark did not wait
   for it, so acknowledged records could be lost if the leader then failed.
+- Storage: a recovery checkpoint taken just before a follower truncated its log could still be
+  written after it, so a crash then could lose records or leave a corrupt log.
 
 ## [0.4.0] - 2026-12-20
 
