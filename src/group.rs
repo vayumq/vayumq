@@ -303,14 +303,26 @@ impl Coordinator {
     /// A transaction marker for offsets partition `p` (Kafka: GroupCoordinator.completeTransaction):
     /// the producer's pending transactional commits there apply or are dropped. Err is the error
     /// for the marker's sender: this node is not its (loaded) coordinator, or the write failed.
-    pub async fn complete_txn(&self, b: &Broker, pid: i64, commit: bool, p: i32) -> Result<(), i16> {
+    pub async fn complete_txn(
+        &self,
+        b: &Broker,
+        pid: i64,
+        epoch: i16,
+        tv2: bool,
+        commit: bool,
+        p: i32,
+    ) -> Result<(), i16> {
         if partition_not_served(b, p).is_some() {
             return Err(NOT_LEADER_OR_FOLLOWER);
         }
-        self.offsets.end_txn(pid, commit, p).await.map_err(|e| {
-            tracing::warn!("ending transaction of producer {pid} in the offsets log: {e}");
-            NOT_LEADER_OR_FOLLOWER
-        })
+        match self.offsets.end_txn(pid, epoch, tv2, commit, p).await {
+            Ok(0) => Ok(()),
+            Ok(code) => Err(code),
+            Err(e) => {
+                tracing::warn!("ending transaction of producer {pid} in the offsets log: {e}");
+                Err(NOT_LEADER_OR_FOLLOWER)
+            }
+        }
     }
 
     /// The leader epoch partition `p` was loaded in, if it is loaded here.
@@ -877,7 +889,7 @@ pub async fn txn_offset_commit(b: &Arc<Broker>, r: TxnOffsetCommitRequest, v: i1
         topics.push(TxnOffsetCommitResponseTopic::default().with_name(t.name).with_partitions(parts));
     }
     if !entries.is_empty()
-        && let Err(e) = b.groups.offsets.txn_commit(r.producer_id.0, &group, entries).await
+        && let Err(e) = b.groups.offsets.txn_commit(r.producer_id.0, r.producer_epoch, &group, entries).await
     {
         tracing::error!("persist transactional offsets for group {group}: {e}");
         for p in topics.iter_mut().flat_map(|t| t.partitions.iter_mut()).filter(|p| p.error_code == 0) {

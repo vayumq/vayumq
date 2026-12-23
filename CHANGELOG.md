@@ -36,6 +36,8 @@ All notable changes to VayuMQ are listed here. The format follows
   for it, so acknowledged records could be lost if the leader then failed.
 - Storage: a recovery checkpoint taken just before a follower truncated its log could still be
   written after it, so a crash then could lose records or leave a corrupt log.
+- Transactions: a late abort marker from an earlier transaction could drop the consumer offsets
+  that the next transaction of the same producer had committed.
 
 ## [0.4.0] - 2026-12-20
 

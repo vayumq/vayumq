@@ -589,7 +589,7 @@ async fn write_markers(
 ) -> Vec<i16> {
     let writes = parts.iter().map(|(t, p)| async move {
         if t == OFFSETS_TOPIC {
-            return b.groups.complete_txn(b, pid, commit, *p).await.err().unwrap_or(0);
+            return b.groups.complete_txn(b, pid, epoch, tv2, commit, *p).await.err().unwrap_or(0);
         }
         b.store.write_marker(t, *p, pid, epoch, coord_epoch, commit, tv2, WRITE_TIMEOUT).await
     });

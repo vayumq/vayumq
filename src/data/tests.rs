@@ -1195,7 +1195,7 @@ async fn standalone_metrics_report_lag_health_and_available_cdc() {
         )
         .await
         .unwrap();
-    b.groups.offsets().txn_commit(12, "pending", vec![commit("metrics-test", 0, 1)]).await.unwrap();
+    b.groups.offsets().txn_commit(12, 0, "pending", vec![commit("metrics-test", 0, 1)]).await.unwrap();
     {
         let mut statuses = STATUS.lock().unwrap();
         statuses.insert(
