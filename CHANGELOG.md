@@ -78,6 +78,8 @@ tested under load.
 
 ### Fixed
 
+- Console: the newest (or oldest) messages of a topic with several partitions, without a filter,
+  showed only the first partition.
 - Share groups: when a share coordinator was down or moving, a failed write of a share
   partition's state after a lock expired or a member left was not retried, so the stored
   state (what a new leader loads and `kafka-share-groups.sh --describe` shows) could stay
