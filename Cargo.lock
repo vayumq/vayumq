@@ -2406,6 +2406,29 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "uuid",
+ "vayumq-client",
+ "vayumq-protocol",
+ "zstd",
+]
+
+[[package]]
+name = "vayumq-client"
+version = "0.4.0"
+dependencies = [
+ "anyhow",
+ "base64 0.23.1",
+ "bytes",
+ "clap",
+ "crc32c",
+ "flate2",
+ "lz4_flex",
+ "ring",
+ "rustls",
+ "rustls-pki-types",
+ "serde",
+ "snap",
+ "tokio",
+ "tokio-rustls",
  "vayumq-protocol",
  "zstd",
 ]

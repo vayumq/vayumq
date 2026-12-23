@@ -3,7 +3,7 @@
 
 //! A cluster the console reaches over the Kafka protocol only (`vayu console`): Apache Kafka,
 //! Redpanda, VayuMQ or anything else that speaks Kafka.
-//! Uses our own client (client.rs, TLS + SASL) with one connection per broker, requests routed
+//! Uses our own client (crates/vayumq-client, TLS + SASL) with one connection per broker, requests routed
 //! to partition leaders and group coordinators as Kafka's AdminClient does
 //! (reference/kafka/clients/.../admin/KafkaAdminClient.java: ListOffsets to leaders, group APIs
 //! to the coordinator found with FindCoordinator, ListGroups to every broker).

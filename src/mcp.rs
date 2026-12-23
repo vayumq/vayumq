@@ -3,7 +3,7 @@
 
 //! `vayu mcp`: a Model Context Protocol server so AI agents (Claude Code, Claude
 //! Desktop, Cursor, ...) can inspect and use topics. It is a Kafka client
-//! (`client.rs`) against `--bootstrap`, so it works with VayuMQ and with any
+//! (crates/vayumq-client) against `--bootstrap`, so it works with VayuMQ and with any
 //! Kafka-compatible broker. Transports: stdio (`vayu mcp`) and Streamable HTTP on
 //! loopback (`vayu mcp --http ADDR`), both from the official `rmcp` SDK.
 //!

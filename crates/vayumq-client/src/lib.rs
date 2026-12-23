@@ -1,12 +1,15 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Copyright (c) 2026 Cubiconix Technologies Private Limited
 
-//! Minimal Kafka client used by the `vayu` CLI and `vayu bench`: one TCP
-//! connection, ApiVersions negotiation, request/response framing, and RecordBatch v2
-//! encode/decode via the kafka-protocol crate. Not a general client library.
+//! Minimal Kafka client used by the `vayu` CLI, `vayu bench`, the console and connectors: one TCP
+//! connection, ApiVersions negotiation, TLS and SASL, request/response framing, and RecordBatch
+//! v2 encode/decode via the kafka-protocol crate. Not a general client library.
 //!
-//! Limit: one connection; `vayu produce/consume` route to partition leaders themselves
-//! (cli.rs `Leaders`, which also retries a leader change).
+//! Limit: one connection; callers route to partition leaders themselves (the broker's cli.rs
+//! `Leaders`, which also retries a leader change).
+
+pub mod scram;
+pub mod tls;
 
 use std::collections::HashMap;
 use std::sync::{Arc, OnceLock};
@@ -21,8 +24,6 @@ use kafka_protocol::records::{
 };
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader, BufWriter};
 use tokio::net::TcpStream;
-
-use crate::auth::scram;
 
 /// Highest version we speak per API. Fetch/Produce stay below the topic-id-only
 /// versions (13+) so requests can name topics.
@@ -109,7 +110,7 @@ pub fn security_from(a: &SecurityArgs) -> Result<Security> {
         let ca =
             a.ca.as_deref()
                 .ok_or_else(|| anyhow!("--tls needs --ca <PEM> (the CA that signed the broker's certificate)"))?;
-        Some(crate::auth::tls::client_config(ca, a.cert.as_deref(), a.key.as_deref())?)
+        Some(tls::client_config(ca, a.cert.as_deref(), a.key.as_deref())?)
     } else {
         None
     };
@@ -618,7 +619,7 @@ pub fn decode(data: Bytes) -> Result<Vec<Record>> {
 
 /// Return the next fetch offset even for compacted batches with no surviving records.
 /// Kafka DefaultRecordBatch.lastOffset is baseOffset + lastOffsetDelta.
-pub(crate) fn decode_with_end(mut data: Bytes) -> Result<(Vec<Record>, Option<i64>)> {
+pub fn decode_with_end(mut data: Bytes) -> Result<(Vec<Record>, Option<i64>)> {
     let mut next = None;
     let mut whole = 0;
     while data.len() - whole >= 12 {

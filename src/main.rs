@@ -15,7 +15,6 @@ mod banner_art;
 mod bench;
 mod cdc;
 mod cli;
-mod client;
 mod cluster;
 mod console;
 mod coord_log;
@@ -35,6 +34,8 @@ mod txn;
 use std::sync::Arc;
 
 use clap::{Parser, Subcommand};
+/// The Kafka client (crates/vayumq-client), as `crate::client` for the CLI, console, MCP and tests.
+use vayumq_client as client;
 
 /// VayuMQ - Kafka-compatible streaming. One binary: broker, CLI and benchmark.
 #[derive(Parser)]

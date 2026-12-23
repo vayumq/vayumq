@@ -67,7 +67,7 @@ New source files start with the two-line SPDX header used everywhere else
 | `src/console.rs`, `src/console/*.rs`, `ui/` | Web console (`vayu console`, moving to the separate vayumq/console) | Kafka UI / AKHQ |
 | `src/admin_api.rs` | Read-only HTTP admin API (`vayu start --admin`): `/metrics`, node facts | Redpanda Admin API |
 | `src/mcp.rs` | MCP server for AI agents | none |
-| `src/client.rs`, `src/cli.rs`, `src/bench.rs` | Small Kafka client, CLI commands, load generator | `kafka-console-*`, `kafka-producer-perf-test` |
+| `crates/vayumq-client`, `src/cli.rs`, `src/bench.rs` | Small Kafka client (a library crate, `crate::client` in the broker), CLI commands, load generator | `kafka-console-*`, `kafka-producer-perf-test` |
 | `src/metrics.rs` | Lock-free counters for the admin API and `/metrics` | Kafka metrics |
 | `examples/`, `compat/`, `tests/`, `bench/`, `docs/proof/` | Example clients, client matrix, crash/fuzz tests, scoreboard, proof scripts and raw output | |
 
