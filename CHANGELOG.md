@@ -30,6 +30,11 @@ All notable changes to VayuMQ are listed here. The format follows
   Schema records and names the schema that decoded them. Masking rules apply to decoded
   values.
 
+### Fixed
+
+- Replication: while a replica was joining the ISR, the leader's high watermark did not wait
+  for it, so acknowledged records could be lost if the leader then failed.
+
 ## [0.4.0] - 2026-12-20
 
 Operations release: rack awareness and reading from the nearest replica, controlled shutdown,

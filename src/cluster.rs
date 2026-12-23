@@ -1602,12 +1602,20 @@ pub fn run(b: Arc<Broker>, listener: tokio::net::TcpListener, sec: Arc<crate::au
         let mut last_save = Instant::now();
         loop {
             for (topic, partition, leader_epoch, epoch, isr) in b2.store.isr_proposals() {
-                let c = c2.clone();
-                let cmd = Cmd::AlterIsr { topic, partition, leader: c.me, leader_epoch, epoch, isr };
+                let (b, c) = (b2.clone(), c2.clone());
+                let cmd = Cmd::AlterIsr {
+                    topic: topic.clone(),
+                    partition,
+                    leader: c.me,
+                    leader_epoch,
+                    epoch,
+                    isr: isr.clone(),
+                };
                 tokio::spawn(async move {
                     tracing::info!("ISR change: {cmd}");
                     if let Err((code, msg)) = c.propose(cmd).await {
                         tracing::info!("ISR change refused: {code} {msg}");
+                        b.store.isr_refused(&topic, partition, leader_epoch, epoch, &isr, code);
                     }
                 });
             }

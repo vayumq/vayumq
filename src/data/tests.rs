@@ -2005,7 +2005,7 @@ mod replication {
         l.note_fetch(&fetch(3, 0, 5, 0)).unwrap(); // caught up as it fetched...
         lead(&l, 2).await; // ...and the producer moved on
         l.note_fetch(&fetch(2, 0, 7, 0)).unwrap();
-        assert_eq!(hw(&l), 7);
+        assert_eq!(hw(&l), 5, "3 is about to join: the high watermark waits for it");
         assert_eq!(l.isr_proposal(Instant::now()), Some((0, 1, vec![1, 2, 3])));
         // A follower whose last fetch was long ago (a node that died) does not join.
         let l = part("repl-isr-stale", "1");
@@ -2159,6 +2159,84 @@ mod replication {
             assert_eq!(p.check_leader(-1), Err(NOT_LEADER_OR_FOLLOWER));
         }
         assert_eq!(store.alloc_producer_id().unwrap(), 1 << 40, "node 1's producer ids");
+    }
+
+    /// Partition.maybeIncrementLeaderHW with maximalIsr: while an ISR expansion is in flight the
+    /// high watermark waits for the joining replica. Before, it moved on the committed ISR alone
+    /// and the controller then committed an ISR member that lacked acknowledged records.
+    #[tokio::test]
+    async fn hw_waits_for_pending_isr_expansion() {
+        let l = part("repl-maximal-expand", "1");
+        l.set_state(1, &st(Role::Leader, 0, 1, &[1]), None).unwrap();
+        lead(&l, 1).await;
+        l.note_fetch(&fetch(2, 0, 1, 0)).unwrap();
+        assert_eq!(l.isr_proposal(Instant::now()), Some((0, 1, vec![1, 2])));
+        lead(&l, 5).await; // 2 stalls; writes go on
+        assert_eq!(hw(&l), 1, "the joining replica holds the high watermark");
+        l.set_state(1, &st(Role::Leader, 0, 2, &[1, 2]), None).unwrap();
+        assert_eq!(hw(&l), 1, "committed ISR member 2 is at 1");
+        l.note_fetch(&fetch(2, 0, 6, 0)).unwrap();
+        assert_eq!(hw(&l), 6);
+    }
+
+    /// Kafka's shouldWaitForReplicaToJoinIsr: a caught-up replica about to join holds the high
+    /// watermark before its expansion is sent (the ISR check runs on a timer here, and writes in
+    /// between must not pass the joiner).
+    #[tokio::test]
+    async fn hw_waits_for_replica_about_to_join() {
+        let l = part("repl-maximal-tick", "1");
+        l.set_state(1, &st(Role::Leader, 0, 1, &[1]), None).unwrap();
+        lead(&l, 1).await;
+        l.note_fetch(&fetch(2, 0, 1, 0)).unwrap();
+        lead(&l, 3).await;
+        assert_eq!(hw(&l), 1);
+        assert_eq!(l.isr_proposal(Instant::now()), Some((0, 1, vec![1, 2])));
+    }
+
+    /// PendingShrinkIsr.maximalIsr is the old ISR: with one proposal that drops a lagging member
+    /// and adds a caught-up one, the high watermark waits for both until it commits.
+    #[tokio::test]
+    async fn hw_waits_for_shrink_and_expand_in_one_proposal() {
+        let l = part("repl-maximal-both", "1");
+        l.set_state(1, &st(Role::Leader, 0, 1, &[1, 2]), None).unwrap();
+        lead(&l, 2).await;
+        l.note_fetch(&fetch(2, 0, 1, 0)).unwrap();
+        l.note_fetch(&fetch(3, 0, 1, 0)).unwrap();
+        l.log.lock().unwrap().repl.as_mut().unwrap().followers.get_mut(&2).unwrap().caught_up =
+            Instant::now() - REPLICA_LAG_MAX - Duration::from_secs(1);
+        l.note_fetch(&fetch(3, 0, 2, 0)).unwrap();
+        assert_eq!(l.isr_proposal(Instant::now()), Some((0, 1, vec![1, 3])));
+        lead(&l, 2).await;
+        l.note_fetch(&fetch(3, 0, 4, 0)).unwrap();
+        assert_eq!(hw(&l), 1, "2 is still in the committed ISR");
+        l.set_state(1, &st(Role::Leader, 0, 2, &[1, 3]), None).unwrap();
+        assert_eq!(hw(&l), 4);
+    }
+
+    /// Partition.handleAlterPartitionError: INELIGIBLE_REPLICA means the change was not applied,
+    /// so the leader goes back to the committed ISR; any other answer (or none) waits for
+    /// metadata, and the same change is sent again after the retry time.
+    #[tokio::test]
+    async fn refused_isr_expansion_releases_the_high_watermark() {
+        let l = part("repl-maximal-refused", "1");
+        l.set_state(1, &st(Role::Leader, 0, 1, &[1]), None).unwrap();
+        lead(&l, 1).await;
+        l.note_fetch(&fetch(2, 0, 1, 0)).unwrap();
+        assert_eq!(l.isr_proposal(Instant::now()), Some((0, 1, vec![1, 2])));
+        // 2 stops fetching: no longer about to join, but the change is in flight.
+        l.log.lock().unwrap().repl.as_mut().unwrap().followers.get_mut(&2).unwrap().last_fetch =
+            Instant::now() - JOIN_FETCH_AGE - Duration::from_secs(1);
+        lead(&l, 2).await;
+        assert_eq!(hw(&l), 1);
+        let retry = Instant::now() + ALTER_RETRY + Duration::from_secs(1);
+        assert_eq!(l.isr_proposal(retry), Some((0, 1, vec![1, 2])), "unanswered: the same change again");
+        l.isr_refused(0, 1, &[1, 2], 108); // INVALID_UPDATE_VERSION
+        assert_eq!(hw(&l), 1, "may have been applied: wait for metadata");
+        l.isr_refused(0, 0, &[1, 2], 107); // INELIGIBLE_REPLICA, for an older partition epoch
+        assert_eq!(hw(&l), 1, "an older partition epoch says nothing about this one");
+        l.isr_refused(0, 1, &[1, 2], 107);
+        assert_eq!(hw(&l), 3);
+        assert_eq!(l.isr_proposal(retry + ALTER_RETRY), None);
     }
 }
 
