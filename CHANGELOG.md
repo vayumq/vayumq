@@ -38,6 +38,9 @@ All notable changes to VayuMQ are listed here. The format follows
   written after it, so a crash then could lose records or leave a corrupt log.
 - Transactions: a late abort marker from an earlier transaction could drop the consumer offsets
   that the next transaction of the same producer had committed.
+- Compaction: a compressed batch with a wrong record length, which produce accepts, made the
+  cleaner panic and stop compacting every partition after it. Such a partition is now logged and
+  skipped, and the others are still compacted.
 
 ## [0.4.0] - 2026-12-20
 

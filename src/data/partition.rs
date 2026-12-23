@@ -170,6 +170,9 @@ pub(super) struct Partition {
     pub(super) rates: crate::metrics::Rates,
     /// Woken when `hw` moves or the replication role changes (acks=all waits on it).
     pub(super) hw_moved: Notify,
+    /// Compaction failed on bad data or panicked here: the cleaner skips this partition from
+    /// now on (LogCleanerManager.markPartitionUncleanable).
+    pub(super) uncleanable: std::sync::atomic::AtomicBool,
 }
 
 impl Partition {
@@ -339,6 +342,7 @@ impl Partition {
             ckpt: Mutex::new((0, -1, -1)),
             rates: Default::default(),
             hw_moved: Notify::new(),
+            uncleanable: Default::default(),
         };
         let log = p.log.lock().unwrap();
         match ckpt_key {
