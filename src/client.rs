@@ -222,7 +222,7 @@ impl Conn {
     }
 
     /// SaslHandshake v1 + SaslAuthenticate (Kafka SaslClientAuthenticator).
-    async fn authenticate(&mut self, mech: &str, user: &str, pass: &str) -> Result<()> {
+    pub async fn authenticate(&mut self, mech: &str, user: &str, pass: &str) -> Result<()> {
         if !self.supports::<SaslHandshakeRequest>() || !self.supports::<SaslAuthenticateRequest>() {
             bail!("broker does not offer SASL (SaslHandshake v1 / SaslAuthenticate)");
         }

@@ -9,9 +9,9 @@
 #      then reports the group's lag with no consumers running as critical.
 #   5. delete_topic refuses a wrong confirm and deletes with the right one.
 #   6. The audit log has one line per call, with record data redacted.
-#   7. With a SASL login, HTTP requests need that user and password (Basic).
+#   7. With SASL, each HTTP Basic user runs as itself: ACLs let one user read a topic, not another.
 #   tests/mcp.sh            builds target/release/vayu first; needs Docker (node:22-slim)
-# Env: PORT (default 38092; MCP on PORT+1), INSPECTOR (npm version, pinned).
+# Env: PORT (default 38092; MCP on PORT+1 and +2, a SASL broker on PORT+3), INSPECTOR (npm version, pinned).
 # The npm cache lives in the Docker volume vayu-mcp-test-npm (docker volume rm it to clear).
 set -u
 cd "$(dirname "$0")/.."
@@ -123,16 +123,56 @@ grep -q -e 4111-0000-0000-0031 -e '"order": 31' "$WORK/audit.log" && fail "recor
 [ "$(stat -c %a "$WORK/audit.log")" = 600 ] || fail "audit log is not mode 600"
 pass "audit log: $lines entries, refusals included, no record data, mode 600"
 
-# With a SASL login, every HTTP request must send that same user and password as Basic auth.
-VAYU_PASSWORD=s3cret "$VAYU" mcp --http "127.0.0.1:$((PORT + 2))" -b "127.0.0.1:$PORT" \
-  --sasl-mechanism PLAIN --username agent > "$WORK/mcp-auth.log" 2>&1 &
+# With SASL, each HTTP request's Basic login becomes that user's own cluster login, so ACLs apply
+# per user: a SASL broker with ACLs where alice may read topic secret and bob may not.
+SP=$((PORT + 3))
+for u in admin alice bob; do
+  VAYU_USER_PASSWORD=$u-pw "$VAYU" user add "$u" --data-dir "$WORK/sasl" &>/dev/null || fail "add user $u"
+done
+"$VAYU" start --listen "SASL_PLAINTEXT://127.0.0.1:$SP" --advertised-host 127.0.0.1 --data-dir "$WORK/sasl" \
+  --authorizer --super-users User:admin > "$WORK/sasl-broker.log" 2>&1 &
+PIDS+=($!)
+for _ in $(seq 100); do (exec 3<>"/dev/tcp/127.0.0.1/$SP") 2>/dev/null && break; sleep 0.1; done
+admin() { VAYU_PASSWORD=admin-pw "$VAYU" "$@" -b "127.0.0.1:$SP" --sasl-mechanism SCRAM-SHA-512 --username admin; }
+admin topic create secret >/dev/null || fail "create secret"
+echo '{"pin": 1234}' | admin produce secret || fail "produce to secret"
+admin acl add --allow-principal User:alice --operation Read --operation Describe --topic secret &>/dev/null ||
+  fail "acl for alice"
+VAYU_PASSWORD=admin-pw "$VAYU" mcp --http "127.0.0.1:$((PORT + 2))" -b "127.0.0.1:$SP" \
+  --sasl-mechanism SCRAM-SHA-512 --username admin > "$WORK/mcp-auth.log" 2>&1 &
 PIDS+=($!)
 for _ in $(seq 100); do (exec 3<>"/dev/tcp/127.0.0.1/$((PORT + 2))") 2>/dev/null && break; sleep 0.1; done
-init='{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"t","version":"1"}}}'
-status() { curl -s -o /dev/null -w '%{http_code}' "$@" -H 'Content-Type: application/json' \
-  -H 'Accept: application/json, text/event-stream' -d "$init" "http://127.0.0.1:$((PORT + 2))/mcp"; }
-[ "$(status)" = 401 ] || fail "no login accepted"
-[ "$(status -u agent:wrong)" = 401 ] || fail "wrong password accepted"
-[ "$(status -u agent:s3cret)" = 200 ] || fail "right login refused"
-pass "HTTP login: none and wrong refused (401), the configured SASL user accepted"
+# as USER:PASS TOOL ARGS -> "401", or the tool result: {"error": bool, "text": ...}
+as() {
+  python3 - "http://127.0.0.1:$((PORT + 2))/mcp" "$@" <<'PY'
+import base64, json, sys, urllib.error, urllib.request
+url, login, tool, args = sys.argv[1:]
+hdr = {"Content-Type": "application/json", "Accept": "application/json, text/event-stream"}
+if login:
+    hdr["Authorization"] = "Basic " + base64.b64encode(login.encode()).decode()
+def post(body):
+    r = urllib.request.urlopen(urllib.request.Request(url, json.dumps(body).encode(), hdr))
+    data = [l[5:] for l in r.read().decode().splitlines() if l.startswith("data:") and l[5:].strip()]
+    return r, json.loads(data[-1]) if data else None
+try:
+    r, _ = post({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {
+        "protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "t", "version": "1"}}})
+except urllib.error.HTTPError as e:
+    print(e.code); sys.exit()
+hdr["Mcp-Session-Id"] = r.headers["Mcp-Session-Id"]
+post({"jsonrpc": "2.0", "method": "notifications/initialized"})
+_, res = post({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": tool, "arguments": json.loads(args)}})
+res = res["result"]
+print(json.dumps({"error": bool(res.get("isError")), "text": res["content"][0]["text"]}))
+PY
+}
+read_secret='{"topic": "secret", "from_beginning": true}'
+[ "$(as "" consume "$read_secret")" = 401 ] || fail "no login accepted"
+[ "$(as bob:wrong consume "$read_secret")" = 401 ] || fail "wrong password accepted"
+out=$(as alice:alice-pw consume "$read_secret")
+echo "$out" | grep -q '"error": false' && echo "$out" | grep -q 1234 || fail "alice cannot read secret: $out"
+out=$(as bob:bob-pw consume "$read_secret")
+echo "$out" | grep -q '"error": true' || fail "bob read secret: $out"
+echo "$out" | grep -q 1234 && fail "bob saw the record: $out"
+pass "HTTP logins per user: none and wrong refused (401); ACLs let alice read secret and deny bob"
 rm -rf "$WORK"

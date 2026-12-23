@@ -257,7 +257,7 @@ struct Start {
     /// Write broker audit events to the internal __vayu_audit topic
     #[arg(long, env = "VAYUMQ_AUDIT_TOPIC")]
     audit_topic: bool,
-    /// Removed in 0.5 (MCP runs as `vayu mcp --http`); kept only to refuse it with that hint
+    /// Removed in 0.6 (MCP runs as `vayu mcp --http`); kept only to refuse it with that hint
     #[arg(long = "mcp", hide = true, aliases = ["mcp-allow-writes", "mcp-audit-log"], num_args = 0..=1,
           default_missing_value = "", action = clap::ArgAction::Append)]
     removed_mcp: Vec<String>,
@@ -458,7 +458,7 @@ async fn main() -> anyhow::Result<()> {
 }
 
 async fn start(s: Start) -> anyhow::Result<()> {
-    refuse_removed(&s)?;
+    refuse_removed(&s, std::env::var_os("VAYUMQ_MCP_AUDIT_LOG").is_some())?;
     // openraft logs every vote and heartbeat at info.
     tracing_subscriber::fmt()
         .with_env_filter(
@@ -748,10 +748,11 @@ async fn console_cmd(c: ConsoleCmd, bootstrap: &[String], security: &client::Sec
     console::serve(None, opts).await
 }
 
-/// `vayu start --mcp` and its flags were removed when MCP moved out of the broker process.
-fn refuse_removed(s: &Start) -> anyhow::Result<()> {
+/// `vayu start --mcp`, its flags and `VAYUMQ_MCP_AUDIT_LOG` were removed when MCP moved out of
+/// the broker process. Refuse them so nobody silently loses MCP or its audit trail.
+fn refuse_removed(s: &Start, mcp_audit_env: bool) -> anyhow::Result<()> {
     anyhow::ensure!(
-        s.removed_mcp.is_empty(),
+        s.removed_mcp.is_empty() && !mcp_audit_env,
         "MCP now runs separately: vayu mcp --http 127.0.0.1:9090 --bootstrap HOST:9092"
     );
     Ok(())
@@ -794,9 +795,11 @@ mod tests {
         let start = |args: &[&str]| {
             let cli = Cli::try_parse_from(["vayu", "start"].into_iter().chain(args.iter().copied())).unwrap();
             let Cmd::Start(start) = cli.cmd else { unreachable!() };
-            refuse_removed(&start)
+            refuse_removed(&start, false)
         };
         assert!(start(&["--listen", "127.0.0.1:9092"]).is_ok());
+        let Cmd::Start(plain) = Cli::try_parse_from(["vayu", "start"]).unwrap().cmd else { unreachable!() };
+        assert!(refuse_removed(&plain, true).unwrap_err().to_string().contains("vayu mcp --http"));
         for args in [
             &["--mcp"][..],
             &["--mcp", "127.0.0.1:9093", "--listen", "127.0.0.1:9092"],

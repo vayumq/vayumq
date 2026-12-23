@@ -68,6 +68,7 @@ pub struct Mcp {
 }
 
 /// What every MCP session shares: the write switch, the audit log and the masking rules.
+#[derive(Clone)]
 pub struct Opts {
     allow_writes: bool,
     audit: Option<Arc<Audit>>,
@@ -92,15 +93,15 @@ pub async fn run(bootstrap: &str, a: Mcp) -> Result<()> {
     let config = a.config.clone().unwrap_or_else(crate::console::default_config_path);
     let opts = Opts::new(a.allow_writes, a.audit_log.as_deref(), &config)?;
     let sec = client::security();
-    let who = sec.sasl.as_ref().map_or_else(|| "ANONYMOUS".to_string(), |s| format!("User:{}", s.1));
     if let Some(addr) = &a.http {
         tracing_subscriber::fmt()
             .with_env_filter(tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()))
             .with_writer(std::io::stderr)
             .with_ansi(std::io::IsTerminal::is_terminal(&std::io::stderr()))
             .init();
-        return serve_http(addr, Vayu::new(bootstrap, &opts, sec.clone(), &who, "http"), sec).await;
+        return serve_http(addr, bootstrap, opts, sec).await;
     }
+    let who = sec.sasl.as_ref().map_or_else(|| "ANONYMOUS".to_string(), |s| format!("User:{}", s.1));
     let service = Vayu::new(bootstrap, &opts, sec, &who, "stdio").serve(rmcp::transport::stdio()).await?;
     service.waiting().await?;
     if let Some(audit) = opts.audit.and_then(Arc::into_inner) {
@@ -109,12 +110,15 @@ pub async fn run(bootstrap: &str, a: Mcp) -> Result<()> {
     Ok(())
 }
 
+type Response = hyper::Response<http_body_util::combinators::BoxBody<Bytes, std::convert::Infallible>>;
+
 /// Streamable HTTP transport at `http://<addr>/mcp`, for `vayu mcp --http`.
 ///
-/// Calls run as the cluster login from the global flags, so the cluster's ACLs apply. When that
-/// login is SASL, every request needs `Authorization: Basic` with the same user and password;
-/// otherwise any local process may call it (loopback only).
-async fn serve_http(addr: &str, server: Vayu, sec: client::Security) -> Result<()> {
+/// Without SASL in the global flags, anyone local may call it and calls run with those flags'
+/// identity. With SASL, every request needs `Authorization: Basic`: that user and password become
+/// the SASL login (same mechanism and TLS) of the user's own MCP service, so the cluster's ACLs
+/// apply per user and sessions of one user are invisible to another.
+async fn serve_http(addr: &str, bootstrap: &str, opts: Opts, sec: client::Security) -> Result<()> {
     use hyper_util::rt::{TokioExecutor, TokioIo};
     use hyper_util::server::conn::auto::Builder;
     use rmcp::transport::streamable_http_server::{
@@ -132,14 +136,22 @@ async fn serve_http(addr: &str, server: Vayu, sec: client::Security) -> Result<(
     let config = StreamableHttpServerConfig::default()
         .with_allowed_origins(["http://localhost:*", "http://127.0.0.1:*"])
         .enforce_origin_validation();
-    let allow_writes = server.allow_writes;
-    let svc =
-        Arc::new(StreamableHttpService::new(move || Ok(server.clone()), LocalSessionManager::default().into(), config));
-    let login: Option<Arc<(String, String)>> = sec.sasl.map(|(_, u, p)| Arc::new((u, p)));
+    type Svc = Arc<StreamableHttpService<Vayu, LocalSessionManager>>;
+    let make = move |server: Vayu| -> Svc {
+        Arc::new(StreamableHttpService::new(
+            move || Ok(server.clone()),
+            LocalSessionManager::default().into(),
+            config.clone(),
+        ))
+    };
+    let mech = sec.sasl.as_ref().map(|s| s.0.clone());
+    let anon = make(Vayu::new(bootstrap, &opts, sec.clone(), "ANONYMOUS", "http"));
+    let users: Arc<Users<Svc>> = Arc::default();
+    let (bootstrap, tls): (Arc<str>, _) = (bootstrap.into(), sec.tls);
     tracing::info!(
-        "MCP (Streamable HTTP) on http://{addr}/mcp, writes {}, login {}",
-        if allow_writes { "enabled" } else { "disabled" },
-        if login.is_some() { "required" } else { "not required" }
+        "MCP (Streamable HTTP) on http://{addr}/mcp, writes {}, {}",
+        if opts.allow_writes { "enabled" } else { "disabled" },
+        if mech.is_some() { "each request logs in as its HTTP Basic user" } else { "no login" }
     );
     loop {
         // An accept error (out of fds, peer reset) must not end the MCP server (Kafka's Acceptor).
@@ -151,21 +163,40 @@ async fn serve_http(addr: &str, server: Vayu, sec: client::Security) -> Result<(
                 continue;
             }
         };
-        let (svc, login) = (svc.clone(), login.clone());
+        let (anon, users, make, bootstrap, tls, mech, opts) =
+            (anon.clone(), users.clone(), make.clone(), bootstrap.clone(), tls.clone(), mech.clone(), opts.clone());
         let svc = hyper::service::service_fn(move |mut req: hyper::Request<hyper::body::Incoming>| {
             req.extensions_mut().insert(peer.ip());
-            let (svc, login) = (svc.clone(), login.clone());
+            let (anon, users, make, bootstrap, tls, mech, opts) =
+                (anon.clone(), users.clone(), make.clone(), bootstrap.clone(), tls.clone(), mech.clone(), opts.clone());
             async move {
-                if let Some(login) = &login {
-                    let header = req.headers().get(hyper::header::AUTHORIZATION).and_then(|v| v.to_str().ok());
-                    if !basic_matches(header, &login.0, &login.1) {
-                        tokio::time::sleep(crate::auth::FAILED_AUTH_DELAY).await;
-                        return Ok::<_, std::convert::Infallible>(unauthorized(
-                            "send Authorization: Basic with the user and password vayu mcp logs in with",
-                        ));
-                    }
-                }
-                Ok(svc.handle(req).await)
+                let Some(mech) = mech else {
+                    return Ok::<_, std::convert::Infallible>(anon.handle(req).await);
+                };
+                let creds = req
+                    .headers()
+                    .get(hyper::header::AUTHORIZATION)
+                    .and_then(|v| v.to_str().ok())
+                    .and_then(|v| v.strip_prefix("Basic "))
+                    .and_then(|b| base64::engine::general_purpose::STANDARD.decode(b.trim()).ok())
+                    .and_then(|b| String::from_utf8(b).ok())
+                    .and_then(|s| s.split_once(':').map(|(u, p)| (u.to_string(), p.to_string())));
+                let Some((user, pass)) = creds else {
+                    return Ok(error(401, "send Authorization: Basic with your cluster user and password"));
+                };
+                let sasl = Some((mech, user.clone(), pass.clone()));
+                let sec = client::Security { tls, sasl };
+                let made = users
+                    .get(&user, &pass, login(&bootstrap, &sec), || {
+                        make(Vayu::new(&bootstrap, &opts, sec.clone(), &format!("User:{user}"), "http"))
+                    })
+                    .await;
+                Ok(match made {
+                    Ok(svc) => svc.handle(req).await,
+                    Err(401) => error(401, "the cluster refused this user name and password"),
+                    Err(503) => error(503, "too many MCP users in this process"),
+                    Err(s) => error(s, "no bootstrap broker answered"),
+                })
             }
         });
         tokio::spawn(async move {
@@ -174,23 +205,76 @@ async fn serve_http(addr: &str, server: Vayu, sec: client::Security) -> Result<(
     }
 }
 
-/// Whether an `Authorization` header is Basic with exactly this user and password.
-fn basic_matches(header: Option<&str>, user: &str, pass: &str) -> bool {
-    let sent = header
-        .and_then(|v| v.strip_prefix("Basic "))
-        .and_then(|b| base64::engine::general_purpose::STANDARD.decode(b.trim()).ok());
-    let digest = |b: &[u8]| ring::digest::digest(&ring::digest::SHA256, b).as_ref().to_vec();
-    // Compare hashes so the time taken says nothing about the password, not even its length.
-    sent.is_some_and(|s| crate::auth::scram::ct_eq(&digest(&s), &digest(format!("{user}:{pass}").as_bytes())))
+/// Log in to the first bootstrap broker that answers. Err: 401 refused, 502 none answered.
+async fn login(bootstrap: &str, sec: &client::Security) -> Result<(), u16> {
+    let Some((mech, user, pass)) = &sec.sasl else { return Ok(()) };
+    let plain = client::Security { tls: sec.tls.clone(), sasl: None };
+    for addr in bootstrap.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+        let Ok(Ok(mut c)) = tokio::time::timeout(CALL_TIMEOUT, client::Conn::connect_with(addr, &plain)).await else {
+            continue;
+        };
+        return match tokio::time::timeout(CALL_TIMEOUT, c.authenticate(mech, user, pass)).await {
+            Ok(Ok(())) => Ok(()),
+            _ => Err(401),
+        };
+    }
+    Err(502)
 }
 
-fn unauthorized(msg: &str) -> hyper::Response<http_body_util::combinators::BoxBody<Bytes, std::convert::Infallible>> {
+// Limit: distinct logins per process (wrong passwords never add one); evict idle users if more are needed.
+const MAX_USERS: usize = 256;
+
+/// Per-user MCP services over HTTP, keyed by (user, SHA-256 of password).
+struct Users<S> {
+    map: std::sync::Mutex<HashMap<(String, Vec<u8>), S>>,
+}
+
+impl<S> Default for Users<S> {
+    fn default() -> Self {
+        Users { map: Default::default() }
+    }
+}
+
+impl<S: Clone> Users<S> {
+    /// This login's service, made once `login` succeeds. Err: the HTTP status to answer with.
+    async fn get(
+        &self,
+        user: &str,
+        pass: &str,
+        login: impl Future<Output = Result<(), u16>>,
+        make: impl FnOnce() -> S,
+    ) -> Result<S, u16> {
+        let key = (user.to_string(), ring::digest::digest(&ring::digest::SHA256, pass.as_bytes()).as_ref().to_vec());
+        {
+            let map = self.map.lock().unwrap();
+            if let Some(s) = map.get(&key) {
+                return Ok(s.clone());
+            }
+            if map.len() >= MAX_USERS {
+                return Err(503);
+            }
+        }
+        if let Err(status) = login.await {
+            if status == 401 {
+                tokio::time::sleep(crate::auth::FAILED_AUTH_DELAY).await;
+            }
+            return Err(status);
+        }
+        let mut map = self.map.lock().unwrap();
+        if map.len() >= MAX_USERS && !map.contains_key(&key) {
+            return Err(503);
+        }
+        Ok(map.entry(key).or_insert_with(make).clone())
+    }
+}
+
+fn error(status: u16, msg: &str) -> Response {
     use http_body_util::BodyExt;
     hyper::Response::builder()
-        .status(401)
+        .status(status)
         .header(hyper::header::CONTENT_TYPE, "application/json")
         .body(http_body_util::Full::new(Bytes::from(json!({ "error": msg }).to_string())).boxed())
-        .expect("invariant: static status and header are valid")
+        .expect("invariant: status and header are valid")
 }
 
 #[derive(Clone)]
@@ -1053,7 +1137,7 @@ mod tests {
     }
 
     #[test]
-    fn http_flag_and_basic_login() {
+    fn http_flag() {
         #[derive(clap::Parser)]
         struct Cli {
             #[command(flatten)]
@@ -1063,12 +1147,27 @@ mod tests {
         assert_eq!(parse(&["--http", "127.0.0.1:9090"]).unwrap().mcp.http.as_deref(), Some("127.0.0.1:9090"));
         assert!(parse(&[]).unwrap().mcp.http.is_none()); // stdio
         assert!(parse(&["--http"]).is_err());
+    }
 
-        let basic = |s: &str| format!("Basic {}", base64::engine::general_purpose::STANDARD.encode(s));
-        assert!(basic_matches(Some(&basic("alice:pa:ss")), "alice", "pa:ss"));
-        for bad in [basic("alice:pa"), basic("bob:pa:ss"), basic("alice"), "Bearer x".into(), "Basic !!".into()] {
-            assert!(!basic_matches(Some(&bad), "alice", "pa:ss"), "{bad}");
+    #[tokio::test(start_paused = true)]
+    async fn http_users_get_own_services_after_login() {
+        let users = Users::<String>::default();
+        let ok = || async { Ok(()) };
+        let a = users.get("alice", "pw", ok(), || "alice".into()).await.unwrap();
+        let b = users.get("bob", "pw", ok(), || "bob".into()).await.unwrap();
+        assert_eq!((a.as_str(), b.as_str()), ("alice", "bob"));
+        // A known login is served from the map, without logging in again.
+        let again = users.get("alice", "pw", async { panic!("logged in twice") }, || unreachable!()).await;
+        assert_eq!(again.unwrap(), "alice");
+        // A refused or unreachable login gets its status and no entry, even for a known user.
+        assert_eq!(users.get("alice", "wrong", async { Err(401) }, || unreachable!()).await, Err(401));
+        assert_eq!(users.get("carol", "pw", async { Err(502) }, || unreachable!()).await, Err(502));
+        assert_eq!(users.map.lock().unwrap().len(), 2);
+        // Full: known logins still work, new ones get 503 before any login.
+        for i in 2..MAX_USERS {
+            users.get(&format!("u{i}"), "pw", ok(), String::new).await.unwrap();
         }
-        assert!(!basic_matches(None, "alice", "pa:ss"));
+        assert_eq!(users.get("dave", "pw", async { panic!("login when full") }, || unreachable!()).await, Err(503));
+        assert_eq!(users.get("bob", "pw", ok(), || unreachable!()).await.unwrap(), "bob");
     }
 }

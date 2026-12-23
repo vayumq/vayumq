@@ -32,12 +32,12 @@ All notable changes to VayuMQ are listed here. The format follows
 
 ### Changed
 
-- MCP no longer runs inside the broker. `vayu start --mcp`, `--mcp-allow-writes` and
-  `--mcp-audit-log` are gone and `vayu start` refuses them. Run
+- MCP no longer runs inside the broker (0.6). `vayu start --mcp`, `--mcp-allow-writes`,
+  `--mcp-audit-log` and `VAYUMQ_MCP_AUDIT_LOG` are gone and `vayu start` refuses them. Run
   `vayu mcp --http 127.0.0.1:9090 --bootstrap HOST:9092` instead, with `--allow-writes` and
-  `--audit-log FILE`. It connects with the global TLS and SASL flags; with a SASL login every
-  HTTP request needs that user and password as Basic auth, and all calls run as that user.
-  MCP tool calls no longer go to the broker's `--audit-log` or `__vayu_audit` topic, only to
+  `--audit-log FILE`. It connects with the global TLS and SASL flags. With SASL, each HTTP
+  request's Basic user and password become that user's own cluster login, so ACLs apply per
+  user as before. MCP tool calls no longer go to the broker's `--audit-log` or `__vayu_audit` topic, only to
   `vayu mcp --audit-log`. The console no longer shows an MCP address.
 
 ## [0.4.0] - 2026-12-20
