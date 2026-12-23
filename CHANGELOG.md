@@ -36,12 +36,10 @@ All notable changes to VayuMQ are listed here. The format follows
   `vayu start` refuses them. Prometheus `/metrics` moved to `vayu start --admin`: scrape port
   9644 instead of the console's 9080, with the same login, TLS and Describe-on-cluster rules
   (`--admin-insecure-no-auth` replaces `--console-insecure-no-auth`). The Schemas page and
-  decoded schema records went with the in-broker console. `vayu start --mcp` reads its masking
-  rules from the default `console.toml`. Helm: `admin.enabled` and `admin.insecureNoAuth`
+  decoded schema records went with the in-broker console.
+  Helm: `admin.enabled` and `admin.insecureNoAuth`
   replace `console.*`, and the ServiceMonitor scrapes the `admin` port.
-
-### Changed
-
+- The Helm chart moved to its own repo, vayumq/helm-charts (0.6), with its history.
 - MCP no longer runs inside the broker (0.6). `vayu start --mcp`, `--mcp-allow-writes`,
   `--mcp-audit-log` and `VAYUMQ_MCP_AUDIT_LOG` are gone and `vayu start` refuses them. Run
   `vayu mcp --http 127.0.0.1:9090 --bootstrap HOST:9092` instead, with `--allow-writes` and

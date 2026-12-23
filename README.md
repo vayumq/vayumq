@@ -74,9 +74,9 @@ On separate hosts, use the same `--peers` list with each host's address and add
 
 ### Kubernetes
 
-From the repo root, `helm install vayumq ./deploy/helm/vayumq --set replicas=3` starts a
-three-node cluster. See the [chart README](deploy/helm/vayumq/README.md) for TLS, SASL,
-metrics and upgrades.
+The Helm chart lives in [vayumq/helm-charts](https://github.com/vayumq/helm-charts):
+`helm install vayumq ./vayumq --set replicas=3` from that repo starts a three-node cluster.
+Its README covers TLS, SASL, metrics and upgrades.
 
 <a href="https://vayumq.github.io/demo/"><img src="docs/screenshots/overview-desktop-dark.png" alt="The VayuMQ console: messages flowing from producers through topics to consumer groups" width="860"></a>
 
