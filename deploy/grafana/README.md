@@ -103,4 +103,3 @@ to counters for rates, and aggregate request histogram buckets by
 | `vayu_disk_free_bytes` | Gauge | | Bytes available to the broker on the data directory filesystem, sampled at scrape time. The sample is absent if filesystem statistics are unavailable. |
 | `vayu_schedule_pending` | Gauge | | Scheduled records in this broker's in-memory delivery indexes. In a cluster, only locally led `vayu.schedule` partitions contribute. Entries beyond the index horizon are excluded. |
 | `vayu_schedule_delivered_total` | Counter | | Scheduled records delivered by this broker since process start. In a cluster, the broker exports both scheduler metrics while it has a local schedule index. |
-| `vayu_cdc_lag_bytes` | Gauge | `connector` | Postgres WAL end minus the connector's confirmed position in bytes. Emitted once a streaming connector has both positions. In a cluster, only the leader of `__vayu_cdc_state-0` reports it. |

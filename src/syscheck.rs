@@ -44,7 +44,7 @@ pub fn startup(data_dir: &Path, queued_max_request_bytes: usize) {
 pub fn record(what: &str) {
     let Some(path) = CRASH_FILE.get() else { return };
     let secs = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64);
-    let (y, m, d) = crate::cdc::convert::civil_from_days(secs.div_euclid(86_400));
+    let (y, m, d) = civil_from_days(secs.div_euclid(86_400));
     let t = secs.rem_euclid(86_400);
     let line = format!(
         "{y:04}-{m:02}-{d:02}T{:02}:{:02}:{:02}Z vayu {}: {}",
@@ -128,9 +128,29 @@ fn check_memory(queued_max_request_bytes: usize) {
     }
 }
 
+/// Howard Hinnant's civil_from_days: (year, month, day) of a day count from 1970-01-01.
+fn civil_from_days(z: i64) -> (i64, i64, i64) {
+    let z = z + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    (yoe + era * 400 + i64::from(m <= 2), m, d)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn civil_dates() {
+        assert_eq!(civil_from_days(0), (1970, 1, 1));
+        assert_eq!(civil_from_days(-1), (1969, 12, 31));
+        assert_eq!(civil_from_days(11_016), (2000, 2, 29));
+    }
 
     /// The crash log keeps the newest lines, and a crash is reported once.
     #[test]

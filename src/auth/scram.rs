@@ -15,9 +15,9 @@ use std::sync::OnceLock;
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as B64;
 use serde::{Deserialize, Serialize};
-pub use vayumq_client::scram::{
-    MAX_ITERATIONS, MIN_ITERATIONS, Mechanism, ScramClient, ct_eq, random, salted_password,
-};
+#[cfg(test)]
+pub use vayumq_client::scram::ScramClient;
+pub use vayumq_client::scram::{MAX_ITERATIONS, MIN_ITERATIONS, Mechanism, ct_eq, random, salted_password};
 use vayumq_client::scram::{hash, mac, xor};
 
 mod b64 {

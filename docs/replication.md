@@ -740,8 +740,6 @@ OffsetFetch and start reporting lag on the next commit.
   the replicated input log start only past records that are delivered and no longer needed
   for replay. During a rolling upgrade, delivery can pause until the controller and the
   schedule, state and target partition leaders support the scheduler RPC.
-- Built-in Postgres CDC follows leadership of `__vayu_cdc_state-0`. See [CDC](cdc.md) for its
-  replication requirements and recovery protocol.
 - **Converting an existing single-node data dir into a cluster** is not supported: start the
   cluster on empty data dirs.
 - `__consumer_offsets` and `__transaction_state` keep the partition count they were created

@@ -70,13 +70,6 @@ Apache Iggy
   core/kafka_wire/src/sasl.rs.
   Apache License 2.0: https://www.apache.org/licenses/LICENSE-2.0
 
-Debezium
-  Copyright Debezium Authors.
-  src/cdc/ produces Debezium-compatible change events; its value conversions,
-  source-info layout and snapshot/streaming hand-off follow the Debezium
-  PostgreSQL connector classes named in source comments.
-  Apache License 2.0: https://www.apache.org/licenses/LICENSE-2.0
-
 openraft (MIT OR Apache-2.0)
   Copyright openraft authors (Databend Labs).
   VayuMQ uses the openraft crate for its metadata quorum. The wire form of

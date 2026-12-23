@@ -534,7 +534,7 @@ impl Partition {
         }
         if h.pid >= 0 {
             match log.check_seq(&h) {
-                // UnifiedLog returns a cached duplicate's original offsets. CDC may be
+                // UnifiedLog returns a cached duplicate's original offsets. An internal writer may be
                 // retrying an uncommitted batch and must wait only for that batch.
                 Ok(Seq::Dup(off)) if let Some(expected) = replay_at => {
                     if off != expected {

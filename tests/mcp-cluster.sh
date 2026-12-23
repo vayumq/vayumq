@@ -93,7 +93,7 @@ for _ in $(seq 100); do
   sleep 0.3
 done
 [ "$(echo "$h" | q 'v[0]["result"]["status"]')" = degraded ] || fail "health after kill: $h"
-# The internal scheduler and CDC topics are under-replicated too; count the test topic's.
+# The internal scheduler topics are under-replicated too; count the test topic's.
 [ "$(echo "$h" | q 'sum(p["topic"] == "spread" for p in v[0]["result"]["under_replicated"]["partitions"])')" = 6 ] ||
   fail "under-replicated: $h"
 total=$(read_all)

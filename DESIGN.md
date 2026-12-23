@@ -60,7 +60,7 @@ governance and compliance, cross-region and migration, a commercial licence, sup
 | Operations | Add/remove nodes, reassignment, leader rebalancing, auto-repair, maintenance mode, controlled shutdown, rolling upgrades, recovery when a majority is lost, Helm chart, Kubernetes operator | Continuous load balancing (disk, bytes/s, leaders), leader pinning to zones, plan-and-approve rebalances, fleet view of many clusters |
 | Security | TLS, mTLS with principal mapping, SASL PLAIN/SCRAM/OAUTHBEARER, Kerberos (when built), ACLs, topic deletion protection, audit events | SSO and RBAC for people, audit search with SIEM export and long retention, FIPS builds, field-level encryption, multi-tenancy |
 | Schemas | Schema Registry (Avro, Protobuf, JSON Schema, compatibility, `_schemas` in Confluent's format) | Schema Registry authorization, broker-side schema validation |
-| Data movement | Postgres and MySQL CDC, HTTP Proxy, works with Kafka Connect and MirrorMaker 2 | Oracle, SQL Server and DB2 CDC; offset-preserving migration and cluster linking; multi-region replication |
+| Data movement | Postgres and MySQL CDC (VayuMQ Connect, a separate program), HTTP Proxy, works with Kafka Connect and MirrorMaker 2 | Oracle, SQL Server and DB2 CDC; offset-preserving migration and cluster linking; multi-region replication |
 | Built-ins | Scheduled topics, HTTP admin API (`/metrics`), MCP server; web console as a separate program | |
 | Business | Community support (GitHub, Discord) | Commercial licence (no AGPL obligations), support with response times, BYOC, managed cloud, Indian compliance pack (RBI/SEBI) |
 
@@ -81,7 +81,6 @@ governance and compliance, cross-region and migration, a commercial licence, sup
 | Consumer group coordinator (classic protocol) and durable offsets | `src/group.rs`, `src/group/offsets.rs` | Kafka `GroupMetadataManager`, `ClassicGroup`, `OffsetMetadataManager`; Iggy gateway |
 | Log compaction: background cleaner, offset map, crash-safe `.cleaned`/`.swap` replacement, tombstones | `src/data/compact.rs` | Kafka `LogCleaner`, `LogCleanerManager`, `Cleaner`, `SkimpyOffsetMap`, `LocalLog.replaceSegments` |
 | Security: listeners (PLAINTEXT/SSL/SASL_PLAINTEXT/SASL_SSL, rustls), SASL PLAIN + SCRAM-SHA-256/512, ACLs + Create/Describe/DeleteAcls, SCRAM user APIs, console login | `src/auth/` | Kafka `SaslServerAuthenticator`, `ScramSaslServer`, `ScramFormatter`, `StandardAuthorizer`, `AclApis`, `KafkaApis` checks; Iggy `kafka_wire/sasl.rs` (Apache-2.0) |
-| Built-in Postgres CDC (`vayu cdc add`): pgoutput logical replication, consistent exported snapshot, Debezium-compatible JSON, exactly-once via per-record position headers | `src/cdc/` | Postgres protocol docs; Debezium `PgOutputMessageDecoder`, `PostgresChangeRecordEmitter`, `WalPositionLocator` (Apache-2.0) |
 | Admin APIs: DescribeConfigs, IncrementalAlterConfigs, DeleteTopics, CreatePartitions, DescribeCluster | `src/admin.rs` | Kafka message specs, Tansu config handling |
 | `vayu` CLI (start, topic, produce, consume, bench, version) and its minimal Kafka client | `src/main.rs`, `src/cli.rs`, `crates/vayumq-client`, `src/bench.rs` | Kafka tools, Iggy bench, OMB metrics |
 | Web console: a separate program for any Kafka-compatible cluster (`vayu console -b host:9092`, being rewritten as vayumq/console; VayuMQ / Apache Kafka / Redpanda, several clusters switchable). Live traffic over SSE, topics (partitions, config editing), message browser (server-side filters, live tail, export), produce, groups/lag with offset reset (dry-run preview), brokers, ACL editor, Settings (clusters, display, server-side data masking) in a 0600 TOML file; enterprise hook trait (`docs/enterprise-console.md`) | `src/console.rs` (HTTP, auth, routing, settings API), `src/console/{remote,ops,settings}.rs` (Kafka-protocol backend, scan/reset/ACL logic, settings + masking), `ui/` (Preact + htm vendored, no build step) | Kafka UI (Kafbat) and AKHQ screens; MCP HTTP safety model |
@@ -116,13 +115,12 @@ A message is delivered to its target topic at a chosen time: payment retries, re
 - Must survive crashes (durable schedule store), never deliver twice (idempotent move), and scale to millions of pending messages (time-bucketed index, not one timer each).
 - Study first: Pulsar's delayed delivery tracker design, Kafka's timing wheel (`server-common/.../timer`).
 
-### Built-in CDC (change data capture)
+### CDC (change data capture)
 
-Database changes stream into topics without running a Kafka Connect cluster: `vayu cdc add postgres://... --tables orders,payments`.
+Database changes stream into topics with VayuMQ Connect (vayumq/connect), a separate program that works with any Kafka-compatible cluster. Until 0.5 it was built into the broker; [docs/cdc.md](docs/cdc.md) covers moving.
 
-- Debezium on Kafka Connect also works (verified for Postgres and MySQL); built-in CDC is the simpler option: no Connect cluster, no JVM.
-- Postgres (logical replication, pgoutput) is built in today; MySQL (binlog) is planned. Enterprise: Oracle, SQL Server, DB2, which banks run.
-- Snapshot then stream, Debezium-compatible JSON, exactly once across crashes; details in [docs/cdc.md](docs/cdc.md).
+- Debezium on Kafka Connect also works (verified for Postgres and MySQL); VayuMQ Connect is the simpler option: no Connect cluster, no JVM.
+- Postgres (logical replication, pgoutput) today; MySQL (binlog) is planned. Enterprise: Oracle, SQL Server, DB2, which banks run.
 
 ### MCP server
 

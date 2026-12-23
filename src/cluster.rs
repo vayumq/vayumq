@@ -478,29 +478,6 @@ impl Cluster {
         })
     }
 
-    pub fn cdc_leaders(&self, topic: &str) -> (Option<PartitionLeader>, Option<PartitionLeader>) {
-        let m = self.meta.lock().unwrap();
-        (partition_leader(&m, crate::cdc::STATE, 0), partition_leader(&m, topic, 0))
-    }
-
-    /// ReadIndex fences a CDC worker even when its broker has stale local metadata. Like
-    /// Kafka's ReplicationControlManager, the controller decides which node owns the partition.
-    pub async fn confirm_cdc_leaders(&self, topic: &str) -> Result<(Option<PartitionLeader>, Option<PartitionLeader>)> {
-        let leader = self.controller().context("no controller for CDC ownership check")?;
-        if leader == self.me {
-            return self.read_cdc_leaders(topic).await;
-        }
-        let addr = self.addr_of(leader).context("no internal address for CDC controller")?;
-        let reply = rpc::Conn::new(addr).call(rpc::CDC_OWNER, topic.as_bytes(), crate::cdc::OWNER_TIMEOUT).await?;
-        Ok(serde_json::from_slice(&reply)?)
-    }
-
-    async fn read_cdc_leaders(&self, topic: &str) -> Result<(Option<PartitionLeader>, Option<PartitionLeader>)> {
-        tokio::time::timeout(crate::cdc::OWNER_TIMEOUT, self.raft.ensure_linearizable(openraft::ReadPolicy::ReadIndex))
-            .await??;
-        Ok(self.cdc_leaders(topic))
-    }
-
     /// Internal address of node `id`: from the Raft membership (so nodes added later are found),
     /// else from --peers.
     pub fn addr_of(&self, id: i32) -> Option<String> {
@@ -1791,11 +1768,6 @@ async fn handle(b: &Arc<Broker>, c: &Arc<Cluster>, kind: u8, body: Vec<u8>) -> i
         rpc::SCHEDULE_METADATA => {
             let (p, dests): (i32, Vec<(&str, i32)>) = serde_json::from_slice(&body).map_err(io::Error::other)?;
             json(&c.read_schedule_metadata(p, &dests).await.map_err(io::Error::other)?)
-        }
-        rpc::CDC => crate::cdc::serve_rpc(b, &body).await?,
-        rpc::CDC_OWNER => {
-            let topic = std::str::from_utf8(&body).map_err(io::Error::other)?;
-            json(&c.read_cdc_leaders(topic).await.map_err(io::Error::other)?)
         }
         rpc::LAG_ENDS => {
             let b = b.clone();

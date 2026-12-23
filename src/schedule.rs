@@ -218,7 +218,8 @@ fn parse_iso(s: &str) -> Option<i64> {
 pub fn reject_invalid(b: &Broker, req: &mut ProduceRequest) -> Vec<(TopicName, PartitionProduceResponse)> {
     let mut out = vec![];
     for t in &mut req.topic_data {
-        let internal = *t.name.0 == *STATE_TOPIC || b.store.is_audit_topic(&t.name);
+        let internal =
+            *t.name.0 == *STATE_TOPIC || b.store.is_audit_topic(&t.name) || crate::server::old_cdc_topic(&t.name);
         if !internal && *t.name.0 != *TOPIC {
             continue;
         }
@@ -254,7 +255,7 @@ fn check_batch(b: &Broker, records: Bytes) -> Result<(), (i16, Option<i32>, Stri
     for (i, r) in recs.iter().enumerate() {
         let bad = |m: String| (INVALID_RECORD, Some(i as i32), format!("{TOPIC}: record {i}: {m}"));
         let (_, target) = parse(r).map_err(bad)?;
-        if internal_topic(&target) || b.store.is_audit_topic(&target) {
+        if internal_topic(&target) || b.store.is_audit_topic(&target) || crate::server::old_cdc_topic(&target) {
             return Err(bad(format!("{H_TARGET} cannot be the internal topic {target}")));
         }
         if target_info(b, &target).is_none() {

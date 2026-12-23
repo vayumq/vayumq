@@ -48,6 +48,12 @@ All notable changes to VayuMQ are listed here. The format follows
   request's Basic user and password become that user's own cluster login, so ACLs apply per
   user as before. MCP tool calls no longer go to the broker's `--audit-log` or `__vayu_audit` topic, only to
   `vayu mcp --audit-log`. The console no longer shows an MCP address.
+- Postgres CDC no longer runs inside the broker (0.6). It is now VayuMQ Connect
+  (vayumq/connect, `vayu-connect`). `vayu cdc` prints where it went and exits 1, and
+  `vayu_cdc_lag_bytes` is gone from `/metrics`. On upgrade, connectors stop with their
+  replication slots kept; `vayu-connect` imports their position and continues without a new
+  snapshot ([docs/cdc.md](docs/cdc.md)). `__vayu_cdc_connectors` and `__vayu_cdc_state` stay
+  readable, and the broker refuses produce, DeleteTopics and DeleteRecords on them.
 
 ## [0.4.0] - 2026-12-20
 

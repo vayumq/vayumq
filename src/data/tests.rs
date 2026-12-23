@@ -149,7 +149,7 @@ async fn scheduled_append_fences_incarnations_and_proves_replay() {
     fs::remove_dir_all(&dir).unwrap();
 }
 
-/// UnifiedLog returns a duplicate's original offsets. A CDC retry can finish an uncommitted
+/// UnifiedLog returns a duplicate's original offsets. An internal writer's retry can finish an uncommitted
 /// append at that offset even when newer data has moved the log end.
 #[tokio::test]
 async fn fenced_replay_waits_for_the_original_append() {
@@ -1126,8 +1126,7 @@ fn broker(dir: &Path) -> Arc<Broker> {
 
 /// Kafka's ConsumerGroupCommandTest reports lag for committed groups using ListOffsets.
 #[tokio::test]
-async fn standalone_metrics_report_lag_health_and_available_cdc() {
-    use crate::cdc::{STATUS, Status};
+async fn standalone_metrics_report_lag_and_health() {
     use crate::group::offsets::Committed;
     use crate::metrics::prometheus;
 
@@ -1165,29 +1164,9 @@ async fn standalone_metrics_report_lag_health_and_available_cdc() {
         .await
         .unwrap();
     b.groups.offsets().txn_commit(12, "pending", vec![commit("metrics-test", 0, 1)]).await.unwrap();
-    {
-        let mut statuses = STATUS.lock().unwrap();
-        statuses.insert(
-            "metrics-live".into(),
-            Status { state: "streaming".into(), lag_bytes: Some(42), ..Default::default() },
-        );
-        statuses.insert(
-            "metrics-pg-error".into(),
-            Status { state: "error".into(), lag_bytes: Some(42), ..Default::default() },
-        );
-        statuses.insert("metrics-pg-starting".into(), Status { state: "streaming".into(), ..Default::default() });
-    }
     drop(crate::metrics::RequestTimer::start(ApiKey::Produce as i16));
     let running = prometheus(&b, Duration::from_secs(5), 123).await.unwrap();
-    {
-        let mut statuses = STATUS.lock().unwrap();
-        for name in ["metrics-live", "metrics-pg-error", "metrics-pg-starting"] {
-            statuses.remove(name);
-        }
-    }
     check_dashboard(&running);
-    sample(&running, "vayu_cdc_lag_bytes{connector=\"metrics-live\"} 42");
-    assert!(!running.contains("metrics-pg-error") && !running.contains("metrics-pg-starting"));
     sample(&running, "vayu_leader_partitions{node_id=\"0\"} 2");
     sample(&running, "vayu_partition_offline{topic=\"metrics-test\",partition=\"2\"} 1");
     sample(&running, "vayu_partition_under_replicated{topic=\"metrics-test\",partition=\"0\"} 0");

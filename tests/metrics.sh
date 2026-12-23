@@ -189,7 +189,7 @@ leader_total() {
   done
   echo "$total"
 }
-# Internal topics also have leaders: scheduler and CDC state (created in the background at
+# Internal topics also have leaders: scheduler state (created in the background at
 # startup) and group offsets (created by FindCoordinator). Count them before the test topics,
 # once the total holds still for 3 s.
 leader_total_settled() {

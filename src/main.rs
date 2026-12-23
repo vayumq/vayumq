@@ -13,7 +13,6 @@ mod audit;
 mod auth;
 mod banner_art;
 mod bench;
-mod cdc;
 mod cli;
 mod cluster;
 mod console;
@@ -82,9 +81,12 @@ enum Cmd {
     /// Add, list and remove ACLs (like kafka-acls.sh)
     #[command(subcommand)]
     Acl(auth::cli::Acl),
-    /// Stream database changes (Postgres CDC) into topics, built into the broker
-    #[command(subcommand)]
-    Cdc(cdc::Cdc),
+    /// Removed in 0.6 (CDC runs as vayu-connect); kept only to refuse it with that hint
+    #[command(hide = true)]
+    Cdc {
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<String>,
+    },
     /// Print the version
     Version,
 }
@@ -448,7 +450,7 @@ async fn main() -> anyhow::Result<()> {
         Cmd::User(u) => auth::cli::user(b, u).await,
         Cmd::Acl(a) => auth::cli::acl(b, a).await,
         Cmd::Cluster(c) => cluster::cli::run(b, c).await,
-        Cmd::Cdc(c) => cdc::cli(b, c).await,
+        Cmd::Cdc { .. } => anyhow::bail!(CDC_MOVED),
         Cmd::Version => {
             println!("vayu {}", env!("CARGO_PKG_VERSION"));
             Ok(())
@@ -638,7 +640,7 @@ async fn start(s: Start) -> anyhow::Result<()> {
         }
         None => schedule::spawn(broker.clone())?,
     }
-    cdc::spawn(broker.clone())?;
+    warn_cdc_moved(&broker);
     txn::spawn(broker.clone());
     let admin = async {
         match s.admin.as_deref() {
@@ -725,6 +727,17 @@ async fn console_cmd(c: ConsoleCmd, bootstrap: &[String], security: &client::Sec
     console::serve(opts).await
 }
 
+/// `vayu cdc` was removed when CDC moved out of the broker.
+const CDC_MOVED: &str = "CDC now runs separately: vayu-connect (vayumq/connect), see docs/cdc.md";
+
+/// A data dir from 0.5 or older may hold in-broker CDC connectors: say once where CDC went.
+/// Their topics stay, readable, for vayu-connect's one-time import.
+fn warn_cdc_moved(b: &server::Broker) {
+    if b.store.partition_stats(server::CDC_CONNECTORS).is_some_and(|p| p.iter().any(|p| p.end > 0)) {
+        tracing::warn!("{CDC_MOVED}; connectors in {} are no longer run", server::CDC_CONNECTORS);
+    }
+}
+
 /// `vayu start --console`, its flags and `VAYU_CONSOLE_CONFIG` were removed when the console
 /// moved out of the broker process. Refuse them so nobody silently loses the console or metrics.
 fn refuse_removed_console(s: &Start, console_config_env: bool) -> anyhow::Result<()> {
@@ -800,6 +813,13 @@ mod tests {
         assert!(parse(&["--audit-topic"]).unwrap().audit_topic);
         assert!(parse(&["--audit-log", "events", "--audit-topic"]).is_err());
         assert!(parse(&["--audit-log"]).is_err());
+    }
+
+    #[test]
+    fn cdc_refused() {
+        for args in [&["vayu", "cdc"][..], &["vayu", "cdc", "add", "shop", "postgres://db/app", "--tables", "t"]] {
+            assert!(matches!(Cli::try_parse_from(args).unwrap().cmd, Cmd::Cdc { .. }), "{args:?}");
+        }
     }
 
     #[test]

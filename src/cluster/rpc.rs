@@ -53,10 +53,8 @@ pub const FORWARD: u8 = 14;
 pub const SCHEDULE: u8 = 15;
 /// A scheduler's source and destination metadata check against the quorum.
 pub const SCHEDULE_METADATA: u8 = 16;
-/// CDC internal topic reads and durable batch replay at the destination leader.
-pub const CDC: u8 = 17;
-/// Linearizable read of the CDC state and destination partition leaders at the controller.
-pub const CDC_OWNER: u8 = 18;
+// 17 and 18 were the in-broker CDC (removed in 0.6); never reuse them, a 0.5 node may still send
+// them. They now get "unknown internal request kind" and a closed connection.
 /// Bounded reads of leader high watermarks for the group coordinator's `/metrics` scrape.
 pub const LAG_ENDS: u8 = 19;
 /// One JSON audit event for the leader of __vayu_audit-0.

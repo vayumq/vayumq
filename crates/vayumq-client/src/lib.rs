@@ -630,15 +630,6 @@ pub fn encode_records(
     encode_with_producer(records, timestamp_ms, None, false)
 }
 
-/// One batch from a fresh idempotent producer (Kafka epoch and base sequence both zero).
-pub fn encode_idempotent_records(
-    records: impl IntoIterator<Item = (Option<Bytes>, Option<Bytes>, Headers)>,
-    timestamp_ms: i64,
-    pid: i64,
-) -> Result<Bytes> {
-    encode_with_producer(records, timestamp_ms, Some((pid, 0, 0)), false)
-}
-
 fn encode_with_producer(
     records: impl IntoIterator<Item = (Option<Bytes>, Option<Bytes>, Headers)>,
     timestamp_ms: i64,
