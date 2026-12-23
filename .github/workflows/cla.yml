@@ -12,17 +12,20 @@ on:
   pull_request_target:
     types: [opened, closed, synchronize]
 
-permissions:
-  actions: write
-  contents: write
-  pull-requests: write
-  statuses: write
+# Write permissions are per job: Dependabot's runs get a read-only token, and asking for write
+# at the workflow level made every Dependabot pull request fail to start.
+permissions: {}
 
 jobs:
   cla:
     runs-on: ubuntu-latest
+    permissions:
+      actions: write
+      contents: write
+      pull-requests: write
+      statuses: write
     if: >-
-      github.event_name == 'pull_request_target' ||
+      github.actor != 'dependabot[bot]' && github.event_name == 'pull_request_target' ||
       (github.event.issue.pull_request &&
        (github.event.comment.body == 'recheck' ||
         github.event.comment.body == 'I have read the CLA Document and I hereby sign the CLA'))
