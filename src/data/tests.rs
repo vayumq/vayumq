@@ -2201,3 +2201,77 @@ async fn delete_records_moves_log_start() {
     assert_eq!(p.log_start(), 300);
     fs::remove_dir_all(&dir).unwrap();
 }
+
+fn flush_cfg(store: &Store, topic: &str, messages: &str, ms: &str) {
+    let set = |k: &str, v: &str| (k.to_string(), Some(v.to_string()));
+    store.set_topic_configs(topic, &[set("flush.messages", messages), set("flush.ms", ms)]).unwrap();
+}
+
+fn synced(p: &Partition) -> (i64, i64, i64) {
+    let log = p.log.lock().unwrap();
+    (log.durable, log.hw, log.synced)
+}
+
+/// flush.messages above 1: the ack and the high watermark don't wait for fsync; flush.ms does it.
+#[tokio::test]
+async fn ack_before_fsync_flushes_after_flush_ms() {
+    let dir = tmpdir("ackfirst");
+    let store = Store::open(&dir).unwrap();
+    store.create_topic("t", 1).unwrap();
+    flush_cfg(&store, "t", "1000", "30");
+    let p = store.partition("t", 0).unwrap();
+    assert_eq!(append(&p, &batch(-1, -1, -1, 3, 100)).await, Ok(0));
+    assert_eq!(synced(&p), (3, 3, 0), "acked and visible before any fsync");
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(synced(&p), (3, 3, 3), "flush.ms fsynced it");
+    drop(store);
+    // Everything acked is there after a restart.
+    let store = Store::open(&dir).unwrap();
+    assert_eq!(store.partition("t", 0).unwrap().log.lock().unwrap().next, 3);
+}
+
+/// flush.messages records waiting trigger the fsync without waiting for flush.ms.
+#[tokio::test]
+async fn ack_before_fsync_flushes_after_flush_messages() {
+    let dir = tmpdir("ackcount");
+    let store = Store::open(&dir).unwrap();
+    store.create_topic("t", 1).unwrap();
+    flush_cfg(&store, "t", "5", "3600000");
+    let p = store.partition("t", 0).unwrap();
+    append(&p, &batch(-1, -1, -1, 3, 100)).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(synced(&p).2, 0, "3 < flush.messages: no fsync yet");
+    append(&p, &batch(-1, -1, -1, 3, 100)).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(synced(&p), (6, 6, 6));
+}
+
+/// Back to the default: the next ack fsyncs even though earlier acks moved `durable` past it.
+#[tokio::test]
+async fn back_to_fsync_before_ack_fsyncs_again() {
+    let dir = tmpdir("ackback");
+    let store = Store::open(&dir).unwrap();
+    store.create_topic("t", 1).unwrap();
+    flush_cfg(&store, "t", "1000", "3600000");
+    let p = store.partition("t", 0).unwrap();
+    append(&p, &batch(-1, -1, -1, 3, 100)).await.unwrap();
+    assert_eq!(synced(&p), (3, 3, 0));
+    flush_cfg(&store, "t", "1", "100");
+    let (_, target) = p.append(&batch(-1, -1, -1, 2, 100)).unwrap();
+    p.clone().make_durable(target).await;
+    assert_eq!(synced(&p), (5, 5, 5), "fsync before the ack covers the earlier records too");
+    // An already-covered target returns without another fsync.
+    p.clone().make_durable(4).await;
+    assert_eq!(synced(&p), (5, 5, 5));
+}
+
+#[test]
+fn flush_configs_validate_like_kafka() {
+    assert!(validate_config("flush.messages", "1").is_ok());
+    assert!(validate_config("flush.messages", "9223372036854775807").is_ok());
+    assert!(validate_config("flush.messages", "0").is_err());
+    assert!(validate_config("flush.ms", "0").is_ok());
+    assert!(validate_config("flush.ms", "-1").is_err());
+    assert!(validate_config("flush.ms", "1s").is_err());
+    assert!(!LogConfig::new(&BTreeMap::new()).ack_before_fsync(), "fsync before ack is the default");
+}

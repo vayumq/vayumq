@@ -1107,6 +1107,14 @@ pub fn internal_topic(b: &Broker, name: &str) -> bool {
     name == cluster::OFFSETS_TOPIC || name == txn::TXN_TOPIC || b.store.is_audit_topic(name)
 }
 
+/// Internal topics (offsets, transactions, schedules, CDC state, schemas) rely on fsync before
+/// every ack: refuse a `flush.messages` above 1 for them.
+pub fn flush_refused(b: &Broker, name: &str, flush_messages: Option<&str>) -> Option<String> {
+    let internal = internal_topic(b, name) || name.starts_with('_') || crate::schedule::internal_topic(name);
+    (internal && flush_messages.is_some_and(|v| v.trim() != "1"))
+        .then(|| format!("{name} is internal and always fsyncs before acking (flush.messages=1)"))
+}
+
 /// Authorization as KafkaApis.handleTopicMetadataRequest: topics the client may not DESCRIBE are
 /// hidden from "all topics" and answered TOPIC_AUTHORIZATION_FAILED (without checking existence)
 /// when named; auto-creation needs CREATE on the cluster or the topic.
@@ -1359,6 +1367,10 @@ async fn create_topics(b: &Broker, req: CreateTopicsRequest) -> CreateTopicsResp
                 (INVALID_REPLICATION_FACTOR, Some(msg))
             } else if let Some(reason) = bad_config {
                 (INVALID_CONFIG, Some(reason))
+            } else if let Some(msg) =
+                flush_refused(b, &name, configs.iter().find(|c| c.0 == "flush.messages").map(|c| c.1.as_str()))
+            {
+                (POLICY_VIOLATION, Some(msg))
             } else if req.validate_only {
                 (0, None)
             } else if let Some(c) = &b.cluster {
@@ -2233,6 +2245,12 @@ mod tests {
         let (b, dir) = test_broker("internal");
         assert!(internal_topic(&b, "__consumer_offsets") && internal_topic(&b, "__transaction_state"));
         assert!(!internal_topic(&b, "__vayu_schedule_state") && !internal_topic(&b, "orders"));
+        // Internal topics never ack before fsync; ordinary ones may.
+        for t in ["__consumer_offsets", "__vayu_schedule_state", "_schemas", crate::schedule::TOPIC] {
+            assert!(flush_refused(&b, t, Some("10000")).is_some(), "{t}");
+            assert!(flush_refused(&b, t, Some("1")).is_none() && flush_refused(&b, t, None).is_none(), "{t}");
+        }
+        assert!(flush_refused(&b, "orders", Some("10000")).is_none());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -372,17 +372,34 @@ impl Conn {
         Ok(out)
     }
 
-    /// Create a topic (-1 = broker default for partitions / replication factor).
-    /// Returns the broker's error code so callers can treat TOPIC_ALREADY_EXISTS (36) as they like.
-    pub async fn create_topic(&mut self, topic: &str, partitions: i32, replication_factor: i16) -> Result<i16> {
+    /// Create a topic (-1 = broker default for partitions / replication factor) with config
+    /// overrides. Returns the broker's error code and message so callers can treat
+    /// TOPIC_ALREADY_EXISTS (36) as they like.
+    pub async fn create_topic(
+        &mut self,
+        topic: &str,
+        partitions: i32,
+        replication_factor: i16,
+        configs: &[(String, String)],
+    ) -> Result<(i16, Option<String>)> {
+        let configs = configs
+            .iter()
+            .map(|(k, v)| {
+                create_topics_request::CreatableTopicConfig::default()
+                    .with_name(StrBytes::from_string(k.clone()))
+                    .with_value(Some(StrBytes::from_string(v.clone())))
+            })
+            .collect();
         let req = CreateTopicsRequest::default().with_timeout_ms(30_000).with_topics(vec![
             create_topics_request::CreatableTopic::default()
                 .with_name(topic_name(topic))
                 .with_num_partitions(partitions)
-                .with_replication_factor(replication_factor),
+                .with_replication_factor(replication_factor)
+                .with_configs(configs),
         ]);
         let resp = self.call(req).await?;
-        Ok(resp.topics.first().ok_or_else(|| anyhow!("empty CreateTopics response"))?.error_code)
+        let t = resp.topics.into_iter().next().ok_or_else(|| anyhow!("empty CreateTopics response"))?;
+        Ok((t.error_code, t.error_message.map(|m| m.to_string())))
     }
 
     pub async fn delete_topic(&mut self, topic: &str) -> Result<()> {

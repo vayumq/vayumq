@@ -14,6 +14,7 @@
 # Then every acked message must be there exactly once, in order and at its acked offset
 # (tests/crash.py verify), and the replicas must be byte-identical.
 #   tests/partition.sh        Env: ROUNDS (default 12), SEED, FAULT_MIN/FAULT_MAX seconds (4-10),
+#                             TOPIC_CONFIGS (space-separated KEY=VALUE topic overrides),
 #                             KINDS (space-separated subset of the faults above, default all),
 #                             PORT_BASE, DATA (default /var/tmp/vayu-part, wiped), RATE msgs/s
 set -u
@@ -58,7 +59,7 @@ heal
 for i in $NODES; do wait_port "localhost:$(client_port "$i")" 100 || fail "node $i did not start"; done
 echo "Partition test: topic $TOPIC, seed $SEED, $ROUNDS rounds, work dir $WORK"
 
-for _ in $(seq 150); do "$VAYU" topic create "$TOPIC" --partitions 3 --replication-factor 3 -b "localhost:$(client_port 1)" >/dev/null 2>&1 && break; sleep 0.2; done
+for _ in $(seq 150); do "$VAYU" topic create "$TOPIC" --partitions 3 --replication-factor 3 ${TOPIC_CONFIGS:+$(printf -- "--config %s " $TOPIC_CONFIGS)}-b "localhost:$(client_port 1)" >/dev/null 2>&1 && break; sleep 0.2; done
 for _ in $(seq 150); do full_isr "$TOPIC" 1 && break; sleep 0.2; done
 full_isr "$TOPIC" 1 || fail "topic $TOPIC not fully replicated at start"
 

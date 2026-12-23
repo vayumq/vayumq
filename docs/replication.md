@@ -512,6 +512,33 @@ Kafka's model, pull-based:
   The [Jepsen timeline](../tests/jepsen/stale-read.md) shows why the persisted epoch start
   alone is insufficient.
 
+### Acknowledging before fsync (`flush.messages`)
+
+By default every ack waits for fsync, as described above. A topic can trade that for speed with
+Kafka's own topic configs:
+
+```
+vayu topic create orders --replication-factor 3 --config flush.messages=10000 --config flush.ms=100
+```
+
+- `flush.messages` (default **1**: fsync before every ack). Above 1, the leader and the followers
+  stop waiting for fsync before they ack or fetch on: the high watermark counts what is written,
+  and `acks=all` still waits until every in-sync replica has the batch. Each node then fsyncs a
+  partition once `flush.messages` records are waiting, or after `flush.ms`, whichever comes first.
+- `flush.ms` (default 100) is the longest an acked record waits for fsync in this mode.
+- What you give up: a record is acked while it may be only in memory (the page cache) on every
+  replica. A process crash or `kill -9` loses nothing (the kernel still writes it out), and one
+  node losing power is covered by the other replicas. Records acked in the last `flush.ms` can
+  be lost only if **every** in-sync replica loses power or its OS before its next fsync. This is
+  how Apache Kafka behaves by default (Kafka never fsyncs per write) and what Redpanda calls write
+  caching.
+- Set it back to 1 at any time (`AlterConfigs`): the next ack fsyncs everything written before it.
+- Measured on one node, NVMe, 1 KB records, `acks=all` (`vayu bench`, 1 producer): 51 MB/s with
+  fsync before ack, 387 MB/s with `flush.messages=10000`; at a fixed 20,000 records/s, p99
+  publish latency 10.5 ms and 3.0 ms.
+- Internal topics keep the default. A cluster upgraded from an older version applies the setting
+  only on nodes that already run this version; older nodes keep fsyncing before every ack.
+
 ### Leader epochs and truncation (KIP-101, KIP-279, KIP-320)
 
 Each partition keeps `leader-epoch-checkpoint` (Kafka's format: version, count, `epoch offset`

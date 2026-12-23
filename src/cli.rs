@@ -29,6 +29,9 @@ pub enum Topic {
         /// Succeed if the topic already exists
         #[arg(long)]
         if_not_exists: bool,
+        /// Topic config override, repeatable (kafka-topics --config), e.g. --config retention.ms=3600000
+        #[arg(long = "config", value_name = "KEY=VALUE", value_parser = parse_config)]
+        configs: Vec<(String, String)>,
     },
     /// List topics
     List,
@@ -103,6 +106,14 @@ pub struct Consume {
     print_offset: bool,
 }
 
+/// `KEY=VALUE` for --config.
+fn parse_config(s: &str) -> Result<(String, String), String> {
+    match s.split_once('=') {
+        Some((k, v)) if !k.trim().is_empty() => Ok((k.trim().to_string(), v.to_string())),
+        _ => Err(format!("expected KEY=VALUE, got {s:?}")),
+    }
+}
+
 pub fn parse_acks(s: &str) -> Result<i16, String> {
     match s {
         "all" | "-1" => Ok(-1),
@@ -115,10 +126,14 @@ pub fn parse_acks(s: &str) -> Result<i16, String> {
 pub async fn topic(bootstrap: &str, cmd: Topic) -> Result<()> {
     let mut c = Conn::connect(bootstrap).await?;
     match cmd {
-        Topic::Create { topic, partitions, replication_factor, if_not_exists } => {
-            let code = c.create_topic(&topic, partitions.unwrap_or(-1), replication_factor.unwrap_or(-1)).await?;
+        Topic::Create { topic, partitions, replication_factor, if_not_exists, configs } => {
+            let (code, msg) =
+                c.create_topic(&topic, partitions.unwrap_or(-1), replication_factor.unwrap_or(-1), &configs).await?;
             if code == 36 && if_not_exists {
                 return Ok(());
+            }
+            if let (true, Some(msg)) = (code != 0, msg) {
+                bail!("create topic {topic}: {msg}");
             }
             check(code, &format!("create topic {topic}"))?;
             println!("Created topic {topic}.");

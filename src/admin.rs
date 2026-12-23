@@ -588,6 +588,10 @@ async fn alter_topic(
         }
         changes.push((key, change));
     }
+    let flush = changes.iter().find(|c| c.0 == "flush.messages").and_then(|c| c.1.as_deref());
+    if let Some(msg) = crate::server::flush_refused(b, &name, flush) {
+        return (POLICY_VIOLATION, Some(msg));
+    }
     // Cross-config rules (LogConfig.validateValues) too, so validate_only says what a real change would.
     if let Err(e) = b.store.check_topic_configs(&name, &changes) {
         return (INVALID_CONFIG, Some(e));

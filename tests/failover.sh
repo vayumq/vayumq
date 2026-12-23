@@ -8,7 +8,8 @@
 # Then consumer groups across a coordinator kill, and the 2-of-3 case: with two nodes down, acks=all writes must all fail and none be acked.
 #   tests/failover.sh
 # Env: ROUNDS (default 10), SEED, DATA (default /var/tmp/vayu-repl, wiped), RATE msgs/s (default 5000),
-# UP_MIN/UP_MAX extra seconds a victim stays down after the failover (default 1-4).
+# UP_MIN/UP_MAX extra seconds a victim stays down after the failover (default 1-4),
+# TOPIC_CONFIGS space-separated KEY=VALUE overrides, e.g. "flush.messages=10000 flush.ms=100".
 set -u
 source "$(dirname "$0")/lib-cluster.sh"
 ROUNDS=${ROUNDS:-10} SEED=${SEED:-$RANDOM} UP_MIN=${UP_MIN:-1} UP_MAX=${UP_MAX:-4}
@@ -33,7 +34,10 @@ rm -rf "$DATA"
 for i in $NODES; do node_start "$i"; done
 for i in $NODES; do wait_port "localhost:$(client_port "$i")" 100 || fail "node $i did not start"; done
 echo "Failover test: $ROUNDS rounds, seed $SEED, topic $TOPIC, work dir $WORK"
-for _ in $(seq 100); do "$VAYU" topic create "$TOPIC" --partitions 3 --replication-factor 3 -b localhost:$(client_port 1) >/dev/null 2>&1 && break; sleep 0.2; done
+for _ in $(seq 100); do "$VAYU" topic create "$TOPIC" --partitions 3 --replication-factor 3 ${TOPIC_CONFIGS:+$(printf -- "--config %s " $TOPIC_CONFIGS)}-b localhost:$(client_port 1) >/dev/null 2>&1 && break; sleep 0.2; done
+for kv in ${TOPIC_CONFIGS:-}; do
+  "$VAYU" topic describe "$TOPIC" -b localhost:$(client_port 1) | grep -q -- "${kv%%=*}=${kv#*=}" || { echo "FAIL: topic config $kv not applied"; exit 1; }
+done
 for _ in $(seq 100); do full_isr "$TOPIC" 1 && break; sleep 0.2; done
 full_isr "$TOPIC" 1 || { "$VAYU" topic describe "$TOPIC" -b localhost:$(client_port 1); fail "topic $TOPIC not fully replicated at start"; }
 

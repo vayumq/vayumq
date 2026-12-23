@@ -14,6 +14,10 @@ use super::*;
 pub const TOPIC_CONFIGS: &[(&str, &str)] = &[
     ("cleanup.policy", "delete"),
     ("delete.retention.ms", "86400000"),
+    // VayuMQ fsyncs before every ack (1). Above 1 a topic acks without waiting for fsync, which
+    // then runs after this many records or flush.ms, whichever comes first (Kafka's semantics).
+    ("flush.messages", "1"),
+    ("flush.ms", "100"),
     // Replication throttle (cluster): which replicas the broker throttle rates apply to.
     ("follower.replication.throttled.replicas", ""),
     ("leader.replication.throttled.replicas", ""),
@@ -87,7 +91,7 @@ pub fn validate_config(name: &str, value: &str) -> Result<(), String> {
     let (min, max) = match name {
         "max.message.bytes" => (0, i32::MAX as i64),
         "segment.bytes" => (1 << 20, i32::MAX as i64),
-        "min.insync.replicas" | "max.compaction.lag.ms" | "segment.ms" => (1, i64::MAX),
+        "min.insync.replicas" | "max.compaction.lag.ms" | "segment.ms" | "flush.messages" => (1, i64::MAX),
         "retention.ms" => (-1, i64::MAX),
         "retention.bytes" => (i64::MIN, i64::MAX),
         _ => (0, i64::MAX), // the remaining *.ms configs
@@ -216,6 +220,10 @@ pub(super) struct LogConfig {
     pub(super) ts_after_ms: i64,
     /// min.insync.replicas: acks=all and the high watermark need an ISR at least this big.
     pub(super) min_isr: usize,
+    /// flush.messages: 1 fsyncs before every ack; above 1 acks first and fsyncs after this many
+    /// records (or `flush_ms`) in the background.
+    pub(super) flush_messages: i64,
+    pub(super) flush_ms: i64,
     /// producer.id.expiration.ms, a broker setting (`PRODUCER_ID_EXPIRATION_MS`) read when the
     /// config is built.
     pub(super) producer_expiration_ms: i64,
@@ -246,8 +254,15 @@ impl LogConfig {
             ts_before_ms: num("message.timestamp.before.max.ms"),
             ts_after_ms: num("message.timestamp.after.max.ms"),
             min_isr: num("min.insync.replicas").clamp(1, 1 << 16) as usize,
+            flush_messages: num("flush.messages").max(1),
+            flush_ms: num("flush.ms"),
             producer_expiration_ms: PRODUCER_ID_EXPIRATION_MS.load(std::sync::atomic::Ordering::Relaxed),
         }
+    }
+
+    /// Acks wait for replication but not for fsync (flush.messages above 1).
+    pub(super) fn ack_before_fsync(&self) -> bool {
+        self.flush_messages > 1
     }
 
     /// LogConfig.maxSegmentMs: a compacted log also rolls by max.compaction.lag.ms, so the

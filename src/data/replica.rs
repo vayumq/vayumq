@@ -20,7 +20,8 @@
 //!   KIP-320: the leader names it in the fetch reply).
 //!
 //! Invariant: a follower's fetch offset is its durable log end, so `hw` never counts data that a
-//! replica could still lose in a crash.
+//! replica could still lose in a crash. With flush.messages above 1 (`LogConfig::ack_before_fsync`)
+//! "durable" means written, and the fsync follows (docs/replication.md, "Acknowledging before fsync").
 
 use std::time::Instant;
 

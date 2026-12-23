@@ -25,8 +25,13 @@ pub(super) struct Log {
     /// Retention moves it to the first segment; DeleteRecords may move it inside one. Always
     /// within segs[0].base..=next; persisted in `LOG_START` when it is inside a segment.
     pub(super) start: i64,
-    /// Offsets below this are fsynced on this node.
+    /// Offsets below this may be acknowledged: fsynced on this node by default, only written with
+    /// flush.messages above 1 (`LogConfig::ack_before_fsync`).
     pub(super) durable: i64,
+    /// Offsets below this are fsynced on this node. Never above `next`.
+    pub(super) synced: i64,
+    /// A timed flush (flush.ms) is scheduled.
+    pub(super) flush_pending: bool,
     /// Offsets below this are visible to consumers: fsynced here (single node) or on every
     /// in-sync replica (replicated, Kafka's high watermark).
     pub(super) hw: i64,
@@ -216,6 +221,8 @@ impl Partition {
             next: bases[0],
             start: 0,
             durable: 0,
+            synced: 0,
+            flush_pending: false,
             hw: 0,
             repl: None,
             epochs: vec![],
@@ -325,7 +332,7 @@ impl Partition {
             File::open(dir)?.sync_all()?;
             tracing::info!("{}: recovered {scanned} bytes after the checkpoint", dir.display());
         }
-        (log.hw, log.durable) = (log.next, log.next);
+        (log.hw, log.durable, log.synced) = (log.next, log.next, log.next);
         log.start = load_start(dir).clamp(log.segs[0].base, log.next);
         log.epochs = load_epochs(dir, log.next)?;
         // ProducerStateManager.loadFromSnapshot skips producers that expired meanwhile.
@@ -612,12 +619,46 @@ impl Partition {
         Ok(base)
     }
 
-    /// Wait until every offset below `target` is fsynced, then expose it to consumers.
+    /// Make every offset below `target` acknowledgeable, then expose it to consumers. By default
+    /// that means fsynced here. With flush.messages above 1 it only means written: the fsync
+    /// follows after flush.messages records or flush.ms, whichever comes first.
     pub(super) async fn make_durable(self: Arc<Self>, target: i64) {
+        let flush_now = {
+            let mut log = self.log.lock().unwrap();
+            if log.cfg.ack_before_fsync() {
+                log.durable = log.durable.max(target);
+                if log.update_hw() {
+                    self.hw_moved.notify_waiters();
+                }
+                if !log.flush_pending {
+                    log.flush_pending = true;
+                    let (p, after) = (self.clone(), Duration::from_millis(log.cfg.flush_ms.max(1) as u64));
+                    tokio::spawn(async move {
+                        tokio::time::sleep(after).await;
+                        p.flush(i64::MAX).await;
+                    });
+                }
+                Some(log.next - log.synced >= log.cfg.flush_messages)
+            } else {
+                None
+            }
+        };
+        match flush_now {
+            // A flush in progress picks up the backlog on its next round.
+            Some(true) if self.sync.try_lock().is_ok() => drop(tokio::spawn(self.flush(i64::MAX))),
+            Some(_) => {}
+            None => self.flush(target).await,
+        }
+    }
+
+    /// Fsync the active segment unless everything below `target` already is (i64::MAX: whatever
+    /// was written). Concurrent callers share one fsync (group commit).
+    pub(super) async fn flush(self: Arc<Self>, target: i64) {
         let _g = self.sync.lock().await;
         let (next, file) = {
-            let log = self.log.lock().unwrap();
-            if log.durable >= target {
+            let mut log = self.log.lock().unwrap();
+            log.flush_pending = false;
+            if log.synced >= target.min(log.next) || log.deleted || log.offline {
                 return; // someone else's fsync already covered us
             }
             // Earlier segments were fsynced when they were rolled.
@@ -635,6 +676,7 @@ impl Partition {
             fatal("fsync", e);
         }
         let mut log = self.log.lock().unwrap();
+        log.synced = log.synced.max(next);
         log.durable = log.durable.max(next);
         if log.update_hw() {
             self.hw_moved.notify_waiters();
