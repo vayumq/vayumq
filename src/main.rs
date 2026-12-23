@@ -304,7 +304,7 @@ fn cluster_tls(s: &Start, sec: &Arc<auth::Security>) -> anyhow::Result<()> {
     let sec = sec.clone();
     cluster::rpc::use_tls(cluster::rpc::Tls {
         server: auth::tls::server_config(cert, key, Some(ca), auth::tls::ClientAuth::Required)?,
-        client: auth::tls::client_config(ca, Some(cert), Some(key))?,
+        client: auth::tls::client_config(Some(ca), Some(cert), Some(key))?,
         mapper: sec.cfg.ssl_mapper.clone(),
         authorize: Box::new(move |principal, ip| {
             sec.allowed(

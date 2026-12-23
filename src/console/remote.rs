@@ -515,7 +515,7 @@ impl Remote {
             .context("partition has no leader")?;
         let mut g = self.conn(leader).await?;
         let r = tokio::time::timeout(CALL_TIMEOUT, g.as_mut().unwrap().fetch(topic, &[(p, at)], 0)).await;
-        Ok(Self::finish(&mut g, r)?.pop().map(|x| x.2).unwrap_or_default())
+        Ok(Self::finish(&mut g, r)?.pop().map(|x| x.records).unwrap_or_default())
     }
 
     async fn positions(

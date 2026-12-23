@@ -46,15 +46,43 @@ pub fn provider() -> Arc<rustls::crypto::CryptoProvider> {
     Arc::new(rustls::crypto::ring::default_provider())
 }
 
-/// Client config: trust `ca` (required: no system trust store is bundled), optional client cert.
-// Limit: no OS trust store, so --ca is required; add rustls-native-certs if brokers with public CAs matter.
-pub fn client_config(ca: &str, cert: Option<&str>, key_path: Option<&str>) -> Result<Arc<rustls::ClientConfig>> {
+/// Client config: trust the CAs in `ca`, or without it the public web CAs (Mozilla's list from
+/// webpki-roots, as Kafka clients use the default trust store when ssl.ca.location is unset);
+/// optional client certificate.
+pub fn client_config(
+    ca: Option<&str>,
+    cert: Option<&str>,
+    key_path: Option<&str>,
+) -> Result<Arc<rustls::ClientConfig>> {
+    let roots = match ca {
+        Some(ca) => roots(ca)?,
+        None => Arc::new(RootCertStore { roots: webpki_roots::TLS_SERVER_ROOTS.to_vec() }),
+    };
     let b = rustls::ClientConfig::builder_with_provider(provider())
         .with_safe_default_protocol_versions()?
-        .with_root_certificates(roots(ca)?);
+        .with_root_certificates(roots);
     Ok(Arc::new(match (cert, key_path) {
         (Some(c), Some(k)) => b.with_client_auth_cert(certs(c)?, key(k)?)?,
         (None, None) => b.with_no_client_auth(),
         _ => bail!("--cert and --key go together"),
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const CA: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/src/test-ca.pem");
+
+    #[test]
+    fn client_config_with_and_without_ca() {
+        // A given CA is the only root; without one, the public web CAs.
+        assert_eq!(roots(CA).unwrap().len(), 1);
+        client_config(Some(CA), None, None).unwrap();
+        assert!(webpki_roots::TLS_SERVER_ROOTS.len() > 100);
+        client_config(None, None, None).unwrap();
+        // A missing CA file is an error, not a fallback to the public CAs.
+        assert!(client_config(Some("/nonexistent/ca.pem"), None, None).is_err());
+        assert!(client_config(None, Some(CA), None).is_err()); // --cert without --key
+    }
 }
