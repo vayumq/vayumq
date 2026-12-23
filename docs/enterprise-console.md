@@ -1,6 +1,6 @@
 # Enterprise console: the seam
 
-The community console (`vayu start --console` and `vayu console`) is complete on its own:
+The community console (`vayu console`) is complete on its own:
 multi-cluster, Settings, message browser with live tail and filters, produce, offset reset
 with a dry-run preview, topic config editing, delete records and group offsets, partition
 moves, a diagnostics bundle, ACL editor, brokers, data masking. It contains

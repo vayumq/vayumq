@@ -43,8 +43,8 @@ to spread the pods across nodes. Match `app.kubernetes.io/name: vayumq` and
 | `sasl.enabled`, `sasl.mechanisms` | `false`, `SCRAM-SHA-256,SCRAM-SHA-512` | Enable a SASL Kafka listener and choose offered mechanisms. |
 | `sasl.authorizer`, `sasl.superUsers` | `false`, `""` | Enable ACL enforcement and set semicolon-separated principals such as `User:admin`. |
 | `sasl.bootstrap.username`, `sasl.bootstrap.existingSecret`, `sasl.bootstrap.passwordKey` | `""`, `""`, `password` | Seed a SCRAM user using a password in an existing Secret. |
-| `console.enabled`, `console.insecureNoAuth` | `false`, `false` | Serve the console and metrics on port 9080. Enable unauthenticated access only inside a trusted cluster network. |
-| `metrics.serviceMonitor.enabled`, `metrics.serviceMonitor.interval` | `false`, `30s` | Scrape `/metrics` on each broker with Prometheus Operator. Requires the ServiceMonitor CRD and `console.enabled`. |
+| `admin.enabled`, `admin.insecureNoAuth` | `false`, `false` | Serve the read-only admin API (`/metrics`, JSON node facts) on port 9644 of each broker. Enable unauthenticated access only inside a trusted cluster network. |
+| `metrics.serviceMonitor.enabled`, `metrics.serviceMonitor.interval` | `false`, `30s` | Scrape `/metrics` on each broker's admin port with Prometheus Operator. Requires the ServiceMonitor CRD and `admin.enabled`. |
 | `metrics.serviceMonitor.labels`, `metrics.serviceMonitor.basicAuth`, `metrics.serviceMonitor.tlsConfig` | `{}` | Monitor discovery labels, Secret selectors for HTTP Basic credentials, and TLS settings. |
 | `resources`, `nodeSelector`, `affinity`, `podAnnotations` | `{}` | Container resources, scheduling and pod annotations. |
 | `tolerations`, `topologySpreadConstraints` | `[]` | Pod tolerations and topology spread rules. |
@@ -67,13 +67,16 @@ If enabling ACLs, also grant that principal superuser access. The init container
 the bootstrap Secret reference in a Helm upgrade before rotating or deleting that user.
 Manage subsequent users with `vayu user` through the Kafka listener.
 
-On a non-loopback address the console needs the broker TLS certificate and a SASL user
-for login. Use `console.insecureNoAuth=true` only inside a trusted cluster network.
-With console login enabled, configure the monitor with `basicAuth.username` and
+On a non-loopback address the admin API needs the broker TLS certificate and a SASL user
+for login. Use `admin.insecureNoAuth=true` only inside a trusted cluster network.
+With admin login enabled, configure the monitor with `basicAuth.username` and
 `basicAuth.password`, each holding a Secret `name` and `key`. If ACLs are enabled,
 the scrape user needs Describe on the cluster. For HTTPS, set `tlsConfig.serverName`
-to a name on the console certificate, since Prometheus connects to pod endpoints, and
-configure `tlsConfig.ca.secret` for a private CA.
+to a name on the broker certificate, since Prometheus connects to pod endpoints, and
+configure `tlsConfig.ca.secret` for a private CA. The admin API uses the broker's TLS
+settings, including `tls.clientAuth`.
+
+The web console no longer runs in the broker and is not part of this chart.
 
 ## Upgrade
 

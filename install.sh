@@ -104,7 +104,7 @@ next() {
     say "  ${B}${version} is ready.${N}"
     say ""
     say "  Get started:"
-    say "    ${B}vayu start --console${N}   ${D}# broker on :9092, console on http://127.0.0.1:9080${N}"
+    say "    ${B}vayu start${N}             ${D}# broker on :9092${N}"
     say "    ${B}vayu --help${N}            ${D}# every command${N}"
     say ""
     say "  Docs: https://vayumq.github.io"

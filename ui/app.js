@@ -2243,7 +2243,7 @@ function Security({ info }) {
             <td class="hide-sm">${d.super_users.includes(`User:${u.name}`) ? html`<span class="badge sun">super user</span>` : html`<span class="muted">by ACLs</span>`}</td></tr>`)}</tbody>
         </table></div>` : d.remote ? html`<${Empty} title="No SCRAM users listed">The cluster lists users through DescribeUserScramCredentials. It returned none, or doesn't offer that API.<//>`
           : html`<${Empty} title="No users yet">Add a user with the broker stopped, then start it with a SASL listener. The console asks for a login once a user exists.
-          <${Snip} text=${`vayu user add alice --data-dir ./data\nvayu start --listen SASL_PLAINTEXT://0.0.0.0:9092 --console 127.0.0.1:9080`} /><//>`}
+          <${Snip} text=${`vayu user add alice --data-dir ./data\nvayu start --listen SASL_PLAINTEXT://0.0.0.0:9092`} /><//>`}
       <//>
       <${Panel} title=${html`Access control`} flush actions=${html`${d.authorizer && html`<span class="muted">${plural(d.acl_total, "rule")}</span>`}${writes && html`<button class="btn sm primary" onClick=${() => setAdding(true)}>${I.plus}Add ACL</button>`}`}>
         ${!d.authorizer ? html`<${Empty} title="ACLs are not enforced">${d.remote ? "This cluster has no authorizer, so every client may do anything. Turn one on in the cluster's own settings to limit users." : "Start the broker with an authorizer to limit what each user may read, write or create. Bindings use the Kafka admin API, so kafka-acls.sh works too."}<//>`
@@ -2598,7 +2598,7 @@ function VayuFeature({ k, info, big }) {
   const [title, text] = VAYU[k];
   return html`<section class=${`panel vf${big ? " big" : ""}`}><div class="panel-body">
     <h2>${title}</h2><p>${text}</p>
-    ${info && info.kind === "vayumq" ? html`<p class="muted">This cluster runs VayuMQ, so the feature works here. The live view is in its built-in console: <code>vayu start --console</code>.</p>`
+    ${info && info.kind === "vayumq" ? html`<p class="muted">This cluster runs VayuMQ, so the feature works here. Its nodes serve the live numbers at <code>vayu start --admin</code>.</p>`
       : html`<p class="muted">You're looking at ${info ? info.kind_label : "another"} cluster through the Kafka protocol, which has nothing to show here. Switch to a VayuMQ cluster to use it.</p>`}
     ${k === "schedule" && html`<${Snip} text=${"# Produce to vayu.schedule with two headers\nvayu-target: orders\nvayu-deliver-at: 2026-12-01T09:30:00Z"} />`}
   </div></section>`;

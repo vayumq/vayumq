@@ -1,36 +1,31 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Copyright (c) 2026 Cubiconix Technologies Private Limited
 
-//! Web console: a small embedded UI plus a JSON API, in two modes with one UI.
+//! Web console (`vayu console`): a small embedded UI plus a JSON API, a separate program like
+//! Redpanda Console. It talks to any Kafka-compatible cluster (Apache Kafka, Redpanda, VayuMQ,
+//! ...) over the Kafka protocol (console/remote.rs); for VayuMQ, each node's admin API
+//! (`vayu start --admin`, admin_api.rs) adds what the protocol does not carry.
 //!
-//! * Built-in (`vayu start --console`): served from the broker process, with full VayuMQ
-//!   internals (console/local.rs) plus Prometheus `/metrics`.
-//! * Standalone (`vayu console`): a console for any Kafka-compatible cluster (Apache Kafka,
-//!   Redpanda, VayuMQ, ...) that talks to it only over the Kafka protocol (console/remote.rs).
-//!
-//! Both can hold several clusters (Settings → Clusters, saved to a 0600 TOML file by
+//! It can hold several clusters (Settings → Clusters, saved to a 0600 TOML file by
 //! console/settings.rs); the browser names one with `?cluster=ID` on every API call.
 //!
 //! Safety follows `vayu mcp --http` (mcp.rs `serve_http`): Host and Origin are checked against
-//! DNS rebinding and cross-site requests; writes are off unless allowed (built-in:
-//! `--console-allow-writes`; other clusters: their "writes allowed" setting). Every read is
-//! capped in records and bytes like the MCP `consume` tool.
+//! DNS rebinding and cross-site requests; writes are off unless the cluster's "writes allowed"
+//! setting (or `--allow-writes`) says so. Every read is capped in records and bytes like the MCP
+//! `consume` tool.
 //!
-//! Login: once users exist (built-in: the broker's SASL users; standalone: users in the config
-//! directory, `vayu user add NAME --data-dir ~/.config/vayu`), or the console binds a
-//! non-loopback address (which also needs HTTPS), every API call needs a session from
-//! `POST /api/login`. The session cookie is HttpOnly + SameSite=Strict (+ Secure on HTTPS);
-//! cross-site requests are already refused by the Origin check, and writes must be JSON (which
-//! needs a CORS preflight we never grant). Scripts and Prometheus may send HTTP Basic instead.
-//! On the built-in cluster a logged-in user sees and does only what the broker's ACLs allow;
-//! other clusters enforce their own ACLs against the configured SASL user.
-//! `--console-insecure-no-auth` keeps the no-login mode on any address.
+//! Login: once users exist (users in the config directory, `vayu user add NAME --data-dir
+//! ~/.config/vayu`), or the console binds a non-loopback address (which also needs HTTPS), every
+//! API call needs a session from `POST /api/login`. The session cookie is HttpOnly +
+//! SameSite=Strict (+ Secure on HTTPS); cross-site requests are already refused by the Origin
+//! check, and writes must be JSON (which needs a CORS preflight we never grant). Scripts may send
+//! HTTP Basic instead. Clusters enforce their own ACLs against the configured SASL user.
+//! `--insecure-no-auth` keeps the no-login mode on any address.
 //!
 //! Enterprise seam: `Opts::ext` takes an [`Extension`] (SSO login, RBAC, audit log, fleet
 //! views) from the private enterprise build; community passes None and never depends on it.
 //! See docs/enterprise-console.md.
 
-mod local;
 pub(crate) mod ops;
 pub(crate) mod remote;
 pub(crate) mod settings;
@@ -50,12 +45,10 @@ use hyper::{Method, Request, Response, StatusCode, body::Incoming, header};
 use serde_json::{Value, json};
 use tokio::sync::watch;
 
-use crate::auth::{Authz, Security, acl};
-use crate::server::Broker;
+use crate::auth::{Authz, Security};
 
 pub use settings::{ClusterCfg, default_path as default_config_path};
 
-use local::Local;
 use remote::Remote;
 use settings::{MaskRule, Masker, Settings};
 
@@ -65,10 +58,8 @@ const MAX_BODY: usize = 1 << 20;
 
 pub struct Opts {
     pub addr: String,
-    /// Built-in cluster: let the console create/delete topics, produce, edit and reset.
-    pub allow_writes: bool,
     pub insecure_no_auth: bool,
-    /// Login users (built-in: the broker's; standalone: the config directory's).
+    /// Login users (the config directory's).
     pub sec: Arc<Security>,
     /// Serve HTTPS with this certificate.
     pub tls: Option<Arc<rustls::ServerConfig>>,
@@ -130,27 +121,6 @@ pub trait Extension: Send + Sync {
 
 // ---------------------------------------------------------------------------
 
-#[derive(Clone)]
-enum Cluster {
-    Local(Arc<Local>),
-    Remote(Arc<Remote>),
-}
-
-impl Cluster {
-    fn id(&self) -> &str {
-        match self {
-            Cluster::Local(_) => "local",
-            Cluster::Remote(r) => &r.cfg.id,
-        }
-    }
-    fn writes(&self) -> bool {
-        match self {
-            Cluster::Local(l) => l.allow_writes,
-            Cluster::Remote(r) => r.cfg.writes,
-        }
-    }
-}
-
 struct Console {
     opts: Opts,
     /// Bound to a non-loopback address (with TLS + login, or insecure).
@@ -158,7 +128,6 @@ struct Console {
     /// Login sessions: token -> (principal, expiry).
     // Limit: in memory, so a restart logs everyone out; fine for a console.
     sessions: Mutex<HashMap<String, (Arc<str>, Instant)>>,
-    local: Option<Arc<Local>>,
     /// Saved clusters (Settings), then the command line ones.
     remotes: RwLock<Vec<Arc<Remote>>>,
     saved: Mutex<Settings>,
@@ -167,8 +136,7 @@ struct Console {
 
 type Body = BoxBody<Bytes, Infallible>;
 
-/// Serve the console; `b` is the built-in broker (None = standalone `vayu console`).
-pub async fn serve(b: Option<Arc<Broker>>, opts: Opts) -> Result<()> {
+pub async fn serve(opts: Opts) -> Result<()> {
     use hyper_util::rt::{TokioExecutor, TokioIo};
     use hyper_util::server::conn::auto::Builder;
 
@@ -178,7 +146,7 @@ pub async fn serve(b: Option<Arc<Broker>>, opts: Opts) -> Result<()> {
     if public_bind && !opts.insecure_no_auth && opts.tls.is_none() {
         anyhow::bail!(
             "a non-loopback console ({}) needs HTTPS and a login: pass --ssl-cert/--ssl-key and create users \
-             (vayu user add), or bind a loopback address such as 127.0.0.1:9080, or pass --console-insecure-no-auth",
+             (vayu user add), or bind a loopback address such as 127.0.0.1:9080, or pass --insecure-no-auth",
             opts.addr
         );
     }
@@ -195,14 +163,9 @@ pub async fn serve(b: Option<Arc<Broker>>, opts: Opts) -> Result<()> {
         }
     }
     let scheme = if opts.tls.is_some() { "https" } else { "http" };
-    let local = b.map(|b| Local::start(b, opts.allow_writes, opts.sec.clone()));
     tracing::info!(
-        "console on {scheme}://{}{}, {} other cluster(s), settings in {}",
+        "console on {scheme}://{}, {} cluster(s), settings in {}",
         opts.addr,
-        match &local {
-            Some(l) => format!(" (built-in cluster, writes {})", if l.allow_writes { "enabled" } else { "disabled" }),
-            None => String::new(),
-        },
         remotes.len(),
         opts.config.display()
     );
@@ -211,7 +174,6 @@ pub async fn serve(b: Option<Arc<Broker>>, opts: Opts) -> Result<()> {
         opts,
         public_bind,
         sessions: Mutex::new(HashMap::new()),
-        local,
         remotes: RwLock::new(remotes),
         saved: Mutex::new(saved),
         masker: RwLock::new(masker),
@@ -446,7 +408,7 @@ impl Console {
     fn features(&self) -> Value {
         let mut f = json!({"edition": "community", "nav": [], "login_methods": [],
                            "enterprise": {"sso": false, "rbac": false, "audit": false, "fleet": false},
-                           "builtin": self.local.is_some()});
+                           "builtin": false});
         if let (Some(ext), Value::Object(f)) = (&self.opts.ext, &mut f)
             && let Value::Object(more) = ext.features()
         {
@@ -455,27 +417,17 @@ impl Console {
         f
     }
 
-    fn clusters_list(&self) -> Vec<Cluster> {
-        let mut v: Vec<Cluster> = self.local.iter().cloned().map(Cluster::Local).collect();
-        v.extend(self.remotes.read().unwrap().iter().cloned().map(Cluster::Remote));
-        v
-    }
-
-    fn cluster(&self, id: Option<&str>) -> Option<Cluster> {
-        let all = self.clusters_list();
+    fn cluster(&self, id: Option<&str>) -> Option<Arc<Remote>> {
+        let all = self.remotes.read().unwrap();
         match id.filter(|s| !s.is_empty()) {
-            None => all.into_iter().next(),
-            Some(id) => all.into_iter().find(|c| c.id() == id),
+            None => all.first().cloned(),
+            Some(id) => all.iter().find(|c| c.cfg.id == id).cloned(),
         }
     }
 
     async fn clusters(&self) -> Value {
         let cli: Vec<String> = self.opts.extra.iter().map(|c| c.id.clone()).collect();
         let mut out = vec![];
-        if let Some(l) = &self.local {
-            out.push(json!({"id": "local", "name": "This broker", "kind": "vayumq", "kind_label": "VayuMQ", "bootstrap": format!("{}:{}", l.b.host, l.b.port),
-                            "writes": l.allow_writes, "source": "built-in", "status": "ok"}));
-        }
         let remotes: Vec<Arc<Remote>> = self.remotes.read().unwrap().clone();
         let mut set = tokio::task::JoinSet::new();
         for (i, r) in remotes.into_iter().enumerate() {
@@ -594,21 +546,8 @@ impl Console {
             // A JSON content type can't be sent cross-site without a CORS preflight, which we never answer.
             return err(StatusCode::UNSUPPORTED_MEDIA_TYPE, "send Content-Type: application/json");
         }
-        // ACLs of the logged-in principal on the built-in broker (no login = everything allowed).
-        let host = ip.to_string();
-        let may = |op: i8, rt: i8, name: &str| {
-            self.opts.sec.check(who.as_ref().map(|w| &*w.principal), &host, op, rt, Some(name))
-        };
         if segs.first() == Some(&"api") && segs.get(1) == Some(&"settings") {
-            return self
-                .settings_route(
-                    req,
-                    &method,
-                    &segs[2..],
-                    who.as_ref(),
-                    may(acl::ALTER, acl::CLUSTER, acl::CLUSTER_NAME),
-                )
-                .await;
+            return self.settings_route(req, &method, &segs[2..], who.as_ref()).await;
         }
         if segs.as_slice() == ["api", "clusters"] {
             return ok(self.clusters().await);
@@ -632,163 +571,35 @@ impl Console {
             segs.as_slice(),
             ["api", "groups", _, "reset", "preview"] | ["api", "registry", "compatibility", ..]
         );
-        if method != Method::GET && method != Method::HEAD && !preview && !cluster.writes() {
+        if method != Method::GET && method != Method::HEAD && !preview && !cluster.cfg.writes {
             return err(
                 StatusCode::FORBIDDEN,
-                match cluster {
-                    Cluster::Local(_) => {
-                        "the console is read-only; restart with --console-allow-writes to enable writes"
-                    }
-                    Cluster::Remote(r) if r.cfg.id.starts_with("cli-") => {
-                        "this cluster is read-only in the console; start `vayu console` with --allow-writes to change it"
-                    }
-                    Cluster::Remote(_) => {
-                        "this cluster is read-only in the console; allow changes for it in Settings → Clusters"
-                    }
+                if cluster.cfg.id.starts_with("cli-") {
+                    "this cluster is read-only in the console; start `vayu console` with --allow-writes to change it"
+                } else {
+                    "this cluster is read-only in the console; allow changes for it in Settings → Clusters"
                 },
             );
         }
         let action = action_name(&method, &segs);
         let target = segs.get(2).copied().unwrap_or("");
         if let Some(a) = action
-            && !self.allowed(who.as_ref(), a, cluster.id(), target)
+            && !self.allowed(who.as_ref(), a, &cluster.cfg.id, target)
         {
             return err(StatusCode::FORBIDDEN, "not allowed by your role");
         }
-        let cid = cluster.id().to_string();
-        let resp = match (cluster, segs.as_slice()) {
-            (Cluster::Local(_), ["api", "registry", rest @ ..]) => registry_call(req, rest, &query).await,
-            (Cluster::Remote(_), ["api", "registry", ..]) => err(
+        let cid = cluster.cfg.id.clone();
+        let resp = match segs.as_slice() {
+            ["api", "registry", ..] => err(
                 StatusCode::NOT_FOUND,
-                "Schemas are shown for the built-in console (vayu start --console --schema-registry)",
+                "Schemas are not shown in vayu console; use the Schema Registry's REST API (vayu start --schema-registry)",
             ),
-            (cluster, _) => match cluster {
-                // Prometheus and the scheduler are per node; everything else needs the whole cluster.
-                Cluster::Local(l) => match l.cluster_view(&l.az(who.as_ref())) {
-                    Some(r) if !matches!(segs.as_slice(), ["metrics"] | ["api", "schedule"]) => {
-                        self.remote_route(r, req, method, &segs, &query).await
-                    }
-                    _ => self.local_route(l, req, method, &segs, &query, who.as_ref(), &host, &may).await,
-                },
-                Cluster::Remote(r) => self.remote_route(r, req, method, &segs, &query).await,
-            },
+            _ => self.remote_route(cluster, req, method, &segs, &query).await,
         };
         if let Some(a) = action {
             self.audit(who.as_ref(), a, &cid, target, &resp);
         }
         resp
-    }
-
-    async fn local_route(
-        &self,
-        l: Arc<Local>,
-        req: Request<Incoming>,
-        method: Method,
-        segs: &[&str],
-        query: &HashMap<String, String>,
-        who: Option<&Authz>,
-        host: &str,
-        may: &(dyn Fn(i8, i8, &str) -> bool + Sync),
-    ) -> Response<Body> {
-        let forbidden = || err(StatusCode::FORBIDDEN, "not authorized (ACL)");
-        let cluster_ok = may(acl::DESCRIBE, acl::CLUSTER, acl::CLUSTER_NAME);
-        match segs {
-            ["api", "overview" | "events" | "schedule" | "security" | "brokers" | "bundle" | "reassignments", ..]
-            | ["metrics"]
-                if !cluster_ok =>
-            {
-                return forbidden();
-            }
-            ["api", "topics", t, ..] if !may(acl::DESCRIBE, acl::TOPIC, t) => return forbidden(),
-            ["api", "topics", t, "messages" | "tail"] if !may(acl::READ, acl::TOPIC, t) => return forbidden(),
-            ["api", "topics", t, "produce"] if !may(acl::WRITE, acl::TOPIC, t) => return forbidden(),
-            ["api", "groups", g, ..] if !may(acl::DESCRIBE, acl::GROUP, g) => return forbidden(),
-            ["api", "topics", t] if method == Method::DELETE && !may(acl::DELETE, acl::TOPIC, t) => return forbidden(),
-            _ => {}
-        }
-        let az = || l.az(who);
-        // Direct create/delete run under the HTTP identity, even in no-login mode.
-        let caller = || {
-            who.cloned().unwrap_or_else(|| Authz {
-                sec: l.sec.clone(),
-                principal: "User:ANONYMOUS".into(),
-                host: host.into(),
-            })
-        };
-        let mask = self.masker.read().unwrap().clone();
-        match (method, segs) {
-            (Method::GET, ["api", "overview"]) => ok(l.overview()),
-            (Method::GET, ["api", "events"]) => {
-                let (h, rx) = l.watch();
-                sse(h, rx)
-            }
-            (Method::GET, ["api", "topics"]) => ok(l.topics(may)),
-            (Method::GET, ["api", "topics", t]) => {
-                l.topic(t).await.map_or_else(|| err(StatusCode::NOT_FOUND, format!("no topic {t}")), ok)
-            }
-            (Method::GET, ["api", "topics", t, "messages"]) => {
-                res(decode_wire(l.messages(t, query, &mask).await, t, &mask).await)
-            }
-            (Method::GET, ["api", "topics", t, "tail"]) => {
-                tail(Cluster::Local(l.clone()), t.to_string(), query.clone(), mask)
-            }
-            (Method::GET, ["api", "groups"]) => {
-                ok(l.groups(&|g: &str| cluster_ok || may(acl::DESCRIBE, acl::GROUP, g)).await)
-            }
-            (Method::GET, ["api", "groups", g]) => {
-                l.group(g).await.map_or_else(|| err(StatusCode::NOT_FOUND, format!("no group {g}")), ok)
-            }
-            (Method::GET, ["api", "schedule"]) => ok(l.schedule()),
-            (Method::GET, ["api", "security"]) => ok(l.security(who, self.login_required())),
-            (Method::GET, ["api", "brokers"]) => ok(l.brokers()),
-            (Method::GET, ["api", "reassignments"]) => res(l.reassignments(&az())),
-            (Method::GET, ["api", "bundle"]) => ok(bundle_local(&l, who, self.login_required(), may).await),
-            (Method::GET, ["api", "brokers", id, "configs"]) => res(match id.parse() {
-                Ok(id) => l.broker_configs(id).await,
-                Err(_) => Err(anyhow::anyhow!("broker id must be a number")),
-            }),
-            (Method::GET, ["metrics"]) => match l.prometheus().await {
-                Ok(body) => full(StatusCode::OK, "text/plain; version=0.0.4; charset=utf-8", body),
-                Err(e) => err(StatusCode::INTERNAL_SERVER_ERROR, e),
-            },
-            (Method::POST, ["api", "topics"]) => {
-                let v = match json_body(req).await {
-                    Ok(v) => v,
-                    Err(r) => return r,
-                };
-                let name = v["name"].as_str().unwrap_or("");
-                if !(cluster_ok && may(acl::CREATE, acl::CLUSTER, acl::CLUSTER_NAME))
-                    && !may(acl::CREATE, acl::TOPIC, name)
-                {
-                    return forbidden();
-                }
-                res(l.create(v, &caller()).await)
-            }
-            (Method::DELETE, ["api", "topics", t]) => res(l.delete(t.to_string(), &caller()).await),
-            (Method::DELETE, ["api", "groups", g]) => res(l.delete_group(g, &az()).await),
-            (Method::POST, rest) => {
-                let v = match json_body(req).await {
-                    Ok(v) => v,
-                    Err(r) => return r,
-                };
-                match rest {
-                    ["api", "topics", t, "produce"] => res(l.produce(t, v).await),
-                    ["api", "topics", t, "configs"] => res(l.alter_configs(2, t, &v, &az()).await),
-                    ["api", "topics", t, "partitions"] => {
-                        res(l.add_partitions(t, v["count"].as_i64().unwrap_or(0), &az()).await)
-                    }
-                    ["api", "groups", g, "reset", "preview"] => res(l.reset(g, &v, false, &az()).await),
-                    ["api", "groups", g, "reset"] => res(l.reset(g, &v, true, &az()).await),
-                    ["api", "topics", t, "delete-records"] => res(l.delete_records(t, &v, &az()).await),
-                    ["api", "topics", t, "reassign"] => res(l.reassign(t, &v, &az()).await),
-                    ["api", "groups", g, "offsets", "delete"] => res(l.delete_offsets(g, &v, &az()).await),
-                    ["api", "acls"] => res(l.create_acl(&v, &az()).await),
-                    ["api", "acls", "delete"] => res(l.delete_acl(&v, &az()).await),
-                    _ => err(StatusCode::NOT_FOUND, "not found"),
-                }
-            }
-            _ => err(StatusCode::NOT_FOUND, "not found"),
-        }
     }
 
     async fn remote_route(
@@ -808,12 +619,8 @@ impl Console {
             }
             (Method::GET, ["api", "topics"]) => res(r.topics().await).map_status_gateway(),
             (Method::GET, ["api", "topics", t]) => opt(r.topic(t).await, &format!("topic {t}")),
-            (Method::GET, ["api", "topics", t, "messages"]) => {
-                res(decode_wire(r.messages(t, query, &mask).await, t, &mask).await)
-            }
-            (Method::GET, ["api", "topics", t, "tail"]) => {
-                tail(Cluster::Remote(r.clone()), t.to_string(), query.clone(), mask)
-            }
+            (Method::GET, ["api", "topics", t, "messages"]) => res(r.messages(t, query, &mask).await),
+            (Method::GET, ["api", "topics", t, "tail"]) => tail(r.clone(), t.to_string(), query.clone(), mask),
             (Method::GET, ["api", "groups"]) => res(r.groups().await).map_status_gateway(),
             (Method::GET, ["api", "groups", g]) => opt(r.group(g).await, &format!("group {g}")),
             (Method::GET, ["api", "security"]) => res(r.security().await),
@@ -824,9 +631,10 @@ impl Console {
                 Ok(id) => r.broker_configs(id).await,
                 Err(_) => Err(anyhow::anyhow!("broker id must be a number")),
             }),
-            (Method::GET, ["api", "schedule"] | ["metrics"]) => {
-                err(StatusCode::NOT_FOUND, "this is a VayuMQ built-in console feature (vayu start --console)")
-            }
+            (Method::GET, ["api", "schedule"] | ["metrics"]) => err(
+                StatusCode::NOT_FOUND,
+                "this is per VayuMQ node: vayu start --admin ADDR serves /metrics and /v1/schedule",
+            ),
             (Method::DELETE, ["api", "topics", t]) => res(r.delete_topic(t).await),
             (Method::DELETE, ["api", "groups", g]) => res(r.delete_group(g).await),
             (Method::POST, rest) => {
@@ -872,20 +680,17 @@ impl Console {
         method: &Method,
         rest: &[&str],
         who: Option<&Authz>,
-        cluster_alter: bool,
     ) -> Response<Body> {
-        // Built-in: changing settings is a cluster admin's job (ALTER on the cluster, as for ACLs).
-        let can_edit = self.local.is_none() || cluster_alter;
         if *method == Method::GET && rest.is_empty() {
-            return ok(self.settings_view(can_edit));
+            return ok(self.settings_view());
         }
         let action = match rest {
             ["test"] => None,
             ["masks", "preview"] => None,
             _ => Some("settings.edit"),
         };
-        if action.is_some() && (!can_edit || !self.allowed(who, "settings.edit", "", "")) {
-            return err(StatusCode::FORBIDDEN, "changing settings needs ALTER on the cluster");
+        if action.is_some() && !self.allowed(who, "settings.edit", "", "") {
+            return err(StatusCode::FORBIDDEN, "not allowed by your role");
         }
         let v = if *method == Method::DELETE {
             json!({})
@@ -909,7 +714,7 @@ impl Console {
         resp
     }
 
-    fn settings_view(&self, can_edit: bool) -> Value {
+    fn settings_view(&self) -> Value {
         let s = self.saved.lock().unwrap();
         let masks: Vec<Value> =
             s.masks.iter().map(|m| json!({"pattern": m.pattern, "field": m.field, "topic": m.topic})).collect();
@@ -927,7 +732,7 @@ impl Console {
             p["source"] = json!("command line");
             p
         }));
-        json!({"path": self.opts.config.display().to_string(), "can_edit": can_edit, "builtin": self.local.is_some(),
+        json!({"path": self.opts.config.display().to_string(), "can_edit": true, "builtin": false,
                "clusters": clusters, "masks": masks, "login_required": self.login_required()})
     }
 
@@ -947,9 +752,8 @@ impl Console {
         }
         let mut c = ClusterCfg::from_form(v, old.map(|i| &s.clusters[i]))?;
         if old.is_none() {
-            let mut taken: Vec<&str> =
+            let taken: Vec<&str> =
                 s.clusters.iter().map(|c| c.id.as_str()).chain(self.opts.extra.iter().map(|c| c.id.as_str())).collect();
-            taken.push("local");
             c.id = settings::slug(&c.name, &taken);
         }
         let r = Remote::new(c.clone())?; // TLS files readable, mechanism known
@@ -1051,66 +855,6 @@ fn action_name(method: &Method, segs: &[&str]) -> Option<&'static str> {
     })
 }
 
-/// The built-in Schema Registry's REST API under /api/registry/ (the Schemas page). Errors come
-/// back as the console's {"error"} with the registry's status.
-async fn registry_call(req: Request<Incoming>, rest: &[&str], query: &HashMap<String, String>) -> Response<Body> {
-    use percent_encoding::{NON_ALPHANUMERIC, utf8_percent_encode};
-    let method = req.method().clone();
-    let path: String = rest.iter().map(|s| format!("/{}", utf8_percent_encode(s, NON_ALPHANUMERIC))).collect();
-    let q: Vec<String> = query
-        .iter()
-        .filter(|(k, _)| *k != "cluster")
-        .map(|(k, v)| {
-            format!("{}={}", utf8_percent_encode(k, NON_ALPHANUMERIC), utf8_percent_encode(v, NON_ALPHANUMERIC))
-        })
-        .collect();
-    let uri =
-        format!("{}{}{}", if path.is_empty() { "/" } else { &path }, if q.is_empty() { "" } else { "?" }, q.join("&"));
-    let Ok(uri) = uri.parse::<hyper::Uri>() else { return err(StatusCode::BAD_REQUEST, "bad registry path") };
-    let body = match Limited::new(req.into_body(), MAX_BODY).collect().await {
-        Ok(b) => b.to_bytes(),
-        Err(e) => return err(StatusCode::PAYLOAD_TOO_LARGE, e),
-    };
-    let (status, body) = crate::registry::call(method, &uri, &body).await;
-    if status < 300 {
-        return full(StatusCode::OK, "application/json", body);
-    }
-    let msg = serde_json::from_str::<Value>(&body).ok().and_then(|v| v["message"].as_str().map(str::to_owned));
-    err(StatusCode::from_u16(status).unwrap_or(StatusCode::BAD_GATEWAY), msg.unwrap_or(body))
-}
-
-/// Records in the Schema Registry wire format, decoded with this node's registry (ops::render
-/// marks them). The masking rules apply to the decoded JSON too. Without a registry, or for
-/// bytes that do not decode, the raw view stays and `decode_error` says why.
-async fn decode_wire(v: Result<Value>, topic: &str, mask: &Masker) -> Result<Value> {
-    let mut v = v?;
-    for r in v["records"].as_array_mut().into_iter().flatten() {
-        for k in ["key", "value"] {
-            let Some(wire) = r[k].as_object_mut().and_then(|o| o.remove("wire")) else { continue };
-            let Some(bytes) = wire.as_str().and_then(|s| base64::engine::general_purpose::STANDARD.decode(s).ok())
-            else {
-                continue;
-            };
-            match crate::registry::describe(&bytes).await {
-                Ok((json, schema)) => {
-                    let plain = Bytes::from(json.to_string());
-                    let text = mask.apply_value(topic, plain.clone());
-                    if text != plain {
-                        // A rule hid part of the decoded value: the raw bytes would show it.
-                        let o = r[k].as_object_mut().expect("invariant: wire is set on objects");
-                        o.remove("b64");
-                        o.insert("text".into(), json!("(raw bytes hidden by Data safety rules)"));
-                    }
-                    r[k]["decoded"] = json!({"text": String::from_utf8_lossy(&text), "schema": schema});
-                }
-                Err(e) if e.code == 40801 => {} // no registry on this node
-                Err(e) => r[k]["decode_error"] = json!(e.message),
-            }
-        }
-    }
-    Ok(v)
-}
-
 /// Topics and groups described in a diagnostics bundle (the lists themselves are complete up to
 /// the usual listing cap).
 const BUNDLE_DETAIL: usize = 200;
@@ -1137,49 +881,7 @@ fn bundle_doc(cluster: &str, parts: Vec<(&str, Value)>) -> Value {
 /// A diagnostics bundle (Redpanda calls it a debug bundle): one JSON document with the overview,
 /// brokers and their configs, topics with partitions and configs, consumer groups with lag and
 /// ACLs, for attaching to a bug report or support ticket. Every part is a read the user could do
-/// in the console anyway (the same ACL filtering applies on the built-in cluster).
-async fn bundle_local(
-    l: &Local,
-    who: Option<&Authz>,
-    login_required: bool,
-    may: &(dyn Fn(i8, i8, &str) -> bool + Sync),
-) -> Value {
-    let topics = l.topics(may);
-    let mut topic_detail = serde_json::Map::new();
-    for t in names(&topics, "topics", "name") {
-        if let Some(v) = l.topic(&t).await {
-            topic_detail.insert(t, v);
-        }
-    }
-    let groups = l.groups(&|g: &str| may(acl::DESCRIBE, acl::GROUP, g)).await;
-    let mut group_detail = serde_json::Map::new();
-    for g in names(&groups, "groups", "group") {
-        if let Some(v) = l.group(&g).await {
-            group_detail.insert(g, v);
-        }
-    }
-    let brokers = l.brokers();
-    let mut broker_configs = serde_json::Map::new();
-    for id in brokers["brokers"].as_array().into_iter().flatten().filter_map(|b| b["id"].as_i64()) {
-        let v = l.broker_configs(id as i32).await.unwrap_or_else(|e| json!({"error": format!("{e:#}")}));
-        broker_configs.insert(id.to_string(), v);
-    }
-    bundle_doc(
-        "local",
-        vec![
-            ("overview", l.overview()),
-            ("brokers", brokers),
-            ("broker_configs", Value::Object(broker_configs)),
-            ("topics", topics),
-            ("topic_detail", Value::Object(topic_detail)),
-            ("groups", groups),
-            ("group_detail", Value::Object(group_detail)),
-            ("security", l.security(who, login_required)),
-            ("schedule", l.schedule()),
-        ],
-    )
-}
-
+/// in the console anyway.
 async fn bundle_remote(r: &Remote) -> Value {
     let or_err = |x: Result<Value>| x.unwrap_or_else(|e| json!({"error": format!("{e:#}")}));
     let topics = or_err(r.topics().await);
@@ -1268,14 +970,10 @@ fn hint(e: &str) -> &'static str {
     }
 }
 
-fn tail(c: Cluster, topic: String, q: HashMap<String, String>, mask: Masker) -> Response<Body> {
+fn tail(r: Arc<Remote>, topic: String, q: HashMap<String, String>, mask: Masker) -> Response<Body> {
     let (mut tx, body) = http_body_util::channel::Channel::<Bytes, Infallible>::new(8);
     tokio::spawn(async move {
-        let r = match c {
-            Cluster::Local(l) => l.tail(topic, q, mask, &mut tx).await,
-            Cluster::Remote(r) => r.tail(topic, q, mask, &mut tx).await,
-        };
-        if let Err(e) = r {
+        if let Err(e) = r.tail(topic, q, mask, &mut tx).await {
             let _ = tx
                 .send_data(Bytes::from(format!("event: problem\ndata: {}\n\n", json!({"error": format!("{e:#}")}))))
                 .await;

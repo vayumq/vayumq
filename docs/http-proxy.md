@@ -114,7 +114,7 @@ Errors are JSON with `error_code` and `message`, using the REST Proxy codes (404
 found, 40402 partition not found, 40403 consumer instance not found, 40902 instance exists,
 42205 invalid record, 40801 schema not available).
 
-Prometheus `/metrics` on the console has `vayu_http_proxy_requests_total`,
+Prometheus `/metrics` on the admin API (`vayu start --admin`) has `vayu_http_proxy_requests_total`,
 `vayu_http_proxy_request_errors_total`, `vayu_http_proxy_records_produced_total` and
 `vayu_http_proxy_records_consumed_total`.
 

@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Copyright (c) 2026 Cubiconix Technologies Private Limited
 
-//! A cluster the console reaches over the Kafka protocol only (`vayu console`, or extra clusters
-//! next to the built-in one): Apache Kafka, Redpanda, VayuMQ or anything else that speaks Kafka.
+//! A cluster the console reaches over the Kafka protocol only (`vayu console`): Apache Kafka,
+//! Redpanda, VayuMQ or anything else that speaks Kafka.
 //! Uses our own client (client.rs, TLS + SASL) with one connection per broker, requests routed
 //! to partition leaders and group coordinators as Kafka's AdminClient does
 //! (reference/kafka/clients/.../admin/KafkaAdminClient.java: ListOffsets to leaders, group APIs
@@ -79,9 +79,6 @@ type Slot = Arc<tokio::sync::Mutex<Option<Conn>>>;
 pub struct Remote {
     pub cfg: ClusterCfg,
     sec: client::Security,
-    /// The built-in console on a cluster node: reach each node over the internal port as this
-    /// principal (cluster::forward_conn) instead of over client listeners.
-    via: Option<(Arc<crate::cluster::Cluster>, String)>,
     slots: Mutex<HashMap<i32, Slot>>,
     addrs: Mutex<HashMap<i32, String>>,
     meta: Mutex<Option<(Instant, Arc<Meta>)>>,
@@ -103,24 +100,10 @@ impl Remote {
 
     /// With connection security given directly (`vayu mcp` passes its own TLS/SASL settings).
     pub fn with_security(cfg: ClusterCfg, sec: client::Security) -> Arc<Remote> {
-        Self::build(cfg, sec, None)
-    }
-
-    /// The cluster this node belongs to, every request run as `principal` (see `via`).
-    pub fn forwarded(cfg: ClusterCfg, c: Arc<crate::cluster::Cluster>, principal: String) -> Arc<Remote> {
-        Self::build(cfg, client::Security::default(), Some((c, principal)))
-    }
-
-    fn build(
-        cfg: ClusterCfg,
-        sec: client::Security,
-        via: Option<(Arc<crate::cluster::Cluster>, String)>,
-    ) -> Arc<Remote> {
         let (tx, _) = watch::channel(Arc::<str>::from("{}"));
         Arc::new(Remote {
             cfg,
             sec,
-            via,
             slots: Mutex::default(),
             addrs: Mutex::default(),
             meta: Mutex::default(),
@@ -141,16 +124,6 @@ impl Remote {
     }
 
     async fn connect(&self, node: i32) -> Result<Conn> {
-        if let Some((c, principal)) = &self.via {
-            let id = if node == BOOTSTRAP { c.me } else { node };
-            let conn = tokio::time::timeout(CONNECT_TIMEOUT, crate::cluster::forward_conn(c, id, principal))
-                .await
-                .map_err(|_| anyhow!("node {id}: no answer within {} s", CONNECT_TIMEOUT.as_secs()))??;
-            if node == BOOTSTRAP {
-                *self.apis.lock().unwrap() = conn.api_keys();
-            }
-            return Ok(conn);
-        }
         let targets: Vec<String> = match node {
             BOOTSTRAP => {
                 self.cfg.bootstrap.split(',').map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect()

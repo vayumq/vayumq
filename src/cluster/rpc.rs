@@ -46,7 +46,7 @@ pub const QUORUM: u8 = 12;
 pub const SHARE: u8 = 13;
 /// One Kafka request on behalf of a principal, answered by this node as if it came in on its own
 /// listener (Kafka's EnvelopeRequest, KIP-590): body `u32 header_len | {"principal": ..} | request`,
-/// reply the response frame. The built-in console uses it to reach partition leaders and group
+/// reply the response frame. The HTTP Proxy uses it to reach partition leaders and group
 /// coordinators as the logged-in user. It trusts the internal port as Raft and PROPOSE already do.
 pub const FORWARD: u8 = 14;
 /// The scheduler reading or appending on a partition leader (`crate::schedule`).

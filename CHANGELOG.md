@@ -24,11 +24,21 @@ All notable changes to VayuMQ are listed here. The format follows
   Avro, Protobuf and JSON Schema, consumer instances in real consumer groups (KIP-848), topic
   metadata. Requests run as the HTTP Basic user, so ACLs apply. Enable it with
   `vayu start --http-proxy`.
-- [Schemas in the console](docs/schema-registry.md#in-the-console): subjects, versions, a
-  diff between versions, references, registration after a compatibility check,
-  compatibility levels and deletes. The message browser decodes Avro, Protobuf and JSON
-  Schema records and names the schema that decoded them. Masking rules apply to decoded
-  values.
+- Read-only HTTP admin API with `vayu start --admin [ADDR]` (default `127.0.0.1:9644`):
+  Prometheus `/metrics` and JSON `/v1/overview`, `/v1/schedule` and `/v1/live` (1 s traffic and
+  produce latency samples). [Security](docs/security.md#http-admin-api)
+
+### Changed
+
+- The web console no longer runs inside the broker (0.6). It is being rewritten as a separate
+  program (vayumq/console). `vayu start --console`, `--console-allow-writes`,
+  `--console-insecure-no-auth`, `--console-config` and `VAYU_CONSOLE_CONFIG` are gone and
+  `vayu start` refuses them. Prometheus `/metrics` moved to `vayu start --admin`: scrape port
+  9644 instead of the console's 9080, with the same login, TLS and Describe-on-cluster rules
+  (`--admin-insecure-no-auth` replaces `--console-insecure-no-auth`). The Schemas page and
+  decoded schema records went with the in-broker console. `vayu start --mcp` reads its masking
+  rules from the default `console.toml`. Helm: `admin.enabled` and `admin.insecureNoAuth`
+  replace `console.*`, and the ServiceMonitor scrapes the `admin` port.
 
 ### Changed
 

@@ -159,6 +159,20 @@ Differences from Kafka:
   addresses, so `::1` and `0:0:0:0:0:0:0:1` are the same host.
 - Kafka accepts CIDR hosts only once the cluster's metadata version is 4.4. VayuMQ always accepts them.
 
+## HTTP admin API
+
+`vayu start --admin [ADDR]` (default `127.0.0.1:9644`) serves read-only `GET /metrics`
+(Prometheus) and JSON `/v1/overview`, `/v1/schedule` and `/v1/live`. It follows the rules the
+in-broker console had:
+
+- A non-loopback address needs `--ssl-cert` and `--ssl-key` (HTTPS) and a login, unless
+  `--admin-insecure-no-auth` (trusted networks only). On loopback, the Host and Origin headers
+  must name a loopback address (DNS rebinding).
+- Once SASL users exist, or on a non-loopback address, every request needs HTTP Basic with a
+  SASL user. Failed logins count toward the broker's IP rate limit.
+- With `--authorizer`, the caller needs `DESCRIBE` on the cluster, as for Kafka's
+  DescribeCluster. Without a login the caller is `User:ANONYMOUS`.
+
 ## Connection limits
 
 Like Kafka's `ConnectionQuotas`:
@@ -247,7 +261,7 @@ arguments, including search text, are logged. A tool call can also cause a broke
 
 Delivery is best effort. Each destination has a 1,024-event queue and a background writer.
 Requests never wait for space or storage. A full queue or write failure increments
-`vayu_audit_events_dropped_total` on the broker's console `/metrics` endpoint. The broker
+`vayu_audit_events_dropped_total` on the broker's admin API `/metrics` endpoint. The broker
 logs at most one drop warning per minute. The topic sink drops JSON events over 1 MiB.
 A leader change can lose an in-flight event.
 The file writer does not fsync. A crash can lose the file tail and queued events.

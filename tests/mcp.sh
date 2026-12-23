@@ -28,18 +28,20 @@ trap 'exit 130' INT TERM
 fail() { echo "FAIL: $*"; echo "logs kept in $WORK"; exit 1; }
 pass() { echo "PASS: $*"; }
 
-cat > "$WORK/console.toml" <<'EOF'
+# Masking rules for the MCP server (passed with --config).
+mkdir -p "$WORK/vayu"
+cat > "$WORK/vayu/console.toml" <<'EOF'
 [[mask]]
 pattern = ''
 field = "card"
 topic = "orders"
 EOF
-chmod 600 "$WORK/console.toml"
+chmod 600 "$WORK/vayu/console.toml"
 
 "$VAYU" start --listen "127.0.0.1:$PORT" --advertised-host 127.0.0.1 --data-dir "$WORK/data" > "$WORK/broker.log" 2>&1 &
 PIDS+=($!)
 "$VAYU" mcp --http "127.0.0.1:$((PORT + 1))" -b "127.0.0.1:$PORT" --allow-writes --audit-log "$WORK/audit.log" \
-  --config "$WORK/console.toml" > "$WORK/mcp.log" 2>&1 &
+  --config "$WORK/vayu/console.toml" > "$WORK/mcp.log" 2>&1 &
 PIDS+=($!)
 for p in $PORT $((PORT + 1)); do
   for _ in $(seq 100); do (exec 3<>"/dev/tcp/127.0.0.1/$p") 2>/dev/null && break; sleep 0.1; done
