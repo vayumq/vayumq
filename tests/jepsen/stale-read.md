@@ -80,7 +80,7 @@ recovery by ISR shrink and by follower progress. Before the fix, restoring HW 1 
 acknowledging end 2 returned success with end 1.
 
 The v0.2.0 tag lacked the ListOffsets guard. Commit `0913b31` added it using the persisted
-epoch start. The scheduler and CDC replay paths do not handle ordinary client appends.
+epoch start. The scheduler replay path does not handle ordinary client appends.
 The `follow` interruption reacts to a changed topic ID, leader or epoch. Those stayed
 stable here. Coordinator creation affects internal topics. Metrics moved the existing
 predicate to `Log` without changing its comparison. None introduced this failure.

@@ -948,50 +948,6 @@
           "legendFormat": "{{instance}}"
         }
       ]
-    },
-    {
-      "id": 18,
-      "title": "Postgres CDC lag",
-      "type": "timeseries",
-      "datasource": {
-        "type": "prometheus",
-        "uid": "${prometheus}"
-      },
-      "gridPos": {
-        "h": 8,
-        "w": 24,
-        "x": 0,
-        "y": 56
-      },
-      "fieldConfig": {
-        "defaults": {
-          "unit": "bytes",
-          "min": 0
-        },
-        "overrides": []
-      },
-      "options": {
-        "legend": {
-          "displayMode": "list",
-          "placement": "bottom"
-        },
-        "tooltip": {
-          "mode": "multi",
-          "sort": "desc"
-        }
-      },
-      "targets": [
-        {
-          "datasource": {
-            "type": "prometheus",
-            "uid": "${prometheus}"
-          },
-          "refId": "A",
-          "expr": "vayu_cdc_lag_bytes{job=\"$job\"}",
-          "legendFormat": "{{connector}} · {{instance}}"
-        }
-      ],
-      "description": "WAL lag when the connector is streaming and has a position sample."
     }
   ]
 }

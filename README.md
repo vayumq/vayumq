@@ -11,8 +11,7 @@ A Kafka-compatible event broker in a single Rust binary.
 
 VayuMQ speaks the Kafka protocol, so the clients and tools you already use connect to it
 unchanged. It also covers the jobs that usually need more systems next to Kafka: work queues,
-delayed delivery, Postgres change data capture and a web console. Every write is on disk
-before it is acknowledged.
+delayed delivery and a web console. Every write is on disk before it is acknowledged.
 
 [Documentation](https://vayumq.github.io) · [Quickstart](https://vayumq.github.io/quickstart/) ·
 [Live demo](https://vayumq.github.io/demo/)
@@ -96,11 +95,11 @@ Its README covers TLS, SASL, metrics and upgrades.
   record arrives when due. In a cluster, new partition leaders resume exactly-once delivery from
   replicated intents after a crash or broker pause, within the producer ID expiration window.
   [Guide](https://vayumq.github.io/guides/scheduled-topics/)
-- **Postgres CDC.** `vayu cdc add` snapshots tables, then streams every committed change as
-  Debezium-compatible JSON. No Kafka Connect needed, though Connect and Debezium work too.
+- **Postgres CDC.** [VayuMQ Connect](https://github.com/vayumq/connect) streams every committed
+  change into topics as Debezium-compatible JSON, exactly once. It runs next to the broker.
+  [Moving from `vayu cdc`](docs/cdc.md)
 - **Kafka Connect and MirrorMaker 2** run against a 3-node cluster in the test suite, with a
   broker killed and the worker restarted mid-run, and every record checked at the other end.
-  [Guide](docs/cdc.md)
 - **Console.** Topics, a message browser, consumer lag, offset resets and ACLs, for VayuMQ,
   Apache Kafka and Redpanda. It runs as its own program, not inside the broker. [Guide](https://vayumq.github.io/guides/console/)
 - **Clustering.** A Raft metadata quorum with Kafka-style replication, mutual TLS between nodes,
@@ -192,8 +191,8 @@ to us: [vayumq.com/enterprise](https://vayumq.com/enterprise/).
 - **Run clusters the usual way:** 3 or more nodes in separate racks or zones, `acks=all` and
   `min.insync.replicas=2`, SIGTERM for restarts, and `--auto-repair-after-secs 900` for nodes
   that die for good.
-- **Scheduled delivery and Postgres CDC** run on a single node or a cluster; a new leader
-  takes over on failover. [CDC guide](docs/cdc.md)
+- **Scheduled delivery** runs on a single node or a cluster; a new leader takes over on
+  failover.
 - **Across separate servers:** 3 VMs on AWS, one node each, a producer on a fourth. 12 rounds
   of kill -9, 30-second network cuts (iptables) and restarts per run: 3,698,766 and 3,702,657
   records acknowledged with acks=all, every one read back, 0 lost, 0 duplicated, 0 out of order.

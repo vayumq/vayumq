@@ -63,7 +63,6 @@ New source files start with the two-line SPDX header used everywhere else
 | `src/admin.rs` | DescribeConfigs, IncrementalAlterConfigs, DeleteTopics, CreatePartitions, DescribeCluster | `ConfigAdminManager`, `ReplicationControlManager` |
 | `src/auth/` | SASL (PLAIN, SCRAM), ACLs, per-API authorization, TLS | `SaslServerAuthenticator`, `StandardAuthorizer`, `AclApis` |
 | `src/schedule.rs` | Scheduled (delayed) delivery through `vayu.schedule` | none in Kafka (Pulsar's delayed delivery) |
-| `src/cdc/` | Built-in Postgres CDC: replication client, pgoutput decoder, Debezium-style events, exactly-once resume | Debezium PostgreSQL connector (Kafka Connect) |
 | `src/console.rs`, `src/console/*.rs`, `ui/` | Web console (`vayu console`, moving to the separate vayumq/console) | Kafka UI / AKHQ |
 | `src/admin_api.rs` | Read-only HTTP admin API (`vayu start --admin`): `/metrics`, node facts | Redpanda Admin API |
 | `src/mcp.rs` | MCP server for AI agents | none |

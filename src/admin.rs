@@ -666,6 +666,9 @@ pub async fn delete_topics(b: &Broker, r: DeleteTopicsRequest, _v: i16) -> Delet
                     if b.cluster.is_some() && crate::schedule::internal_topic(&t.name) {
                         out.with_error_code(POLICY_VIOLATION)
                             .with_error_message(Some(s(format!("Cannot delete scheduler topic {}", t.name))))
+                    } else if crate::server::old_cdc_topic(&t.name) {
+                        out.with_error_code(POLICY_VIOLATION)
+                            .with_error_message(Some(s(format!("Cannot delete {}: vayu-connect imports it", t.name))))
                     } else {
                         match delete_topic(b, &t.name).await {
                             Ok(()) => out,
@@ -688,7 +691,8 @@ pub async fn delete_records(b: &Broker, r: DeleteRecordsRequest, _v: i16) -> Del
     let timeout = std::time::Duration::from_millis(r.timeout_ms.max(0) as u64);
     let calls = r.topics.iter().map(|t| {
         futures_util::future::join_all(t.partitions.iter().map(|p| async move {
-            if b.cluster.is_some() && crate::schedule::internal_topic(&t.name) {
+            if b.cluster.is_some() && crate::schedule::internal_topic(&t.name) || crate::server::old_cdc_topic(&t.name)
+            {
                 return (-1, POLICY_VIOLATION);
             }
             b.store.delete_records(&t.name, p.partition_index, p.offset, timeout).await

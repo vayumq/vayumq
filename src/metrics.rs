@@ -21,7 +21,7 @@ use uuid::Uuid;
 
 use crate::cluster::{Cluster, Meta, NO_LEADER, OFFSETS_TOPIC, partition_leader, rpc};
 use crate::server::Broker;
-use crate::{cdc, data, schedule};
+use crate::{data, schedule};
 
 /// Saturate even long-lived byte counters. The listener updates only atomics.
 pub fn add(counter: &AtomicU64, n: u64) {
@@ -431,25 +431,9 @@ fn consumer_lag(b: &Broker, meta: Option<&Meta>, remote: RemoteLag) -> Option<(V
     Some((rows, truncated || remote.incomplete))
 }
 
-// Limit: publish detail for the first 10,000 topics and partitions in name order and
-// 256 connectors. Keep broker/cluster totals complete. Add scrape filters for larger fleets.
+// Limit: publish detail for the first 10,000 topics and partitions in name order. Keep
+// broker/cluster totals complete. Add scrape filters for larger fleets.
 const DETAIL_LIMIT: usize = 10_000;
-const CONNECTOR_LIMIT: usize = 256;
-
-fn connector_lag(statuses: &BTreeMap<String, cdc::Status>) -> (Vec<(String, u64)>, bool) {
-    let mut truncated = statuses.len() > CONNECTOR_LIMIT;
-    let mut rows = Vec::new();
-    for (name, status) in statuses.iter().take(CONNECTOR_LIMIT) {
-        if name.len() > 50 {
-            truncated = true;
-        } else if status.state == "streaming"
-            && let Some(lag) = status.lag_bytes
-        {
-            rows.push((name.clone(), lag));
-        }
-    }
-    (rows, truncated)
-}
 
 #[derive(Default)]
 struct Replication {
@@ -773,7 +757,7 @@ fn write_schedule(s: &mut String, pending: usize) {
     );
 }
 
-fn write_workers(s: &mut String, node: i32, meta: Option<&Meta>) -> bool {
+fn write_workers(s: &mut String, node: i32, meta: Option<&Meta>) {
     // A scrape can see a leadership change before the supervisors stop their old workers.
     let owns =
         |topic, p| meta.is_none_or(|m| partition_leader(m, topic, p).is_some_and(|(_, leader, _)| leader == node));
@@ -787,21 +771,6 @@ fn write_workers(s: &mut String, node: i32, meta: Option<&Meta>) -> bool {
     if meta.is_none() || pending.is_some() {
         write_schedule(s, pending.unwrap_or_default());
     }
-    if !owns(cdc::STATE, 0) {
-        return false;
-    }
-    let (cdc_lag, truncated) = connector_lag(&cdc::STATUS.lock().unwrap());
-    family(
-        s,
-        "vayu_cdc_lag_bytes",
-        "gauge",
-        "Postgres WAL end minus the connector's confirmed position, in bytes.",
-        cdc_lag
-            .into_iter()
-            .map(|(name, lag)| (format!("{{connector=\"{}\"}}", label(&name)), lag.to_string()))
-            .collect(),
-    );
-    truncated
 }
 
 fn write_detail(s: &mut String, b: &Broker, remote: RemoteLag) -> bool {
@@ -848,8 +817,8 @@ fn write_detail(s: &mut String, b: &Broker, remote: RemoteLag) -> bool {
             vec![(String::new(), usize::from(truncated).to_string())],
         );
     }
-    let cdc_truncated = write_workers(s, b.node_id, meta);
-    r.truncated || cdc_truncated
+    write_workers(s, b.node_id, meta);
+    r.truncated
 }
 
 fn render(b: &Broker, uptime: Duration, data_dir_bytes: u64, remote: RemoteLag) -> String {
@@ -892,26 +861,13 @@ mod tests {
     }
 
     #[test]
-    fn connector_lag_bounds() {
-        let live = cdc::Status { state: "streaming".into(), lag_bytes: Some(0), ..Default::default() };
-        let mut statuses: BTreeMap<_, _> = (0..CONNECTOR_LIMIT).map(|i| (i.to_string(), live.clone())).collect();
-        let (rows, truncated) = connector_lag(&statuses);
-        assert_eq!(rows.len(), CONNECTOR_LIMIT);
-        assert!(!truncated);
-        statuses.insert("z".into(), live.clone());
-        let (rows, truncated) = connector_lag(&statuses);
-        assert_eq!(rows.len(), CONNECTOR_LIMIT);
-        assert!(truncated);
-        assert_eq!(connector_lag(&BTreeMap::from([("x".repeat(51), live)])), (vec![], true));
-    }
-
-    #[test]
     fn worker_samples_follow_local_leadership() {
         use crate::cluster::Cmd;
 
         let mut meta = Meta::default();
         meta.apply(&Cmd::BrokerUp { node: 1, host: "h".into(), port: 9001 }).unwrap();
-        for name in [schedule::TOPIC, cdc::STATE] {
+        {
+            let name = schedule::TOPIC;
             meta.apply(&Cmd::CreateTopic {
                 name: name.into(),
                 id: Uuid::new_v4(),
@@ -924,21 +880,15 @@ mod tests {
         }
         // Leave the former workers' samples in place until after both scrapes.
         schedule::STATS.lock().unwrap().insert(0, (3, false, None));
-        cdc::STATUS.lock().unwrap().insert(
-            "metrics-owner".into(),
-            cdc::Status { state: "streaming".into(), lag_bytes: Some(7), ..Default::default() },
-        );
         let mut live = String::new();
         write_workers(&mut live, 1, Some(&meta));
         meta.apply(&Cmd::Fence { node: 1 }).unwrap();
         let mut fenced = String::new();
         write_workers(&mut fenced, 1, Some(&meta));
         schedule::STATS.lock().unwrap().remove(&0);
-        cdc::STATUS.lock().unwrap().remove("metrics-owner");
 
         assert!(live.contains("vayu_schedule_pending 3\n"));
         assert!(live.contains("vayu_schedule_delivered_total "));
-        assert!(live.contains(r#"vayu_cdc_lag_bytes{connector="metrics-owner"} 7"#));
         assert!(fenced.is_empty(), "{fenced}");
     }
 

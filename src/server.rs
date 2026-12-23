@@ -1107,7 +1107,16 @@ pub fn internal_topic(b: &Broker, name: &str) -> bool {
     name == cluster::OFFSETS_TOPIC || name == txn::TXN_TOPIC || b.store.is_audit_topic(name)
 }
 
-/// Internal topics (offsets, transactions, schedules, CDC state, schemas) rely on fsync before
+/// Topics of the in-broker CDC removed in 0.6. vayu-connect imports a connector's position from
+/// them once, so clients can read them but not write or delete them.
+pub const CDC_CONNECTORS: &str = "__vayu_cdc_connectors";
+pub const CDC_STATE: &str = "__vayu_cdc_state";
+
+pub fn old_cdc_topic(name: &str) -> bool {
+    name == CDC_CONNECTORS || name == CDC_STATE
+}
+
+/// Internal topics (offsets, transactions, schedules, schemas) rely on fsync before
 /// every ack: refuse a `flush.messages` above 1 for them.
 pub fn flush_refused(b: &Broker, name: &str, flush_messages: Option<&str>) -> Option<String> {
     let internal = internal_topic(b, name) || name.starts_with('_') || crate::schedule::internal_topic(name);
@@ -2251,6 +2260,26 @@ mod tests {
             assert!(flush_refused(&b, t, Some("1")).is_none() && flush_refused(&b, t, None).is_none(), "{t}");
         }
         assert!(flush_refused(&b, "orders", Some("10000")).is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The removed CDC's topics stay readable for vayu-connect's import, but not writable.
+    #[tokio::test]
+    async fn old_cdc_topics_are_kept() {
+        use kafka_protocol::messages::delete_records_request::{DeleteRecordsPartition, DeleteRecordsTopic};
+        let (b, dir) = test_broker("old-cdc");
+        b.store.create_topic(CDC_STATE, 1).unwrap();
+        let batch = client::encode_batch([(None, Some(Bytes::from_static(b"x")))], client::now_ms()).unwrap();
+        let mut r = client::produce_request(CDC_STATE, vec![(0, batch)], -1);
+        assert_eq!(schedule::reject_invalid(&b, &mut r)[0].1.error_code, INVALID_TOPIC_EXCEPTION);
+        let del =
+            DeleteTopicsRequest::default().with_topic_names(vec![TopicName(StrBytes::from_static_str(CDC_STATE))]);
+        assert_eq!(crate::admin::delete_topics(&b, del, 5).await.responses[0].error_code, 44);
+        let p = DeleteRecordsPartition::default().with_offset(-1);
+        let t = DeleteRecordsTopic::default().with_name(TopicName(StrBytes::from_static_str(CDC_STATE)));
+        let req = DeleteRecordsRequest::default().with_topics(vec![t.with_partitions(vec![p])]);
+        assert_eq!(crate::admin::delete_records(&b, req, 2).await.topics[0].partitions[0].error_code, 44);
+        assert!(b.topic_info(CDC_STATE).is_some());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
