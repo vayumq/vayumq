@@ -1,42 +1,17 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Copyright (c) 2026 Cubiconix Technologies Private Limited
 
-//! TLS with rustls (pure Rust, ring provider): listener and client configs from PEM files,
-//! optional client certificates (Kafka ssl.client.auth = none | requested | required), and the
+//! TLS with rustls (pure Rust, ring provider): listener configs from PEM files (client configs and
+//! the PEM loaders come from the vayumq-client crate), optional client certificates (Kafka ssl.client.auth = none | requested | required), and the
 //! client certificate's subject DN as the principal, as Kafka's DefaultKafkaPrincipalBuilder
 //! does for SSL listeners (default ssl.principal.mapping.rules: the RFC 2253 DN).
 
 use std::sync::Arc;
 
 use anyhow::{Context, Result, bail};
-use rustls::RootCertStore;
 use rustls::server::WebPkiClientVerifier;
-use rustls_pki_types::pem::PemObject;
-use rustls_pki_types::{CertificateDer, PrivateKeyDer};
-
-fn certs(path: &str) -> Result<Vec<CertificateDer<'static>>> {
-    let v = CertificateDer::pem_file_iter(path)
-        .with_context(|| format!("read certificates from {path}"))?
-        .collect::<Result<Vec<_>, _>>()
-        .with_context(|| format!("parse certificates in {path}"))?;
-    if v.is_empty() {
-        bail!("no PEM certificate in {path}");
-    }
-    Ok(v)
-}
-
-fn roots(path: &str) -> Result<Arc<RootCertStore>> {
-    let mut r = RootCertStore::empty();
-    for c in certs(path)? {
-        r.add(c).with_context(|| format!("bad CA certificate in {path}"))?;
-    }
-    Ok(Arc::new(r))
-}
-
-fn key(path: &str) -> Result<PrivateKeyDer<'static>> {
-    PrivateKeyDer::from_pem_file(path)
-        .with_context(|| format!("read private key (PKCS#8, PKCS#1 or SEC1 PEM) from {path}"))
-}
+pub use vayumq_client::tls::client_config;
+use vayumq_client::tls::{certs, key, provider, roots};
 
 /// Kafka ssl.client.auth.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
@@ -44,14 +19,6 @@ pub enum ClientAuth {
     None,
     Requested,
     Required,
-}
-
-/// ring, the only provider compiled in (Cargo.toml rustls features); TLS 1.2 and 1.3.
-// ponytail: rustls 0.23.49 deprecates ring for lacking post-quantum key exchange; move to aws-lc-rs
-// when PQ matters, at the cost of a C toolchain in every cross-compiled release build.
-#[allow(deprecated)]
-fn provider() -> Arc<rustls::crypto::CryptoProvider> {
-    Arc::new(rustls::crypto::ring::default_provider())
 }
 
 pub fn server_config(
@@ -73,19 +40,6 @@ pub fn server_config(
     let mut c = b.with_single_cert(certs(cert)?, key(key_path)?).context("TLS certificate and key do not match")?;
     c.alpn_protocols.clear();
     Ok(Arc::new(c))
-}
-
-/// Client config: trust `ca` (required: no system trust store is bundled), optional client cert.
-// Limit: no OS trust store, so --ca is required; add rustls-native-certs if brokers with public CAs matter.
-pub fn client_config(ca: &str, cert: Option<&str>, key_path: Option<&str>) -> Result<Arc<rustls::ClientConfig>> {
-    let b = rustls::ClientConfig::builder_with_provider(provider())
-        .with_safe_default_protocol_versions()?
-        .with_root_certificates(roots(ca)?);
-    Ok(Arc::new(match (cert, key_path) {
-        (Some(c), Some(k)) => b.with_client_auth_cert(certs(c)?, key(k)?)?,
-        (None, None) => b.with_no_client_auth(),
-        _ => bail!("--cert and --key go together"),
-    }))
 }
 
 // ---------------------------------------------------------------------------

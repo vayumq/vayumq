@@ -285,7 +285,7 @@ impl Kafka {
         topic: &str,
         at: &[(i32, i64)],
         wait_ms: i32,
-    ) -> anyhow::Result<Vec<(i32, i64, Vec<kafka_protocol::records::Record>)>> {
+    ) -> anyhow::Result<Vec<client::Fetched>> {
         self.conn(node, async |c| c.fetch(topic, at, wait_ms).await).await
     }
 

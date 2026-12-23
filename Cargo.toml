@@ -26,6 +26,8 @@ crc32c = "0.6"
 # no unreleased third-party commit. The code keeps using it as `kafka_protocol`.
 kafka-protocol = { package = "vayumq-protocol", path = "crates/vayumq-protocol", version = "0.18.1", default-features = false, features = ["broker", "client", "messages_enums"] }
 tokio = { version = "1", features = ["full"] }
+# The Kafka client of the CLI, console and MCP; its own crate so other VayuMQ tools can use it.
+vayumq-client = { path = "crates/vayumq-client", version = "0.4.0" }
 # Official MCP Rust SDK (Apache-2.0/MIT) for `vayu mcp` (stdio and Streamable HTTP).
 rmcp = { version = "3.12.0", default-features = false, features = ["server", "macros", "transport-io", "transport-streamable-http-server"] }
 hyper-util = { version = "0.1", features = ["server-auto", "service", "tokio"] }
@@ -68,5 +70,5 @@ proptest = { version = "1.12.0", default-features = false, features = ["std"] }
 tokio = { version = "1", features = ["full", "test-util"] }
 
 [workspace]
-members = [".", "crates/vayumq-protocol"]
+members = [".", "crates/vayumq-protocol", "crates/vayumq-client"]
 exclude = ["crates/vayumq-protocol/protocol_codegen"]

@@ -1,12 +1,21 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Copyright (c) 2026 Cubiconix Technologies Private Limited
 
-//! Minimal Kafka client used by the `vayu` CLI and `vayu bench`: one TCP
-//! connection, ApiVersions negotiation, request/response framing, and RecordBatch v2
-//! encode/decode via the kafka-protocol crate. Not a general client library.
+//! Minimal Kafka client used by the `vayu` CLI, `vayu bench`, the console and connectors: one TCP
+//! connection, ApiVersions negotiation, TLS and SASL, request/response framing, and RecordBatch
+//! v2 encode/decode via the kafka-protocol crate, plus a transactional producer (`txn`). Not a
+//! general client library.
 //!
-//! Limit: one connection; `vayu produce/consume` route to partition leaders themselves
-//! (cli.rs `Leaders`, which also retries a leader change).
+//! Limit: one connection; callers route to partition leaders themselves (the broker's cli.rs
+//! `Leaders`, which also retries a leader change).
+
+pub mod scram;
+pub mod tls;
+pub mod txn;
+
+/// The wire-protocol crate this client speaks (vayumq-protocol), so dependents use the same
+/// version without depending on it separately.
+pub use kafka_protocol;
 
 use std::collections::HashMap;
 use std::sync::{Arc, OnceLock};
@@ -21,8 +30,6 @@ use kafka_protocol::records::{
 };
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader, BufWriter};
 use tokio::net::TcpStream;
-
-use crate::auth::scram;
 
 /// Highest version we speak per API. Fetch/Produce stay below the topic-id-only
 /// versions (13+) so requests can name topics.
@@ -65,6 +72,11 @@ const CAPS: &[(ApiKey, i16)] = &[
     (ApiKey::InitProducerId, 4),
     // HTTP Proxy consumer instances: group membership through the coordinator (KIP-848).
     (ApiKey::ConsumerGroupHeartbeat, 1),
+    // Transactional producer (txn.rs), transactions V1: the versions before KIP-890's V2 forms.
+    (ApiKey::AddPartitionsToTxn, 3),
+    (ApiKey::AddOffsetsToTxn, 3),
+    (ApiKey::TxnOffsetCommit, 3),
+    (ApiKey::EndTxn, 4),
 ];
 
 /// Client-side security flags (global on every `vayu` client command). Kafka client.properties
@@ -75,7 +87,7 @@ pub struct SecurityArgs {
     /// Connect with TLS (security.protocol SSL or SASL_SSL)
     #[arg(long, global = true, env = "VAYU_TLS")]
     pub tls: bool,
-    /// CA certificate (PEM) to verify the broker with; implies --tls
+    /// CA certificate (PEM) to verify the broker with; implies --tls (default: the public web CAs)
     #[arg(long, global = true, env = "VAYU_CA", value_name = "PEM")]
     pub ca: Option<String>,
     /// Client certificate (PEM) for brokers that require mTLS
@@ -106,10 +118,7 @@ static SECURITY: OnceLock<Security> = OnceLock::new();
 
 pub fn security_from(a: &SecurityArgs) -> Result<Security> {
     let tls = if a.tls || a.ca.is_some() {
-        let ca =
-            a.ca.as_deref()
-                .ok_or_else(|| anyhow!("--tls needs --ca <PEM> (the CA that signed the broker's certificate)"))?;
-        Some(crate::auth::tls::client_config(ca, a.cert.as_deref(), a.key.as_deref())?)
+        Some(tls::client_config(a.ca.as_deref(), a.cert.as_deref(), a.key.as_deref())?)
     } else {
         None
     };
@@ -305,18 +314,33 @@ impl Conn {
 
     /// `ts` is -2 (earliest) or -1 (latest). Returns one offset per partition, in order.
     pub async fn list_offsets(&mut self, topic: &str, parts: &[i32], ts: i64) -> Result<Vec<i64>> {
-        let req = ListOffsetsRequest::default().with_replica_id(BrokerId(-1)).with_topics(vec![
-            list_offsets_request::ListOffsetsTopic::default().with_name(topic_name(topic)).with_partitions(
-                parts
-                    .iter()
-                    .map(|p| {
-                        list_offsets_request::ListOffsetsPartition::default()
-                            .with_partition_index(*p)
-                            .with_timestamp(ts)
-                    })
-                    .collect(),
-            ),
-        ]);
+        self.list_offsets_isolated(topic, parts, ts, false).await
+    }
+
+    /// `list_offsets` as a read_committed consumer sees them (`committed`): latest is then the
+    /// last stable offset, before any open transaction.
+    pub async fn list_offsets_isolated(
+        &mut self,
+        topic: &str,
+        parts: &[i32],
+        ts: i64,
+        committed: bool,
+    ) -> Result<Vec<i64>> {
+        let req = ListOffsetsRequest::default()
+            .with_replica_id(BrokerId(-1))
+            .with_isolation_level(committed as i8)
+            .with_topics(vec![
+                list_offsets_request::ListOffsetsTopic::default().with_name(topic_name(topic)).with_partitions(
+                    parts
+                        .iter()
+                        .map(|p| {
+                            list_offsets_request::ListOffsetsPartition::default()
+                                .with_partition_index(*p)
+                                .with_timestamp(ts)
+                        })
+                        .collect(),
+                ),
+            ]);
         let resp = self.call(req).await?;
         let t = resp.topics.into_iter().next().ok_or_else(|| anyhow!("empty ListOffsets response"))?;
         parts
@@ -333,15 +357,27 @@ impl Conn {
             .collect()
     }
 
-    /// Fetch from several partitions at once. Returns (partition, high watermark, records).
-    pub async fn fetch(
+    /// Fetch from several partitions at once.
+    pub async fn fetch(&mut self, topic: &str, at: &[(i32, i64)], max_wait_ms: i32) -> Result<Vec<Fetched>> {
+        self.fetch_isolated(topic, at, max_wait_ms, false).await
+    }
+
+    /// `fetch` as a read_committed consumer: records up to the last stable offset (in `end`),
+    /// without those of aborted transactions.
+    pub async fn fetch_committed(&mut self, topic: &str, at: &[(i32, i64)], max_wait_ms: i32) -> Result<Vec<Fetched>> {
+        self.fetch_isolated(topic, at, max_wait_ms, true).await
+    }
+
+    async fn fetch_isolated(
         &mut self,
         topic: &str,
         at: &[(i32, i64)],
         max_wait_ms: i32,
-    ) -> Result<Vec<(i32, i64, Vec<Record>)>> {
+        committed: bool,
+    ) -> Result<Vec<Fetched>> {
         let req = FetchRequest::default()
             .with_replica_id(BrokerId(-1))
+            .with_isolation_level(committed as i8)
             .with_max_wait_ms(max_wait_ms)
             .with_min_bytes(1)
             .with_max_bytes(50 << 20)
@@ -365,8 +401,12 @@ impl Conn {
             for p in t.partitions {
                 check(p.error_code, &format!("fetch {topic}-{}", p.partition_index))?;
                 let from = at.iter().find(|(q, _)| *q == p.partition_index).map_or(0, |a| a.1);
-                let recs = decode(p.records.unwrap_or_default())?.into_iter().filter(|r| r.offset >= from).collect();
-                out.push((p.partition_index, p.high_watermark, recs));
+                let (recs, next) = decode_all(p.records.unwrap_or_default())?;
+                let aborted: Vec<(i64, i64)> =
+                    p.aborted_transactions.iter().flatten().map(|a| (a.first_offset, a.producer_id.0)).collect();
+                let recs = drop_aborted(recs, aborted).into_iter().filter(|r| r.offset >= from).collect();
+                let end = if committed { p.last_stable_offset } else { p.high_watermark };
+                out.push(Fetched { partition: p.partition_index, end, next, records: recs });
             }
         }
         Ok(out)
@@ -423,6 +463,19 @@ impl Conn {
     /// Topic configs that differ from the broker default (as kafka-topics shows them).
     /// None if the broker doesn't support DescribeConfigs.
     pub async fn topic_configs(&mut self, topic: &str) -> Result<Option<Vec<(String, String)>>> {
+        let all = self.describe_topic_configs(topic).await?;
+        Ok(all.map(|v| {
+            v.into_iter()
+                .filter(|(_, _, source)| *source != 5) // 5 = DEFAULT_CONFIG
+                .map(|(k, v, _)| (k, v.unwrap_or_default()))
+                .collect()
+        }))
+    }
+
+    /// Every config of a topic as (name, value, Kafka ConfigSource: 1 topic, 4 static broker,
+    /// 5 default, ...); the value is None for sensitive ones. None if the broker doesn't support
+    /// DescribeConfigs.
+    pub async fn describe_topic_configs(&mut self, topic: &str) -> Result<Option<Vec<(String, Option<String>, i8)>>> {
         if !self.supports::<DescribeConfigsRequest>() {
             return Ok(None);
         }
@@ -438,8 +491,7 @@ impl Conn {
         Ok(Some(
             r.configs
                 .into_iter()
-                .filter(|c| c.config_source != 5) // 5 = DEFAULT_CONFIG
-                .map(|c| (c.name.to_string(), c.value.as_deref().unwrap_or("").to_string()))
+                .map(|c| (c.name.to_string(), c.value.map(|v| v.to_string()), c.config_source))
                 .collect(),
         ))
     }
@@ -461,16 +513,20 @@ impl Conn {
             self.wr.flush().await?;
             return Ok(-1);
         }
-        let resp = self.call(req).await?;
-        let r = resp
-            .responses
-            .first()
-            .and_then(|t| t.partition_responses.first())
-            .ok_or_else(|| anyhow!("empty produce response"))?;
-        let msg = r.error_message.as_deref().map(|m| format!(" ({m})")).unwrap_or_default();
-        check(r.error_code, &format!("produce {topic}-{partition}{msg}"))?;
-        Ok(r.base_offset)
+        base_offset(&self.call(req).await?, topic, partition)
     }
+}
+
+/// The base offset of a one-batch produce, or the partition's error.
+fn base_offset(resp: &ProduceResponse, topic: &str, partition: i32) -> Result<i64> {
+    let r = resp
+        .responses
+        .first()
+        .and_then(|t| t.partition_responses.first())
+        .ok_or_else(|| anyhow!("empty produce response"))?;
+    let msg = r.error_message.as_deref().map(|m| format!(" ({m})")).unwrap_or_default();
+    check(r.error_code, &format!("produce {topic}-{partition}{msg}"))?;
+    Ok(r.base_offset)
 }
 
 impl Writer {
@@ -521,6 +577,18 @@ impl Reader {
     }
 }
 
+/// One partition of a fetch response.
+#[derive(Debug)]
+pub struct Fetched {
+    pub partition: i32,
+    /// The high watermark, or for `fetch_committed` the last stable offset.
+    pub end: i64,
+    /// Where the next fetch starts: past the last whole batch returned, also when that batch held
+    /// only control records or an aborted transaction's (None: no whole batch came back).
+    pub next: Option<i64>,
+    pub records: Vec<Record>,
+}
+
 pub fn produce_request(topic: &str, batches: Vec<(i32, Bytes)>, acks: i16) -> ProduceRequest {
     ProduceRequest::default().with_acks(acks).with_timeout_ms(30_000).with_topic_data(vec![
         produce_request::TopicProduceData::default().with_name(topic_name(topic)).with_partition_data(
@@ -552,14 +620,14 @@ pub fn encode_batch_headers(
 ) -> Result<Bytes> {
     let h: Headers =
         headers.iter().map(|(k, v)| (StrBytes::from_string(k.to_string()), Some(Bytes::from(v.clone())))).collect();
-    encode_with_producer(records.into_iter().map(|(k, v)| (k, v, h.clone())), timestamp_ms, producer)
+    encode_with_producer(records.into_iter().map(|(k, v)| (k, v, h.clone())), timestamp_ms, producer, false)
 }
 
 pub fn encode_records(
     records: impl IntoIterator<Item = (Option<Bytes>, Option<Bytes>, Headers)>,
     timestamp_ms: i64,
 ) -> Result<Bytes> {
-    encode_with_producer(records, timestamp_ms, None)
+    encode_with_producer(records, timestamp_ms, None, false)
 }
 
 /// One batch from a fresh idempotent producer (Kafka epoch and base sequence both zero).
@@ -568,20 +636,21 @@ pub fn encode_idempotent_records(
     timestamp_ms: i64,
     pid: i64,
 ) -> Result<Bytes> {
-    encode_with_producer(records, timestamp_ms, Some((pid, 0, 0)))
+    encode_with_producer(records, timestamp_ms, Some((pid, 0, 0)), false)
 }
 
 fn encode_with_producer(
     records: impl IntoIterator<Item = (Option<Bytes>, Option<Bytes>, Headers)>,
     timestamp_ms: i64,
     producer: Option<(i64, i16, i32)>,
+    transactional: bool,
 ) -> Result<Bytes> {
     let (pid, epoch, base) = producer.unwrap_or((-1, -1, -1));
     let records: Vec<Record> = records
         .into_iter()
         .enumerate()
         .map(|(i, (key, value, headers))| Record {
-            transactional: false,
+            transactional,
             control: false,
             delete_horizon: false,
             partition_leader_epoch: -1,
@@ -618,7 +687,13 @@ pub fn decode(data: Bytes) -> Result<Vec<Record>> {
 
 /// Return the next fetch offset even for compacted batches with no surviving records.
 /// Kafka DefaultRecordBatch.lastOffset is baseOffset + lastOffsetDelta.
-pub(crate) fn decode_with_end(mut data: Bytes) -> Result<(Vec<Record>, Option<i64>)> {
+pub fn decode_with_end(data: Bytes) -> Result<(Vec<Record>, Option<i64>)> {
+    let (records, next) = decode_all(data)?;
+    Ok((records.into_iter().filter(|r| !r.control).collect(), next))
+}
+
+/// `decode_with_end` keeping control records (transaction markers).
+fn decode_all(mut data: Bytes) -> Result<(Vec<Record>, Option<i64>)> {
     let mut next = None;
     let mut whole = 0;
     while data.len() - whole >= 12 {
@@ -637,9 +712,31 @@ pub(crate) fn decode_with_end(mut data: Bytes) -> Result<(Vec<Record>, Option<i6
     let mut out = Vec::new();
     while data.has_remaining() {
         let set = RecordBatchDecoder::decode_with_custom_compression(&mut data, Some(decompress))?;
-        out.extend(set.records.into_iter().filter(|r| !r.control));
+        out.extend(set.records);
     }
     Ok((out, next))
+}
+
+/// Records a read_committed consumer keeps (Kafka CompletedFetch.nextFetchedRecord): a
+/// transactional record is dropped while its producer has an aborted transaction open, from that
+/// transaction's first offset (Fetch `aborted_transactions`: first offset, producer id) to the
+/// producer's next control record (the abort marker). Control records are dropped too.
+fn drop_aborted(records: Vec<Record>, mut aborted: Vec<(i64, i64)>) -> Vec<Record> {
+    aborted.sort_unstable();
+    let mut aborted = aborted.into_iter().peekable();
+    let mut aborting = std::collections::HashSet::new();
+    let mut out = Vec::new();
+    for r in records {
+        while let Some((_, pid)) = aborted.next_if(|(first, _)| *first <= r.offset) {
+            aborting.insert(pid);
+        }
+        if r.control {
+            aborting.remove(&r.producer_id);
+        } else if !(r.transactional && aborting.contains(&r.producer_id)) {
+            out.push(r);
+        }
+    }
+    out
 }
 
 /// Every record of the whole batches in a produce request, decompressing any codec clients use
@@ -743,9 +840,16 @@ pub fn check(code: i16, what: &str) -> Result<()> {
         5 => "LEADER_NOT_AVAILABLE",
         6 => "NOT_LEADER_OR_FOLLOWER",
         7 => "REQUEST_TIMED_OUT",
+        14 => "COORDINATOR_LOAD_IN_PROGRESS",
         19 => "NOT_ENOUGH_REPLICAS",
         20 => "NOT_ENOUGH_REPLICAS_AFTER_APPEND",
         45 => "OUT_OF_ORDER_SEQUENCE_NUMBER",
+        47 => "INVALID_PRODUCER_EPOCH",
+        48 => "INVALID_TXN_STATE",
+        49 => "INVALID_PRODUCER_ID_MAPPING",
+        51 => "CONCURRENT_TRANSACTIONS",
+        59 => "UNKNOWN_PRODUCER_ID",
+        90 => "PRODUCER_FENCED",
         74 => "FENCED_LEADER_EPOCH",
         75 => "UNKNOWN_LEADER_EPOCH",
         10 => "MESSAGE_TOO_LARGE",
@@ -814,6 +918,40 @@ mod tests {
         let (records, next) = decode_with_end(b.into()).unwrap();
         assert!(records.is_empty());
         assert_eq!(next, Some(28));
+    }
+
+    /// Kafka FetcherTest.testReadCommittedWithCommittedAndAbortedTransactions, in short: producer 1
+    /// aborts (offsets 0-1, marker 2), producer 2 commits around it (1 at offset 3, marker 5),
+    /// producer 1's next transaction (offset 4) commits; non-transactional records always stay.
+    #[test]
+    fn read_committed_drops_aborted_transactions() {
+        let rec = |offset: i64, pid: i64, transactional: bool, control: bool| Record {
+            transactional,
+            control,
+            delete_horizon: false,
+            partition_leader_epoch: 0,
+            producer_id: pid,
+            producer_epoch: 0,
+            timestamp_type: TimestampType::Creation,
+            offset,
+            sequence: 0,
+            timestamp: 0,
+            key: None,
+            value: None,
+            headers: Headers::new(),
+        };
+        let records = vec![
+            rec(0, 1, true, false),
+            rec(1, 1, true, false),
+            rec(2, 1, true, true), // abort marker
+            rec(3, 2, true, false),
+            rec(4, 1, true, false),
+            rec(5, 2, true, true), // commit marker
+            rec(6, -1, false, false),
+        ];
+        let kept = |aborted| drop_aborted(records.clone(), aborted).iter().map(|r| r.offset).collect::<Vec<_>>();
+        assert_eq!(kept(vec![(0, 1)]), [3, 4, 6]);
+        assert_eq!(kept(vec![]), [0, 1, 3, 4, 6]);
     }
 
     #[test]

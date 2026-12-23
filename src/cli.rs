@@ -475,7 +475,7 @@ pub async fn consume(bootstrap: &str, a: Consume) -> Result<()> {
                 Err(e) => return Err(e),
             }
         }
-        for (p, _hw, recs) in got {
+        for client::Fetched { partition: p, records: recs, .. } in got {
             for r in recs {
                 let written = (|| -> io::Result<()> {
                     if a.print_offset {

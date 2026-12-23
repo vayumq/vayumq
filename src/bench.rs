@@ -403,7 +403,7 @@ async fn consumer(
         let mut got = 0;
         {
             let mut s = shared.cons.lock().unwrap();
-            for (p, _, recs) in fetched {
+            for client::Fetched { partition: p, records: recs, .. } in fetched {
                 for r in recs {
                     let v = r.value.unwrap_or_default();
                     if v.len() >= 8 {

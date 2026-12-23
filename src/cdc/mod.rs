@@ -701,7 +701,7 @@ async fn read_compacted(
     let mut out = HashMap::new();
     while at < end {
         let got = c.fetch(topic, &[(0, at)], 1000).await?;
-        let recs = got.into_iter().flat_map(|(_, _, r)| r).collect::<Vec<_>>();
+        let recs = got.into_iter().flat_map(|f| f.records).collect::<Vec<_>>();
         let Some(last) = recs.last() else { break };
         at = last.offset + 1;
         for r in recs.into_iter().take_while(|r| r.offset < end) {

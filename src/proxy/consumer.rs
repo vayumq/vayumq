@@ -406,7 +406,7 @@ impl Consumer {
                     Err(e) if matches!(client::error_code(&e), Some(6 | 3)) => continue,
                     Err(e) => return Err(e.into()),
                 };
-                for (p, _, recs) in parts {
+                for client::Fetched { partition: p, records: recs, .. } in parts {
                     for r in recs {
                         next.insert((topic.clone(), p), r.offset + 1);
                         bytes += r.key.as_ref().map_or(0, |b| b.len()) + r.value.as_ref().map_or(0, |b| b.len());

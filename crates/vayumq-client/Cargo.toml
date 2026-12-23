@@ -1,0 +1,39 @@
+[package]
+name = "vayumq-client"
+version = "0.4.0"
+edition = "2024"
+authors = ["Cubiconix Technologies Private Limited"]
+license = "AGPL-3.0-only"
+description = "Small async Kafka-protocol client used by VayuMQ's CLI, console and connectors."
+repository = "https://github.com/vayumq/vayumq"
+readme = "README.md"
+keywords = ["kafka", "vayumq", "client"]
+
+[lib]
+name = "vayumq_client"
+
+[dependencies]
+anyhow = "1"
+bytes = "1"
+# --tls/--sasl-* flags shared by every VayuMQ tool (SecurityArgs).
+clap = { version = "4", features = ["derive", "env"] }
+# `Request` needs both directions encodable, hence "broker" too.
+kafka-protocol = { package = "vayumq-protocol", path = "../vayumq-protocol", version = "0.18.1", default-features = false, features = ["broker", "client", "messages_enums"] }
+tokio = { version = "1", features = ["net", "io-util", "time"] }
+# Decompress batches written by other clients.
+flate2 = "1"
+lz4_flex = "0.14"
+snap = "1"
+zstd = "0.14"
+# TLS and SCRAM: rustls on ring, no OpenSSL.
+ring = "0.17"
+base64 = "0.23"
+serde = { version = "1", features = ["derive"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12", "logging"] }
+rustls-pki-types = { version = "1", features = ["std"] }
+# Public web CAs for TLS without --ca; already in the tree via hyper-rustls.
+webpki-roots = "1"
+
+[dev-dependencies]
+crc32c = "0.6"
