@@ -8,13 +8,20 @@ from confluent_kafka.admin import AdminClient, AlterConfigOpType, ConfigEntry, C
 
 bootstrap, nodes, topic, group = sys.argv[1], sys.argv[2].split(","), sys.argv[3], sys.argv[4]
 admin = AdminClient({"bootstrap.servers": bootstrap})
-# A node answers as soon as it has caught up, possibly before the others have registered; then
-# librdkafka knows only the brokers in that first answer, and a request for another one's
-# configs waits for it until it times out. Refresh until every node is listed.
-for _ in range(60):
-    if len(admin.list_topics(timeout=10).brokers) == len(nodes):
-        break
-    time.sleep(0.5)
+
+
+def know_all_nodes():
+    """A node answers as soon as it has caught up, possibly before the others have registered.
+    librdkafka drops a broker missing from any metadata answer and does not ask again for 5
+    minutes, so a request for that broker's configs waits until it times out. Refresh until
+    every node is listed (call it right before a request for one broker)."""
+    for _ in range(60):
+        if len(admin.list_topics(timeout=10).brokers) == len(nodes):
+            return
+        time.sleep(0.5)
+
+
+know_all_nodes()
 T = ConfigResource.Type
 
 
@@ -29,7 +36,7 @@ def retry(call, tries=60):
         try:
             return call()
         except Exception as e:
-            if i == tries - 1 or not any(k in str(e) for k in ("COORDINATOR_NOT_AVAILABLE", "INVALID_REPLICATION_FACTOR", "NOT_CONTROLLER", "LEADER_NOT_AVAILABLE")):
+            if i == tries - 1 or not any(k in str(e) for k in ("COORDINATOR_NOT_AVAILABLE", "INVALID_REPLICATION_FACTOR", "NOT_CONTROLLER", "LEADER_NOT_AVAILABLE", "finish upgrading every node")):
                 raise
             time.sleep(1)
 
@@ -57,6 +64,12 @@ inc = ConfigResource(T.TOPIC, topic, incremental_configs=[
     ConfigEntry("cleanup.policy", "compact", incremental_operation=AlterConfigOpType.SET),
 ])
 wait(admin.incremental_alter_configs([inc]))
+# The describe below may reach a node that has not applied the change yet (as in Kafka, configs
+# reach each broker through metadata): wait until the bootstrap node shows it.
+for _ in range(50):
+    if describe(T.TOPIC, topic)["retention.ms"].value == "60000":
+        break
+    time.sleep(0.1)
 
 legacy(T.TOPIC, topic, {"segment.bytes": "1048576"}, validate_only=True)
 if describe(T.TOPIC, topic)["retention.ms"].value != "60000":
@@ -84,6 +97,7 @@ if describe(T.TOPIC, topic)["segment.bytes"].value != "1048576":
 print("PASS: topic: an invalid value is refused and changes nothing")
 
 rate = "leader.replication.throttled.rate"
+know_all_nodes()
 legacy(T.BROKER, "1", {rate: "1048576"})
 time.sleep(0.5)
 if describe(T.BROKER, "1")[rate].value != "1048576":
