@@ -82,10 +82,27 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --draft --generate-notes vayu-*.tar.gz* vayu.spdx.json
 
+  # Packages the Linux binaries from `binaries` (built natively, arm64 on an arm runner) instead of
+  # compiling Rust again under QEMU. Both are gnu builds from ubuntu-22.04 (glibc 2.35); the
+  # distroless debian13 runtime ships a newer glibc, so they run there unchanged.
   image:
+    needs: binaries
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: "*-linux-gnu"
+          path: artifacts
+      - name: arrange binaries as dist/<arch>/vayu
+        run: |
+          for pair in amd64:x86_64 arm64:aarch64; do
+            arch=${pair%%:*} target=${pair#*:}-unknown-linux-gnu
+            mkdir -p "dist/$arch"
+            tar xzf "artifacts/$target/vayu-$target.tar.gz" --strip-components=1 -C "dist/$arch" "vayu-$target/vayu"
+          done
+          file dist/*/vayu
+      # Kept for the SBOM scanner, which may run per platform; the build itself runs no arm64 code.
       - uses: docker/setup-qemu-action@v4
       - uses: docker/setup-buildx-action@v4
       - uses: docker/login-action@v4
@@ -100,6 +117,7 @@ jobs:
         id: push
         with:
           context: .
+          file: Dockerfile.release
           platforms: linux/amd64,linux/arm64
           push: true
           sbom: true
