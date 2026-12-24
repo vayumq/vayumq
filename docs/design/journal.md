@@ -109,3 +109,7 @@ from segment files in the page cache as today.
 - The journal holds up to one checkpoint interval (10 s) of writes, plus the open file.
 - A build without the journal ignores it. After a crash, start a build with the journal once
   (with or without the flag: replay runs on every start) before going back to an older one.
+- One fsync stream for the node. With many concurrent producers, partition mode (one fsync
+  stream per partition, each with its own group commit) is faster: 20 producers on 8 partitions
+  measured 604 MB/s with `partition` and 360 MB/s with `journal`. One journal per core or disk
+  is the fix to try. Until then the journal suits a few producers that wait for each ack.
