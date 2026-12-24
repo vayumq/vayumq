@@ -693,6 +693,29 @@ pub async fn verify_for_client(
 pub async fn verify_produce(b: &Arc<Broker>, r: &ProduceRequest, version: i16) -> TxnChecks {
     let mut out = TxnChecks::new();
     let Some(id) = r.transactional_id.as_deref() else { return out };
+    // ReplicaManager.handleProduceAppend: the transactional batches of every partition must
+    // belong to one (producer id, epoch), or the request is refused (InvalidPidMappingException).
+    let mut producers = std::collections::HashSet::new();
+    for t in &r.topic_data {
+        for p in &t.partition_data {
+            let mut b = p.records.as_deref().unwrap_or_default();
+            while b.len() >= 61 {
+                if i16::from_be_bytes([b[21], b[22]]) & 0x10 != 0 {
+                    producers.insert(b[43..53].to_vec());
+                }
+                let next = 12 + i32::from_be_bytes([b[8], b[9], b[10], b[11]]).max(0) as usize;
+                b = b.get(next..).unwrap_or_default();
+            }
+        }
+    }
+    if producers.len() > 1 {
+        for t in &r.topic_data {
+            for p in &t.partition_data {
+                out.insert((t.name.to_string(), p.index), Err(INVALID_PRODUCER_ID_MAPPING));
+            }
+        }
+        return out;
+    }
     let mut wanted = vec![];
     let mut producer = None;
     for t in &r.topic_data {

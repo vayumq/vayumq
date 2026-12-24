@@ -46,6 +46,9 @@ All notable changes to VayuMQ are listed here. The format follows
   that stops arriving for 30 seconds closes its connection.
 - Share groups: after a topic was deleted and created again, its share partitions kept the old
   topic's position, so consumers got errors and skipped the new topic's first records.
+- Transactions: a transactional produce whose batches carried more than one producer id or epoch
+  was checked against the last one only, which could leave a transaction open for ever and stop
+  read_committed consumers. Such a request is now refused, as Kafka does.
 
 ## [0.4.0] - 2026-12-20
 

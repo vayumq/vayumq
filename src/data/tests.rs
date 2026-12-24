@@ -2310,3 +2310,47 @@ async fn delete_records_moves_log_start() {
     assert_eq!(p.log_start(), 300);
     fs::remove_dir_all(&dir).unwrap();
 }
+
+/// ReplicaManager.handleProduceAppend: transactional batches of more than one (producer id,
+/// epoch) in one Produce are refused whole (InvalidPidMappingException). Before, every partition
+/// was verified as the last batch's producer, so a batch of another producer id was appended
+/// with an open transaction no coordinator knew, and that partition's LSO never moved again.
+#[tokio::test]
+async fn transactional_produce_with_two_producers_is_refused() {
+    use kafka_protocol::protocol::StrBytes;
+    const INVALID_PRODUCER_ID_MAPPING: i16 = 49;
+    let dir = tmpdir("txn-two-pids");
+    let b = broker(&dir);
+    b.store.create_topic("t", 2).unwrap();
+    let az = crate::auth::Authz {
+        sec: Arc::new(crate::auth::Security::disabled()),
+        principal: "User:ANONYMOUS".into(),
+        host: "h".into(),
+    };
+    let init = InitProducerIdRequest::default()
+        .with_transactional_id(Some(StrBytes::from_static_str("tx").into()))
+        .with_transaction_timeout_ms(60_000);
+    let r = crate::txn::init_producer_id(&b, init, 5, &az).await;
+    assert_eq!(r.error_code, 0);
+    let (pid, epoch) = (r.producer_id.0, r.producer_epoch);
+    let req = |batches: Vec<(i32, Vec<u8>)>| {
+        let batches = batches.into_iter().map(|(p, x)| (p, Bytes::from(x))).collect();
+        crate::client::produce_request("t", batches, -1)
+            .with_transactional_id(Some(StrBytes::from_static_str("tx").into()))
+    };
+    let checks = |r| {
+        let b = b.clone();
+        async move {
+            let out = crate::txn::verify_produce(&b, &r, 12).await;
+            [0, 1].map(|p| out.get(&("t".to_string(), p)).map(|r| r.map(|g| g.is_some())))
+        }
+    };
+    // Another producer id, and the same id at another epoch: the whole request is refused.
+    for other in [txn_batch(999_999, 0, 0, 1, now_ms()), txn_batch(pid, epoch + 5, 0, 1, now_ms())] {
+        let r = req(vec![(0, other), (1, txn_batch(pid, epoch, 0, 1, now_ms()))]);
+        assert_eq!(checks(r).await, [Some(Err(INVALID_PRODUCER_ID_MAPPING)); 2]);
+    }
+    let r = req(vec![(0, txn_batch(pid, epoch, 0, 1, now_ms())), (1, txn_batch(pid, epoch, 0, 1, now_ms()))]);
+    assert_eq!(checks(r).await, [Some(Ok(true)); 2]);
+    let _ = fs::remove_dir_all(&dir);
+}
