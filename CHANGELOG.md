@@ -45,6 +45,8 @@ All notable changes to VayuMQ are listed here. The format follows
 
 ### Fixed
 
+- Rolling upgrade from 0.5: `flush.messages` and `flush.ms` are now refused with INVALID_CONFIG
+  until metadata level 8, like `compression.type`. Before, 0.5 nodes could not create such a topic.
 - Schema Registry: a JSON Schema with many patternProperties compiled every pattern again for each
   property it checked, without counting the work, which could hold up every registry request for
   minutes. Patterns are now compiled once and each one tried counts toward the comparison limit.

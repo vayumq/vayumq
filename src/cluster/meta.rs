@@ -42,13 +42,14 @@ pub const NO_LEADER: i32 = -1;
 /// Level 4: leader leases. Level 5: coordinator topics created with `COORDINATOR_PARTITIONS`,
 /// and rack-aware replica placement (`RACK`). Level 6: maintenance and cancellable drains.
 /// Level 7: recovering from permanently lost brokers (`Recover`). Level 8: the topic configs in
-/// `COMPRESSION_CONFIGS` (0.5 refuses them, so it would not create such a topic).
+/// `LEVEL_8_CONFIGS` (0.5 refuses them, so it would not create such a topic).
 pub const LEVEL: u32 = 8;
 const OPERATIONS_LEVEL: u32 = 6;
 const RECOVER_LEVEL: u32 = 7;
-const COMPRESSION_LEVEL: u32 = 8;
+const LEVEL_8: u32 = 8;
 /// Topic configs from level 8: a 0.5 node's `validate_config` refuses them.
-const COMPRESSION_CONFIGS: &[&str] = &["compression.type", "compression.gzip.level", "compression.zstd.level"];
+const LEVEL_8_CONFIGS: &[&str] =
+    &["compression.type", "compression.gzip.level", "compression.zstd.level", "flush.messages", "flush.ms"];
 pub const DRAIN: &str = "vayu.drain";
 pub const MAINTENANCE: &str = "vayu.maintenance";
 pub(super) const LEASE_LEVEL: u32 = 4;
@@ -354,9 +355,9 @@ impl Cmd {
         match self {
             Cmd::Recover { .. } => RECOVER_LEVEL,
             Cmd::CreateTopic { configs, .. } | Cmd::SetConfigs { configs, .. }
-                if configs.keys().any(|k| COMPRESSION_CONFIGS.contains(&k.as_str())) =>
+                if configs.keys().any(|k| LEVEL_8_CONFIGS.contains(&k.as_str())) =>
             {
-                COMPRESSION_LEVEL
+                LEVEL_8
             }
             Cmd::Reassign { drain: Some(_), .. } | Cmd::SetDrain { .. } | Cmd::Maintenance { .. } => OPERATIONS_LEVEL,
             Cmd::Reassign { .. }
@@ -917,11 +918,11 @@ impl Meta {
     /// Topic configs the finalized level allows (INVALID_CONFIG otherwise), checked before
     /// validate_only answers as well as on propose.
     pub fn check_topic_configs<'a>(&self, names: impl IntoIterator<Item = &'a String>) -> Reply {
-        match names.into_iter().find(|k| COMPRESSION_CONFIGS.contains(&k.as_str())) {
-            Some(k) if self.version < COMPRESSION_LEVEL => err(
+        match names.into_iter().find(|k| LEVEL_8_CONFIGS.contains(&k.as_str())) {
+            Some(k) if self.version < LEVEL_8 => err(
                 INVALID_CONFIG,
                 format!(
-                    "{k} needs every node on 0.6; finalize the upgrade first (metadata level {COMPRESSION_LEVEL}, the cluster is at {})",
+                    "{k} needs every node on 0.6; finalize the upgrade first (metadata level {LEVEL_8}, the cluster is at {})",
                     self.version
                 ),
             ),
@@ -1967,11 +1968,11 @@ mod tests {
         assert!(m.live().contains(&3));
     }
 
-    /// Level 8: a 0.5 node refuses compression.type and the level configs (validate_config), so
-    /// they stay out of the log, with INVALID_CONFIG, until every node runs 0.6 and the level is
-    /// finalized. Other configs are not gated.
+    /// Level 8: a 0.5 node refuses the topic configs new in 0.6 (compression.*, flush.*:
+    /// validate_config), so they stay out of the log, with INVALID_CONFIG, until every node runs
+    /// 0.6 and the level is finalized. Other configs are not gated.
     #[test]
-    fn compression_configs_need_level_8() {
+    fn new_topic_configs_need_level_8() {
         let mut m = cluster(3);
         m.apply(&Cmd::SetVersion { level: 7 }).unwrap();
         let with = |k: &str, v: &str| BTreeMap::from([(k.to_string(), v.to_string())]);
@@ -1984,7 +1985,9 @@ mod tests {
             assignment: vec![],
         };
         m.apply(&topic("plain", with("retention.ms", "5"))).unwrap();
-        for k in COMPRESSION_CONFIGS {
+        // Every config 0.6 accepts and 0.5 refuses (TOPIC_CONFIGS v0.5.0..0.6).
+        for k in ["compression.type", "compression.gzip.level", "compression.zstd.level", "flush.messages", "flush.ms"]
+        {
             let cmd = topic("z", with(k, "3"));
             assert_eq!(cmd.level(), 8);
             let (code, msg) = m.apply(&cmd).unwrap_err();
@@ -1993,6 +1996,8 @@ mod tests {
             assert_eq!(m.level_error(&cmd).0, INVALID_CONFIG, "what Cluster::propose answers");
             assert_eq!(m.check_topic_configs(with(k, "3").keys()).unwrap_err().0, INVALID_CONFIG, "validate_only");
         }
+        let flush = Cmd::SetConfigs { name: "plain".into(), configs: with("flush.messages", "1000") };
+        assert_eq!(code(m.apply(&flush)), INVALID_CONFIG);
         let set = Cmd::SetConfigs { name: "plain".into(), configs: with("compression.type", "zstd") };
         assert_eq!(code(m.apply(&set)), INVALID_CONFIG);
         assert!(!m.topics.contains_key("z") && !m.topics["plain"].configs.contains_key("compression.type"));
