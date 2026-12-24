@@ -18,6 +18,7 @@
 pub mod acl;
 pub mod apis;
 pub mod cli;
+pub mod http;
 pub mod oauthbearer;
 pub mod principal;
 pub mod scram;

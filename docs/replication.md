@@ -229,7 +229,7 @@ lead a partition, even in an explicit unclean election. It can still be Raft con
 Auto-repair leaves its replicas in place while it is fenced. The flag survives heartbeats,
 restarts and controller changes. Turning maintenance off allows the usual preferred-leader
 rebalancer to restore leadership once replicas are in sync, subject to its interval,
-threshold and enable flag. The console Brokers page and each broker's
+threshold and enable flag. The [console](https://github.com/vayumq/console) Brokers page and each broker's
 `vayu_broker_maintenance{node="2"}` gauge show the state (1 on, 0 off).
 
 ## Racks

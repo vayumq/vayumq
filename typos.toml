@@ -5,7 +5,6 @@ extend-exclude = [
     "**/package-lock.json",
     "**/go.sum",
     "*.svg",
-    "ui/vendor/",               # third-party, minified
     "src/banner_art.rs",        # generated ASCII art
     "tests/fuzz-corpus/",       # binary fuzz inputs
     "tests/fuzz-repro/",
@@ -13,7 +12,6 @@ extend-exclude = [
     "docs/proof/raw/",          # captured program output, kept byte for byte
     "LICENSE",
     "crates/vayumq-protocol/",  # upstream kafka-protocol-rs code, kept identical to upstream
-    "ui/*-OFL.txt",             # font license text (font axis names like wdth)
 ]
 
 [default]

@@ -20,25 +20,6 @@ kafka-protocol-rs, upstream commit 37fed76 (release 0.18.0 plus #217)
   VayuMQ maintains this copy; its changes are listed in crates/vayumq-protocol/README.md.
 
 ================================================================
-Bundled in the web console (ui/)
-================================================================
-
-Preact 10.29.8 (ui/vendor/preact.mjs, ui/vendor/hooks.mjs)
-  Copyright (c) 2015-present Jason Miller
-  MIT License, full text in ui/vendor/preact-LICENSE.txt
-  https://github.com/preactjs/preact
-
-htm 3.1.1 (ui/vendor/htm.mjs)
-  Copyright Google LLC
-  Apache License 2.0, full text in ui/vendor/htm-LICENSE.txt
-  https://github.com/developit/htm
-
-IBM Plex Sans (ui/plex-sans.woff2)
-  Copyright 2019 IBM Corp. All rights reserved.
-  SIL Open Font License 1.1, full text in ui/plex-sans-OFL.txt
-  https://github.com/IBM/plex
-
-================================================================
 Code adapted from Apache-2.0 projects
 ================================================================
 

@@ -1,13 +1,10 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Copyright (c) 2026 Cubiconix Technologies Private Limited
 
-//! Console settings file: the clusters the console connects to and the data-masking rules, in a
-//! small TOML file (`~/.config/vayu/console.toml`, or `--config PATH`) written with mode 0600
-//! because it may hold SASL passwords. Passwords never leave the server: the API only says
-//! whether one is set. Display preferences (theme, motion, refresh, number format, time zone)
-//! are per viewer and stay in the browser.
+//! The console settings file (`~/.config/vayu/console.toml`, or `vayu mcp --config PATH`), read
+//! for its data-masking rules, which `vayu mcp` applies to every record it returns.
 //!
-//! Only the TOML this file writes is read back: `[[cluster]]` / `[[mask]]` tables of
+//! Only the TOML the console writes is read: `[[cluster]]` / `[[mask]]` tables of
 //! `key = "string" | 'literal' | true | false | 123` lines and `#` comments.
 //! Limit: hand-rolled subset instead of a toml crate; switch if the file grows nested tables.
 
@@ -80,78 +77,6 @@ impl std::fmt::Debug for ClusterCfg {
     }
 }
 
-impl ClusterCfg {
-    pub fn password(&self) -> Option<String> {
-        self.password_env.as_deref().and_then(|v| std::env::var(v).ok()).or_else(|| self.password.clone())
-    }
-
-    /// What the browser may see: everything except the password itself.
-    pub fn public(&self) -> Value {
-        json!({"id": self.id, "name": self.name, "bootstrap": self.bootstrap, "tls": self.tls, "ca": self.ca,
-               "sasl_mechanism": self.sasl_mechanism, "username": self.username, "password_env": self.password_env,
-               "has_password": self.password.is_some() || self.password_env.is_some(), "writes": self.writes})
-    }
-
-    pub fn security(&self) -> Result<crate::client::Security> {
-        let a = crate::client::SecurityArgs {
-            tls: self.tls,
-            ca: self.ca.clone(),
-            cert: None,
-            key: None,
-            sasl_mechanism: self.sasl_mechanism.clone(),
-            username: self.username.clone(),
-            password: self.password(),
-        };
-        crate::client::security_from(&a)
-    }
-
-    /// Fields from the Settings form; an empty password keeps the stored one.
-    pub fn from_form(v: &Value, old: Option<&ClusterCfg>) -> Result<ClusterCfg> {
-        let s = |k: &str| v[k].as_str().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
-        let name = s("name").context("give the cluster a name")?;
-        let bootstrap = s("bootstrap").context("bootstrap servers are required (host:port)")?;
-        for hp in bootstrap.split(',') {
-            let hp = hp.trim();
-            match hp.rsplit_once(':') {
-                Some((h, p)) if !h.is_empty() && p.parse::<u16>().is_ok() => {}
-                _ => bail!("{hp:?} is not host:port"),
-            }
-        }
-        let sasl_mechanism = s("sasl_mechanism").map(|m| m.to_ascii_uppercase());
-        if let Some(m) = &sasl_mechanism
-            && !matches!(m.as_str(), "PLAIN" | "SCRAM-SHA-256" | "SCRAM-SHA-512")
-        {
-            bail!("SASL mechanism must be PLAIN, SCRAM-SHA-256 or SCRAM-SHA-512");
-        }
-        let username = s("username");
-        if sasl_mechanism.is_some() && username.is_none() {
-            bail!("SASL needs a user name");
-        }
-        let password = match (v["password"].as_str().filter(|p| !p.is_empty()), v["clear_password"].as_bool()) {
-            (Some(p), _) => Some(p.to_string()),
-            (None, Some(true)) => None,
-            (None, _) => old.and_then(|o| o.password.clone()),
-        };
-        let ca = s("ca");
-        let tls = v["tls"].as_bool().unwrap_or(false) || ca.is_some();
-        if tls && ca.is_none() {
-            bail!("TLS needs the CA certificate file (PEM) that signed the brokers' certificates");
-        }
-        Ok(ClusterCfg {
-            id: old.map(|o| o.id.clone()).unwrap_or_default(),
-            name,
-            bootstrap,
-            tls,
-            ca,
-            sasl_mechanism,
-            username,
-            password,
-            password_env: s("password_env"),
-            writes: v["writes"].as_bool().unwrap_or(false),
-        })
-    }
-}
-
 /// A URL-safe id from a name, unique among `taken`.
 pub fn slug(name: &str, taken: &[&str]) -> String {
     let base: String = name.to_lowercase().chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '-' }).collect();
@@ -189,90 +114,6 @@ pub fn load(path: &Path) -> Result<Settings> {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Settings::default()),
         Err(e) => Err(e).with_context(|| format!("read {}", path.display())),
     }
-}
-
-/// Write atomically with mode 0600 (and the directory 0700 when we create it).
-pub fn save(path: &Path, s: &Settings) -> Result<()> {
-    use std::io::Write;
-    let dir = path.parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or(Path::new("."));
-    if !dir.exists() {
-        std::fs::create_dir_all(dir)?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
-        }
-    }
-    let tmp = path.with_extension("toml.tmp");
-    let mut o = std::fs::OpenOptions::new();
-    o.write(true).create(true).truncate(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        o.mode(0o600);
-    }
-    let mut f = o.open(&tmp).with_context(|| format!("write {}", tmp.display()))?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        f.set_permissions(std::fs::Permissions::from_mode(0o600))?;
-    }
-    f.write_all(to_toml(s).as_bytes())?;
-    f.sync_all()?;
-    std::fs::rename(&tmp, path).with_context(|| format!("replace {}", path.display()))?;
-    Ok(())
-}
-
-pub fn to_toml(s: &Settings) -> String {
-    use std::fmt::Write;
-    let mut o = String::from(
-        "# VayuMQ console settings (vayu console). Written by the console's Settings page.\n# Holds passwords: keep it private (mode 600). Use password_env = \"VAR\" to keep a password out of this file.\n",
-    );
-    let q = |v: &str| {
-        let mut e = String::from("\"");
-        for c in v.chars() {
-            match c {
-                '"' => e.push_str("\\\""),
-                '\\' => e.push_str("\\\\"),
-                '\n' => e.push_str("\\n"),
-                '\t' => e.push_str("\\t"),
-                '\r' => e.push_str("\\r"),
-                c if (c as u32) < 0x20 || c as u32 == 0x7f => {
-                    let _ = write!(e, "\\u{:04X}", c as u32);
-                }
-                c => e.push(c),
-            }
-        }
-        e.push('"');
-        e
-    };
-    for c in &s.clusters {
-        let _ = write!(
-            o,
-            "\n[[cluster]]\nid = {}\nname = {}\nbootstrap = {}\ntls = {}\nwrites = {}\n",
-            q(&c.id),
-            q(&c.name),
-            q(&c.bootstrap),
-            c.tls,
-            c.writes
-        );
-        for (k, v) in [
-            ("ca", &c.ca),
-            ("sasl_mechanism", &c.sasl_mechanism),
-            ("username", &c.username),
-            ("password", &c.password),
-            ("password_env", &c.password_env),
-        ] {
-            if let Some(v) = v {
-                let _ = writeln!(o, "{k} = {}", q(v));
-            }
-        }
-    }
-    for m in &s.masks {
-        let _ =
-            write!(o, "\n[[mask]]\npattern = {}\nfield = {}\ntopic = {}\n", q(&m.pattern), q(&m.field), q(&m.topic));
-    }
-    o
 }
 
 pub fn parse(src: &str) -> Result<Settings> {
@@ -421,9 +262,8 @@ fn value(v: &str) -> Result<Val> {
 }
 
 // ---------------------------------------------------------------------------
-// Data masking: applied on the server, so masked text never reaches the browser (or an export,
-// or a screenshot). Same idea as Kafbat kafka-ui's DataMasking (api/.../service/masking/) and
-// AKHQ's regex masking, but edited live from Settings instead of a YAML file and a restart.
+// Data masking: applied before a record leaves `vayu mcp`, so masked text never reaches the agent.
+// Same idea as Kafbat kafka-ui's DataMasking (api/.../service/masking/) and AKHQ's regex masking.
 
 struct Rule {
     topic: Option<Regex>,
@@ -541,38 +381,9 @@ fn mask_field(b: Bytes, path: &[String]) -> Bytes {
 mod tests {
     use super::*;
 
-    fn cluster(name: &str) -> ClusterCfg {
-        ClusterCfg { id: String::new(), name: name.into(), bootstrap: "localhost:9092".into(), ..Default::default() }
-    }
-
     #[test]
-    fn toml_roundtrip_and_ids() {
-        let s = Settings {
-            clusters: vec![
-                ClusterCfg {
-                    id: "prod".into(),
-                    name: "Prod \"EU\"\tcluster".into(),
-                    bootstrap: "k1:9092,k2:9092".into(),
-                    tls: true,
-                    ca: Some("/etc/ca.pem".into()),
-                    sasl_mechanism: Some("SCRAM-SHA-512".into()),
-                    username: Some("console".into()),
-                    password: Some("p\\a\"ss\nword".into()),
-                    password_env: None,
-                    writes: true,
-                },
-                cluster("Dev"),
-            ],
-            masks: vec![
-                MaskRule { pattern: r"\d{4}-\d{4}".into(), field: "".into(), topic: "".into() },
-                MaskRule { pattern: "".into(), field: "card.number".into(), topic: "^pay".into() },
-            ],
-        };
-        let text = to_toml(&s);
-        let back = parse(&text).unwrap();
-        assert_eq!(back.clusters[0], s.clusters[0]);
-        assert_eq!(back.clusters[1].id, "dev"); // empty id gets a slug
-        assert_eq!(back.masks, s.masks);
+    fn parse_and_ids() {
+        assert_eq!(load(&std::env::temp_dir().join("vayu-no-such-console.toml")).unwrap(), Settings::default());
         let hand = "# mine\n[[cluster]]\nname = 'Local Kafka'  # comment\nbootstrap = \"localhost:9693\"\nwrites = true\n\n[[cluster]]\nname = \"Local Kafka\"\nbootstrap = \"localhost:9694\"\n";
         let p = parse(hand).unwrap();
         assert_eq!((p.clusters[0].id.as_str(), p.clusters[1].id.as_str()), ("local-kafka", "local-kafka-2"));
@@ -583,49 +394,6 @@ mod tests {
         assert!(parse("[[mask]]\npattern = \"(\"").is_err());
         assert_eq!(slug("Local", &[]), "cluster");
         assert_eq!(slug("Prod EU / 2", &["prod-eu-2"]), "prod-eu-2-2");
-    }
-
-    #[test]
-    fn save_is_private() {
-        let dir = std::env::temp_dir().join(format!("vayu-console-test-{}", std::process::id()));
-        let path = dir.join("sub").join("console.toml");
-        let s =
-            Settings { clusters: vec![ClusterCfg { password: Some("secret".into()), ..cluster("a") }], masks: vec![] };
-        save(&path, &s).unwrap();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
-            assert_eq!(std::fs::metadata(path.parent().unwrap()).unwrap().permissions().mode() & 0o777, 0o700);
-        }
-        assert_eq!(load(&path).unwrap().clusters[0].password.as_deref(), Some("secret"));
-        assert_eq!(load(&dir.join("missing.toml")).unwrap(), Settings::default());
-        std::fs::remove_dir_all(&dir).unwrap();
-    }
-
-    #[test]
-    fn form_keeps_password_and_hides_it() {
-        let old = ClusterCfg { id: "x".into(), password: Some("old".into()), ..cluster("x") };
-        let c = ClusterCfg::from_form(&json!({"name": "X", "bootstrap": "h:1", "sasl_mechanism": "scram-sha-256", "username": "u", "password": ""}), Some(&old)).unwrap();
-        assert_eq!(
-            (c.id.as_str(), c.password.as_deref(), c.sasl_mechanism.as_deref()),
-            ("x", Some("old"), Some("SCRAM-SHA-256"))
-        );
-        assert!(!c.public().to_string().contains("old"));
-        assert_eq!(c.public()["has_password"], true);
-        assert!(ClusterCfg::from_form(&json!({"name": "X", "bootstrap": "nope"}), None).is_err());
-        assert!(ClusterCfg::from_form(&json!({"name": "X", "bootstrap": "h:1", "tls": true}), None).is_err());
-        assert!(
-            ClusterCfg::from_form(
-                &json!({"name": "X", "bootstrap": "h:1", "sasl_mechanism": "GSSAPI", "username": "u"}),
-                None
-            )
-            .is_err()
-        );
-        let cleared =
-            ClusterCfg::from_form(&json!({"name": "X", "bootstrap": "h:1", "clear_password": true}), Some(&old))
-                .unwrap();
-        assert_eq!(cleared.password, None);
     }
 
     #[test]

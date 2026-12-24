@@ -30,9 +30,9 @@ use kafka_protocol::protocol::StrBytes;
 use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-use crate::auth::Security;
+use crate::auth::{Security, http};
 use crate::client::{self, Conn, Headers};
-use crate::{console, metrics, registry, server::Broker};
+use crate::{metrics, registry, server::Broker};
 
 const MAX_BODY: usize = 16 << 20;
 const CONTENT_TYPE: &str = "application/vnd.kafka.v2+json";
@@ -398,11 +398,11 @@ impl Proxy {
             .unwrap_or("")
             .to_string();
         let origin = parts.headers.get(header::ORIGIN).map(|v| v.to_str().unwrap_or("invalid"));
-        if (!self.public && !console::host_ok(&host)) || !console::origin_ok(origin, &host, self.public) {
+        if (!self.public && !http::host_ok(&host)) || !http::origin_ok(origin, &host, self.public) {
             return Err(Error::new(403, 403, "Host or origin not allowed"));
         }
         let user = if self.public || self.security.has_users() {
-            console::basic_login(&parts.headers, ip, &self.security)
+            http::basic_login(&parts.headers, ip, &self.security)
                 .await
                 .ok_or_else(|| Error::new(401, 401, "HTTP Basic login required"))?
         } else {
