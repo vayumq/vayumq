@@ -145,6 +145,9 @@ All notable changes to VayuMQ are listed here. The format follows
 - HTTP Proxy: a consumer whose heartbeats kept failing (for example on an invalid
   `topic_pattern`) got an empty answer to every records request, with no error. The error is
   now reported (500, error code 50002).
+- HTTP Proxy: consumer instance names were shared by all users, so one user could take a name
+  in a group before another (who then got 409) and learn which names existed. Names are now
+  per user.
 
 ## [0.4.0] - 2026-12-20
 
