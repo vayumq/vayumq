@@ -5,7 +5,7 @@
 //! The reader comes first. Keep Karapace's diagnostic codes and message text,
 //! including "None" (the previous value) for newly introduced assertions.
 
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 
 use regex_automata::{Anchored, Input, meta::Regex};
 use serde_json::Value;
@@ -55,17 +55,6 @@ impl<'a> Node<'a> {
             && (self.get("additionalProperties").is_null() || self.get("additionalProperties") == true)
     }
 
-    fn fallback(self, name: &str) -> Option<Self> {
-        for (pattern, sub) in self.get("patternProperties").as_object().into_iter().flatten() {
-            if let Ok(re) = Regex::new(pattern)
-                && re.is_match(Input::new(name).anchored(Anchored::Yes))
-            {
-                return Some(self.child(sub));
-            }
-        }
-        self.value.get("additionalProperties").map(|v| self.child(v))
-    }
-
     // Canonicalize the 2019-09 split, giving legacy dependencies precedence.
     fn dependencies(self) -> BTreeMap<&'a str, &'a Value> {
         ["dependentRequired", "dependentSchemas", "dependencies"]
@@ -106,6 +95,8 @@ struct Comparison<'a> {
     active: Vec<(Node<'a>, Node<'a>)>,
     issues: Vec<String>,
     steps: usize,
+    // patternProperties, compiled once per comparison (None: not a valid regex).
+    patterns: HashMap<&'a str, Option<Regex>>,
 }
 
 // Limit: bound both recursive descent and the cross product of union branches.
@@ -131,6 +122,21 @@ impl<'a> Comparison<'a> {
             "type_changed",
             format!("type {} is not compatible with type {}", label(reader), label(writer)),
         );
+    }
+
+    // Each pattern tried counts as a step, so many patterns times many names hits the limit.
+    fn fallback(&mut self, node: Node<'a>, name: &str) -> Option<Node<'a>> {
+        for (pattern, sub) in node.get("patternProperties").as_object().into_iter().flatten() {
+            self.steps += 1;
+            if self.steps > MAX_STEPS {
+                return None;
+            }
+            let re = self.patterns.entry(pattern).or_insert_with(|| Regex::new(pattern).ok());
+            if re.as_ref().is_some_and(|re| re.is_match(Input::new(name).anchored(Anchored::Yes))) {
+                return Some(node.child(sub));
+            }
+        }
+        node.value.get("additionalProperties").map(|v| node.child(v))
     }
 
     // Branch comparisons are tentative. Discard diagnostics for failed matches.
@@ -177,9 +183,9 @@ impl<'a> Comparison<'a> {
         let (a, b) = (r.kind(), w.kind());
         match (a, b) {
             ("integer" | "number", "integer" | "number") => self.numeric(r, w, path),
-            ("anyOf" | "oneOf" | "allOf", _) | (_, "anyOf" | "oneOf" | "allOf") => self.combined(r, w, path),
+            ("anyOf" | "oneOf" | "allOf", _) | (_, "anyOf" | "oneOf" | "allOf") => return self.combined(r, w, path),
             _ if (a == "object" || r.value == true) && (b == "object" || w.value == true) => self.object(r, w, path),
-            _ if a != b => self.mismatch(path, a, b),
+            _ if a != b => return self.mismatch(path, a, b),
             ("not", _) => self.compare(r.child(r.get("not")), w.child(w.get("not")), &format!("{path}/not")),
             ("string", _) => self.assertions(
                 r,
@@ -188,25 +194,37 @@ impl<'a> Comparison<'a> {
                 &[("maxLength", "max_length"), ("minLength", "min_length"), ("pattern", "pattern")],
             ),
             ("array", _) => self.array(r, w, path),
-            ("enum", _) => {
-                let removed = w
-                    .get("enum")
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .filter(|v| !r.get("enum").as_array().is_some_and(|values| values.contains(v)))
-                    .map(display)
-                    .collect::<Vec<_>>();
-                if !removed.is_empty() {
-                    self.issue(
-                        &format!("{path}/enum"),
-                        "enum_array_narrowed",
-                        format!("some of enum options are no longer valid {}", removed.join(", ")),
-                    );
-                }
-            }
-            // Boolean schemas compare with each other, including true vs false.
+            // Boolean schemas compare with each other, including true vs false. Enums below.
             _ => {}
+        }
+        self.enumerated(r, w, path);
+    }
+
+    // enum and const restrict values whatever the type, so they are compared next to it (Karapace
+    // only compares enum without type). A const is a one-value enum.
+    fn enumerated(&mut self, r: Node, w: Node, path: &str) {
+        fn values(n: Node<'_>) -> Option<Vec<&Value>> {
+            match (n.value.get("const"), n.get("enum").as_array()) {
+                (Some(c), _) => Some(vec![c]),
+                (None, Some(e)) => Some(e.iter().collect()),
+                (None, None) => None,
+            }
+        }
+        // JSON Schema compares numbers by value: 1 and 1.0 are the same.
+        let same = |x: &Value, y: &Value| x == y || x.is_number() && y.is_number() && x.as_f64() == y.as_f64();
+        let Some(allowed) = values(r) else { return };
+        let path = &format!("{path}/enum");
+        let Some(produced) = values(w) else {
+            return self.issue(path, "enum_array_added", "Introduced incompatible assertion enum with value None");
+        };
+        let removed: Vec<String> =
+            produced.into_iter().filter(|v| !allowed.iter().any(|a| same(a, v))).map(display).collect();
+        if !removed.is_empty() {
+            self.issue(
+                path,
+                "enum_array_narrowed",
+                format!("some of enum options are no longer valid {}", removed.join(", ")),
+            );
         }
     }
 
@@ -304,7 +322,7 @@ impl<'a> Comparison<'a> {
                 {
                     restricted.push(name.as_str());
                 }
-            } else if let Some(old) = w.fallback(name)
+            } else if let Some(old) = self.fallback(w, name)
                 && old.value != false
                 && !self.accepts(r.child(value), old)
             {
@@ -345,7 +363,7 @@ impl<'a> Comparison<'a> {
                     continue;
                 }
                 let field = format!("{properties}/{name}");
-                if let Some(new) = r.fallback(name) {
+                if let Some(new) = self.fallback(r, name) {
                     let before = self.issues.len();
                     self.compare(new, w.child(value), &field);
                     if self.issues.len() != before {

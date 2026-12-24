@@ -940,6 +940,12 @@ mod tests {
             .with_max_level(tracing::Level::DEBUG)
             .with_writer(move || writer.clone())
             .finish();
+        // tracing caches whether a log line is enabled when it is first hit. With a single
+        // dispatcher (this test's) it asks only the default of the thread that hits it first, so
+        // another test's thread without a subscriber turns the line off for good. With a second
+        // one registered for the rest of the process, every dispatcher is asked.
+        static OTHER: std::sync::OnceLock<tracing::Dispatch> = std::sync::OnceLock::new();
+        OTHER.get_or_init(|| tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default()));
         let _guard = tracing::subscriber::set_default(subscriber);
         let (validator, sign) = oauthbearer::tests::signed().await;
         let mut sec = Security::disabled();
@@ -952,6 +958,9 @@ mod tests {
         let jwt = sign("sensitive-claim", now + 60);
         let expired = sign("sensitive-claim", now - 1);
         let auth = format!("auth=Bearer {jwt}");
+        // Another test's thread, without a subscriber, logs the failure first and so registers
+        // the callsite: that must not turn it off for this thread's subscriber.
+        std::thread::scope(|t| drop(t.spawn(|| new().log_failure("another test"))));
         for msg in [
             Vec::new(),
             format!("n,,\x01extension={jwt}\x01\x01").into_bytes(),

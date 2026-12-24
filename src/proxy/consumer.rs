@@ -22,6 +22,10 @@ use crate::client;
 
 const IDLE: Duration = Duration::from_secs(300);
 const MAX_WAIT: Duration = Duration::from_secs(30);
+/// Consumer instances per user and per proxy. Each subscribed one is a group member with its own
+/// heartbeat task, so without a cap one client could grow the broker and its groups without bound.
+const MAX_PER_PRINCIPAL: usize = 1_000;
+const MAX_INSTANCES: usize = 10_000;
 
 type Tp = (String, i32);
 
@@ -406,7 +410,7 @@ impl Consumer {
                     Err(e) if matches!(client::error_code(&e), Some(6 | 3)) => continue,
                     Err(e) => return Err(e.into()),
                 };
-                for client::Fetched { partition: p, records: recs, .. } in parts {
+                for client::Fetched { partition: p, records: recs, next: end, .. } in parts {
                     for r in recs {
                         next.insert((topic.clone(), p), r.offset + 1);
                         bytes += r.key.as_ref().map_or(0, |b| b.len()) + r.value.as_ref().map_or(0, |b| b.len());
@@ -430,6 +434,12 @@ impl Consumer {
                         if bytes >= max_bytes {
                             break 'poll;
                         }
+                    }
+                    // Every record came back: move past the whole batches too, so a control batch
+                    // or one emptied by compaction is not fetched again (Kafka CompletedFetch).
+                    if let Some(end) = end {
+                        let at = next.entry((topic.clone(), p)).or_insert(end);
+                        *at = (*at).max(end);
                     }
                 }
             }
@@ -573,7 +583,7 @@ impl Proxy {
                         "IllegalStateError: You must choose only one way to configure your consumer: (1) subscribe to specific topics by name, (2) subscribe to topics matching a regex pattern, (3) assign itself specific topic-partitions.",
                     ));
                 }
-                let mut st = c.st.lock().await;
+                let mut st = self.lock(&key, &c).await?;
                 if st.manual {
                     return Err(Error::conflict(
                         "Subscription to topics, partitions and pattern are mutually exclusive",
@@ -581,7 +591,7 @@ impl Proxy {
                 }
                 st.topics = topics;
                 st.pattern = pattern;
-                drop(st);
+                // Under `st`, so DELETE's leave either aborts this task or ran before the check.
                 let mut task = c.member.lock().unwrap();
                 if task.is_none() {
                     *task = Some(tokio::spawn(member(c.clone())));
@@ -589,7 +599,7 @@ impl Proxy {
                 empty()
             }
             (&M::GET, ["subscription"]) => {
-                let st = c.st.lock().await;
+                let st = self.lock(&key, &c).await?;
                 let mut topics: BTreeSet<&str> = st.topics.iter().map(String::as_str).collect();
                 if st.pattern.is_some() {
                     topics.extend(st.assigned.iter().map(|(t, _)| t.as_str()));
@@ -597,7 +607,7 @@ impl Proxy {
                 ok(json!({"topics": topics}))
             }
             (&M::DELETE, ["subscription"]) => {
-                let mut st = c.st.lock().await;
+                let mut st = self.lock(&key, &c).await?;
                 c.leave(&mut st).await;
                 st.topics.clear();
                 st.pattern = None;
@@ -605,7 +615,7 @@ impl Proxy {
             }
             (&M::POST, ["assignments"]) => {
                 let parts = tps(body, "partitions")?;
-                let mut st = c.st.lock().await;
+                let mut st = self.lock(&key, &c).await?;
                 if st.subscribed() {
                     return Err(Error::conflict(
                         "Subscription to topics, partitions and pattern are mutually exclusive",
@@ -618,13 +628,13 @@ impl Proxy {
                 empty()
             }
             (&M::GET, ["assignments"]) => {
-                let st = c.st.lock().await;
+                let st = self.lock(&key, &c).await?;
                 let parts: Vec<Value> = st.assigned.iter().map(|(t, p)| json!({"topic": t, "partition": p})).collect();
                 ok(json!({"partitions": parts}))
             }
             (&M::POST, ["positions"]) => {
                 let seeks = tps(body, "offsets")?;
-                let mut st = c.st.lock().await;
+                let mut st = self.lock(&key, &c).await?;
                 for (tp, off) in seeks {
                     let off =
                         off.filter(|o| *o >= 0).ok_or_else(|| Error::internal("offset must be a positive number"))?;
@@ -637,7 +647,7 @@ impl Proxy {
             }
             (&M::POST, ["positions", end @ ("beginning" | "end")]) => {
                 let parts: Vec<Tp> = tps(body, "partitions")?.into_iter().map(|(tp, _)| tp).collect();
-                let mut st = c.st.lock().await;
+                let mut st = self.lock(&key, &c).await?;
                 if let Some(tp) = parts.iter().find(|tp| !st.assigned.contains(*tp)) {
                     return Err(Error::conflict(format!(
                         "Trying to reset unassigned partitions to {end}: {}-{}",
@@ -649,7 +659,7 @@ impl Proxy {
                 empty()
             }
             (&M::POST, ["offsets"]) => {
-                let mut st = c.st.lock().await;
+                let mut st = self.lock(&key, &c).await?;
                 let offsets: Vec<(Tp, i64)> = if body.get("offsets").is_some() {
                     tps(body, "offsets")?
                         .into_iter()
@@ -663,7 +673,7 @@ impl Proxy {
             }
             (&M::GET, ["offsets"]) => {
                 let parts: Vec<Tp> = tps(body, "partitions")?.into_iter().map(|(tp, _)| tp).collect();
-                let mut st = c.st.lock().await;
+                let mut st = self.lock(&key, &c).await?;
                 let got = c.committed(&mut st, &parts).await?;
                 let offsets: Vec<Value> = got
                     .into_iter()
@@ -694,6 +704,20 @@ impl Proxy {
         }
     }
 
+    /// Locks an instance. DELETE or expiry may have removed it while this request waited:
+    /// then it is gone (as Karapace, which looks it up again under the instance lock).
+    async fn lock<'c>(
+        &self,
+        key: &(String, String),
+        c: &'c Arc<Consumer>,
+    ) -> Result<tokio::sync::MutexGuard<'c, State>> {
+        let st = c.st.lock().await;
+        if !self.consumers.0.lock().unwrap().get(key).is_some_and(|x| Arc::ptr_eq(x, c)) {
+            return Err(Error::not_found(40403, format!("Consumer {} not found in group {}", key.1, key.0)));
+        }
+        Ok(st)
+    }
+
     /// POST /consumers/{group}
     fn create(&self, caller: &Caller, group: &str, body: &Value) -> Result<(u16, Value)> {
         let body = if body.is_null() { &json!({}) } else { body };
@@ -722,6 +746,21 @@ impl Proxy {
         if m.contains_key(&key) {
             return Err(Error::new(409, 40902, format!("Consumer {name} already exists")));
         }
+        let principal = &caller.kafka.principal;
+        let full = if m.len() >= MAX_INSTANCES {
+            Some(format!("this proxy has {MAX_INSTANCES} consumer instances"))
+        } else if m.values().filter(|c| &c.kafka.principal == principal).count() >= MAX_PER_PRINCIPAL {
+            Some(format!("{principal} has {MAX_PER_PRINCIPAL} consumer instances"))
+        } else {
+            None
+        };
+        if let Some(why) = full {
+            return Err(Error::new(
+                429,
+                42901,
+                format!("Too many consumer instances: {why}. Delete unused ones first"),
+            ));
+        }
         m.insert(
             key,
             Arc::new(Consumer {
@@ -739,5 +778,159 @@ impl Proxy {
         );
         let base_uri = format!("{}/consumers/{group}/instances/{name}", caller.host);
         Ok((200, json!({"instance_id": name, "base_uri": base_uri})))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{auth::Security, data, group, server::Broker};
+
+    fn proxy(name: &str) -> (Arc<Proxy>, Caller, std::path::PathBuf) {
+        let dir = std::env::temp_dir().join(format!("vayumq-proxy-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let broker = Arc::new(Broker {
+            store: data::Store::open(&dir).unwrap(),
+            groups: group::Coordinator::open(&dir).unwrap(),
+            txn: crate::txn::Coordinator::open(&dir).unwrap(),
+            node_id: 0,
+            host: "localhost".into(),
+            port: 0,
+            default_partitions: 1,
+            cluster: None,
+        });
+        let security = Arc::new(Security::disabled());
+        let kafka = Arc::new(Kafka {
+            b: broker.clone(),
+            sec: security.clone(),
+            principal: "User:ANONYMOUS".into(),
+            ip: std::net::Ipv4Addr::LOCALHOST.into(),
+            slots: Default::default(),
+        });
+        let p = Proxy {
+            broker,
+            security,
+            public: false,
+            tls: false,
+            clients: Default::default(),
+            consumers: Default::default(),
+        };
+        (Arc::new(p), Caller { kafka, host: "http://localhost".into() }, dir)
+    }
+
+    // DELETE and expiry remove the instance, then leave under its lock. A subscribe that
+    // already holds the instance and gets the lock after that must not start a member.
+    #[tokio::test]
+    async fn subscribe_after_delete_starts_no_member() {
+        let (p, caller, dir) = proxy("closed");
+        let body = json!({"name": "c1", "format": "binary"});
+        p.consumers(&caller, &hyper::Method::POST, &["g"], &body, None, &HashMap::new()).await.unwrap();
+        let key = ("g".to_string(), "c1".to_string());
+        let c = p.consumers.0.lock().unwrap()[&key].clone();
+        let mut st = c.st.lock().await;
+        let subscribe = {
+            let p = p.clone();
+            tokio::spawn(async move {
+                let path = ["g", "instances", "c1", "subscription"];
+                let body = json!({"topics": ["t"]});
+                p.consumers(&caller, &hyper::Method::POST, &path, &body, None, &HashMap::new()).await.map(|r| r.0)
+            })
+        };
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        // The body of DELETE, run while the subscribe waits for the lock.
+        p.consumers.0.lock().unwrap().remove(&key);
+        c.leave(&mut st).await;
+        drop(st);
+        let subscribed = subscribe.await.unwrap();
+        let task = c.member.lock().unwrap().take();
+        if let Some(t) = &task {
+            t.abort();
+        }
+        assert!(task.is_none(), "a member task runs for a deleted instance");
+        assert_eq!(subscribed.unwrap_err().status, 404);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    // A position on a control batch moves past it, also when the next batch is too big to
+    // come back in the same fetch (Kafka CompletedFetch moves to the batch's next offset).
+    #[tokio::test]
+    async fn records_move_past_a_marker() {
+        let (p, caller, dir) = proxy("marker");
+        let big = [("max.message.bytes".to_string(), (5 << 20).to_string())];
+        p.broker.store.create_topic_with_configs("t", 1, &big).unwrap();
+        assert_eq!(p.broker.store.write_marker("t", 0, 7, 0, 0, true, false, Duration::from_secs(5)).await, 0);
+        let value = bytes::Bytes::from(vec![b'x'; 2 << 20]);
+        let batch = client::encode_records([(None, Some(value), Default::default())], 0).unwrap();
+        let r = caller.kafka.call(0, client::produce_request("t", vec![(0, batch)], -1)).await.unwrap();
+        assert_eq!(r.responses[0].partition_responses[0].error_code, 0);
+        let q = HashMap::new();
+        let run = async |method: hyper::Method, path: &[&str], body: Value| {
+            p.consumers(&caller, &method, path, &body, None, &q).await
+        };
+        run(hyper::Method::POST, &["g"], json!({"name": "c1"})).await.unwrap();
+        let assign = json!({"partitions": [{"topic": "t", "partition": 0}]});
+        run(hyper::Method::POST, &["g", "instances", "c1", "assignments"], assign).await.unwrap();
+        let mut got = Value::Null;
+        for _ in 0..3 {
+            got = run(hyper::Method::GET, &["g", "instances", "c1", "records"], Value::Null).await.unwrap().1;
+            if got.as_array().is_some_and(|a| !a.is_empty()) {
+                break;
+            }
+        }
+        assert_eq!(got[0]["offset"], 1, "{got:.200}");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    // A request bigger than max.message.bytes for one partition is sent in several batches.
+    #[tokio::test]
+    async fn publish_splits_large_requests() {
+        let (p, caller, dir) = proxy("split");
+        p.broker.store.create_topic("events", 1).unwrap();
+        let small = [("max.message.bytes".to_string(), (64 << 10).to_string())];
+        p.broker.store.create_topic_with_configs("small", 1, &small).unwrap();
+        let value = super::super::B64.encode([b'x'; 500]);
+        let records: Vec<Value> = (0..3000).map(|_| json!({"value": value})).collect();
+        let body = json!({"records": records});
+        for topic in ["events", "small"] {
+            let (status, out) = super::super::publish(&caller.kafka, topic, None, Format::Binary, &body).await.unwrap();
+            assert_eq!(status, 200, "{topic}: {:.300}", out["offsets"][0]);
+            assert_eq!(out["offsets"][2999]["offset"], 2999);
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    // Instances are capped per user and per proxy; the next create gets 429 until one goes.
+    #[tokio::test]
+    async fn instance_limits() {
+        let (p, caller, dir) = proxy("limits");
+        let user = |i: usize| Caller {
+            kafka: Arc::new(Kafka {
+                b: caller.kafka.b.clone(),
+                sec: caller.kafka.sec.clone(),
+                principal: format!("User:u{i}"),
+                ip: caller.kafka.ip,
+                slots: Default::default(),
+            }),
+            host: caller.host.clone(),
+        };
+        let create = |c: &Caller| p.create(c, "g", &json!({})).map(|r| r.0).map_err(|e| e.status);
+        for _ in 0..MAX_PER_PRINCIPAL {
+            create(&caller).unwrap();
+        }
+        assert_eq!(create(&caller), Err(429));
+        for i in 1..MAX_INSTANCES / MAX_PER_PRINCIPAL {
+            let u = user(i);
+            for _ in 0..MAX_PER_PRINCIPAL {
+                create(&u).unwrap();
+            }
+        }
+        let late = user(0);
+        assert_eq!(create(&late), Err(429), "the proxy is full");
+        let mut m = p.consumers.0.lock().unwrap();
+        let key = m.iter().find(|(_, c)| c.kafka.principal == caller.kafka.principal).unwrap().0.clone();
+        m.remove(&key);
+        drop(m);
+        assert_eq!(create(&late), Ok(200));
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

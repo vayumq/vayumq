@@ -190,8 +190,14 @@ async fn static_member_rejoin_keeps_assignment() {
         .with_generation_id(g)
         .with_member_id(s(&old))
         .with_group_instance_id(Some(s("i1")));
-    assert_eq!(heartbeat(&b, fenced, 4).await.error_code, FENCED_INSTANCE_ID);
+    assert_eq!(heartbeat(&b, fenced.clone(), 4).await.error_code, FENCED_INSTANCE_ID);
     assert_eq!(state(&b).await, ("Stable".into(), 1));
+    // The replacement was written before it was answered: after a coordinator restart the old
+    // id stays fenced (GroupMetadataManager.updateStaticMemberThenRebalanceOrCompleteJoin).
+    drop(b);
+    let b = broker(&dir);
+    assert_eq!(heartbeat(&b, fenced, 4).await.error_code, FENCED_INSTANCE_ID);
+    assert_eq!(hb(&b, &new, g).await, 0);
     let _ = std::fs::remove_dir_all(&dir);
 }
 

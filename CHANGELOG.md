@@ -85,6 +85,30 @@ All notable changes to VayuMQ are listed here. The format follows
 - Group and transaction coordinators: a write that started before leadership of its partition
   moved away and back could be acknowledged and then lost. Coordinator writes are now refused
   outside the leader epoch the partition was loaded in.
+- Schema Registry: a JSON Schema with many patternProperties compiled every pattern again for each
+  property it checked, without counting the work, which could hold up every registry request for
+  minutes. Patterns are now compiled once and each one tried counts toward the comparison limit.
+- HTTP Proxy: a subscribe that raced a DELETE of its consumer instance (or its idle expiry) could
+  start a group member nobody could reach or stop, which held its partitions until a restart.
+  Requests now check under the instance lock that the instance still exists.
+- HTTP Proxy: a consumer whose position was on a transaction marker, or on a batch emptied by
+  compaction, followed by a batch over 1 MiB never moved on and got no records again. The position
+  now moves past every whole batch a fetch returns.
+- HTTP Proxy: a produce request whose records for one partition added up to more than the topic's
+  max.message.bytes failed for every record with MESSAGE_TOO_LARGE. Records are now sent in
+  batches that fit the topic's limit, at most 512 KiB.
+- Consumer groups: when a restarted static member took over its old member id in a stable classic
+  group, the change was not written, so after a coordinator restart or failover the fenced old
+  process could commit offsets again. The change is now written before the JoinGroup is answered.
+- Scheduler: after the wall clock stepped back, a scheduled record that was read but not yet
+  delivered could be deleted by log cleanup and lost on a crash. Cleanup now keeps it.
+- Schema Registry: JSON Schema compatibility ignored `enum` and `const` when `type` was also set,
+  so removing an enum value from a typed field passed BACKWARD. They are now compared for every type.
+- HTTP Proxy: nothing limited how many consumer instances a client could create, and each
+  subscribed one is a group member. A proxy now holds at most 10,000 instances, 1,000 per user,
+  and answers 429 past that.
+- Tests: the OAUTHBEARER failure log test sometimes missed its log lines when another test logged
+  the same line first.
 
 ## [0.4.0] - 2026-12-20
 

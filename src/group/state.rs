@@ -447,7 +447,10 @@ impl Group {
 
         match self.state {
             State::Stable if self.select_protocol() == self.protocol => {
-                // Nothing the assignment depends on changed: answer at once, no rebalance.
+                // Nothing the assignment depends on changed: no rebalance. The new id is written
+                // first, so the fenced old id stays fenced after a restart; join_group answers
+                // once that write is done (and with its error if it failed).
+                self.store = true;
                 let is_leader = self.is_leader(&new);
                 let resp = if version >= 9 {
                     self.join_ok(&new, is_leader).with_skip_assignment(is_leader)
