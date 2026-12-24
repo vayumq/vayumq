@@ -744,6 +744,22 @@ fn encode_delivery(recs: &[Record], pid: i64, seq: i32, now: i64) -> Result<Byte
     Ok(buf.freeze())
 }
 
+/// Producer sequences while an intent is delivered: a group's planned sequence, or less by the
+/// records skipped before it in the same target partition (sequences must stay contiguous).
+/// Replay makes the same skips, so it uses the same sequences.
+#[derive(Default)]
+struct Seqs(HashMap<(String, Option<Uuid>, i32), i32>);
+
+impl Seqs {
+    fn next(&self, g: &Group) -> i32 {
+        self.0.get(&(g.topic.clone(), g.id, g.part)).copied().unwrap_or(g.seq)
+    }
+
+    fn sent(&mut self, g: &Group, seq: i32, n: usize) {
+        self.0.insert((g.topic.clone(), g.id, g.part), next_seq(seq, n));
+    }
+}
+
 /// Kafka sequences wrap to 0 after i32::MAX (data.rs `Header::last_seq`).
 fn next_seq(seq: i32, n: usize) -> i32 {
     ((seq as i64 + n as i64) % (i32::MAX as i64 + 1)) as i32
@@ -826,9 +842,13 @@ impl Sched {
             intent_min: st.groups.iter().flat_map(|g| g.offsets.iter().copied()).min().unwrap_or(i64::MAX),
             delivered: 0,
         };
+        let mut seqs = Seqs::default();
         for g in &st.groups {
             let recs = s.fetch(b, &g.offsets).await?;
-            if s.send(b, g, &recs, st.pid, now_ms(), true).await? {
+            let seq = seqs.next(g);
+            let sent = s.send(b, g, &recs, st.pid, seq, now_ms(), true).await?;
+            seqs.sent(g, seq, sent);
+            if sent > 0 {
                 tracing::info!(
                     "{TOPIC}-{p}: replayed intent of {} records starting at offset {} to {}-{}",
                     recs.len(),
@@ -1078,15 +1098,70 @@ impl Sched {
         Ok(groups)
     }
 
+    /// Delivers one intent group at producer sequence `seq` (the group's, unless records before
+    /// it in the intent were skipped). Returns how many records were appended, i.e. how many
+    /// sequence numbers it used. A group refused with a permanent error is sent again one record
+    /// per batch, so only a record its target refuses on its own is skipped; on replay the same
+    /// happens when the group's sequence shows that part of it landed.
+    #[allow(clippy::too_many_arguments)]
     async fn send(
         &self,
         b: &Arc<Broker>,
         g: &Group,
         recs: &[Record],
         pid: i64,
+        seq: i32,
         now: i64,
         replay: bool,
-    ) -> Result<bool> {
+    ) -> Result<usize> {
+        let target = || format!("{}-{}", g.topic, g.part);
+        let landed = |code| code == 0 || (replay && self.owner.is_none() && code == OUT_OF_ORDER_SEQUENCE_NUMBER);
+        let Some(code) = self.try_send(b, g, recs, pid, seq, now, replay).await? else { return Ok(0) };
+        let split = recs.len() > 1 && (permanent(code) || (replay && code == OUT_OF_ORDER_SEQUENCE_NUMBER));
+        if !split && landed(code) {
+            return Ok(recs.len());
+        }
+        if split {
+            let mut n = 0;
+            for (r, &offset) in recs.iter().zip(&g.offsets) {
+                let one = Group { offsets: vec![offset], ..g.clone() };
+                let Some(code) =
+                    self.try_send(b, &one, std::slice::from_ref(r), pid, next_seq(seq, n), now, replay).await?
+                else {
+                    return Ok(n);
+                };
+                if landed(code) {
+                    n += 1;
+                } else if permanent(code) {
+                    undeliverable(self.p, offset, &target(), code);
+                } else {
+                    let action = if replay { "replaying intent" } else { "delivering" };
+                    bail!("{TOPIC}-{}@{offset}: {action} to {} one by one: error {code}", self.p, target());
+                }
+            }
+            return Ok(n);
+        }
+        if permanent(code) {
+            undeliverable(self.p, g.offsets[0], &target(), code);
+            return Ok(0);
+        }
+        let action = if replay { "replaying intent" } else { "delivering" };
+        bail!("{TOPIC}-{}@{}: {action} to {}: error {code}", self.p, g.offsets[0], target());
+    }
+
+    /// One append of `recs` as a batch at `seq`: the target's error code, None if the target
+    /// was deleted (the records are dropped).
+    #[allow(clippy::too_many_arguments)]
+    async fn try_send(
+        &self,
+        b: &Arc<Broker>,
+        g: &Group,
+        recs: &[Record],
+        pid: i64,
+        seq: i32,
+        now: i64,
+        replay: bool,
+    ) -> Result<Option<i16>> {
         check_owner(b, self.owner)?;
         let Some(first) = g.offsets.first() else { bail!("{TOPIC}-{}: empty scheduler intent", self.p) };
         let target = || format!("{}-{}", g.topic, g.part);
@@ -1105,9 +1180,9 @@ impl Sched {
                         target(),
                         g.id
                     );
-                    return Ok(false);
+                    return Ok(None);
                 }
-                let batch = encode_delivery(recs, pid, g.seq, now_ms().max(due))?;
+                let batch = encode_delivery(recs, pid, seq, now_ms().max(due))?;
                 append_cluster(
                     b,
                     (&g.topic, g.part, g.id),
@@ -1125,39 +1200,33 @@ impl Sched {
             None => {
                 if replay && target_info(b, &g.topic).is_none() {
                     tracing::error!("{TOPIC}-{}@{first}: dropping intent for deleted target {}", self.p, target());
-                    return Ok(false);
+                    return Ok(None);
                 }
                 if now_ms() < due {
                     bail!("{TOPIC}-{}@{first}: delivery to {} is due at {due}", self.p, target());
                 }
-                let batch = encode_delivery(recs, pid, g.seq, now.max(due))?;
+                let batch = encode_delivery(recs, pid, seq, now.max(due))?;
                 let resp = data::produce(b, client::produce_request(&g.topic, vec![(g.part, batch)], -1), 9).await;
                 resp.responses[0].partition_responses[0].error_code
             }
         };
-        if code == 0 || (replay && self.owner.is_none() && code == OUT_OF_ORDER_SEQUENCE_NUMBER) {
-            return Ok(true);
-        }
-        if permanent(code) {
-            for offset in &g.offsets {
-                undeliverable(self.p, *offset, &target(), code);
-            }
-            return Ok(false);
-        }
-        let action = if replay { "replaying intent" } else { "delivering" };
-        bail!("{TOPIC}-{}@{first}: {action} to {}: error {code}", self.p, target());
+        Ok(Some(code))
     }
 
     async fn deliver(&mut self, b: &Arc<Broker>, groups: Vec<(Group, Vec<Record>)>, now: i64) -> Result<usize> {
         let mut n = 0;
+        let mut seqs = Seqs::default();
         for (g, recs) in groups {
-            if self.send(b, &g, &recs, self.pid, now, false).await? {
+            let seq = seqs.next(&g);
+            let sent = self.send(b, &g, &recs, self.pid, seq, now, false).await?;
+            seqs.sent(&g, seq, sent);
+            if sent > 0 {
                 if self.owner.is_none()
                     && let Some((id, _)) = target_info(b, &g.topic)
                 {
-                    self.seqs.insert((id, g.part), next_seq(g.seq, recs.len()));
+                    self.seqs.insert((id, g.part), next_seq(seq, sent));
                 }
-                n += recs.len();
+                n += sent;
             }
         }
         self.delivered += n as u64;
@@ -1733,6 +1802,66 @@ mod tests {
         assert_eq!(code, MESSAGE_TOO_LARGE);
         schedule(&b, rec(Some("k"), "v", 1, &[(H_TARGET, "c"), (H_AT, "1")])).await.unwrap();
         schedule(&b, rec(None, "v", 1, &[(H_TARGET, "small"), (H_AT, "1")])).await.unwrap();
+        drop(b);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A group refused as a whole (the target's max.message.bytes lowered after planning) is
+    /// sent again one record per batch: only a record too large on its own is skipped, the rest
+    /// are delivered with contiguous sequences, on delivery and on replay alike.
+    #[tokio::test]
+    async fn a_refused_group_is_split_and_only_refused_records_are_skipped() {
+        let dir = tmpdir("split-refused");
+        let b = broker(&dir);
+        let mut s = Sched::recover(&b, 0, INDEX_CAP, None).await.unwrap();
+        let skipped = || UNDELIVERABLE.load(std::sync::atomic::Ordering::Relaxed);
+        let limit = |v: Option<&str>| {
+            b.store.set_topic_configs("t", &[("max.message.bytes".into(), v.map(str::to_string))]).unwrap()
+        };
+        let (a, big) = ("a".repeat(100), "b".repeat(300));
+        let round = |due: i64, vals: Vec<String>| {
+            let b = b.clone();
+            async move {
+                for v in vals {
+                    at(&b, &v, due).await;
+                }
+            }
+        };
+        // Delivery: the three fit alone, not together.
+        round(1000, vec![a.clone(), a.clone(), a.clone()]).await;
+        s.scan(&b, 0, now_ms()).await.unwrap();
+        let groups = s.plan(&b, 1000).await.unwrap();
+        assert_eq!(groups.len(), 1, "one group of three");
+        limit(Some("250"));
+        assert_eq!(s.deliver(&b, groups, 1000).await.unwrap(), 3, "all three delivered");
+        // Delivery: the middle one is too large on its own.
+        limit(None);
+        round(2000, vec!["c1".into(), big.clone(), "c3".into()]).await;
+        s.scan(&b, 0, now_ms()).await.unwrap();
+        let groups = s.plan(&b, 2000).await.unwrap();
+        limit(Some("250"));
+        assert_eq!(s.deliver(&b, groups, 2000).await.unwrap(), 2);
+        // The next delivery to the same partition still lines up with the producer's sequence.
+        at(&b, "after", 3000).await;
+        assert_eq!(tick(&mut s, &b, 3000).await, 1);
+        // Replay: an intent planned before the limit dropped, replayed after it.
+        limit(None);
+        round(4000, vec!["r1".into(), big.clone(), "r3".into()]).await;
+        s.scan(&b, 0, now_ms()).await.unwrap();
+        s.plan(&b, 4000).await.unwrap();
+        limit(Some("250"));
+        let before = skipped();
+        Sched::recover(&b, 0, INDEX_CAP, None).await.unwrap();
+        assert!(skipped() > before);
+        let mut s = Sched::recover(&b, 0, INDEX_CAP, None).await.unwrap(); // again: no duplicates
+        at(&b, "last", 5000).await;
+        assert_eq!(tick(&mut s, &b, 5000).await, 1);
+        let mut got = target(&b).await;
+        got.sort();
+        let mut want = vec![a.clone(), a.clone(), a, "c1".into(), "c3".into(), "after".into()];
+        want.extend(["r1".into(), "r3".into(), "last".into()]);
+        want.sort();
+        assert_eq!(got, want);
         drop(b);
         std::fs::remove_dir_all(&dir).unwrap();
     }
