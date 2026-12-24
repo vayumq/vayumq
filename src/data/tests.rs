@@ -249,7 +249,25 @@ async fn idempotent_producer() {
     let p = store.partition("t", 0).unwrap();
     assert_eq!(append(&p, &batch(7, 1, 0, 1, ts)).await, Ok(5));
     assert_eq!(append(&p, &batch(7, 1, 1, 1, ts)).await, Ok(6));
-    assert_eq!(store.alloc_producer_id().unwrap(), 8); // > max pid seen in log
+    assert_eq!(store.alloc_producer_id().unwrap(), 1000); // past the reserved block (and max pid 7 in the log)
+    fs::remove_dir_all(&dir).unwrap();
+}
+
+/// D11: producer ids come from blocks reserved on disk (Kafka's ProducerIdManager), not one
+/// write_atomic (two fsyncs) per InitProducerId; a restart never reuses one.
+#[test]
+fn producer_ids_are_reserved_in_blocks() {
+    let dir = tmpdir("pid-blocks");
+    let store = Store::open(&dir).unwrap();
+    let file = || fs::read_to_string(dir.join("producer_id")).unwrap();
+    let a = store.alloc_producer_id().unwrap();
+    let reserved = file();
+    let b = store.alloc_producer_id().unwrap();
+    assert_eq!((a, b), (0, 1));
+    assert_eq!(file(), reserved, "no write for an id inside the reserved block");
+    drop(store);
+    let store = Store::open(&dir).unwrap();
+    assert!(store.alloc_producer_id().unwrap() > b, "a restart never hands out an id again");
     fs::remove_dir_all(&dir).unwrap();
 }
 

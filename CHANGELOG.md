@@ -115,6 +115,9 @@ All notable changes to VayuMQ are listed here. The format follows
 - Compaction: on a compact-only topic the list of aborted transactions was never pruned, so it
   grew with every abort and was rewritten into every checkpoint. Compaction now drops entries
   whose data it removed.
+- InitProducerId wrote the producer id file with two fsyncs for every new producer, holding
+  the transaction coordinator's locks, so many producers starting at once stalled other
+  requests. Ids are now reserved 1000 at a time, as Kafka does.
 
 ## [0.4.0] - 2026-12-20
 
