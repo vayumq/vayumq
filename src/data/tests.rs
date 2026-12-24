@@ -611,6 +611,61 @@ async fn compressed_batches_are_stored_as_sent() {
     fs::remove_dir_all(&dir).unwrap();
 }
 
+/// compression.type other than producer (LogValidator.validateMessagesAndAssignOffsetsCompressed,
+/// buildRecordsAndAssignOffsets): a batch in another codec is stored in the topic's codec with the
+/// same records and producer fields and a valid CRC; one already in it stays byte for byte; a
+/// control batch is never recompressed. Read back through the copy and the zero-copy fetch.
+#[tokio::test]
+async fn compression_type_recompresses_to_the_topic_codec() {
+    let ts = now_ms();
+    let recs: Vec<_> = (0..20).map(|i| validate::tests::record(i, i as i64, Some(b"k"), &[b'x'; 100])).collect();
+    for (target, codec) in [("zstd", 4), ("uncompressed", 0), ("gzip", 1), ("snappy", 2), ("lz4", 3)] {
+        let dir = tmpdir(&format!("compression-type-{target}"));
+        let overrides = BTreeMap::from([("compression.type".to_string(), target.to_string())]);
+        let p = Arc::new(
+            Partition::open(&dir, LogConfig { segment_bytes: 1 << 20, ..LogConfig::new(&overrides) }).unwrap(),
+        );
+        let gzip = validate::tests::encode(1, -1, -1, -1, ts, &recs);
+        let mut txn = validate::tests::encode(1, 7, 3, 0, ts, &recs);
+        txn[22] |= 0x10; // transactional
+        let crc = crc32c::crc32c(&txn[21..]);
+        txn[17..21].copy_from_slice(&crc.to_be_bytes());
+        let same = validate::tests::encode(codec, -1, -1, -1, ts, &recs);
+        append(&p, &gzip).await.unwrap();
+        txn_append(&p, &txn).await.unwrap();
+        marker(&p, 7, 3, true, false).await.unwrap();
+        append(&p, &same).await.unwrap();
+
+        let (_, _, copied, _) = p.fetch(0, 1 << 20, true, false).unwrap();
+        let (_, _, range, _) = p.fetch_range(0, 1 << 20, true, false).unwrap();
+        assert_eq!(copied.to_vec(), range.unwrap().read().unwrap(), "{target}: zero-copy sends the same bytes");
+        let mut batches = vec![];
+        let mut at = 0;
+        while at < copied.len() {
+            let n = 12 + i32_at(&copied, at + 8) as usize;
+            batches.push(&copied[at..at + n]);
+            at += n;
+        }
+        let [g, t, m, s] = batches[..] else { panic!("{target}: {} batches", batches.len()) };
+        let records = |b: &[u8]| compact::decode(b).unwrap().0;
+        for (stored, sent) in [(g, &gzip), (t, &txn)] {
+            assert_eq!(i16_at(stored, 21) & 7, codec, "{target}: stored in the topic codec");
+            assert_eq!(crc32c::crc32c(&stored[21..]), i32_at(stored, 17) as u32, "{target}: CRC");
+            assert_eq!(records(stored), records(sent), "{target}: same records");
+            // Flags, last offset delta, base timestamp, pid, epoch, seq and count as sent; the max
+            // timestamp is the real one (the test batches carry the base timestamp there).
+            assert_eq!(i16_at(stored, 21) & !7, i16_at(sent, 21) & !7, "{target}: flags");
+            assert_eq!((&stored[23..35], &stored[43..61]), (&sent[23..35], &sent[43..61]), "{target}: header");
+            assert_eq!(i64_at(stored, 35), ts + 19, "{target}: max timestamp");
+        }
+        assert_eq!((i64_at(t, 43), i16_at(t, 51), i32_at(t, 53)), (7, 3, 0));
+        assert_eq!(i16_at(m, 21) & (CONTROL | 7), CONTROL, "{target}: the marker is not recompressed");
+        // Already in the topic codec: stored as sent (only the max timestamp is set, as above).
+        assert_eq!((&s[8..12], &s[21..35], &s[43..]), (&same[8..12], &same[21..35], &same[43..]), "{target}");
+        fs::remove_dir_all(&dir).unwrap();
+    }
+}
+
 /// UnifiedLog.truncateTo resets the recovery point under the log lock. `checkpoint` captures
 /// under the log lock, then fsyncs and writes without it; a follower truncation in between used
 /// to let the stale checkpoint land (its guard compared offsets, and truncation lowers them). After
@@ -1743,7 +1798,22 @@ fn topic_config_boundaries() {
         "Invalid value 2147483648 for configuration max.message.bytes: Value must be no more than 2147483647"
     );
     assert_eq!(msg("no.such.config", "1"), "Unknown topic config name: no.such.config");
-    assert_eq!(msg("compression.type", "lz4"), "Topic config compression.type is not supported by VayuMQ");
+    assert_eq!(msg("preallocate", "true"), "Topic config preallocate is not supported by VayuMQ");
+    assert!(ok("compression.type", "zstd") && ok("compression.type", "producer") && !ok("compression.type", "ZSTD"));
+    assert!(
+        ok("compression.gzip.level", "-1") && ok("compression.gzip.level", "9") && !ok("compression.gzip.level", "0")
+    );
+    assert!(ok("compression.zstd.level", "-131072") && !ok("compression.zstd.level", "23"));
+    assert!(!ok("compression.lz4.level", "9"), "lz4_flex has no levels");
+    let level = |kv: &[(&str, &str)]| {
+        let c = LogConfig::new(&kv.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect());
+        (c.compression, c.compression_level)
+    };
+    assert_eq!(level(&[]), (None, None));
+    assert_eq!(level(&[("compression.type", "gzip")]), (Some(1), None));
+    assert_eq!(level(&[("compression.type", "gzip"), ("compression.gzip.level", "9")]), (Some(1), Some(9)));
+    assert_eq!(level(&[("compression.type", "zstd")]), (Some(4), Some(3)));
+    assert_eq!(level(&[("compression.type", "lz4"), ("compression.zstd.level", "9")]), (Some(3), None));
 }
 
 /// LogManagerTest-style scale check: one topic with the per-request maximum of 10k partitions is

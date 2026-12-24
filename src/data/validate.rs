@@ -21,9 +21,9 @@ use super::{CORRUPT_MESSAGE, HEADER, INVALID_RECORD, LogConfig, i16_at, i32_at, 
 
 /// Kafka's answer to a non-API exception (`ReplicaManager.appendToLocalLog` `case t: Throwable`):
 /// an unknown codec (`CompressionType.forId`) or a codec stream that fails to decode (`KafkaException`).
-const UNKNOWN_SERVER_ERROR: i16 = -1;
-const MESSAGE_TOO_LARGE: i16 = 10;
-const RECORD_LIST_TOO_LARGE: i16 = 18;
+pub(super) const UNKNOWN_SERVER_ERROR: i16 = -1;
+pub(super) const MESSAGE_TOO_LARGE: i16 = 10;
+pub(super) const RECORD_LIST_TOO_LARGE: i16 = 18;
 const INVALID_TIMESTAMP: i16 = 32;
 const UNSUPPORTED_COMPRESSION_TYPE: i16 = 76;
 

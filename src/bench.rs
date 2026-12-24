@@ -494,16 +494,7 @@ fn compress_batch(batch: Bytes, codec: i16) -> Result<Bytes> {
     if codec == 0 {
         return Ok(batch);
     }
-    const HEADER: usize = 61;
-    let mut out = batch[..HEADER].to_vec();
-    out.extend(crate::data::compress(codec, &batch[HEADER..])?);
-    let len = (out.len() - 12) as i32;
-    out[8..12].copy_from_slice(&len.to_be_bytes());
-    let attrs = i16::from_be_bytes([out[21], out[22]]) & !7 | codec;
-    out[21..23].copy_from_slice(&attrs.to_be_bytes());
-    let crc = crc32c::crc32c(&out[21..]);
-    out[17..21].copy_from_slice(&crc.to_be_bytes());
-    Ok(out.into())
+    Ok(crate::data::recompress(&batch, codec, None)?.into())
 }
 
 /// Uppercase letters, as kafka-producer-perf-test generates.

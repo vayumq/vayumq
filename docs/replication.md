@@ -346,11 +346,15 @@ check to `FeatureControlManager.reasonNotSupported`, which checks the ranges in
 `ClusterControlManager.processRegistrationFeature` refuses incompatible registrations.
 VayuMQ uses one range per broker, from zero to its advertised maximum.
 
-- `meta::LEVEL` is the newest metadata level a binary reads and writes (6: level 1 brought
+- `meta::LEVEL` is the newest metadata level a binary reads and writes (8: level 1 brought
   reassignment fields, the commands above and dynamic broker configs; level 2 client quotas;
   level 3 client-chosen replicas in `CreateTopic` and `AddPartitions`; level 4 enables leader
   leases; level 5 creates the coordinator topics with 16 partitions and places replicas by rack.
-  Level 6 enables `Maintenance`, `SetDrain` and guarded `Reassign` commands). `Meta::version` is the
+  Level 6 enables `Maintenance`, `SetDrain` and guarded `Reassign` commands; level 7 `Recover`;
+  level 8 the topic configs `compression.type`, `compression.gzip.level` and
+  `compression.zstd.level`, which 0.5 refuses. Below level 8, CreateTopics, AlterConfigs and
+  IncrementalAlterConfigs refuse them with `INVALID_CONFIG`: "needs every node on 0.6; finalize
+  the upgrade first"). `Meta::version` is the
   cluster's finalized level, 0 for clusters made before levels existed.
 - A command above the finalized level is refused before it reaches the log (`Cluster::propose`
   and the controller both check, `UNSUPPORTED_VERSION`), so a node still on the old binary never
@@ -372,6 +376,8 @@ VayuMQ uses one range per broker, from zero to its advertised maximum.
   (every node logs `cluster: metadata level N -> M`) there is no way back: the old binary stops at
   startup with "run a newer VayuMQ" and the node is fine again on the new one. `OLD_VERSION="0.2.0
   0.3.1" ROLLBACK=1 tests/upgrade.sh` runs the whole chain under load with both rollbacks.
+  After level 8 a node can no longer go back to 0.5. A single node (no cluster) has no
+  finalization step, so the configs work there at once.
 
 Leader leases are gated by level 4. While any node still runs 0.2 the cluster stays below it
 and brokers serve Produce, Fetch and ListOffsets without lease checks, as 0.2 did, so a rolling

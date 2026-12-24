@@ -8,6 +8,8 @@ All notable changes to VayuMQ are listed here. The format follows
 
 ### Added
 
+- Topic config `compression.type`, as in Kafka: batches in another codec are stored recompressed
+  in the topic's codec. `compression.gzip.level` and `compression.zstd.level` set the level.
 - [SSL principal mapping](docs/security.md#ssl-principal-mapping) for client certificates
   and internal mutual TLS with `--ssl-principal-mapping-rules`.
 - [Maintenance mode](docs/replication.md#maintenance-mode) with `vayu cluster maintenance on|off`,

@@ -1569,6 +1569,10 @@ async fn create_topics(b: &Broker, req: CreateTopicsRequest) -> CreateTopicsResp
                 (INVALID_REPLICATION_FACTOR, Some(msg))
             } else if let Some(reason) = bad_config {
                 (INVALID_CONFIG, Some(reason))
+            } else if let Some(Err((code, msg))) =
+                b.cluster.as_ref().map(|c| c.meta().check_topic_configs(configs.iter().map(|c| &c.0)))
+            {
+                (code, Some(msg))
             } else if let Some(msg) =
                 flush_refused(b, &name, configs.iter().find(|c| c.0 == "flush.messages").map(|c| c.1.as_str()))
             {
@@ -2615,6 +2619,36 @@ mod tests {
             let r = FetchResponse::decode(&mut &wire[4 + (version >= 12) as usize..], version).unwrap();
             assert!(r.responses[0].partitions[0].records.as_ref().is_some_and(|r| r.len() > 300));
         }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// compression.type=zstd: a gzip produce is stored as zstd, and a consumer gets valid batches
+    /// with the records it sent, through the zero-copy (sendfile) and the copy fetch.
+    #[tokio::test]
+    async fn compression_type_batches_fetch_through_both_paths() {
+        let (b, dir) = test_broker("compression-type");
+        b.store.create_topic_with_configs("t", 1, &[("compression.type".into(), "zstd".into())]).unwrap();
+        let sent: Vec<_> =
+            (0..10).map(|i| (Some(Bytes::from(format!("k{i}"))), Some(Bytes::from(vec![b'v'; 200 + i])))).collect();
+        let plain = client::encode_batch(sent.clone(), client::now_ms()).unwrap();
+        let gzip = data::recompress(&plain, 1, None).unwrap();
+        let r = client_reply(&b, frame(client::produce_request("t", vec![(0, gzip.into())], -1), 8, 30)).await;
+        let r = ProduceResponse::decode(&mut &r.bytes[8..], 8).unwrap();
+        assert_eq!(r.responses[0].partition_responses[0].error_code, 0);
+        let addr = listen(b.clone(), &dir).await;
+        let mut sock = tokio::net::TcpStream::connect(&addr).await.unwrap();
+        let part = fetch_request::FetchPartition::default().with_partition(0).with_partition_max_bytes(1 << 20);
+        let t = fetch_request::FetchTopic::default().with_topic(client::topic_name("t")).with_partitions(vec![part]);
+        let req = frame(FetchRequest::default().with_topics(vec![t]).with_max_bytes(1 << 20), 12, 40);
+        sock.write_all(&req).await.unwrap();
+        let (_, wire) = response(&mut sock).await.unwrap();
+        assert_eq!(&wire[..], &client_reply(&b, req).await.bytes[4..], "zero-copy matches the copy path");
+        let r = FetchResponse::decode(&mut &wire[5..], 12).unwrap();
+        let records = r.responses[0].partitions[0].records.clone().unwrap();
+        assert_eq!(i16::from_be_bytes([records[21], records[22]]) & 7, 4, "stored as zstd");
+        let got = client::decode(records).unwrap();
+        let got: Vec<_> = got.into_iter().map(|r| (r.key, r.value)).collect();
+        assert_eq!(got, sent);
         let _ = std::fs::remove_dir_all(dir);
     }
 

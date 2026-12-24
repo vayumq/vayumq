@@ -555,7 +555,24 @@ impl Partition {
         // Validate outside the log lock: decompressing a batch takes a while.
         let cfg = self.log.lock().unwrap().cfg.clone();
         let max_ts = validate::batch(b, &cfg, now_ms())?;
-        let mut buf = b.to_vec();
+        // compression.type: a batch in another codec is rebuilt in the topic's (LogValidator
+        // inPlaceAssignment false), and its new size checked again (UnifiedLog.append).
+        let mut buf = match cfg.compression {
+            Some(codec) if codec != i16_at(b, 21) & 7 => {
+                let buf = compact::recompress(b, codec, cfg.compression_level).map_err(|e| {
+                    tracing::error!("recompressing a validated batch failed: {e}");
+                    validate::UNKNOWN_SERVER_ERROR
+                })?;
+                if buf.len() as u64 > cfg.max_message_bytes {
+                    return Err(validate::MESSAGE_TOO_LARGE);
+                }
+                if buf.len() as u64 > cfg.segment_bytes {
+                    return Err(validate::RECORD_LIST_TOO_LARGE);
+                }
+                buf
+            }
+            _ => b.to_vec(),
+        };
         // LogValidator stores the topic's timestamp type and the real max timestamp
         // (DefaultRecordBatch.setMaxTimestamp, which rewrites the CRC only when they change).
         let attrs = i16_at(&buf, 21);

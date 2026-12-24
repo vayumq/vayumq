@@ -95,7 +95,8 @@ fn config_type(name: &str) -> i8 {
         "producer.id.expiration.ms" | "producer.id.expiration.check.interval.ms" => INT,
         "transaction.max.timeout.ms" | "transactional.id.expiration.ms" => INT,
         "transaction.version" => SHORT,
-        "advertised.listeners" | "message.timestamp.type" | "log.message.timestamp.type" => STRING,
+        "advertised.listeners" | "message.timestamp.type" | "log.message.timestamp.type" | "compression.type" => STRING,
+        "compression.gzip.level" | "compression.zstd.level" => INT,
         _ => LONG,
     }
 }
@@ -124,6 +125,7 @@ fn broker_name(topic_config: &str) -> String {
         "delete.retention.ms" | "min.compaction.lag.ms" | "max.compaction.lag.ms" => {
             format!("log.cleaner.{topic_config}")
         }
+        k if k.starts_with("compression.") => k.into(),
         k => format!("log.{k}"),
     }
 }
@@ -603,6 +605,9 @@ async fn alter_topic(
             Err(e) => return (INVALID_CONFIG, Some(e)),
         };
         if let Err((code, msg)) = crate::cluster::meta::check_schedule_configs(&name, &configs) {
+            return (code, Some(msg));
+        }
+        if let Err((code, msg)) = c.meta().check_topic_configs(configs.keys()) {
             return (code, Some(msg));
         }
         if validate_only {

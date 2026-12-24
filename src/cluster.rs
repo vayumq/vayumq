@@ -553,7 +553,7 @@ impl Cluster {
     fn check_level(&self, cmd: &Cmd) -> Reply {
         let m = self.meta.lock().unwrap();
         if cmd.level() > m.version {
-            return Err((UNSUPPORTED_VERSION, m.level_error(cmd)));
+            return Err(m.level_error(cmd));
         }
         Ok(())
     }

@@ -41,10 +41,14 @@ pub const NO_LEADER: i32 = -1;
 /// client quotas. Level 3: manual replica assignment in CreateTopic and AddPartitions.
 /// Level 4: leader leases. Level 5: coordinator topics created with `COORDINATOR_PARTITIONS`,
 /// and rack-aware replica placement (`RACK`). Level 6: maintenance and cancellable drains.
-/// Level 7: recovering from permanently lost brokers (`Recover`).
-pub const LEVEL: u32 = 7;
+/// Level 7: recovering from permanently lost brokers (`Recover`). Level 8: the topic configs in
+/// `COMPRESSION_CONFIGS` (0.5 refuses them, so it would not create such a topic).
+pub const LEVEL: u32 = 8;
 const OPERATIONS_LEVEL: u32 = 6;
 const RECOVER_LEVEL: u32 = 7;
+const COMPRESSION_LEVEL: u32 = 8;
+/// Topic configs from level 8: a 0.5 node's `validate_config` refuses them.
+const COMPRESSION_CONFIGS: &[&str] = &["compression.type", "compression.gzip.level", "compression.zstd.level"];
 pub const DRAIN: &str = "vayu.drain";
 pub const MAINTENANCE: &str = "vayu.maintenance";
 pub(super) const LEASE_LEVEL: u32 = 4;
@@ -75,6 +79,7 @@ const UNKNOWN_TOPIC_OR_PARTITION: i16 = 3;
 const NOT_LEADER_OR_FOLLOWER: i16 = 6;
 const POLICY_VIOLATION: i16 = 44;
 const UNSUPPORTED_VERSION: i16 = 35;
+const INVALID_CONFIG: i16 = 40;
 const TOPIC_ALREADY_EXISTS: i16 = 36;
 const INVALID_PARTITIONS: i16 = 37;
 const INVALID_REPLICATION_FACTOR: i16 = 38;
@@ -348,6 +353,11 @@ impl Cmd {
     pub fn level(&self) -> u32 {
         match self {
             Cmd::Recover { .. } => RECOVER_LEVEL,
+            Cmd::CreateTopic { configs, .. } | Cmd::SetConfigs { configs, .. }
+                if configs.keys().any(|k| COMPRESSION_CONFIGS.contains(&k.as_str())) =>
+            {
+                COMPRESSION_LEVEL
+            }
             Cmd::Reassign { drain: Some(_), .. } | Cmd::SetDrain { .. } | Cmd::Maintenance { .. } => OPERATIONS_LEVEL,
             Cmd::Reassign { .. }
             | Cmd::Elect { .. }
@@ -478,7 +488,7 @@ impl Meta {
 
     pub fn apply(&mut self, cmd: &Cmd) -> Reply {
         if cmd.level() > self.version {
-            return err(UNSUPPORTED_VERSION, self.level_error(cmd));
+            return Err(self.level_error(cmd));
         }
         match cmd {
             Cmd::SetDrain { node, drain } => {
@@ -890,12 +900,33 @@ impl Meta {
     }
 
     /// Why `cmd` is refused at the current level.
-    pub fn level_error(&self, cmd: &Cmd) -> String {
-        format!(
+    pub fn level_error(&self, cmd: &Cmd) -> (i16, String) {
+        if let Cmd::CreateTopic { configs, .. } | Cmd::SetConfigs { configs, .. } = cmd
+            && let Err(e) = self.check_topic_configs(configs.keys())
+        {
+            return e;
+        }
+        let msg = format!(
             "this needs metadata level {} but the cluster is at {}: finish upgrading every node first",
             cmd.level(),
             self.version
-        )
+        );
+        (UNSUPPORTED_VERSION, msg)
+    }
+
+    /// Topic configs the finalized level allows (INVALID_CONFIG otherwise), checked before
+    /// validate_only answers as well as on propose.
+    pub fn check_topic_configs<'a>(&self, names: impl IntoIterator<Item = &'a String>) -> Reply {
+        match names.into_iter().find(|k| COMPRESSION_CONFIGS.contains(&k.as_str())) {
+            Some(k) if self.version < COMPRESSION_LEVEL => err(
+                INVALID_CONFIG,
+                format!(
+                    "{k} needs every node on 0.6; finalize the upgrade first (metadata level {COMPRESSION_LEVEL}, the cluster is at {})",
+                    self.version
+                ),
+            ),
+            _ => Ok(()),
+        }
     }
 
     /// A broker's rack, once placement may use it (level 5: every node places the same way).
@@ -1934,6 +1965,42 @@ mod tests {
         m.apply(&Cmd::AdmitBroker { node: 3 }).unwrap();
         m.apply(&Cmd::BrokerUp { node: 3, host: "h".into(), port: 1 }).unwrap();
         assert!(m.live().contains(&3));
+    }
+
+    /// Level 8: a 0.5 node refuses compression.type and the level configs (validate_config), so
+    /// they stay out of the log, with INVALID_CONFIG, until every node runs 0.6 and the level is
+    /// finalized. Other configs are not gated.
+    #[test]
+    fn compression_configs_need_level_8() {
+        let mut m = cluster(3);
+        m.apply(&Cmd::SetVersion { level: 7 }).unwrap();
+        let with = |k: &str, v: &str| BTreeMap::from([(k.to_string(), v.to_string())]);
+        let topic = |name: &str, configs| Cmd::CreateTopic {
+            name: name.into(),
+            id: Uuid::new_v4(),
+            partitions: 1,
+            replication_factor: 3,
+            configs,
+            assignment: vec![],
+        };
+        m.apply(&topic("plain", with("retention.ms", "5"))).unwrap();
+        for k in COMPRESSION_CONFIGS {
+            let cmd = topic("z", with(k, "3"));
+            assert_eq!(cmd.level(), 8);
+            let (code, msg) = m.apply(&cmd).unwrap_err();
+            assert_eq!(code, INVALID_CONFIG, "{msg}");
+            assert!(msg.contains("needs every node on 0.6; finalize the upgrade first"), "{msg}");
+            assert_eq!(m.level_error(&cmd).0, INVALID_CONFIG, "what Cluster::propose answers");
+            assert_eq!(m.check_topic_configs(with(k, "3").keys()).unwrap_err().0, INVALID_CONFIG, "validate_only");
+        }
+        let set = Cmd::SetConfigs { name: "plain".into(), configs: with("compression.type", "zstd") };
+        assert_eq!(code(m.apply(&set)), INVALID_CONFIG);
+        assert!(!m.topics.contains_key("z") && !m.topics["plain"].configs.contains_key("compression.type"));
+        m.apply(&Cmd::SetVersion { level: 8 }).unwrap();
+        m.apply(&topic("z", with("compression.type", "zstd"))).unwrap();
+        m.apply(&set).unwrap();
+        assert_eq!(m.topics["plain"].configs["compression.type"], "zstd");
+        assert!(m.check_topic_configs(with("compression.zstd.level", "9").keys()).is_ok());
     }
 
     /// Rolling upgrades: an untouched level-0 state serializes exactly as before (no new keys),

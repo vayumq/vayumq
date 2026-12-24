@@ -91,7 +91,7 @@ Not supported, with the error Kafka itself returns in the same situation:
 - A broker has one log directory. `kafka-reassign-partitions.sh` with a `log_dirs` entry naming
   another directory fails with `LogDirNotFoundException`, as Kafka does for a directory that is
   not configured.
-- Topic configs VayuMQ does not implement (for example `compression.type`) are refused with
+- Topic configs VayuMQ does not implement (for example `preallocate`) are refused with
   `InvalidConfigurationException: Topic config <name> is not supported by VayuMQ`; names Kafka
   does not know either get Kafka's `Unknown topic config name: <name>`.
 - Broker configs other than the replication throttles are fixed at startup: `kafka-configs.sh
