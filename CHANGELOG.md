@@ -16,6 +16,12 @@ All notable changes to VayuMQ are listed here. The format follows
 - Delegation tokens (KIP-48): create, renew, expire and describe them, and log in with one over
   SCRAM. Off until `--delegation-token-secret-key` is set; metadata level 9.
   [Security](docs/security.md#delegation-tokens)
+- `vayu start --durability-log journal` (default `partition`, unchanged): batches acked with
+  fsync before ack also go to one journal per node, and only that file is fsynced before the
+  ack, once for all partitions in a round. Segments are fsynced in the background; the journal
+  is replayed on start. On one laptop disk: +44% at in-flight 1 and +70% at in-flight 5, but
+  40% slower with 20 producers (one fsync stream instead of one per partition). Opt-in for
+  that reason. [Design](docs/design/journal.md)
 
 ## [0.6.0] - 2026-12-25
 

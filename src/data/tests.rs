@@ -2696,3 +2696,371 @@ async fn transactional_produce_with_two_producers_is_refused() {
     assert_eq!(checks(r).await, [Some(Ok(true)); 2]);
     let _ = fs::remove_dir_all(&dir);
 }
+
+/// The node journal (journal.rs, docs/design/journal.md). "Power loss" is simulated by cutting
+/// segment files back to what was fsynced; the journal must put back every acked batch, once.
+mod journal_tests {
+    use super::*;
+
+    fn seg(dir: &Path, part: &str) -> PathBuf {
+        dir.join(part).join(SEGMENT)
+    }
+
+    fn len(path: &Path) -> u64 {
+        fs::metadata(path).unwrap().len()
+    }
+
+    /// Drops the segment bytes past `to`, as a power loss drops what was never fsynced.
+    fn lose(path: &Path, to: u64) {
+        OpenOptions::new().write(true).open(path).unwrap().set_len(to).unwrap();
+    }
+
+    fn journal_files(dir: &Path) -> Vec<String> {
+        let Ok(rd) = fs::read_dir(dir.join(journal::DIR)) else { return vec![] };
+        let mut v: Vec<_> = rd.map(|e| e.unwrap().file_name().into_string().unwrap()).collect();
+        v.sort();
+        v
+    }
+
+    fn log_end(p: &Partition) -> (i64, i64, i64) {
+        let log = p.log.lock().unwrap();
+        (log.start, log.hw, log.next)
+    }
+
+    #[test]
+    fn records_decode_and_stop_at_a_torn_tail() {
+        let id = Uuid::new_v4();
+        let (mut buf, mut ends) = (vec![], vec![0]);
+        for i in 0..3 {
+            let b = batch(-1, -1, -1, i + 1, 100);
+            buf.extend(journal::head(journal::WITH_EPOCH, id, i, 7, &b));
+            buf.extend(&b);
+            ends.push(buf.len());
+        }
+        let (recs, n) = journal::decode(&buf);
+        assert_eq!(n, buf.len());
+        assert_eq!(recs.len(), 3);
+        for (i, r) in recs.iter().enumerate() {
+            assert_eq!((r.kind, r.topic, r.partition, r.generation), (journal::WITH_EPOCH, id, i as i32, 7));
+            assert_eq!(r.batch, &batch(-1, -1, -1, i as i32 + 1, 100)[..]);
+        }
+        // Cut anywhere: only whole records before the cut.
+        for cut in 0..buf.len() {
+            let (recs, n) = journal::decode(&buf[..cut]);
+            let whole = ends.iter().rposition(|e| *e <= cut).unwrap();
+            assert_eq!((recs.len(), n), (whole, ends[whole]), "cut at {cut}");
+        }
+        // Any changed byte of the second record ends decoding before it.
+        for at in ends[1]..ends[2] {
+            let mut bad = buf.clone();
+            bad[at] ^= 0x10;
+            assert_eq!(journal::decode(&bad).1, ends[1], "byte {at}");
+        }
+        // A zero-filled tail (the file system extended the file, the data never landed).
+        let mut zeros = buf.clone();
+        zeros.extend([0u8; 200]);
+        assert_eq!(journal::decode(&zeros).1, buf.len());
+        // Many partitions in one round.
+        let mut many = vec![];
+        let b = batch(-1, -1, -1, 1, 1);
+        for p in 0..10_000 {
+            many.extend(journal::head(journal::PLAIN, id, p, 0, &b));
+            many.extend(&b);
+        }
+        let (recs, n) = journal::decode(&many);
+        assert_eq!((recs.len(), n), (10_000, many.len()));
+        assert!(recs.iter().enumerate().all(|(i, r)| r.partition == i as i32));
+    }
+
+    #[tokio::test]
+    async fn replays_what_the_segments_lost_once() {
+        let dir = tmpdir("journal-replay");
+        let store = Store::open_with(&dir, true).unwrap();
+        store.create_topic("t", 2).unwrap();
+        for i in 0..20 {
+            append(&store.partition("t", i % 2).unwrap(), &batch(-1, -1, -1, 1 + i, 100)).await.unwrap();
+        }
+        let parts = [0, 1].map(|i| store.partition("t", i).unwrap());
+        let before = parts.each_ref().map(|p| read_batches(p, 0));
+        let ends = parts.each_ref().map(|p| log_end(p));
+        assert_eq!(ends[0].1, ends[0].2, "acked means visible");
+        let seg1 = len(&seg(&dir, "t-1"));
+        drop((parts, store));
+        let saved: Vec<_> =
+            journal_files(&dir).iter().map(|f| fs::read(dir.join(journal::DIR).join(f)).unwrap()).collect();
+        assert_eq!(saved.len(), 1);
+
+        // Nothing past the topic's creation was fsynced in partition 0; partition 1 kept a torn
+        // prefix (recovery cuts it at a batch boundary).
+        lose(&seg(&dir, "t-0"), 0);
+        lose(&seg(&dir, "t-1"), seg1 / 2 + 7);
+        let check = |store: &Store| {
+            for i in 0..2 {
+                let p = store.partition("t", i).unwrap();
+                assert_eq!(read_batches(&p, 0), before[i as usize], "partition {i}");
+                assert_eq!(log_end(&p), ends[i as usize]);
+            }
+        };
+        // Replayed also without the flag.
+        let store = Store::open(&dir).unwrap();
+        check(&store);
+        assert!(journal_files(&dir).is_empty(), "replayed journal deleted");
+        drop(store);
+
+        // A crash during replay: some batches back, the journal still there. Again, and once more
+        // with nothing to do.
+        fs::create_dir_all(dir.join(journal::DIR)).unwrap();
+        fs::write(dir.join(journal::DIR).join("00000000000000000000.journal"), &saved[0]).unwrap();
+        lose(&seg(&dir, "t-0"), len(&seg(&dir, "t-0")) / 3);
+        check(&Store::open_with(&dir, true).unwrap());
+        fs::write(dir.join(journal::DIR).join("00000000000000000005.journal"), &saved[0]).unwrap();
+        let store = Store::open_with(&dir, true).unwrap();
+        check(&store);
+        assert_eq!(journal_files(&dir), ["00000000000000000006.journal"], "the next file follows the replayed ones");
+        drop(store);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// A truncated batch never comes back from the journal (follower truncation, reassignment).
+    #[tokio::test]
+    async fn truncation_is_not_undone_by_replay() {
+        let dir = tmpdir("journal-trunc");
+        let store = Store::open_with(&dir, true).unwrap();
+        store.create_topic("t", 1).unwrap();
+        let p = store.partition("t", 0).unwrap();
+        for _ in 0..5 {
+            append(&p, &batch(-1, -1, -1, 1, 100)).await.unwrap();
+        }
+        assert!(p.truncate_to(2, None).unwrap());
+        let durable = len(&seg(&dir, "t-0"));
+        // New batches at the cut offsets, with other contents (two records each).
+        for _ in 0..3 {
+            append(&p, &batch(-1, -1, -1, 2, 200)).await.unwrap();
+        }
+        let before = read_batches(&p, 0);
+        assert_eq!(before.iter().map(|b| b.0).collect::<Vec<_>>(), [0, 1, 2, 4, 6]);
+        drop((p, store));
+        assert_eq!(fs::read_to_string(dir.join("t-0").join(journal::GENERATION)).unwrap(), "1");
+        lose(&seg(&dir, "t-0"), durable);
+        let store = Store::open(&dir).unwrap();
+        assert_eq!(read_batches(&store.partition("t", 0).unwrap(), 0), before);
+        drop(store);
+
+        // Truncated and nothing new: the log stays cut.
+        let store = Store::open_with(&dir, true).unwrap();
+        let p = store.partition("t", 0).unwrap();
+        assert!(p.truncate_to(4, None).unwrap());
+        let durable = len(&seg(&dir, "t-0"));
+        drop((p, store));
+        lose(&seg(&dir, "t-0"), durable);
+        let p = Store::open(&dir).unwrap().partition("t", 0).unwrap();
+        assert_eq!(log_end(&p).2, 4);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Records of a deleted topic match nothing, also when a new topic takes its name.
+    #[tokio::test]
+    async fn deleted_and_recreated_topic() {
+        let dir = tmpdir("journal-delete");
+        let store = Store::open_with(&dir, true).unwrap();
+        store.create_topic("t", 1).unwrap();
+        store.create_topic("gone", 1).unwrap();
+        for name in ["t", "gone"] {
+            for _ in 0..3 {
+                append(&store.partition(name, 0).unwrap(), &batch(-1, -1, -1, 1, 100)).await.unwrap();
+            }
+        }
+        store.delete_topic("t").unwrap();
+        store.delete_topic("gone").unwrap();
+        store.create_topic("t", 1).unwrap();
+        append(&store.partition("t", 0).unwrap(), &batch(-1, -1, -1, 4, 200)).await.unwrap();
+        let before = read_batches(&store.partition("t", 0).unwrap(), 0);
+        drop(store);
+        lose(&seg(&dir, "t-0"), 0);
+        let store = Store::open(&dir).unwrap();
+        assert_eq!(read_batches(&store.partition("t", 0).unwrap(), 0), before);
+        assert!(store.topic("gone").is_none() && !dir.join("gone-0").exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// DeleteRecords moved the log start: replay keeps it there.
+    #[tokio::test]
+    async fn log_start_survives_replay() {
+        let dir = tmpdir("journal-start");
+        let store = Store::open_with(&dir, true).unwrap();
+        store.create_topic("t", 1).unwrap();
+        let p = store.partition("t", 0).unwrap();
+        for _ in 0..5 {
+            append(&p, &batch(-1, -1, -1, 1, 100)).await.unwrap();
+        }
+        assert_eq!(p.advance_start(3, None), Ok(3));
+        drop((p, store));
+        lose(&seg(&dir, "t-0"), 0);
+        let p = Store::open(&dir).unwrap().partition("t", 0).unwrap();
+        assert_eq!(log_end(&p), (3, 5, 5));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Producer state, transactions and markers come back with the batches.
+    #[tokio::test]
+    async fn transactions_survive_replay() {
+        let dir = tmpdir("journal-txn");
+        let store = Store::open_with(&dir, true).unwrap();
+        store.create_topic("t", 1).unwrap();
+        let p = store.partition("t", 0).unwrap();
+        // Timestamps of now: an old one would roll the segment (segment.ms) and fsync it.
+        let ts = now_ms();
+        txn_append(&p, &txn_batch(7, 0, 0, 2, ts)).await.unwrap();
+        marker(&p, 7, 0, false, false).await.unwrap();
+        txn_append(&p, &txn_batch(7, 0, 2, 1, ts)).await.unwrap();
+        assert_eq!(files(&dir.join("t-0"), "log"), [0]);
+        let state = |p: &Partition| {
+            let log = p.log.lock().unwrap();
+            (log.lso(), log.aborted.len(), log.producers[&7].recent.back().map(|r| r.1))
+        };
+        let want = state(&p);
+        assert_eq!(want, (3, 1, Some(2)));
+        drop((p, store));
+        lose(&seg(&dir, "t-0"), 0);
+        let store = Store::open(&dir).unwrap();
+        assert_eq!(state(&store.partition("t", 0).unwrap()), want);
+        // The idempotent retry of the last batch is still a duplicate.
+        assert_eq!(store.partition("t", 0).unwrap().append(&txn_batch(7, 0, 2, 1, ts)).map(|r| r.0), Ok(3));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// A follower's appends keep their leader epochs through replay (epoch cache entries past
+    /// the recovered log end are dropped on load and come back with the batches).
+    #[tokio::test]
+    async fn follower_appends_replay_with_their_epochs() {
+        let dir = tmpdir("journal-follower");
+        let store = Store::open_with(&dir, true).unwrap();
+        store.create_topic("t", 1).unwrap();
+        let p = store.partition("t", 0).unwrap();
+        let st = ReplicaState {
+            role: Role::Follower(1),
+            leader_epoch: 3,
+            partition_epoch: 0,
+            replicas: vec![1, 2],
+            isr: vec![1, 2],
+        };
+        p.set_state(2, &st, None).unwrap();
+        // The leader's batches: offsets 0..3 in epoch 1, 4..5 in epoch 3.
+        let mut records = vec![];
+        for (base, epoch) in [(0i64, 1i32), (2, 1), (4, 3)] {
+            let mut b = batch(-1, -1, -1, 2, 100);
+            b[..8].copy_from_slice(&base.to_be_bytes());
+            b[12..16].copy_from_slice(&epoch.to_be_bytes());
+            records.extend(b);
+        }
+        let next = p.append_replica(&records).unwrap();
+        p.clone().make_durable(next).await;
+        let want = (read_batches_end(&p), p.log.lock().unwrap().epochs.clone());
+        assert_eq!(want.1, [(1, 0), (3, 4)]);
+        drop((p, store));
+        lose(&seg(&dir, "t-0"), 0);
+        let p = Store::open(&dir).unwrap().partition("t", 0).unwrap();
+        assert_eq!((read_batches_end(&p), p.log.lock().unwrap().epochs.clone()), want);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn read_batches_end(p: &Partition) -> Vec<u8> {
+        p.read_upto(0, 1 << 20, true, Upto::End).unwrap().1.to_vec()
+    }
+
+    /// A hold (a produce still queuing) delays an idle writer only briefly, even if never released.
+    #[tokio::test]
+    async fn a_held_writer_still_writes() {
+        let dir = tmpdir("journal-hold");
+        let store = Store::open_with(&dir, true).unwrap();
+        store.create_topic("t", 1).unwrap();
+        let p = store.partition("t", 0).unwrap();
+        let hold = store.journal_hold();
+        let t0 = std::time::Instant::now();
+        append(&p, &batch(-1, -1, -1, 1, 100)).await.unwrap();
+        assert!(t0.elapsed() < Duration::from_secs(1), "{:?}", t0.elapsed());
+        drop(hold);
+        append(&p, &batch(-1, -1, -1, 1, 100)).await.unwrap();
+        assert_eq!(log_end(&p).1, 2);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Closed journal files go once a maintenance pass fsynced every segment.
+    #[tokio::test]
+    async fn maintenance_trims_closed_files() {
+        let dir = tmpdir("journal-trim");
+        let store = Store::open_with(&dir, true).unwrap();
+        store.journal.as_ref().unwrap().rotate_at.store(1, std::sync::atomic::Ordering::Relaxed);
+        store.create_topic("t", 2).unwrap();
+        for i in 0..6 {
+            append(&store.partition("t", i % 2).unwrap(), &batch(-1, -1, -1, 1, now_ms())).await.unwrap();
+        }
+        let closed = store.journal.as_ref().unwrap().closed();
+        assert!(closed.len() >= 5, "{closed:?}");
+        let parts = (0..2).map(|i| (store.partition("t", i).unwrap(), false)).collect();
+        maintain(parts, &closed);
+        assert_eq!(journal_files(&dir).len(), 1, "only the open file stays");
+        let before = [0, 1].map(|i| read_batches(&store.partition("t", i).unwrap(), 0));
+        drop(store);
+        let store = Store::open(&dir).unwrap();
+        assert_eq!([0, 1].map(|i| read_batches(&store.partition("t", i).unwrap(), 0)), before);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Topics that ack before fsync skip the journal; switching back fsyncs the segment first.
+    #[tokio::test]
+    async fn ack_before_fsync_topics_skip_the_journal() {
+        let dir = tmpdir("journal-fast");
+        let store = Store::open_with(&dir, true).unwrap();
+        store.create_topic_with_configs("t", 1, &[("flush.messages".into(), "1000".into())]).unwrap();
+        let p = store.partition("t", 0).unwrap();
+        append(&p, &batch(-1, -1, -1, 1, 100)).await.unwrap();
+        assert_eq!(p.log.lock().unwrap().journaled, 0);
+        store.set_topic_configs("t", &[("flush.messages".into(), None)]).unwrap();
+        let durable = len(&seg(&dir, "t-0"));
+        append(&p, &batch(-1, -1, -1, 1, 100)).await.unwrap();
+        assert!(p.log.lock().unwrap().journaled > 0);
+        let before = read_batches(&p, 0);
+        drop((p, store));
+        lose(&seg(&dir, "t-0"), durable);
+        assert_eq!(read_batches(&Store::open(&dir).unwrap().partition("t", 0).unwrap(), 0), before);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Disk full on the journal: the broker exits before acking (as on a failed fsync); every
+    /// acked batch is there after restart, also when only the journal held it.
+    #[test]
+    fn write_failure_exits_without_ack() {
+        let dir = tmpdir("journal-full");
+        let out = run_child("data::tests::journal_tests::child_journal_full", &dir, "trap '' XFSZ; ulimit -f 128");
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert_eq!(
+            out.status.code(),
+            Some(1),
+            "child must exit(1): {stdout}\n{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let acked = stdout.lines().filter(|l| l.starts_with("ACKED")).count();
+        assert!(acked > 20, "{stdout}");
+        lose(&seg(&dir, "t-0"), 0);
+        let p = Store::open(&dir).unwrap().partition("t", 0).unwrap();
+        let got = read_batches(&p, 0).len();
+        assert!(got == acked || got == acked + 1, "acked {acked}, found {got}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    #[ignore = "child process of write_failure_exits_without_ack"]
+    async fn child_journal_full() {
+        let Some(dir) = child_mode("data::tests::journal_tests::child_journal_full") else { return };
+        let store = Store::open_with(&dir, true).unwrap();
+        store.create_topic("t", 1).unwrap();
+        let p = store.partition("t", 0).unwrap();
+        let big = validate::tests::encode(0, -1, -1, -1, 1, &[validate::tests::record(0, 0, None, &[7u8; 1030])]);
+        for _ in 0..10_000 {
+            append(&p, &big).await.unwrap();
+            println!("ACKED");
+        }
+        panic!("the file size limit never hit");
+    }
+}

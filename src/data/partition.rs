@@ -61,6 +61,10 @@ pub(super) struct Log {
     pub(super) zero_copy_to: i64,
     /// Bumped by every truncation: a zero-copy read checks that none happened while it walked.
     pub(super) truncations: u64,
+    /// Journal records carry it; replay skips older ones (`journal::GENERATION`).
+    pub(super) generation: u32,
+    /// Journal position of this partition's last record (`Journal::append`).
+    pub(super) journaled: u64,
 }
 
 /// How far a read may go.
@@ -200,6 +204,9 @@ pub(super) struct Partition {
     /// Compaction failed on bad data or panicked here: the cleaner skips this partition from
     /// now on (LogCleanerManager.markPartitionUncleanable).
     pub(super) uncleanable: std::sync::atomic::AtomicBool,
+    /// Set with `--durability-log journal`: batches appended with fsync before ack also go to the
+    /// node journal, and its fsync is what makes them durable.
+    pub(super) journal: Option<JournalRef>,
 }
 
 impl Partition {
@@ -263,6 +270,8 @@ impl Partition {
             offline: false,
             zero_copy_to: 0,
             truncations: 0,
+            generation: journal::load_generation(dir),
+            journaled: 0,
         };
         let from = ckpt.as_ref().map_or(0, |c| {
             bases.iter().position(|b| *b == c.base).expect("invariant: the checkpoint filter kept only known segments")
@@ -377,6 +386,7 @@ impl Partition {
             hw_moved: Notify::new(),
             readable: Notify::new(),
             uncleanable: Default::default(),
+            journal: None,
         };
         let log = p.log.lock().unwrap();
         match ckpt_key {
@@ -680,12 +690,51 @@ impl Partition {
             return Err(KAFKA_STORAGE_ERROR);
         }
         log.track(h, base, start);
+        self.journal(log, &buf, if epoch.is_some() { journal::WITH_EPOCH } else { journal::PLAIN });
         Ok(base)
     }
 
+    /// Queues the batch just written in the node journal, unless this partition acks before fsync.
+    pub(super) fn journal(&self, log: &mut Log, batch: &[u8], kind: u8) {
+        if let Some(j) = &self.journal
+            && !log.cfg.ack_before_fsync()
+        {
+            log.journaled = j.journal.append(kind, j.topic, j.index, log.generation, batch);
+        }
+    }
+
+    /// Recovery: appends a journal record's batch if the log lacks it. Returns whether it did.
+    pub(super) fn replay(&self, r: &journal::Record) -> io::Result<bool> {
+        let mut log = self.log.lock().unwrap();
+        if r.generation != log.generation {
+            return Ok(false); // the log was truncated after this record
+        }
+        let h = Header::parse(r.batch).map_err(|code| io::Error::other(format!("bad batch (error {code})")))?;
+        let base = i64_at(r.batch, 0);
+        if base + (h.last_delta as i64) < log.next {
+            return Ok(false);
+        }
+        if base < log.next {
+            return Err(io::Error::other(format!("batch at {base} overlaps the log end {}", log.next)));
+        }
+        self.append_raw(&mut log, r.batch, &h, base, r.kind == journal::WITH_EPOCH)?;
+        Ok(true)
+    }
+
+    /// After replay: make it durable and checkpoint it, as recovery does for what it scanned.
+    pub(super) fn finish_replay(&self) -> io::Result<()> {
+        {
+            let mut log = self.log.lock().unwrap();
+            (log.hw, log.durable, log.synced) = (log.next, log.next, log.next);
+            log.start = load_start(&self.dir).clamp(log.segs[0].base, log.next);
+        }
+        self.checkpoint()
+    }
+
     /// Make every offset below `target` acknowledgeable, then expose it to consumers. By default
-    /// that means fsynced here. With flush.messages above 1 it only means written: the fsync
-    /// follows after flush.messages records or flush.ms, whichever comes first.
+    /// that means fsynced here (in the node journal with `--durability-log journal`). With
+    /// flush.messages above 1 it only means written: the fsync follows after flush.messages
+    /// records or flush.ms, whichever comes first.
     pub(super) async fn make_durable(self: Arc<Self>, target: i64) {
         let flush_now = {
             let mut log = self.log.lock().unwrap();
@@ -711,7 +760,24 @@ impl Partition {
             // A flush in progress picks up the backlog on its next round.
             Some(true) if self.sync.try_lock().is_ok() => drop(tokio::spawn(self.flush(i64::MAX))),
             Some(_) => {}
-            None => self.flush(target).await,
+            None => match &self.journal {
+                Some(j) => self.journal_durable(j, target).await,
+                None => self.flush(target).await,
+            },
+        }
+    }
+
+    /// Waits for the journal fsync covering everything below `target`: it was all journaled up
+    /// to `Log::journaled`, or made durable before (recovery, or a switch from ack before fsync).
+    async fn journal_durable(&self, j: &JournalRef, target: i64) {
+        let pos = self.log.lock().unwrap().journaled;
+        j.journal.wait(pos).await;
+        let mut log = self.log.lock().unwrap();
+        let upto = target.min(log.next);
+        log.synced = log.synced.max(upto);
+        log.durable = log.durable.max(upto);
+        if log.update_hw() {
+            self.hw_changed();
         }
     }
 
@@ -719,14 +785,14 @@ impl Partition {
     /// was written). Concurrent callers share one fsync (group commit).
     pub(super) async fn flush(self: Arc<Self>, target: i64) {
         let _g = self.sync.lock().await;
-        let (next, file) = {
+        let (next, file, truncations) = {
             let mut log = self.log.lock().unwrap();
             log.flush_pending = false;
             if log.synced >= target.min(log.next) || log.deleted || log.offline {
                 return; // someone else's fsync already covered us
             }
             // Earlier segments were fsynced when they were rolled.
-            (log.next, log.active().log.clone())
+            (log.next, log.active().log.clone(), log.truncations)
         };
         let synced = tokio::task::spawn_blocking(move || {
             #[cfg(test)]
@@ -740,6 +806,9 @@ impl Partition {
             fatal("fsync", e);
         }
         let mut log = self.log.lock().unwrap();
+        if log.truncations != truncations {
+            return; // the log was cut and reloaded meanwhile: `next` may be past its end
+        }
         log.synced = log.synced.max(next);
         log.durable = log.durable.max(next);
         if log.update_hw() {
