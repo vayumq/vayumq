@@ -148,6 +148,9 @@ All notable changes to VayuMQ are listed here. The format follows
 - HTTP Proxy: consumer instance names were shared by all users, so one user could take a name
   in a group before another (who then got 409) and learn which names existed. Names are now
   per user.
+- Schema Registry: Protobuf maps were checked for a label change, so moving an unchanged
+  `map<string, int32>` from proto2 to proto3 was refused with FIELD_LABEL_ALTER. Map keys and
+  values are now compared by type only, as Karapace does.
 
 ## [0.4.0] - 2026-12-20
 
