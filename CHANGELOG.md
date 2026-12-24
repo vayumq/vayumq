@@ -118,6 +118,10 @@ All notable changes to VayuMQ are listed here. The format follows
 - InitProducerId wrote the producer id file with two fsyncs for every new producer, holding
   the transaction coordinator's locks, so many producers starting at once stalled other
   requests. Ids are now reserved 1000 at a time, as Kafka does.
+- Fetch sessions: when the 1,000 session slots were full, each new session evicted the least
+  recently used one, so a client opening sessions in a loop sent every consumer back to full
+  fetches. As in Kafka, a new session now only replaces one idle for over 2 minutes, or a
+  smaller one older than that; otherwise it is answered without a session.
 
 ## [0.4.0] - 2026-12-20
 
