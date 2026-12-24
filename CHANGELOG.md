@@ -153,6 +153,9 @@ All notable changes to VayuMQ are listed here. The format follows
   values are now compared by type only, as Karapace does.
 - Schema Registry: a JSON Schema property that became required was refused when its default
   was on the schema its `$ref` points to. That default now counts, as in Karapace.
+- Schema Registry: JSON Schema compatibility refused two safe loosenings: a draft-4 boolean
+  `exclusiveMaximum`/`exclusiveMinimum` going from true to false, and `multipleOf` changed to a
+  divisor that floating point does not divide exactly (0.3 to 0.1).
 
 ## [0.4.0] - 2026-12-20
 
