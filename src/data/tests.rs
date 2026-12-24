@@ -342,6 +342,13 @@ async fn last_stable_offset_and_aborted_index() {
     let (_, l, _, aborted) = p.fetch(0, 1 << 20, true, true).unwrap();
     assert_eq!((l, aborted), (8, vec![(5, 2)]));
     assert_eq!(p.fetch(7, 1 << 20, true, true).unwrap().3, vec![], "aborted txn ends before 7");
+    // A zero-copy fetch: the same batches, bounds and aborted list, read_committed or not.
+    for (offset, limit, committed) in [(0, 1 << 20, true), (0, 1 << 20, false), (2, 100, true), (7, 1 << 20, true)] {
+        let (hw, l, bytes, aborted) = p.fetch(offset, limit, true, committed).unwrap();
+        let (hw2, l2, range, aborted2) = p.fetch_range(offset, limit, true, committed).unwrap();
+        let bytes2 = range.map_or(vec![], |r| r.read().unwrap());
+        assert_eq!((hw, l, bytes.to_vec(), aborted), (hw2, l2, bytes2, aborted2), "{offset} {committed}");
+    }
     let snapshot = |p: &Partition| {
         let log = p.log.lock().unwrap();
         (log.lso(), log.aborted.clone(), log.producers[&5].clone())
@@ -509,6 +516,54 @@ async fn retention_deletes_segments_and_moves_log_start() {
     let p = Arc::new(Partition::open(&dir, cfg(10_000)).unwrap());
     assert_eq!(p.log_start(), 1001);
     assert_eq!(p.offset_for(-1), (-1, 1002));
+    fs::remove_dir_all(&dir).unwrap();
+}
+
+/// A zero-copy fetch hands out a range of the segment file and sends it later (sendfile). A
+/// truncation in between must not change what that range holds: below the bytes already handed
+/// out it writes a new file (the range's fd keeps the old one); above them it cuts in place.
+#[tokio::test]
+async fn truncation_never_changes_the_bytes_of_a_zero_copy_range() {
+    use std::os::unix::fs::MetadataExt;
+    let dir = tmpdir("zero-copy-truncate");
+    let p = Arc::new(Partition::open(&dir, cfg(1 << 20)).unwrap());
+    for _ in 0..4 {
+        append(&p, &batch(-1, -1, -1, 2, 100)).await.unwrap(); // offsets 0..8
+    }
+    let path = seg_path(&dir, 0, "log");
+    let ino = |f: &File| f.metadata().unwrap().ino();
+
+    // The same batches as the copy path, read_uncommitted, whole batches within the limit.
+    let (_, all) = p.read(0, 1 << 20, true).unwrap();
+    let (hw, _, range, _) = p.fetch_range(0, 1 << 20, true, false).unwrap();
+    let range = range.unwrap();
+    assert_eq!((hw, range.read().unwrap(), range.records), (8, all.to_vec(), 8));
+    let one = all.len() / 4;
+    let (_, _, first, _) = p.fetch_range(0, 2 * one + 10, false, false).unwrap();
+    assert_eq!(first.as_ref().unwrap().read().unwrap(), &all[..2 * one]);
+    assert!(p.fetch_range(8, 1 << 20, true, false).unwrap().2.is_none(), "nothing at the high watermark");
+
+    // Cut below what was handed out (committed records: only a forced unclean leader does
+    // that), then write other batches at the same positions.
+    p.truncate_to(4).unwrap();
+    for _ in 0..2 {
+        append(&p, &batch(-1, -1, -1, 3, 200)).await.unwrap();
+    }
+    assert_ne!(ino(&range.file), fs::metadata(&path).unwrap().ino(), "a new file, not a cut one");
+    assert_eq!(range.read().unwrap(), all.to_vec(), "the range still holds what it was given");
+    let (_, now) = p.read(0, 1 << 20, true).unwrap();
+    assert_eq!(&now[..2 * one], &all[..2 * one]);
+    assert_ne!(&now[..], &all[..]);
+
+    // Cut above everything handed out since: in place, as before.
+    let (_, _, low, _) = p.fetch_range(0, one, false, false).unwrap();
+    let low = low.unwrap();
+    let before = fs::metadata(&path).unwrap().ino();
+    p.truncate_to(6).unwrap();
+    assert_eq!(fs::metadata(&path).unwrap().ino(), before, "cut in place");
+    assert_eq!(low.read().unwrap(), &all[..one]);
+    assert!(!fs::read_dir(&dir).unwrap().any(|e| e.unwrap().path().to_string_lossy().ends_with(".cut")));
+    drop((p, range, first, low));
     fs::remove_dir_all(&dir).unwrap();
 }
 
