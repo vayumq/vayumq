@@ -135,6 +135,9 @@ All notable changes to VayuMQ are listed here. The format follows
   first member, subscribed only to a topic that does not exist yet) got member epoch 0 back, so
   its next heartbeat counted as a new join. The group epoch now goes up for every new member and
   subscription change, as in Kafka.
+- Consumer groups: when writing a consumer group's state failed, the group was marked for a
+  retry only after the offsets log was released, so a heartbeat queued behind the write could
+  find nothing to write and answer with state that was not durable. It is now marked before.
 
 ## [0.4.0] - 2026-12-20
 

@@ -152,36 +152,32 @@ pub struct Coordinator {
 /// writer holds the log, so records land in the order their snapshots were taken.
 async fn store(groups: &Groups, offsets: &Offsets, group: String) -> Result<(), i16> {
     let mut generation = None;
-    let res = offsets
-        .store_with(&group, || {
-            let mut gs = groups.lock().unwrap();
-            if let Some(g) = gs.classic.get_mut(&group) {
-                g.queued = false;
-                let (gen_id, meta) = g.take_store()?;
-                generation = Some(gen_id);
-                return Some(Meta::Classic(meta));
-            }
-            let snapshot = gs.consumer.get_mut(&group)?.take_snapshot()?;
-            Some(Meta::Consumer(snapshot))
-        })
-        .await;
+    let snapshot = || {
+        let mut gs = groups.lock().unwrap();
+        if let Some(g) = gs.classic.get_mut(&group) {
+            g.queued = false;
+            let (gen_id, meta) = g.take_store()?;
+            generation = Some(gen_id);
+            return Some(Meta::Classic(meta));
+        }
+        let snapshot = gs.consumer.get_mut(&group)?.take_snapshot()?;
+        Some(Meta::Consumer(snapshot))
+    };
+    // Not durable: dirty again before the log is released, so a heartbeat queued behind this
+    // write (whose change was in the snapshot) writes it again instead of answering at once.
+    let failed = || {
+        if let Some(g) = groups.lock().unwrap().consumer.get_mut(&group) {
+            g.dirty = true;
+        }
+    };
+    let res = offsets.store_with(&group, snapshot, failed).await;
     if let Err(e) = &res {
         tracing::warn!("group {group}: storing its metadata failed: {e}");
     }
-    let mut gs = groups.lock().unwrap();
-    match generation {
-        Some(gen_id) => {
-            if let Some(g) = gs.classic.get_mut(&group) {
-                g.stored(gen_id, res.is_ok(), Instant::now());
-            }
-        }
-        // Not durable: the next write of the group retries it.
-        None if res.is_err() => {
-            if let Some(g) = gs.consumer.get_mut(&group) {
-                g.dirty = true;
-            }
-        }
-        None => {}
+    if let Some(gen_id) = generation
+        && let Some(g) = groups.lock().unwrap().classic.get_mut(&group)
+    {
+        g.stored(gen_id, res.is_ok(), Instant::now());
     }
     // Kafka maps a failed append to NOT_COORDINATOR (appendGroupMetadataErrorToResponseError).
     res.map(|_| ()).map_err(|_| NOT_COORDINATOR)

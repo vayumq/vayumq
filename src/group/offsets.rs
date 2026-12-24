@@ -639,18 +639,24 @@ impl Offsets {
 
     /// Durably records a group's metadata snapshot, taken by `snapshot` once this writer holds the
     /// log: snapshots are written in the order they are taken, so a later one never loses to an
-    /// earlier one. Returns whether there was anything to write.
-    pub async fn store_with(&self, group: &str, snapshot: impl FnOnce() -> Option<Meta>) -> io::Result<bool> {
+    /// earlier one. Returns whether there was anything to write. `failed` runs if the write
+    /// fails, before the log is released, so the next writer sees what it undoes.
+    pub async fn store_with(
+        &self,
+        group: &str,
+        snapshot: impl FnOnce() -> Option<Meta>,
+        failed: impl FnOnce(),
+    ) -> io::Result<bool> {
         let mut wrote = false;
-        self.append_with(self.partition(group), |_| {
+        let recs = |_: &Mem| {
             let rec = snapshot().map(|m| match m {
                 Meta::Classic(m) => Rec::Group(group.to_string(), m),
                 Meta::Consumer(c) => Rec::Consumer(group.to_string(), c),
             });
             wrote = rec.is_some();
             rec.into_iter().collect()
-        })
-        .await?;
+        };
+        self.append_or(self.partition(group), recs, failed).await?;
         Ok(wrote)
     }
 
@@ -797,6 +803,11 @@ impl Offsets {
     /// Appends to partition `p` the records `recs` returns once its log is held (none: nothing
     /// to do), applies them, and compacts the log when due.
     async fn append_with(&self, p: i32, recs: impl FnOnce(&Mem) -> Vec<Rec>) -> io::Result<()> {
+        self.append_or(p, recs, || ()).await
+    }
+
+    /// `append_with`, running `failed` with the log still held when the write fails.
+    async fn append_or(&self, p: i32, recs: impl FnOnce(&Mem) -> Vec<Rec>, failed: impl FnOnce()) -> io::Result<()> {
         let part = self.part(p).ok_or_else(|| io::Error::other(format!("offsets partition {p} is not loaded here")))?;
         let mut log = part.log.lock().await;
         let recs = { recs(&part.mem.lock().unwrap()) };
@@ -804,6 +815,7 @@ impl Offsets {
             return Ok(());
         }
         if recs.iter().any(too_long) {
+            failed();
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "group id, topic or metadata longer than 65535 bytes",
@@ -813,7 +825,10 @@ impl Offsets {
         for r in &recs {
             frame(&mut buf, r);
         }
-        log.append(self.sink.get(), p, buf, "the offsets log").await?;
+        if let Err(e) = log.append(self.sink.get(), p, buf, "the offsets log").await {
+            failed();
+            return Err(e);
+        }
         {
             let mut map = part.mem.lock().unwrap();
             for r in recs {
@@ -841,12 +856,12 @@ mod tests {
     }
 
     async fn store(o: &Offsets, g: &str, m: GroupMeta) {
-        assert!(o.store_with(g, || Some(Meta::Classic(m))).await.unwrap());
+        assert!(o.store_with(g, || Some(Meta::Classic(m)), || ()).await.unwrap());
     }
 
     async fn store_consumer(o: &Offsets, g: &str, snapshot: &'static [u8]) {
         let snapshot = bytes::Bytes::from_static(snapshot);
-        assert!(o.store_with(g, || Some(Meta::Consumer(snapshot))).await.unwrap());
+        assert!(o.store_with(g, || Some(Meta::Consumer(snapshot)), || ()).await.unwrap());
     }
 
     /// OffsetMetadataManagerTest.testReplay: old records have no UUID. Both types survive
@@ -913,6 +928,55 @@ mod tests {
         fs::remove_dir_all(dir).unwrap();
     }
 
+    /// G4: a failed snapshot write marks its group dirty again before the log is released, so
+    /// a heartbeat queued behind it (whose change was in the failed snapshot) writes it again
+    /// instead of answering from state that is not durable.
+    #[tokio::test]
+    async fn failed_store_restores_dirty_before_the_next_writer() {
+        use std::sync::atomic::AtomicBool;
+        let o = Arc::new(Offsets::open(&tmpdir("store-fail")).unwrap());
+        let gate = Arc::new(tokio::sync::Notify::new());
+        let g2 = gate.clone();
+        o.set_sink(Arc::new(move |_, _, _| {
+            let g = g2.clone();
+            Box::pin(async move {
+                g.notified().await;
+                Err(io::Error::other("partition moved"))
+            })
+        }));
+        o.set_partitions(1);
+        o.reload(0, &[], 0);
+        let dirty = Arc::new(AtomicBool::new(true));
+        let snap = |d: &Arc<AtomicBool>| {
+            let d = d.clone();
+            move || d.swap(false, Ordering::SeqCst).then(|| Meta::Consumer(bytes::Bytes::from_static(b"{}")))
+        };
+        let (o1, d1) = (o.clone(), dirty.clone());
+        let first =
+            tokio::spawn(async move { o1.store_with("g", snap(&d1), || d1.store(true, Ordering::SeqCst)).await });
+        tokio::task::yield_now().await; // first holds the log, waiting on the sink
+        let seen = Arc::new(AtomicBool::new(false));
+        let (o2, d2, s2) = (o.clone(), dirty.clone(), seen.clone());
+        let second = tokio::spawn(async move {
+            let take = snap(&d2);
+            o2.store_with(
+                "g",
+                move || {
+                    let m = take();
+                    s2.store(m.is_some(), Ordering::SeqCst);
+                    None
+                },
+                || (),
+            )
+            .await
+        });
+        tokio::task::yield_now().await;
+        gate.notify_one();
+        assert!(first.await.unwrap().is_err());
+        second.await.unwrap().unwrap();
+        assert!(seen.load(Ordering::SeqCst), "the queued writer saw the group dirty");
+    }
+
     /// Online upgrade/downgrade: a group's record of one type replaces its stored group of the
     /// other type; the latest record wins, across compaction; nothing to store writes nothing.
     #[tokio::test]
@@ -924,7 +988,7 @@ mod tests {
         store_consumer(&o, "up", b"{\"v\":1}").await;
         store_consumer(&o, "down", b"{}").await;
         store(&o, "down", GroupMeta { generation: 1, ..classic.clone() }).await;
-        assert!(!o.store_with("down", || None).await.unwrap());
+        assert!(!o.store_with("down", || None, || ()).await.unwrap());
         drop(o);
         for _ in 0..2 {
             let o = Offsets::open(&dir).unwrap();
