@@ -16,7 +16,7 @@ vayu start --listen SSL://0.0.0.0:9093 \
   --ssl-client-auth required --ssl-principal-mapping-rules 'RULE:^CN=(.*?),OU=.*$/$1/L'
 ```
 
-Quote the value so the shell leaves `$1` intact. Kafka's `SslPrincipalMapper` tries entries
+Quote the value so the shell leaves `$1` intact. Apache Kafka®'s `SslPrincipalMapper` tries entries
 in order. Separate them with commas or newlines. Empty entries are ignored.
 
 - `RULE:pattern/replacement/` matches the **whole** DN. Commas inside either field are
@@ -162,8 +162,7 @@ Differences from Kafka:
 ## HTTP admin API
 
 `vayu start --admin [ADDR]` (default `127.0.0.1:9644`) serves read-only `GET /metrics`
-(Prometheus) and JSON `/v1/overview`, `/v1/schedule` and `/v1/live`. It follows the rules the
-in-broker console had:
+(Prometheus) and JSON `/v1/overview`, `/v1/schedule` and `/v1/live`. Access rules:
 
 - A non-loopback address needs `--ssl-cert` and `--ssl-key` (HTTPS) and a login, unless
   `--admin-insecure-no-auth` (trusted networks only). On loopback, the Host and Origin headers
@@ -239,7 +238,7 @@ A denied permission check produces a line like this one.
 ```
 
 - `ts_ms` is Unix time in milliseconds. The address is the peer IP as seen by the broker,
-  which can be loopback for forwarded requests. MCP tool calls over stdio use `stdio`.
+  which can be loopback for forwarded requests.
 - `sasl_login` records success or failure, including reauthentication. The resource is
   the negotiated mechanism or `unknown`. Failures use the established principal
   (`User:ANONYMOUS` before login) and a broker-defined reason. SASL credentials, proofs
@@ -256,8 +255,9 @@ A denied permission check produces a line like this one.
 `vayu mcp` runs outside the broker and writes its tool calls only to its own
 `--audit-log FILE` (`VAYU_MCP_AUDIT_LOG`), never to the broker's destination. Tool events
 have `reason` set to `mcp` and keep `tool`, `transport`, `args`, `ok`, `error`, `ms` and
-`result_bytes`. Produce keys, values and header values are replaced by sizes. Other tool
-arguments, including search text, are logged. A tool call can also cause a broker change or permission check.
+`result_bytes`. Calls over stdio have `client_address` set to `stdio`. Produce keys, values
+and header values are replaced by sizes. Other tool arguments, including search text, are
+logged. A tool call can also cause a broker change or permission check.
 
 Delivery is best effort. Each destination has a 1,024-event queue and a background writer.
 Requests never wait for space or storage. A full queue or write failure increments

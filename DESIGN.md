@@ -1,6 +1,6 @@
 # VayuMQ design
 
-**VayuMQ is a native, open-source, Kafka-compatible message broker written in Rust.**
+**VayuMQ is a native, open-source, Apache Kafka®-compatible message broker written in Rust.**
 It is not a wrapper, a fork or a mirror of Kafka. It speaks the Kafka wire protocol, so existing Kafka apps in any language work by changing one URL. The Kafka protocol codec (`crates/vayumq-protocol`, our maintained copy of kafka-protocol-rs) only encodes and decodes the wire format; server, storage, groups and everything else are VayuMQ's own code.
 
 ## Problem statement
@@ -20,11 +20,11 @@ AI apps (Nov 2026) make it worse: LLM calls fail and get rate-limited (they need
 
 ## USP
 
-> **VayuMQ: all your event data in one open binary. Kafka-compatible streaming, scheduled messages, database change capture and schemas, safe by default.**
+> **VayuMQ: Kafka-compatible streaming, scheduled messages and schemas in one open binary, with database change capture alongside (VayuMQ Connect). Safe by default.**
 
 Short form: **Simple. Fast. Proven.**
 
-- **Simple:** one binary (`vayu`) replaces up to 4 systems. Drop-in for Kafka. Small distroless Docker image, no JVM, no tuning.
+- **Simple:** one binary (`vayu`) replaces up to 3 systems; VayuMQ Connect replaces Kafka Connect and Debezium for CDC. Drop-in for Kafka. Small distroless Docker image, no JVM, no tuning.
 - **Fast:** Rust, no GC pauses, batches stored as received, pipelined requests with grouped fsyncs.
 - **Proven:** every claim is backed by a test anyone can rerun; crash tests and (from v1) millions of simulated failures. No data loss is the core promise.
 
@@ -99,8 +99,9 @@ Storage modes (later, chosen per topic): **fast** (local disk + Raft) and **chea
 | **0.2** | **DeleteRecords** and **OffsetDelete** (Kafka Streams purging, `--delete-offsets`); retry backoff for share groups; console: delete records and group offsets, partition moves, diagnostics bundle; built-in console on a cluster reaches every node (request forwarding); Kafka Streams exactly-once and N-1 rolling-upgrade tests |
 | **0.3** | Scheduled topics and built-in Postgres CDC in cluster mode; leader leases for client reads and writes; Helm chart; Prometheus lag, ISR and replication metrics with a Grafana dashboard; SASL/OAUTHBEARER; audit events; Kafka ACL semantics on every resource type with CIDR hosts; connection limits and `connection_creation_rate` IP quotas; Jepsen's Kafka test suite in the repo |
 | **0.4** | Partitioned `__consumer_offsets` and `__transaction_state` with compaction; rack-aware replica placement (`--broker-rack`); replacing a node that lost its disk; CLI retries across leader changes; rolling upgrade 0.2 -> 0.3 -> 0.4 and rollback tested; follower fetching (KIP-392); controlled shutdown; auto-repair of a broker that stays down (`--auto-repair-after-secs`); a bound on request memory; incremental fetch sessions (KIP-227); startup checks and a crash record |
-| **0.5** (now) | **Schema Registry** (Confluent-compatible REST API, Avro/Protobuf/JSON Schema with compatibility checks, stored in `_schemas` in Confluent's format); **HTTP Proxy** (produce and consume over REST); recovering a partition that lost its majority; `ssl.principal.mapping.rules`; maintenance mode; cancelling a decommission; a Schemas page in the console; Kafka Connect, MirrorMaker 2 and Kafka Streams end to end; Jepsen on 0.4. Tested across 3 separate servers on AWS (kill -9, network cuts, restarts: 0 lost). Still to do: a multi-day soak |
-| **0.6** | Tiered storage on S3; Kubernetes operator; deterministic simulation testing; scheduled delivery for share groups; MCP over OAuth for remote agents |
+| **0.5** (now) | **Schema Registry** (Confluent-compatible REST API, Avro/Protobuf/JSON Schema with compatibility checks, stored in `_schemas` in Confluent's format); **HTTP Proxy** (produce and consume over REST); recovering a partition that lost its majority; `ssl.principal.mapping.rules`; maintenance mode; cancelling a decommission; a Schemas page in the console; Kafka Connect, MirrorMaker 2 and Kafka Streams end to end. Tested across 3 separate servers on AWS (kill -9, network cuts, restarts: 0 lost). Still to do: a multi-day soak |
+| **0.6** | The web console, Postgres CDC and the Helm chart move to their own repositories ([vayumq/console](https://github.com/vayumq/console), [vayumq/connect](https://github.com/vayumq/connect), [vayumq/helm-charts](https://github.com/vayumq/helm-charts)) and MCP to its own process (`vayu mcp`); read-only HTTP admin API (`vayu start --admin`) for `/metrics`; topic `compression.type` |
+| **Next** | Tiered storage on S3; Kubernetes operator; deterministic simulation testing; scheduled delivery for share groups; MCP over OAuth for remote agents |
 | **Then** | Kerberos (GSSAPI); topic deletion protection; Request-time and controller mutation quotas; cluster self-test (disk and network); migration tool; MySQL CDC; large payloads (claim-check to S3); an independent Jepsen analysis (we run Jepsen's test suite ourselves: [results](tests/jepsen/README.md)) |
 | **Enterprise** | See [Community and Enterprise](#community-and-enterprise) |
 
@@ -128,10 +129,6 @@ Database changes stream into topics with VayuMQ Connect (vayumq/connect), a sepa
 ### Web console
 
 A modern, very lightweight UI that runs as its own program, like Redpanda Console; the broker carries no UI. Since 0.6 it lives in its own repository, [vayumq/console](https://github.com/vayumq/console) (`vayu-console`), and each broker serves what the Kafka protocol does not carry (Prometheus `/metrics`, scheduler state, live samples) on its read-only admin API, `vayu start --admin`.
-
-- Lightweight: no heavy SPA framework; small bundle (target under 200 KB), fast on low-end laptops and phones; live updates over Server-Sent Events.
-- Modern look: clean, light and dark themes, keyboard-first, saffron accent from the logo.
-- Screens: topics, message browser (search by key, time, offset), consumer groups and lag, live throughput, scheduled messages, MCP/agent activity, and broker health (including crash-safety status).
 
 ### Large payloads (claim-check), planned
 

@@ -18,7 +18,7 @@ is a Raft voter, and whichever node Raft elects leader is also the controller. O
 `--default-replication-factor` (default 3, capped at the node count). Without `--peers` nothing
 changes: same code paths, same on-disk format, existing data dirs keep working.
 
-This is Kafka's KRaft architecture in "combined mode" (`process.roles=broker,controller` on every
+This is Apache Kafka®'s KRaft architecture in "combined mode" (`process.roles=broker,controller` on every
 node), simplified.
 
 | Part | Code | Kafka equivalent (reference/kafka) |

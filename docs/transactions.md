@@ -1,6 +1,6 @@
 # Transactions and exactly-once
 
-VayuMQ implements Kafka transactions as Kafka 4.x does, so unmodified clients get exactly-once
+VayuMQ implements Apache Kafka® transactions as Kafka 4.x does, so unmodified clients get exactly-once
 consume-transform-produce: `transactional.id`, `initTransactions`, `beginTransaction`,
 `sendOffsetsToTransaction`, `commitTransaction` / `abortTransaction`, and `isolation.level=read_committed`
 consumers. Both transaction protocols work:

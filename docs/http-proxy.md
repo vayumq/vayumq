@@ -20,7 +20,7 @@ on a non-loopback address. Once SASL users exist (`vayu user add`), every reques
 Basic with a user's name and password, even on loopback. Without users, loopback requests run
 as `User:ANONYMOUS`.
 
-Each request runs on the broker's own Kafka request handler as the logged-in user. ACLs,
+Each request runs on the broker's own Apache Kafka® request handler as the logged-in user. ACLs,
 quotas and audit events apply exactly as they do for that user's Kafka clients: a user sees
 only the topics it may describe, writes only where it has Write, and its consumer instances
 need Read on their group. A topic the user may not describe answers 404, as in Karapace.

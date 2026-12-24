@@ -1,6 +1,6 @@
 # Consumer groups
 
-VayuMQ coordinates consumer groups with both of Kafka's protocols:
+VayuMQ coordinates consumer groups with both of Apache Kafka®'s protocols:
 
 - **classic** (`group.protocol=classic`, every Kafka client): JoinGroup / SyncGroup / Heartbeat /
   LeaveGroup, client-side assignors (`src/group/state.rs`).

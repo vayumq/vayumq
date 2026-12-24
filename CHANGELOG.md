@@ -8,7 +8,7 @@ All notable changes to VayuMQ are listed here. The format follows
 
 ### Added
 
-- Topic config `compression.type`, as in Kafka: batches in another codec are stored recompressed
+- Topic config `compression.type`, as in Apache Kafka®: batches in another codec are stored recompressed
   in the topic's codec. `compression.gzip.level` and `compression.zstd.level` set the level.
 - Read-only HTTP admin API with `vayu start --admin [ADDR]` (default `127.0.0.1:9644`):
   Prometheus `/metrics` and JSON `/v1/overview`, `/v1/schedule` and `/v1/live` (1 s traffic and
@@ -145,7 +145,7 @@ Postgres CDC move out of the broker into their own programs.
   Avro, Protobuf and JSON Schema, consumer instances in real consumer groups (KIP-848), topic
   metadata. Requests run as the HTTP Basic user, so ACLs apply. Enable it with
   `vayu start --http-proxy`.
-- [Schemas in the console](docs/schema-registry.md#in-the-console): subjects, versions, a
+- Schemas in the console: subjects, versions, a
   diff between versions, references, registration after a compatibility check,
   compatibility levels and deletes. The message browser decodes Avro, Protobuf and JSON
   Schema records and names the schema that decoded them. Masking rules apply to decoded

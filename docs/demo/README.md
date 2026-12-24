@@ -19,6 +19,9 @@ the broker carried an Indian e-commerce workload; the terminal footage is the re
 commands shown, replayed in xterm.js; every number on a title card is read from `numbers.json`,
 which `src/collect_numbers.py` builds from the run's own output files.
 
+The videos show the web console and Postgres CDC that were built into the broker until 0.5.
+`shoot.sh` uses `vayu start --console` and `vayu cdc`, so it needs a 0.5 or older `vayu`.
+
 ## What was run (`src/shoot/shoot.sh`)
 
 1. **Banner:** `vayu start --console 127.0.0.1:9480` on an empty data dir, recorded in a 132x32
@@ -39,7 +42,7 @@ which `src/collect_numbers.py` builds from the run's own output files.
 6. **Proof reruns:** `vayu bench` (1 KiB, acks=all), `compat/run.sh` against the demo broker,
    `tests/crash.sh` with 5 kills (prebuilt binary instead of `cargo build`),
    `cargo test --release --test fuzz`.
-7. **Apache Kafka:** `apache/kafka:4.3.1` with a smaller load, and
+7. **Apache Kafka®:** `apache/kafka:4.3.1` with a smaller load, and
    `vayu console -b apache-kafka=localhost:9493` recorded the same way.
 
 The Debezium figures (19/19 Postgres, 21/21 MySQL) come from the repository's own proof run

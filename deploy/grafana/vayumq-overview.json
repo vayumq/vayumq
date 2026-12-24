@@ -654,7 +654,7 @@
           },
           "refId": "B",
           "expr": "max(vayu_metrics_truncated{job=\"$job\"})",
-          "legendFormat": "Topic, partition or connector detail",
+          "legendFormat": "Topic or partition detail",
           "instant": true,
           "range": false
         }
