@@ -288,6 +288,7 @@ async fn producer(
     let mut open: Vec<Option<Batch>> = (0..n).map(|_| None).collect();
     let mut ready: Vec<VecDeque<Batch>> = (0..n).map(|_| VecDeque::new()).collect();
     let mut sticky = id as usize % n;
+    let mut drain_at = 0;
     let (mut generated, mut outstanding, mut inflight) = (0u64, 0usize, 0usize);
     loop {
         let now = Instant::now();
@@ -324,15 +325,8 @@ async fn producer(
                 ready[p].push_back(open[p].take().expect("invariant: is_some checked above"));
             }
         }
-        // Like the Java Sender: each request carries at most one batch per partition.
         while inflight < b.max_in_flight && ready.iter().any(|q| !q.is_empty()) {
-            let (mut batches, mut size) = (Vec::new(), 0);
-            for q in ready.iter_mut() {
-                if let Some(x) = q.pop_front_if(|x| batches.is_empty() || size + x.bytes <= MAX_REQUEST) {
-                    size += x.bytes;
-                    batches.push(x);
-                }
-            }
+            let batches = drain(&mut ready, &mut drain_at);
             let mut data = Vec::with_capacity(batches.len());
             for x in &batches {
                 let recs = x.created.iter().map(|c| {
@@ -385,6 +379,27 @@ async fn producer(
     }
     drop(fly_tx);
     reader.await?
+}
+
+/// One request's batches, like the Java Sender's: at most one per partition, up to MAX_REQUEST,
+/// starting at the partition where the previous request stopped (RecordAccumulator's drainIndex).
+/// Starting at partition 0 every time starved the others whenever only a few batches fit in a
+/// request (batch.size 256 KiB: four), so those partitions waited behind the queue.
+fn drain(ready: &mut [VecDeque<Batch>], at: &mut usize) -> Vec<Batch> {
+    let n = ready.len();
+    let start = *at % n;
+    let (mut batches, mut size) = (Vec::new(), 0);
+    for i in 0..n {
+        let p = (start + i) % n;
+        *at = p;
+        let Some(x) = ready[p].front() else { continue };
+        if !batches.is_empty() && size + x.bytes > MAX_REQUEST {
+            break;
+        }
+        size += x.bytes;
+        batches.push(ready[p].pop_front().expect("invariant: front() was Some"));
+    }
+    batches
 }
 
 async fn consumer(
@@ -595,7 +610,26 @@ impl Hist {
 
 #[cfg(test)]
 mod tests {
-    use super::Hist;
+    use super::*;
+
+    #[test]
+    fn requests_drain_every_partition_in_turn() {
+        // Three 300 KB batches fit in a 1 MiB request: partitions go 0-2, 3-5, 6,7,0, ...
+        let mut ready: Vec<VecDeque<Batch>> = (0..8)
+            .map(|p| (0..3).map(|_| Batch { partition: p, created: vec![Instant::now()], bytes: 300_000 }).collect())
+            .collect();
+        let mut at = 0;
+        let mut order = vec![];
+        while ready.iter().any(|q| !q.is_empty()) {
+            order.push(drain(&mut ready, &mut at).iter().map(|x| x.partition).collect::<Vec<_>>());
+        }
+        assert_eq!(&order[..3], [vec![0, 1, 2], vec![3, 4, 5], vec![6, 7, 0]]);
+        assert_eq!(order.len(), 8, "{order:?}");
+        // Small batches: one per partition per request, all of them.
+        let mut ready: Vec<VecDeque<Batch>> =
+            (0..8).map(|p| VecDeque::from([Batch { partition: p, created: vec![], bytes: 16_384 }])).collect();
+        assert_eq!(drain(&mut ready, &mut at).len(), 8);
+    }
 
     #[test]
     fn histogram_buckets_and_percentiles() {
