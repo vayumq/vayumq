@@ -837,7 +837,7 @@ fn render(b: &Broker, uptime: Duration, data_dir_bytes: u64, remote: RemoteLag) 
         s,
         "vayu_metrics_truncated",
         "gauge",
-        "1 if the topic, partition or connector detail limit was exceeded.",
+        "1 if the topic or partition detail limit was exceeded.",
         vec![(String::new(), usize::from(truncated).to_string())],
     );
     write_requests(s, &REQUESTS);
