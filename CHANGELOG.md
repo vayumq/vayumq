@@ -142,6 +142,9 @@ All notable changes to VayuMQ are listed here. The format follows
   keyless record could pick a negative partition and drop the request.
 - Schema Registry: `DELETE /mode/{subject}` answered 405, so a subject's mode could only be
   overwritten. It now removes the subject's mode and answers the global one, as Karapace does.
+- HTTP Proxy: a consumer whose heartbeats kept failing (for example on an invalid
+  `topic_pattern`) got an empty answer to every records request, with no error. The error is
+  now reported (500, error code 50002).
 
 ## [0.4.0] - 2026-12-20
 

@@ -361,10 +361,19 @@ impl Consumer {
     async fn records(&self, timeout: Duration, max_bytes: usize, format: Format) -> Result<Value> {
         let deadline = Instant::now() + timeout.min(MAX_WAIT);
         let mut st = self.st.lock().await;
-        // A new member gets its partitions from the heartbeat task; wait for them.
+        // A new member gets its partitions from the heartbeat task; wait for them. A heartbeat
+        // error that keeps it from getting any (a bad topic_pattern) is reported, not [].
         while st.subscribed() && st.assigned.is_empty() && Instant::now() < deadline {
-            if st.error == Some(30) {
-                return Err(Error::forbidden());
+            match st.error {
+                Some(30) => return Err(Error::forbidden()),
+                Some(code) => {
+                    return Err(Error::new(
+                        500,
+                        50002,
+                        format!("Consumer group heartbeat failed with Kafka error {code}"),
+                    ));
+                }
+                None => {}
             }
             drop(st);
             tokio::time::sleep(Duration::from_millis(50)).await;
@@ -896,6 +905,23 @@ mod tests {
             assert_eq!(status, 200, "{topic}: {:.300}", out["offsets"][0]);
             assert_eq!(out["offsets"][2999]["offset"], 2999);
         }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    // PC4: a persistent heartbeat error (a bad topic_pattern: INVALID_REGULAR_EXPRESSION) is
+    // reported by records instead of an empty answer after every timeout.
+    #[tokio::test]
+    async fn records_report_a_heartbeat_error() {
+        let (p, caller, dir) = proxy("hb-error");
+        p.create(&caller, "g", &json!({"name": "c1"})).unwrap();
+        let c = p.consumers.0.lock().unwrap().values().next().unwrap().clone();
+        {
+            let mut st = c.st.lock().await;
+            st.pattern = Some("(".into());
+            st.error = Some(128);
+        }
+        let r = c.records(Duration::from_millis(100), 1 << 20, Format::Binary).await;
+        assert_eq!(r.map_err(|e| (e.status, e.code)), Err((500, 50002)));
         let _ = std::fs::remove_dir_all(dir);
     }
 
