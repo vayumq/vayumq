@@ -133,8 +133,8 @@ pub struct Store {
     dir: PathBuf,
     topics: Arc<Topics>,
     next_pid: Mutex<i64>,
-    /// Woken after any produce becomes durable; long-polling fetches wait on it.
-    // Limit: one global Notify, every waiting fetch rescans on any append; per-partition wakeups if many idle consumers
+    /// Woken after any append becomes readable, for waiters that watch every partition (audit,
+    /// share groups). Fetches wait on their partitions' `Partition::readable` instead.
     appended: Notify,
     /// High watermarks saved by a previous run (replicated partitions only).
     saved_hw: Mutex<HashMap<(String, i32), i64>>,
@@ -222,6 +222,13 @@ impl Store {
 
     fn partition(&self, topic: &str, p: i32) -> Option<Arc<Partition>> {
         self.get(topic)?.parts.get(usize::try_from(p).ok()?).cloned()
+    }
+
+    /// Something in `part` may have become readable: wake the fetches waiting on it and the
+    /// store-wide waiters.
+    fn wake(&self, part: &Partition) {
+        part.readable.notify_waiters();
+        self.appended.notify_waiters();
     }
 
     /// Creates the topic with default configs; errors if it already exists.
@@ -317,6 +324,7 @@ impl Store {
         for (i, p) in t.parts.iter().enumerate() {
             // Stop in-flight appends and checkpoints from writing into the dir (or a recreated one).
             p.log.lock().unwrap().deleted = true;
+            p.readable.notify_waiters(); // waiting fetches answer now, not at their deadline
             *p.ckpt.lock().unwrap() = (i64::MAX, i64::MAX);
             fs::remove_dir_all(self.dir.join(format!("{name}-{i}")))?;
         }
@@ -571,6 +579,7 @@ pub fn produce_txn(
                         validate::request(version, records)
                             .and_then(|_| part.append_as_leader(records, acks_all, guard.ok().flatten()))
                             .map(|(base, target, epoch)| {
+                                part.readable.notify_waiters(); // followers fetch what is not durable yet
                                 let start = part.log_start();
                                 // One validated batch: its record count is at offset 57 (an idempotent retry counts again).
                                 let n = i32_at(records, 57).max(0) as u64;
@@ -602,7 +611,7 @@ pub fn produce_txn(
     }
     let b = b.clone();
     if !pending.is_empty() {
-        b.store.appended.notify_waiters(); // followers fetch what is not durable yet
+        b.store.appended.notify_waiters();
     }
     async move {
         let durable = !pending.is_empty();
@@ -626,15 +635,26 @@ pub fn produce_txn(
 pub async fn fetch(b: &Broker, req: FetchRequest, _version: i16) -> FetchResponse {
     let deadline = tokio::time::Instant::now() + Duration::from_millis(req.max_wait_ms.max(0) as u64);
     loop {
-        // Register for wakeups before reading so an append in between isn't missed.
-        let notified = b.store.appended.notified();
-        tokio::pin!(notified);
-        notified.as_mut().enable();
+        // Wait only on the partitions read here. Register before reading so an append in between
+        // isn't missed.
+        let parts: Vec<_> = req
+            .topics
+            .iter()
+            .flat_map(|t| t.partitions.iter().filter_map(|p| b.store.partition(&t.topic, p.partition)))
+            .collect();
+        let mut woken: Vec<_> = parts.iter().map(|p| Box::pin(p.readable.notified())).collect();
+        for n in &mut woken {
+            n.as_mut().enable();
+        }
         let (resp, bytes, error) = fetch_once(b, &req);
         if error || bytes >= req.min_bytes.max(0) as usize || tokio::time::Instant::now() >= deadline {
             return resp;
         }
-        let _ = tokio::time::timeout_at(deadline, notified).await;
+        let any = std::future::poll_fn(|cx| match woken.iter_mut().any(|n| n.as_mut().poll(cx).is_ready()) {
+            true => std::task::Poll::Ready(()),
+            false => std::task::Poll::Pending,
+        });
+        let _ = tokio::time::timeout_at(deadline, any).await;
     }
 }
 
@@ -826,13 +846,13 @@ impl Store {
             Ok(r) => r,
             Err(code) => return code,
         };
-        self.appended.notify_waiters();
+        self.wake(&part);
         part.clone().make_durable(target).await;
         let code = match leader_epoch {
             Some(e) => part.wait_replicated(target, e, timeout).await,
             None => 0,
         };
-        self.appended.notify_waiters(); // the last stable offset may have moved
+        self.wake(&part); // the last stable offset may have moved
         code
     }
 

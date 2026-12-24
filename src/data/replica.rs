@@ -349,7 +349,7 @@ impl Partition {
         repl.isr = st.isr.clone();
         log.update_hw();
         drop(log);
-        self.hw_moved.notify_waiters();
+        self.hw_changed();
         Ok(())
     }
 
@@ -615,7 +615,7 @@ impl Store {
     pub fn set_replica_state(&self, topic: &str, p: i32, me: i32, st: &ReplicaState) -> io::Result<()> {
         let Some(part) = self.partition(topic, p) else { return Ok(()) };
         let saved = self.saved_hw.lock().unwrap().get(&(topic.to_string(), p)).copied();
-        part.set_state(me, st, saved)?;
+        part.set_state(me, st, saved)?; // wakes the partition's fetches
         self.appended.notify_waiters();
         Ok(())
     }
@@ -635,14 +635,14 @@ impl Store {
         match part.note_fetch(f) {
             Err(reply) => return reply,
             Ok(true) => {
-                part.hw_moved.notify_waiters();
-                self.appended.notify_waiters(); // consumers waiting on the high watermark
+                part.hw_changed(); // consumers waiting on the high watermark
+                self.appended.notify_waiters();
             }
             Ok(false) => {}
         }
         let deadline = tokio::time::Instant::now() + max_wait;
         loop {
-            let notified = self.appended.notified();
+            let notified = part.readable.notified();
             tokio::pin!(notified);
             notified.as_mut().enable();
             // Still the leader of the epoch the follower fetched for? Re-checked after every wait,
@@ -686,7 +686,7 @@ impl Store {
             part.clone().make_durable(next).await;
         }
         if part.follow_hw(f.hw) {
-            self.appended.notify_waiters(); // consumers fetching from this follower (KIP-392)
+            self.wake(&part); // consumers fetching from this follower (KIP-392)
         }
         part.follow_start(f.log_start);
         Ok(())
@@ -882,7 +882,7 @@ impl Store {
         epoch: Option<i32>,
         timeout: Duration,
     ) -> i16 {
-        self.appended.notify_waiters();
+        self.wake(&part);
         // Like Produce, finish the fsync even if the caller is cancelled after the append.
         // Otherwise the log end can stay ahead of the high watermark and fence all retries.
         if tokio::spawn(part.clone().make_durable(target)).await.is_err() {

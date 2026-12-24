@@ -1111,6 +1111,54 @@ async fn produce_request_edges() {
     let _ = fs::remove_dir_all(&dir);
 }
 
+/// A waiting fetch wakes only for the partitions it reads (Kafka's DelayedFetch is keyed by
+/// partition): an append to topic a leaves a fetch on b asleep, an append to b answers it.
+#[tokio::test]
+async fn fetch_waits_on_its_own_partitions() {
+    use futures_util::FutureExt;
+    use kafka_protocol::messages::fetch_request::{FetchPartition, FetchTopic};
+    use kafka_protocol::messages::produce_request::{PartitionProduceData, TopicProduceData};
+    let dir = tmpdir("fetch-wake");
+    let b = broker(&dir);
+    b.store.create_topic("a", 1).unwrap();
+    b.store.create_topic("b", 1).unwrap();
+    let to = |topic: &'static str| {
+        ProduceRequest::default().with_acks(1).with_topic_data(vec![
+            TopicProduceData::default().with_name(TopicName(topic.into())).with_partition_data(vec![
+                PartitionProduceData::default().with_index(0).with_records(Some(Bytes::from(batch(-1, -1, -1, 1, 1)))),
+            ]),
+        ])
+    };
+    let code = |r: ProduceResponse| r.responses[0].partition_responses[0].error_code;
+
+    let on_b = b.store.partition("b", 0).unwrap();
+    let woken = on_b.readable.notified();
+    tokio::pin!(woken);
+    woken.as_mut().enable();
+    assert_eq!(code(produce(&b, to("a"), 9).await), 0);
+    assert!(woken.as_mut().now_or_never().is_none(), "an append to a woke the fetches waiting on b");
+
+    let req =
+        FetchRequest::default().with_max_wait_ms(30_000).with_min_bytes(1).with_max_bytes(1 << 20).with_topics(vec![
+            FetchTopic::default().with_topic(TopicName("b".into())).with_partitions(vec![
+                FetchPartition::default().with_partition(0).with_fetch_offset(0).with_partition_max_bytes(1 << 20),
+            ]),
+        ]);
+    let started = std::time::Instant::now();
+    let waiting = tokio::spawn({
+        let b = b.clone();
+        async move { fetch(&b, req, 12).await }
+    });
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(!waiting.is_finished(), "nothing to read on b yet");
+    assert_eq!(code(produce(&b, to("b"), 9).await), 0);
+    let resp = waiting.await.unwrap();
+    assert!(!resp.responses[0].partitions[0].records.as_ref().unwrap().is_empty());
+    assert!(started.elapsed() < Duration::from_secs(10), "answered by the append, not max_wait");
+    drop(b);
+    let _ = fs::remove_dir_all(&dir);
+}
+
 fn broker(dir: &Path) -> Arc<Broker> {
     Arc::new(Broker {
         store: Store::open(dir).unwrap(),
