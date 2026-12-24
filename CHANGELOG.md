@@ -45,6 +45,9 @@ All notable changes to VayuMQ are listed here. The format follows
 
 ### Fixed
 
+- `vayu mcp --http` with SASL: after 256 distinct logins every new one got 503 until a restart.
+  The least recently used login is now dropped instead, and a kept login is checked with the
+  cluster again after 5 minutes, so a changed password stops working.
 - Rolling upgrade from 0.5: `flush.messages` and `flush.ms` are now refused with INVALID_CONFIG
   until metadata level 8, like `compression.type`. Before, 0.5 nodes could not create such a topic.
 - Schema Registry: a JSON Schema with many patternProperties compiled every pattern again for each

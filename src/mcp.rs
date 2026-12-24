@@ -186,7 +186,6 @@ async fn serve_http(addr: &str, bootstrap: &str, opts: Opts, sec: client::Securi
                 Ok(match made {
                     Ok(svc) => svc.handle(req).await,
                     Err(401) => error(401, "the cluster refused this user name and password"),
-                    Err(503) => error(503, "too many MCP users in this process"),
                     Err(s) => error(s, "no bootstrap broker answered"),
                 })
             }
@@ -211,21 +210,35 @@ async fn login(bootstrap: &str, sec: &client::Security) -> Result<(), u16> {
     Err(502)
 }
 
-// Limit: distinct logins per process (wrong passwords never add one); evict idle users if more are needed.
+// Limit: logins kept per process (wrong passwords never add one); past it the least recently used
+// is dropped: its MCP sessions end and its next request logs in again.
 const MAX_USERS: usize = 256;
+/// A kept login is checked with the cluster again after this, so a changed password stops working.
+const LOGIN_TTL: Duration = Duration::from_secs(300);
 
 /// Per-user MCP services over HTTP, keyed by (user, SHA-256 of password).
 struct Users<S> {
-    map: std::sync::Mutex<HashMap<(String, Vec<u8>), S>>,
+    map: std::sync::Mutex<Logins<S>>,
+}
+
+struct Logins<S> {
+    /// Service, when the login was last checked, and when it was last used (`clock`).
+    by_key: HashMap<(String, Vec<u8>), (S, tokio::time::Instant, u64)>,
+    clock: u64,
 }
 
 impl<S> Default for Users<S> {
     fn default() -> Self {
-        Users { map: Default::default() }
+        Users { map: std::sync::Mutex::new(Logins { by_key: HashMap::new(), clock: 0 }) }
     }
 }
 
 impl<S: Clone> Users<S> {
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.map.lock().unwrap().by_key.len()
+    }
+
     /// This login's service, made once `login` succeeds. Err: the HTTP status to answer with.
     async fn get(
         &self,
@@ -236,25 +249,34 @@ impl<S: Clone> Users<S> {
     ) -> Result<S, u16> {
         let key = (user.to_string(), ring::digest::digest(&ring::digest::SHA256, pass.as_bytes()).as_ref().to_vec());
         {
-            let map = self.map.lock().unwrap();
-            if let Some(s) = map.get(&key) {
-                return Ok(s.clone());
-            }
-            if map.len() >= MAX_USERS {
-                return Err(503);
+            let mut m = self.map.lock().unwrap();
+            m.clock += 1;
+            let clock = m.clock;
+            if let Some((svc, checked, used)) = m.by_key.get_mut(&key)
+                && checked.elapsed() < LOGIN_TTL
+            {
+                *used = clock;
+                return Ok(svc.clone());
             }
         }
         if let Err(status) = login.await {
             if status == 401 {
+                self.map.lock().unwrap().by_key.remove(&key);
                 tokio::time::sleep(crate::auth::FAILED_AUTH_DELAY).await;
             }
             return Err(status);
         }
-        let mut map = self.map.lock().unwrap();
-        if map.len() >= MAX_USERS && !map.contains_key(&key) {
-            return Err(503);
+        let mut m = self.map.lock().unwrap();
+        m.clock += 1;
+        let clock = m.clock;
+        if m.by_key.len() >= MAX_USERS && !m.by_key.contains_key(&key) {
+            let lru = m.by_key.iter().min_by_key(|(_, e)| e.2).map(|(k, _)| k.clone());
+            m.by_key.remove(&lru.expect("invariant: full map"));
         }
-        Ok(map.entry(key).or_insert_with(make).clone())
+        let now = tokio::time::Instant::now();
+        let e = m.by_key.entry(key).or_insert_with(|| (make(), now, clock));
+        (e.1, e.2) = (now, clock);
+        Ok(e.0.clone())
     }
 }
 
@@ -1152,12 +1174,23 @@ mod tests {
         // A refused or unreachable login gets its status and no entry, even for a known user.
         assert_eq!(users.get("alice", "wrong", async { Err(401) }, || unreachable!()).await, Err(401));
         assert_eq!(users.get("carol", "pw", async { Err(502) }, || unreachable!()).await, Err(502));
-        assert_eq!(users.map.lock().unwrap().len(), 2);
-        // Full: known logins still work, new ones get 503 before any login.
+        assert_eq!(users.len(), 2);
+        // Full: the 257th login works and drops the least recently used one (bob).
         for i in 2..MAX_USERS {
             users.get(&format!("u{i}"), "pw", ok(), String::new).await.unwrap();
         }
-        assert_eq!(users.get("dave", "pw", async { panic!("login when full") }, || unreachable!()).await, Err(503));
-        assert_eq!(users.get("bob", "pw", ok(), || unreachable!()).await.unwrap(), "bob");
+        users.get("alice", "pw", async { panic!("logged in twice") }, || unreachable!()).await.unwrap();
+        assert_eq!(users.get("dave", "pw", ok(), || "dave".into()).await.unwrap(), "dave");
+        assert_eq!(users.len(), MAX_USERS);
+        assert_eq!(
+            users.get("alice", "pw", async { panic!("logged in twice") }, || unreachable!()).await.unwrap(),
+            "alice"
+        );
+        assert_eq!(users.get("bob", "pw", ok(), || "bob again".into()).await.unwrap(), "bob again");
+        // After LOGIN_TTL a login is checked with the cluster again: a changed password stops working.
+        tokio::time::advance(LOGIN_TTL).await;
+        assert_eq!(users.get("alice", "pw", async { Err(401) }, || unreachable!()).await, Err(401));
+        assert_eq!(users.get("dave", "pw", ok(), || unreachable!()).await.unwrap(), "dave", "same service");
+        assert_eq!(users.len(), MAX_USERS - 1);
     }
 }
