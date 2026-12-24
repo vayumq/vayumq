@@ -90,6 +90,9 @@ const OUT_OF_ORDER_SEQUENCE_NUMBER: i16 = 45;
 const FENCED_LEADER_EPOCH: i16 = 74;
 const REQUEST_TIMED_OUT: i16 = 7;
 const INVALID_RECORD: i16 = 87;
+const MESSAGE_TOO_LARGE: i16 = 10;
+const RECORD_LIST_TOO_LARGE: i16 = 18;
+const INVALID_TIMESTAMP: i16 = 32;
 
 /// Longest idle wait between scans; also bounds how late a newly produced due record is noticed.
 const TICK_MS: i64 = 100;
@@ -98,8 +101,8 @@ const SCAN_BYTES: i32 = 1 << 20;
 /// Most records / payload bytes delivered per state write (one batch per target partition).
 const MAX_BATCH: usize = 2000;
 const MAX_BATCH_BYTES: usize = 4 << 20;
-/// Delivery batches stay under the default max.message.bytes (1 MiB) of target topics.
-// Limit: fixed; read the target's max.message.bytes if someone lowers it below this
+/// Delivery batches stay under the default max.message.bytes (1 MiB) of target topics, and under
+/// the target's own if it is lower.
 const DELIVERY_BYTES: usize = 512 << 10;
 /// Upper bound of a record's framing (varints, header counts) on top of key/value/header bytes.
 const RECORD_OVERHEAD: usize = 32;
@@ -128,6 +131,10 @@ pub static UPCOMING: std::sync::Mutex<std::collections::BTreeMap<i32, Vec<i64>>>
 pub const UPCOMING_MAX: usize = 200;
 /// Records delivered since start, all partitions.
 pub static DELIVERED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// Scheduled records skipped because their target refused them, all partitions.
+pub static UNDELIVERABLE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// The broker's audit stream, if one is configured (set at startup).
+pub static AUDIT: std::sync::OnceLock<Arc<crate::audit::Audit>> = std::sync::OnceLock::new();
 
 // ---------------------------------------------------------------------------
 // Schedule requests
@@ -260,8 +267,35 @@ fn check_batch(b: &Broker, records: Bytes) -> Result<(), (i16, Option<i32>, Stri
         if target_info(b, &target).is_none() {
             return Err(bad(format!("unknown {H_TARGET} topic {target:?} (create it first)")));
         }
+        if let Some(code) = refused(b, &target, r) {
+            let msg = format!("{TOPIC}: record {i}: the target topic {target} refuses it as delivered: error {code}");
+            return Err((code, Some(i as i32), msg));
+        }
     }
     Ok(())
+}
+
+/// The error the target gives this record as it would be delivered (alone), if any.
+fn refused(b: &Broker, target: &str, r: &Record) -> Option<i16> {
+    let batch = encode_delivery(std::slice::from_ref(r), -1, -1, now_ms()).ok()?;
+    b.store.check_append(target, &batch).err()
+}
+
+/// Errors after which a delivery can never succeed, whatever is retried (the target's record
+/// validation); others (not leader, timeouts) are retried.
+fn permanent(code: i16) -> bool {
+    matches!(code, CORRUPT_MESSAGE | MESSAGE_TOO_LARGE | INVALID_TOPIC_EXCEPTION | RECORD_LIST_TOO_LARGE)
+        || matches!(code, INVALID_TIMESTAMP | INVALID_RECORD)
+}
+
+/// A scheduled record its target refuses for good: skipped, so the partition keeps delivering.
+fn undeliverable(p: i32, offset: i64, target: &str, code: i16) {
+    tracing::error!("{TOPIC}-{p}@{offset}: target {target} refuses the scheduled record (error {code}); skipping it");
+    crate::metrics::add(&UNDELIVERABLE, 1);
+    if let Some(audit) = AUDIT.get() {
+        let resource = format!("{TOPIC}-{p}@{offset} -> {target} (error {code})");
+        audit.emit("vayu-scheduler", "", "schedule_deliver", &resource, "failure", "target refused the record");
+    }
 }
 
 /// Adds the answers for partitions `reject_invalid` removed.
@@ -1001,6 +1035,10 @@ impl Sched {
                 );
                 continue;
             };
+            if let Some(code) = refused(b, &target, &r) {
+                undeliverable(self.p, r.offset, &target, code);
+                continue;
+            }
             let part = match &r.key {
                 Some(key) => (crate::cli::murmur2(key) & 0x7fff_ffff) % partitions,
                 None => (r.offset % partitions as i64) as i32,
@@ -1010,8 +1048,10 @@ impl Sched {
             let last = groups
                 .iter()
                 .rposition(|(g, ..)| g.topic == target && g.id == self.owner.map(|_| id) && g.part == part);
+            // Within the target's max.message.bytes too (61: the batch header).
+            let max = b.store.max_message_bytes(&target).map_or(DELIVERY_BYTES, |m| (m as usize).saturating_sub(61));
             let i = match last {
-                Some(i) if groups[i].2 + size <= DELIVERY_BYTES => i,
+                Some(i) if groups[i].2 + size <= DELIVERY_BYTES.min(max) => i,
                 _ => {
                     let seq = match last {
                         Some(i) => next_seq(groups[i].0.seq, groups[i].1.len()),
@@ -1097,6 +1137,12 @@ impl Sched {
         };
         if code == 0 || (replay && self.owner.is_none() && code == OUT_OF_ORDER_SEQUENCE_NUMBER) {
             return Ok(true);
+        }
+        if permanent(code) {
+            for offset in &g.offsets {
+                undeliverable(self.p, *offset, &target(), code);
+            }
+            return Ok(false);
         }
         let action = if replay { "replaying intent" } else { "delivering" };
         bail!("{TOPIC}-{}@{first}: {action} to {}: error {code}", self.p, target());
@@ -1670,23 +1716,55 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
+    /// A record the target refuses is refused when it is scheduled, with the code a direct
+    /// produce to the target gets (Kafka's LogValidator: a key on compacted topics,
+    /// max.message.bytes). Before, it was accepted and then blocked its schedule partition.
     #[tokio::test]
-    async fn recovery_retries_an_intent_whose_delivery_fails() {
-        let dir = tmpdir("replay-error");
+    async fn records_the_target_refuses_are_rejected_when_scheduled() {
+        let dir = tmpdir("target-refuses");
+        let b = broker(&dir);
+        b.store.create_topic_with_configs("c", 1, &[("cleanup.policy".into(), "compact".into())]).unwrap();
+        b.store.create_topic_with_configs("small", 1, &[("max.message.bytes".into(), "200".into())]).unwrap();
+        let (code, m) = schedule(&b, rec(None, "v", 1, &[(H_TARGET, "c"), (H_AT, "1")])).await.unwrap_err();
+        assert_eq!(code, INVALID_RECORD);
+        assert!(m.contains("c refuses"), "{m}");
+        let big = "x".repeat(300);
+        let (code, _) = schedule(&b, rec(None, &big, 1, &[(H_TARGET, "small"), (H_AT, "1")])).await.unwrap_err();
+        assert_eq!(code, MESSAGE_TOO_LARGE);
+        schedule(&b, rec(Some("k"), "v", 1, &[(H_TARGET, "c"), (H_AT, "1")])).await.unwrap();
+        schedule(&b, rec(None, "v", 1, &[(H_TARGET, "small"), (H_AT, "1")])).await.unwrap();
+        drop(b);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// The target's config can change after a record was scheduled. A record it then refuses is
+    /// skipped (logged, counted, audited) and the records behind it are delivered; before, every
+    /// replay failed the same way and the schedule partition stopped delivering for ever.
+    #[tokio::test]
+    async fn a_record_the_target_now_refuses_is_skipped() {
+        let dir = tmpdir("target-now-refuses");
         let b = broker(&dir);
         let mut s = Sched::recover(&b, 0, INDEX_CAP, None).await.unwrap();
-        let value = "x".repeat(1000);
-        at(&b, &value, 1000).await;
-        s.scan(&b, 0, now_ms()).await.unwrap();
-        s.plan(&b, 1000).await.unwrap();
+        let skipped = || UNDELIVERABLE.load(std::sync::atomic::Ordering::Relaxed);
+        let before = skipped();
+        schedule(&b, rec(None, "keyless", 1, &[(H_TARGET, "t"), (H_AT, "1000")])).await.unwrap();
+        at(&b, "keyed", 1000).await;
+        b.store.set_topic_configs("t", &[("cleanup.policy".into(), Some("compact".into()))]).unwrap();
+        assert_eq!(tick(&mut s, &b, 1000).await, 1);
+        assert_eq!(target(&b).await, ["keyed"]);
+        assert!(skipped() > before);
+        b.store.set_topic_configs("t", &[("cleanup.policy".into(), None)]).unwrap();
 
+        // Refused when an intent is replayed: the intent's batch is skipped, recovery goes on.
+        let value = "x".repeat(1000);
+        at(&b, &value, 2000).await;
+        s.scan(&b, 0, now_ms()).await.unwrap();
+        s.plan(&b, 2000).await.unwrap();
+        let before = skipped();
         b.store.set_topic_configs("t", &[("max.message.bytes".into(), Some("100".into()))]).unwrap();
-        let e = Sched::recover(&b, 0, INDEX_CAP, None).await.err().expect("the target rejected the batch");
-        assert!(e.to_string().contains("replaying intent"));
-        assert!(target(&b).await.is_empty());
-        b.store.set_topic_configs("t", &[("max.message.bytes".into(), None)]).unwrap();
         Sched::recover(&b, 0, INDEX_CAP, None).await.unwrap();
-        assert_eq!(target(&b).await, [value]);
+        assert_eq!(target(&b).await, ["keyed"]);
+        assert!(skipped() > before);
         drop(b);
         std::fs::remove_dir_all(&dir).unwrap();
     }

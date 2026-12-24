@@ -49,6 +49,10 @@ All notable changes to VayuMQ are listed here. The format follows
 - Transactions: a transactional produce whose batches carried more than one producer id or epoch
   was checked against the last one only, which could leave a transaction open for ever and stop
   read_committed consumers. Such a request is now refused, as Kafka does.
+- Scheduled delivery: a scheduled record that its target topic refused (no key on a compacted
+  topic, too large) stopped its schedule partition for good. Such records are now refused when
+  scheduled, and one the target refuses later is skipped, logged, audited and counted in
+  `vayu_schedule_undeliverable_total`.
 
 ## [0.4.0] - 2026-12-20
 
