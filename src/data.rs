@@ -59,6 +59,7 @@ use crate::server::Broker;
 mod compact;
 mod config;
 pub mod disk;
+mod journal;
 mod partition;
 mod producer_state;
 mod replica;
@@ -67,6 +68,7 @@ pub mod session;
 mod validate;
 
 use config::*;
+use journal::{Journal, JournalRef};
 use partition::*;
 use producer_state::*;
 use replica::*;
@@ -145,13 +147,23 @@ pub struct Store {
     cluster_node: Mutex<Option<i32>>,
     /// Fenced brokers, from the cluster metadata (`set_ineligible_replicas`).
     ineligible: Mutex<Vec<i32>>,
+    /// `--durability-log journal`: the node journal (journal.rs).
+    journal: Option<Arc<Journal>>,
 }
 
 impl Store {
     /// Loads every topic in `dir` (recovering each partition after a crash) and, inside a tokio
     /// runtime, starts the retention/checkpoint and compaction tasks.
+    #[cfg(test)]
     pub fn open(dir: &Path) -> anyhow::Result<Store> {
+        Store::open_with(dir, false)
+    }
+
+    /// `open`, with the node journal when `journal` (`--durability-log journal`). A journal left
+    /// by an earlier run is replayed either way, before anything is served.
+    pub fn open_with(dir: &Path, journal: bool) -> anyhow::Result<Store> {
         fs::create_dir_all(dir)?;
+        let journal = journal.then(|| Arc::new(Journal::new(dir.join(journal::DIR))));
         let mut topics = HashMap::new();
         let mut max_pid = -1;
         for entry in fs::read_dir(dir)? {
@@ -169,12 +181,20 @@ impl Store {
             let info = TopicInfo { name: name.to_string(), id: id.parse()?, partitions: n.parse()? };
             let cfg = LogConfig::new(&configs);
             let parts = (0..info.partitions)
-                .map(|p| Partition::open(&dir.join(format!("{name}-{p}")), cfg.clone()).map(Arc::new))
+                .map(|p| {
+                    let mut part = Partition::open(&dir.join(format!("{name}-{p}")), cfg.clone())?;
+                    part.journal = journal_ref(&journal, info.id, p);
+                    Ok(Arc::new(part))
+                })
                 .collect::<io::Result<Vec<_>>>()?;
-            for p in &parts {
-                max_pid = max_pid.max(p.log.lock().unwrap().producers.keys().copied().max().unwrap_or(-1));
-            }
             topics.insert(info.name.clone(), Arc::new(Topic { info, configs, parts }));
+        }
+        let next_journal = journal::replay(&dir.join(journal::DIR), &topics)?;
+        if let Some(j) = &journal {
+            j.start(next_journal)?;
+        }
+        for p in topics.values().flat_map(|t| &t.parts) {
+            max_pid = max_pid.max(p.log.lock().unwrap().producers.keys().copied().max().unwrap_or(-1));
         }
         let stored: i64 = match fs::read_to_string(dir.join("producer_id")) {
             Ok(s) => s.trim().parse()?,
@@ -184,7 +204,7 @@ impl Store {
         tracing::info!("opened {} topics from {}", topics.len(), dir.display());
         let topics = Arc::new(RwLock::new(topics));
         if let Ok(rt) = tokio::runtime::Handle::try_current() {
-            rt.spawn(maintenance(Arc::downgrade(&topics)));
+            rt.spawn(maintenance(Arc::downgrade(&topics), journal.clone()));
             rt.spawn(expire_producers(Arc::downgrade(&topics)));
             rt.spawn(compact::cleaner(Arc::downgrade(&topics)));
         }
@@ -197,6 +217,7 @@ impl Store {
             saved_hw: Mutex::new(load_hws(dir)),
             cluster_node: Mutex::new(None),
             ineligible: Mutex::new(vec![]),
+            journal,
         })
     }
 
@@ -280,7 +301,7 @@ impl Store {
         }
         let info = TopicInfo { name: name.to_string(), id, partitions };
         // Partition dirs first, metadata file last: a crash in between leaves only ignored dirs.
-        let parts = self.new_partitions(name, 0..partitions, &LogConfig::new(&configs))?;
+        let parts = self.new_partitions(name, id, 0..partitions, &LogConfig::new(&configs))?;
         self.write_meta(&info, &configs)?;
         topics.insert(name.to_string(), Arc::new(Topic { info: info.clone(), configs, parts }));
         Ok(info)
@@ -290,16 +311,18 @@ impl Store {
     fn new_partitions(
         &self,
         name: &str,
+        id: Uuid,
         range: std::ops::Range<i32>,
         cfg: &LogConfig,
     ) -> io::Result<Vec<Arc<Partition>>> {
         range
-            .map(|p| {
-                let dir = self.dir.join(format!("{name}-{p}"));
+            .map(|i| {
+                let dir = self.dir.join(format!("{name}-{i}"));
                 if dir.exists() {
                     fs::remove_dir_all(&dir)?;
                 }
-                let p = Partition::open(&dir, cfg.clone())?;
+                let mut p = Partition::open(&dir, cfg.clone())?;
+                p.journal = journal_ref(&self.journal, id, i);
                 if let Some(me) = *self.cluster_node.lock().unwrap() {
                     p.log.lock().unwrap().repl = Some(Repl::offline(me));
                 }
@@ -347,7 +370,7 @@ impl Store {
             anyhow::bail!("Too many partitions in request.");
         }
         let mut parts = t.parts.clone();
-        parts.extend(self.new_partitions(name, t.info.partitions..total, &LogConfig::new(&t.configs))?);
+        parts.extend(self.new_partitions(name, t.info.id, t.info.partitions..total, &LogConfig::new(&t.configs))?);
         let info = TopicInfo { partitions: total, ..t.info.clone() };
         self.write_meta(&info, &t.configs)?;
         topics.insert(name.to_string(), Arc::new(Topic { info, configs: t.configs.clone(), parts }));
@@ -379,7 +402,13 @@ impl Store {
         self.write_meta(&t.info, &configs)?;
         let cfg = LogConfig::new(&configs);
         for p in &t.parts {
-            p.log.lock().unwrap().cfg = cfg.clone();
+            let mut log = p.log.lock().unwrap();
+            // Into fsync before ack: what was acked before fsync must be durable before the journal
+            // (which covers only what comes next) is trusted with the rest.
+            if log.cfg.ack_before_fsync() && !cfg.ack_before_fsync() && p.journal.is_some() {
+                log.active().sync().unwrap_or_else(|e| fatal("fsync", e));
+            }
+            log.cfg = cfg.clone();
         }
         topics.insert(name.to_string(), Arc::new(Topic { info: t.info.clone(), configs, parts: t.parts.clone() }));
         Ok(())
@@ -444,12 +473,20 @@ impl Store {
 
 const PID_BLOCK: i64 = 1000;
 
-/// Background task: retention and recovery-point checkpoints, until the store is dropped.
-async fn maintenance(topics: std::sync::Weak<Topics>) {
+fn journal_ref(journal: &Option<Arc<Journal>>, topic: Uuid, index: i32) -> Option<JournalRef> {
+    journal.as_ref().map(|j| JournalRef { journal: j.clone(), topic, index })
+}
+
+/// Background task: retention and recovery-point checkpoints, until the store is dropped. With
+/// the journal, a pass without errors also deletes the journal files closed before it started:
+/// their batches were in the segments by then, and the pass fsynced every segment.
+async fn maintenance(topics: std::sync::Weak<Topics>, journal: Option<Arc<Journal>>) {
     let mut tick = tokio::time::interval(MAINTENANCE_EVERY);
     tick.tick().await; // the first tick is immediate
     loop {
         tick.tick().await;
+        // Before the partitions are listed: every batch in these files is in one of them.
+        let closed = journal.as_ref().map(|j| j.closed()).unwrap_or_default();
         let Some(topics) = topics.upgrade() else { return };
         let parts: Vec<_> = topics
             .read()
@@ -461,17 +498,27 @@ async fn maintenance(topics: std::sync::Weak<Topics>) {
             })
             .collect();
         drop(topics);
-        let _ = tokio::task::spawn_blocking(move || {
-            for (p, keep_latest) in parts {
-                if let Err(e) = p.retain(now_ms(), keep_latest) {
-                    tracing::error!("{}: retention: {e}", p.dir.display());
-                }
-                if let Err(e) = p.checkpoint() {
-                    tracing::error!("{}: checkpoint: {e}", p.dir.display());
-                }
-            }
-        })
-        .await;
+        let _ = tokio::task::spawn_blocking(move || maintain(parts, &closed)).await;
+    }
+}
+
+/// One maintenance pass over `parts` (partition, keep the latest committed segment). Deletes the
+/// journal files in `closed` if every checkpoint succeeded.
+fn maintain(parts: Vec<(Arc<Partition>, bool)>, closed: &[PathBuf]) {
+    let mut synced = true;
+    for (p, keep_latest) in parts {
+        if let Err(e) = p.retain(now_ms(), keep_latest) {
+            tracing::error!("{}: retention: {e}", p.dir.display());
+        }
+        if let Err(e) = p.checkpoint() {
+            tracing::error!("{}: checkpoint: {e}", p.dir.display());
+            synced = false;
+        }
+    }
+    for f in closed.iter().filter(|_| synced) {
+        if let Err(e) = fs::remove_file(f) {
+            tracing::error!("{}: {e}", f.display());
+        }
     }
 }
 

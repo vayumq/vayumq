@@ -564,31 +564,44 @@ impl Partition {
             if base < log.next {
                 return Err(io::Error::other(format!("batch at {base} overlaps the log end {}", log.next)));
             }
-            let epoch = i32_at(b, 12);
-            if epoch > log.latest_epoch() {
-                log.assign_epoch(&self.dir, epoch, base)?;
-            }
-            if log.should_roll(b.len(), h.max_ts, base + h.last_delta as i64)
-                && let Err(e) = self.roll(&mut log)
-            {
-                fatal("segment roll", e);
-            }
-            let seg = log.active();
-            let pos = seg.size;
-            if let Err(e) = seg.log.write_all_at(b, pos) {
-                tracing::error!(
-                    "{}: replica append failed: {e}; partition is offline until restart",
-                    self.dir.display()
-                );
-                if let Err(e) = seg.log.set_len(pos) {
-                    fatal("truncate after failed append", e);
-                }
-                log.offline = true;
-                return Err(e);
-            }
-            log.track(&h, base, pos);
+            self.append_raw(&mut log, b, &h, base, true)?;
+            self.journal(&mut log, b, super::journal::WITH_EPOCH);
         }
         Ok(log.next)
+    }
+
+    /// Appends one batch at the log end with its offsets and leader epoch as they are (replica
+    /// appends, journal replay): epoch cache (`assign_epoch`), roll, write, index. A failed write
+    /// takes the partition offline.
+    pub(super) fn append_raw(
+        &self,
+        log: &mut Log,
+        b: &[u8],
+        h: &Header,
+        base: i64,
+        assign_epoch: bool,
+    ) -> io::Result<()> {
+        let epoch = i32_at(b, 12);
+        if assign_epoch && epoch > log.latest_epoch() {
+            log.assign_epoch(&self.dir, epoch, base)?;
+        }
+        if log.should_roll(b.len(), h.max_ts, base + h.last_delta as i64)
+            && let Err(e) = self.roll(log)
+        {
+            fatal("segment roll", e);
+        }
+        let seg = log.active();
+        let pos = seg.size;
+        if let Err(e) = seg.log.write_all_at(b, pos) {
+            tracing::error!("{}: replica append failed: {e}; partition is offline until restart", self.dir.display());
+            if let Err(e) = seg.log.set_len(pos) {
+                fatal("truncate after failed append", e);
+            }
+            log.offline = true;
+            return Err(e);
+        }
+        log.track(h, base, pos);
+        Ok(())
     }
 
     /// Follower: the leader's high watermark, capped by what this log has.
@@ -653,6 +666,16 @@ impl Partition {
             if wipe { "replica restarts" } else { "truncating diverged log" },
             log.next
         );
+        if self.journal.is_some() {
+            // Journal records of the cut batches must not come back on replay: make what stays
+            // durable in the segment (earlier segments were fsynced on roll), then move to a new
+            // generation, then cut. A crash in between leaves the log uncut, as before.
+            if !wipe {
+                log.active().sync()?;
+            }
+            super::journal::save_generation(&self.dir, log.generation + 1)?;
+            log.generation += 1;
+        }
         for s in log.segs.iter().filter(|s| wipe || s.base >= offset) {
             for ext in ["log", "index", "timeindex"] {
                 fs::remove_file(seg_path(&self.dir, s.base, ext))?;

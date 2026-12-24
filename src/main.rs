@@ -231,6 +231,12 @@ struct Start {
     /// this many bytes free, and accept it again once space is back; 0 disables the guard
     #[arg(long, env = "VAYUMQ_MIN_FREE_DISK_BYTES", default_value_t = 256 << 20)]
     min_free_disk_bytes: u64,
+    /// What is fsynced before a produce is acked (topics with flush.messages above 1 ack before
+    /// fsync either way): "partition" fsyncs each partition written, "journal" appends every batch
+    /// to one node journal as well and fsyncs only that, once for all partitions in a round
+    /// (docs/design/journal.md)
+    #[arg(long, env = "VAYUMQ_DURABILITY_LOG", default_value = "partition", value_parser = ["partition", "journal"])]
+    durability_log: String,
     /// Replication factor of topics created without one (default: 3, or the node count if smaller)
     #[arg(long, env = "VAYUMQ_DEFAULT_REPLICATION_FACTOR")]
     default_replication_factor: Option<i32>,
@@ -559,7 +565,7 @@ async fn start(s: Start) -> anyhow::Result<()> {
         data::PRODUCER_ID_EXPIRATION_CHECK_MS.store(s.producer_id_expiration_check_interval_ms, Relaxed);
         txn::TRANSACTION_VERSION.store(s.transaction_version, Relaxed);
     }
-    let mut store = data::Store::open(s.data_dir.as_ref())?;
+    let mut store = data::Store::open_with(s.data_dir.as_ref(), s.durability_log == "journal")?;
     store.audit_topic = s.audit_topic;
     data::disk::spawn(s.data_dir.as_ref(), s.min_free_disk_bytes);
     let (cluster, internal) = match (&s.peers, s.node_id) {

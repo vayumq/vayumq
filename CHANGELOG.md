@@ -8,6 +8,10 @@ All notable changes to VayuMQ are listed here. The format follows
 
 ### Added
 
+- `vayu start --durability-log journal` (default `partition`, unchanged): batches acked with
+  fsync before ack also go to one journal per node, and only that file is fsynced before the
+  ack, once for all partitions in a round. Segments are fsynced in the background; the journal
+  is replayed on start. [Design](docs/design/journal.md)
 - Topic config `compression.type`, as in Apache Kafka®: batches in another codec are stored recompressed
   in the topic's codec. `compression.gzip.level` and `compression.zstd.level` set the level.
 - Read-only HTTP admin API with `vayu start --admin [ADDR]` (default `127.0.0.1:9644`):

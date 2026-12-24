@@ -4,7 +4,7 @@
 #   tests/crash.sh                                     build VayuMQ (release), run it on :49092, kill it KILLS times
 #   CONTAINER="c1 [c2]" BOOTSTRAP=host:port tests/crash.sh  crash existing Docker container(s): docker kill -s KILL, docker start
 # Env: PORT (default 49092), KILLS (default 10), SEED (random), RATE msgs/s (default 20000), UP_MIN/UP_MAX seconds of
-# uptime between kills (default 1-4). Exits 0 on PASS.
+# uptime between kills (default 1-4), START_ARGS extra broker flags (e.g. --durability-log journal). Exits 0 on PASS.
 set -u
 T=$(cd "$(dirname "$0")" && pwd)
 ROOT=$(dirname "$T")
@@ -32,7 +32,7 @@ else
   (cd "$ROOT" && ~/.cargo/bin/cargo build -q --release) || exit 1
   DATA=$WORK/data
   start_broker() {
-    VAYUMQ_LISTEN=0.0.0.0:$PORT VAYUMQ_DATA_DIR=$DATA "$ROOT/target/release/vayu" start >> "$WORK/broker.log" 2>&1 &  # old builds ignore "start"
+    VAYUMQ_LISTEN=0.0.0.0:$PORT VAYUMQ_DATA_DIR=$DATA "$ROOT/target/release/vayu" start ${START_ARGS:-} >> "$WORK/broker.log" 2>&1 &  # old builds ignore "start"
     PID=$!
   }
   kill_broker() { kill -9 "$PID"; wait "$PID" 2>/dev/null; }
