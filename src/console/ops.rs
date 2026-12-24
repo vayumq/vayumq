@@ -156,7 +156,9 @@ impl ScanOpts {
             limit,
             value_bytes: num("value_bytes")?
                 .map_or(DEFAULT_VALUE_BYTES, |n| n.clamp(16, MAX_VALUE_BYTES as i64) as usize),
-            budget: num("scan")?.map_or(if filter.active() { DEFAULT_SCAN } else { limit }, |n| {
+            // Without a filter each partition reads at most `limit` records anyway (its window or
+            // its first `limit`), so the budget must not stop the scan after the first partition.
+            budget: num("scan")?.map_or(if filter.active() { DEFAULT_SCAN } else { MAX_SCAN }, |n| {
                 (n.max(1) as usize).clamp(limit, MAX_SCAN)
             }),
             newest_first: q.get("from").is_none_or(|f| f == "latest"),
@@ -1102,6 +1104,25 @@ mod tests {
             json!({"partition": 0, "replicas": 3}),
         ] {
             assert!(reassign_request("t", &bad).is_err(), "{bad}");
+        }
+    }
+
+    #[tokio::test]
+    async fn scan_without_filter_reads_every_partition() {
+        let logs: Vec<Vec<Record>> = (0..3).map(|_| (0..10).map(|i| rec(i, "k", "v")).collect()).collect();
+        for from in ["latest", "earliest"] {
+            let o = ScanOpts::from_query(&q(&[("limit", "4"), ("from", from)])).unwrap();
+            let starts = (0..3).map(|p| (p, if o.newest_first { o.latest_start(0, 10, 3) } else { 0 }, 10)).collect();
+            let v = scan("t", starts, &o, &Masker::default(), |p, at| {
+                let v: Vec<Record> = logs[p as usize].iter().filter(|r| r.offset >= at).cloned().collect();
+                Box::pin(async move { Ok(v) })
+            })
+            .await
+            .unwrap();
+            let parts: std::collections::BTreeSet<i64> =
+                v["records"].as_array().unwrap().iter().map(|r| r["partition"].as_i64().unwrap()).collect();
+            assert_eq!(parts.len(), 3, "{from}: {v}");
+            assert_eq!(v["count"], 4, "{from}");
         }
     }
 

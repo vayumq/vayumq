@@ -94,7 +94,9 @@ Its README covers TLS, SASL, metrics and upgrades.
 - **Scheduled delivery.** Produce to `vayu.schedule` with a `vayu-deliver-after` header and the
   record arrives when due. In a cluster, new partition leaders resume exactly-once delivery from
   replicated intents after a crash or broker pause, within the producer ID expiration window.
-  [Guide](https://vayumq.github.io/guides/scheduled-topics/)
+  A record the target topic would refuse is refused when scheduled. If the target's config changes
+  so that it refuses one later, that record is skipped, logged and counted
+  (`vayu_schedule_undeliverable_total`). [Guide](https://vayumq.github.io/guides/scheduled-topics/)
 - **Postgres CDC.** [VayuMQ Connect](https://github.com/vayumq/connect) streams every committed
   change into topics as Debezium-compatible JSON, exactly once. It runs next to the broker.
   [Moving from `vayu cdc`](docs/cdc.md)

@@ -281,6 +281,8 @@ pub fn resolve(quotas: &[Quota], user: &str, client: &str, key: &str) -> Option<
 #[derive(Default)]
 struct Limiter {
     buckets: HashMap<(&'static str, String, String), (f64, f64, Instant)>, // (rate, tokens, at)
+    /// Bucket count at which idle buckets are swept next.
+    sweep_at: usize,
     muted: HashMap<u64, Instant>,
 }
 
@@ -293,6 +295,12 @@ pub fn record(quotas: &[Quota], key: &'static str, user: &str, client: &str, byt
     let Some((rate, (bu, bc))) = resolve(quotas, user, client, key) else { return Duration::ZERO };
     let now = Instant::now();
     let mut l = LIMITER.lock().unwrap();
+    if l.buckets.len() >= l.sweep_at.max(1024) {
+        // A bucket that refilled is the same as none (a new one starts full): drop those, as
+        // Kafka expires idle quota sensors. Amortized: the next sweep waits for twice as many.
+        l.buckets.retain(|_, (rate, tokens, at)| *tokens + (now - *at).as_secs_f64() * *rate < *rate);
+        l.sweep_at = 2 * l.buckets.len();
+    }
     let b = l.buckets.entry((key, bu, bc)).or_insert((rate, rate, now));
     if b.0 != rate {
         *b = (rate, rate, now); // a changed quota starts afresh
@@ -742,5 +750,19 @@ mod tests {
         fill(&mut st, MAX_RATE_IPS / 2..MAX_RATE_IPS, t2);
         st.take(many(MAX_RATE_IPS), 1.0, t2);
         assert_eq!(st.rates.len(), MAX_RATE_IPS / 2 + 1);
+    }
+
+    /// Kafka removes idle quota sensors (inactiveSensorExpirationTimeSeconds). Before, a client
+    /// rotating its client id under a client-id=<default> quota added a bucket per id for ever.
+    #[test]
+    fn idle_quota_buckets_are_dropped() {
+        let mut entity = Entity::new();
+        entity.insert(CLIENT_ID.into(), None);
+        let quotas = vec![Quota { entity, values: [(PRODUCER_BYTE_RATE.to_string(), 1e9)].into_iter().collect() }];
+        for i in 0..100_000 {
+            record(&quotas, PRODUCER_BYTE_RATE, "User:ANONYMOUS", &format!("rotating-{i}"), 1);
+        }
+        let n = LIMITER.lock().unwrap().buckets.len();
+        assert!(n < 10_000, "{n} buckets retained");
     }
 }

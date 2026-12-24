@@ -630,7 +630,9 @@ async fn start(s: Start) -> anyhow::Result<()> {
         s.audit_log.as_deref().map(audit::Audit::file).transpose()?
     };
     if let Some(audit) = audit {
-        let _ = sec.audit.set(Arc::new(audit));
+        let audit = Arc::new(audit);
+        let _ = schedule::AUDIT.set(audit.clone());
+        let _ = sec.audit.set(audit);
     }
     share::spawn(broker.clone());
     match internal {

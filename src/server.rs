@@ -102,6 +102,9 @@ fn request_bytes() -> Arc<tokio::sync::Semaphore> {
 /// and a connection gets this long to authenticate.
 const MAX_PRE_AUTH_FRAME: usize = 512 << 10;
 const PRE_AUTH_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+/// A started request whose next bytes do not arrive within this closes the connection (Kafka
+/// closes connections idle for connections.max.idle.ms; clients give up after request.timeout.ms, 30 s).
+const BODY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 const TLS_HANDSHAKE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
 /// Kafka listener security protocols (security.protocol).
@@ -318,17 +321,16 @@ where
                 bail!("frame of {len} bytes exceeds limit");
             }
             // The frame's bytes stay reserved until its reply is written.
-            let permit = pool.clone().acquire_many_owned(len as u32).await.expect("invariant: never closed");
-            let mut frame = vec![0u8; len];
-            let body = rd.read_exact(&mut frame);
-            if bounded {
+            // Before login the SASL deadline bounds the whole frame instead.
+            let body = read_body(&mut rd, len, &pool, (!bounded).then_some(BODY_TIMEOUT));
+            let (frame, permit) = if bounded {
                 tokio::time::timeout_at(deadline, body).await.with_context(|| {
                     sess.log_failure("SASL exchange timed out");
                     format!("SASL exchange timed out for {:?}", sess.az.principal)
-                })??;
+                })??
             } else {
-                body.await?;
-            }
+                body.await?
+            };
             let key = if len >= 2 { i16::from_be_bytes([frame[0], frame[1]]) } else { -1 };
             let timer = metrics::RequestTimer::start(key);
             let is_sasl = key == ApiKey::SaslHandshake as i16 || key == ApiKey::SaslAuthenticate as i16;
@@ -375,6 +377,37 @@ where
         writer.await??;
     }
     res
+}
+
+/// Reads a request body of `len` bytes. Request memory is reserved as the buffer grows (doubling,
+/// so at most twice what has arrived), as Kafka's NetworkReceive draws from its MemoryPool while
+/// reading: a client that announces a big frame and sends nothing holds nothing, and one that
+/// sends nothing for `idle` is dropped, which releases what it held.
+async fn read_body<R: AsyncRead + Unpin>(
+    rd: &mut R,
+    len: usize,
+    pool: &Arc<tokio::sync::Semaphore>,
+    idle: Option<std::time::Duration>,
+) -> Result<(Vec<u8>, tokio::sync::OwnedSemaphorePermit)> {
+    let mut frame = Vec::new();
+    let mut permit = pool.clone().acquire_many_owned(0).await.expect("invariant: never closed");
+    while frame.len() < len {
+        if frame.len() == frame.capacity() {
+            let more = (frame.capacity() * 2).max(64 << 10).min(len) - frame.capacity();
+            permit.merge(pool.clone().acquire_many_owned(more as u32).await.expect("invariant: never closed"));
+            frame.reserve_exact(more);
+        }
+        let room = (frame.capacity().min(len) - frame.len()) as u64;
+        let mut part = (&mut *rd).take(room);
+        let n = match idle {
+            Some(t) => tokio::time::timeout(t, part.read_buf(&mut frame)).await.context("request body timed out")??,
+            None => part.read_buf(&mut frame).await?,
+        };
+        if n == 0 {
+            bail!("connection closed inside a request");
+        }
+    }
+    Ok((frame, permit))
 }
 
 /// A throttled response: clients that throttle themselves (KIP-219) get it at once and the
@@ -2375,6 +2408,58 @@ mod tests {
             tokio::time::timeout(std::time::Duration::from_secs(5), Conn::connect(&addr)).await.unwrap().unwrap();
         assert!(!c.metadata(None).await.unwrap().brokers.is_empty());
         println!("SERVED AFTER EMFILE");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Serves plaintext connections of `b` on a local port; returns its address.
+    async fn listen(b: Arc<Broker>, dir: &std::path::Path) -> String {
+        let sec = Arc::new(Security::open(dir, auth::Config::default()).unwrap());
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        tokio::spawn(async move {
+            loop {
+                let (sock, peer) = listener.accept().await.unwrap();
+                let (rd, wr) = sock.into_split();
+                let sess = auth::Session::new(sec.clone(), "User:ANONYMOUS".into(), peer.ip(), 9092, false);
+                tokio::spawn(serve(b.clone(), rd, wr, sess));
+            }
+        });
+        addr
+    }
+
+    /// Kafka's MemoryPool is drawn from as a request's bytes are read, and idle connections close
+    /// (connections.max.idle.ms). Before, each connection that sent only a 100 MiB length
+    /// reserved 100 MiB of the shared request pool for ever: six of them stalled every client.
+    #[tokio::test]
+    async fn connections_that_send_only_a_length_hold_no_request_memory() {
+        let (b, dir) = test_broker("s2-length-only");
+        let addr = listen(b, &dir).await;
+        let mut idle = vec![];
+        for _ in 0..6 {
+            let mut s = tokio::net::TcpStream::connect(&addr).await.unwrap();
+            s.write_all(&(100i32 << 20).to_be_bytes()).await.unwrap(); // length only, then nothing
+            idle.push(s);
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        let mut s = tokio::net::TcpStream::connect(&addr).await.unwrap();
+        s.write_all(&frame(ApiVersionsRequest::default(), 0, 7)).await.unwrap();
+        let answered = tokio::time::timeout(std::time::Duration::from_secs(5), response(&mut s)).await;
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(answered.ok().flatten().map(|r| r.0), Some(7), "ApiVersions answered");
+    }
+
+    /// A request whose body stops arriving is dropped after BODY_TIMEOUT, releasing what it held.
+    #[tokio::test(start_paused = true)]
+    async fn stalled_request_body_closes_the_connection() {
+        let (b, dir) = test_broker("s2-stalled");
+        let addr = listen(b, &dir).await;
+        let mut s = tokio::net::TcpStream::connect(&addr).await.unwrap();
+        s.write_all(&1000i32.to_be_bytes()).await.unwrap();
+        s.write_all(&[0; 10]).await.unwrap();
+        let start = tokio::time::Instant::now();
+        let mut buf = [0u8; 1];
+        assert_eq!(s.read(&mut buf).await.unwrap(), 0, "closed by the broker");
+        assert!(start.elapsed() >= BODY_TIMEOUT);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -512,6 +512,37 @@ async fn retention_deletes_segments_and_moves_log_start() {
     fs::remove_dir_all(&dir).unwrap();
 }
 
+/// UnifiedLog.truncateTo resets the recovery point under the log lock. `checkpoint` captures
+/// under the log lock, then fsyncs and writes without it; a follower truncation in between used
+/// to let the stale checkpoint land (its guard compared offsets, and truncation lowers them). After
+/// a crash the log resumed inside a different batch: offsets 1..4 lost, the log end past garbage.
+#[tokio::test]
+async fn checkpoint_captured_before_a_truncation_is_not_written() {
+    let dir = tmpdir("ckpt-truncated");
+    let p = Arc::new(Partition::open(&dir, cfg(1 << 20)).unwrap());
+    for _ in 0..3 {
+        append(&p, &batch(-1, -1, -1, 1, 100)).await.unwrap();
+    }
+    let (key, stale, _) = p.capture_checkpoint().unwrap();
+    p.truncate_to(1).unwrap(); // a diverged tail; the new leader's batches are bigger
+    for _ in 0..4 {
+        append(&p, &batch(-1, -1, -1, 3, 100)).await.unwrap();
+    }
+    p.write_checkpoint(key, &stale).unwrap(); // checkpoint() resumes after its fsync
+    let end = p.log.lock().unwrap().next;
+    drop(p);
+    let p = Partition::open(&dir, cfg(1 << 20)).unwrap(); // crash + restart
+    let (_, data) = p.read_upto(0, 1 << 20, true, Upto::End).unwrap();
+    let mut offsets = vec![];
+    let mut at = 0;
+    while at + HEADER <= data.len() {
+        offsets.push(i64_at(&data, at));
+        at += 12 + i32_at(&data, at + 8) as usize;
+    }
+    assert_eq!((p.log.lock().unwrap().next, offsets), (end, vec![0, 1, 4, 7, 10]));
+    fs::remove_dir_all(&dir).unwrap();
+}
+
 #[tokio::test]
 async fn recovery_scans_only_after_checkpoint() {
     let dir = tmpdir("ckpt");
@@ -1211,7 +1242,7 @@ async fn standalone_metrics_report_lag_and_health() {
         )
         .await
         .unwrap();
-    b.groups.offsets().txn_commit(12, "pending", vec![commit("metrics-test", 0, 1)]).await.unwrap();
+    b.groups.offsets().txn_commit(12, 0, "pending", vec![commit("metrics-test", 0, 1)]).await.unwrap();
     drop(crate::metrics::RequestTimer::start(ApiKey::Produce as i16));
     let running = prometheus(&b, Duration::from_secs(5), 123).await.unwrap();
     check_dashboard(&running);
@@ -2032,7 +2063,7 @@ mod replication {
         l.note_fetch(&fetch(3, 0, 5, 0)).unwrap(); // caught up as it fetched...
         lead(&l, 2).await; // ...and the producer moved on
         l.note_fetch(&fetch(2, 0, 7, 0)).unwrap();
-        assert_eq!(hw(&l), 7);
+        assert_eq!(hw(&l), 5, "3 is about to join: the high watermark waits for it");
         assert_eq!(l.isr_proposal(Instant::now()), Some((0, 1, vec![1, 2, 3])));
         // A follower whose last fetch was long ago (a node that died) does not join.
         let l = part("repl-isr-stale", "1");
@@ -2187,6 +2218,84 @@ mod replication {
         }
         assert_eq!(store.alloc_producer_id().unwrap(), 1 << 40, "node 1's producer ids");
     }
+
+    /// Partition.maybeIncrementLeaderHW with maximalIsr: while an ISR expansion is in flight the
+    /// high watermark waits for the joining replica. Before, it moved on the committed ISR alone
+    /// and the controller then committed an ISR member that lacked acknowledged records.
+    #[tokio::test]
+    async fn hw_waits_for_pending_isr_expansion() {
+        let l = part("repl-maximal-expand", "1");
+        l.set_state(1, &st(Role::Leader, 0, 1, &[1]), None).unwrap();
+        lead(&l, 1).await;
+        l.note_fetch(&fetch(2, 0, 1, 0)).unwrap();
+        assert_eq!(l.isr_proposal(Instant::now()), Some((0, 1, vec![1, 2])));
+        lead(&l, 5).await; // 2 stalls; writes go on
+        assert_eq!(hw(&l), 1, "the joining replica holds the high watermark");
+        l.set_state(1, &st(Role::Leader, 0, 2, &[1, 2]), None).unwrap();
+        assert_eq!(hw(&l), 1, "committed ISR member 2 is at 1");
+        l.note_fetch(&fetch(2, 0, 6, 0)).unwrap();
+        assert_eq!(hw(&l), 6);
+    }
+
+    /// Kafka's shouldWaitForReplicaToJoinIsr: a caught-up replica about to join holds the high
+    /// watermark before its expansion is sent (the ISR check runs on a timer here, and writes in
+    /// between must not pass the joiner).
+    #[tokio::test]
+    async fn hw_waits_for_replica_about_to_join() {
+        let l = part("repl-maximal-tick", "1");
+        l.set_state(1, &st(Role::Leader, 0, 1, &[1]), None).unwrap();
+        lead(&l, 1).await;
+        l.note_fetch(&fetch(2, 0, 1, 0)).unwrap();
+        lead(&l, 3).await;
+        assert_eq!(hw(&l), 1);
+        assert_eq!(l.isr_proposal(Instant::now()), Some((0, 1, vec![1, 2])));
+    }
+
+    /// PendingShrinkIsr.maximalIsr is the old ISR: with one proposal that drops a lagging member
+    /// and adds a caught-up one, the high watermark waits for both until it commits.
+    #[tokio::test]
+    async fn hw_waits_for_shrink_and_expand_in_one_proposal() {
+        let l = part("repl-maximal-both", "1");
+        l.set_state(1, &st(Role::Leader, 0, 1, &[1, 2]), None).unwrap();
+        lead(&l, 2).await;
+        l.note_fetch(&fetch(2, 0, 1, 0)).unwrap();
+        l.note_fetch(&fetch(3, 0, 1, 0)).unwrap();
+        l.log.lock().unwrap().repl.as_mut().unwrap().followers.get_mut(&2).unwrap().caught_up =
+            Instant::now() - REPLICA_LAG_MAX - Duration::from_secs(1);
+        l.note_fetch(&fetch(3, 0, 2, 0)).unwrap();
+        assert_eq!(l.isr_proposal(Instant::now()), Some((0, 1, vec![1, 3])));
+        lead(&l, 2).await;
+        l.note_fetch(&fetch(3, 0, 4, 0)).unwrap();
+        assert_eq!(hw(&l), 1, "2 is still in the committed ISR");
+        l.set_state(1, &st(Role::Leader, 0, 2, &[1, 3]), None).unwrap();
+        assert_eq!(hw(&l), 4);
+    }
+
+    /// Partition.handleAlterPartitionError: INELIGIBLE_REPLICA means the change was not applied,
+    /// so the leader goes back to the committed ISR; any other answer (or none) waits for
+    /// metadata, and the same change is sent again after the retry time.
+    #[tokio::test]
+    async fn refused_isr_expansion_releases_the_high_watermark() {
+        let l = part("repl-maximal-refused", "1");
+        l.set_state(1, &st(Role::Leader, 0, 1, &[1]), None).unwrap();
+        lead(&l, 1).await;
+        l.note_fetch(&fetch(2, 0, 1, 0)).unwrap();
+        assert_eq!(l.isr_proposal(Instant::now()), Some((0, 1, vec![1, 2])));
+        // 2 stops fetching: no longer about to join, but the change is in flight.
+        l.log.lock().unwrap().repl.as_mut().unwrap().followers.get_mut(&2).unwrap().last_fetch =
+            Instant::now() - JOIN_FETCH_AGE - Duration::from_secs(1);
+        lead(&l, 2).await;
+        assert_eq!(hw(&l), 1);
+        let retry = Instant::now() + ALTER_RETRY + Duration::from_secs(1);
+        assert_eq!(l.isr_proposal(retry), Some((0, 1, vec![1, 2])), "unanswered: the same change again");
+        l.isr_refused(0, 1, &[1, 2], 108); // INVALID_UPDATE_VERSION
+        assert_eq!(hw(&l), 1, "may have been applied: wait for metadata");
+        l.isr_refused(0, 0, &[1, 2], 107); // INELIGIBLE_REPLICA, for an older partition epoch
+        assert_eq!(hw(&l), 1, "an older partition epoch says nothing about this one");
+        l.isr_refused(0, 1, &[1, 2], 107);
+        assert_eq!(hw(&l), 3);
+        assert_eq!(l.isr_proposal(retry + ALTER_RETRY), None);
+    }
 }
 
 /// Partition.deleteRecordsOnLeader (UnifiedLogTest.testLogStartOffsetMovementDeletesSnapshots,
@@ -2301,4 +2410,48 @@ fn flush_configs_validate_like_kafka() {
     assert!(validate_config("flush.ms", "-1").is_err());
     assert!(validate_config("flush.ms", "1s").is_err());
     assert!(!LogConfig::new(&BTreeMap::new()).ack_before_fsync(), "fsync before ack is the default");
+}
+
+/// ReplicaManager.handleProduceAppend: transactional batches of more than one (producer id,
+/// epoch) in one Produce are refused whole (InvalidPidMappingException). Before, every partition
+/// was verified as the last batch's producer, so a batch of another producer id was appended
+/// with an open transaction no coordinator knew, and that partition's LSO never moved again.
+#[tokio::test]
+async fn transactional_produce_with_two_producers_is_refused() {
+    use kafka_protocol::protocol::StrBytes;
+    const INVALID_PRODUCER_ID_MAPPING: i16 = 49;
+    let dir = tmpdir("txn-two-pids");
+    let b = broker(&dir);
+    b.store.create_topic("t", 2).unwrap();
+    let az = crate::auth::Authz {
+        sec: Arc::new(crate::auth::Security::disabled()),
+        principal: "User:ANONYMOUS".into(),
+        host: "h".into(),
+    };
+    let init = InitProducerIdRequest::default()
+        .with_transactional_id(Some(StrBytes::from_static_str("tx").into()))
+        .with_transaction_timeout_ms(60_000);
+    let r = crate::txn::init_producer_id(&b, init, 5, &az).await;
+    assert_eq!(r.error_code, 0);
+    let (pid, epoch) = (r.producer_id.0, r.producer_epoch);
+    let req = |batches: Vec<(i32, Vec<u8>)>| {
+        let batches = batches.into_iter().map(|(p, x)| (p, Bytes::from(x))).collect();
+        crate::client::produce_request("t", batches, -1)
+            .with_transactional_id(Some(StrBytes::from_static_str("tx").into()))
+    };
+    let checks = |r| {
+        let b = b.clone();
+        async move {
+            let out = crate::txn::verify_produce(&b, &r, 12).await;
+            [0, 1].map(|p| out.get(&("t".to_string(), p)).map(|r| r.map(|g| g.is_some())))
+        }
+    };
+    // Another producer id, and the same id at another epoch: the whole request is refused.
+    for other in [txn_batch(999_999, 0, 0, 1, now_ms()), txn_batch(pid, epoch + 5, 0, 1, now_ms())] {
+        let r = req(vec![(0, other), (1, txn_batch(pid, epoch, 0, 1, now_ms()))]);
+        assert_eq!(checks(r).await, [Some(Err(INVALID_PRODUCER_ID_MAPPING)); 2]);
+    }
+    let r = req(vec![(0, txn_batch(pid, epoch, 0, 1, now_ms())), (1, txn_batch(pid, epoch, 0, 1, now_ms()))]);
+    assert_eq!(checks(r).await, [Some(Ok(true)); 2]);
+    let _ = fs::remove_dir_all(&dir);
 }

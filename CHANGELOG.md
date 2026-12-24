@@ -55,6 +55,37 @@ All notable changes to VayuMQ are listed here. The format follows
   snapshot ([docs/cdc.md](docs/cdc.md)). `__vayu_cdc_connectors` and `__vayu_cdc_state` stay
   readable, and the broker refuses produce, DeleteTopics and DeleteRecords on them.
 
+### Fixed
+
+- Replication: while a replica was joining the ISR, the leader's high watermark did not wait
+  for it, so acknowledged records could be lost if the leader then failed.
+- Storage: a recovery checkpoint taken just before a follower truncated its log could still be
+  written after it, so a crash then could lose records or leave a corrupt log.
+- Transactions: a late abort marker from an earlier transaction could drop the consumer offsets
+  that the next transaction of the same producer had committed.
+- Compaction: a compressed batch with a wrong record length, which produce accepts, made the
+  cleaner panic and stop compacting every partition after it. Such a partition is now logged and
+  skipped, and the others are still compacted.
+- A few connections that sent only the length of a large request held the shared request memory
+  for ever and stalled every client. Request memory is now reserved as bytes arrive, and a request
+  that stops arriving for 30 seconds closes its connection.
+- Share groups: after a topic was deleted and created again, its share partitions kept the old
+  topic's position, so consumers got errors and skipped the new topic's first records.
+- Transactions: a transactional produce whose batches carried more than one producer id or epoch
+  was checked against the last one only, which could leave a transaction open for ever and stop
+  read_committed consumers. Such a request is now refused, as Kafka does.
+- Scheduled delivery: a scheduled record that its target topic refused (no key on a compacted
+  topic, too large) stopped its schedule partition for good. Such records are now refused when
+  scheduled, and one the target refuses later is skipped, logged, audited and counted in
+  `vayu_schedule_undeliverable_total`.
+- Quotas: a client that changed its client id on every connection under a default client-id
+  quota grew broker memory without limit. Idle quota buckets are now dropped.
+- HTTP Proxy: requests forwarded to another node were checked against ACLs as host 127.0.0.1,
+  so host-based ACLs did not apply. The client's address now goes with them.
+- Group and transaction coordinators: a write that started before leadership of its partition
+  moved away and back could be acknowledged and then lost. Coordinator writes are now refused
+  outside the leader epoch the partition was loaded in.
+
 ## [0.4.0] - 2026-12-20
 
 Operations release: rack awareness and reading from the nearest replica, controlled shutdown,
@@ -103,6 +134,8 @@ tested under load.
 
 ### Fixed
 
+- Console: the newest (or oldest) messages of a topic with several partitions, without a filter,
+  showed only the first partition.
 - Share groups: when a share coordinator was down or moving, a failed write of a share
   partition's state after a lock expired or a member left was not retried, so the stored
   state (what a new leader loads and `kafka-share-groups.sh --describe` shows) could stay

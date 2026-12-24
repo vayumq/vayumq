@@ -217,6 +217,11 @@ fn record(r: &mut impl BufRead) -> Result<Rec, i16> {
     Ok(Rec { ts_delta, offset_delta, has_key: key >= 0 })
 }
 
+/// DefaultRecord.readFrom(ByteBuffer): a record body after its length parses and fills exactly `body`.
+pub(super) fn record_fits(mut body: &[u8]) -> bool {
+    record(&mut body).is_ok() && body.is_empty()
+}
+
 fn byte(r: &mut impl BufRead) -> Result<u8, i16> {
     let b = *r.fill_buf().map_err(|_| UNKNOWN_SERVER_ERROR)?.first().ok_or(INVALID_RECORD)?;
     r.consume(1);

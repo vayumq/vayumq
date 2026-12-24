@@ -755,6 +755,13 @@ fn write_schedule(s: &mut String, pending: usize) {
         "Scheduled records delivered to their target topic.",
         vec![(String::new(), schedule::DELIVERED.load(Relaxed).to_string())],
     );
+    family(
+        s,
+        "vayu_schedule_undeliverable_total",
+        "counter",
+        "Scheduled records skipped because their target topic refused them.",
+        vec![(String::new(), schedule::UNDELIVERABLE.load(Relaxed).to_string())],
+    );
 }
 
 fn write_workers(s: &mut String, node: i32, meta: Option<&Meta>) {
@@ -952,7 +959,7 @@ mod tests {
             isr: vec![owner, peer],
         };
         assert!(coordinator(&b, &m).is_none());
-        b.groups.set_sink(std::sync::Arc::new(|_, _| Box::pin(async { Ok(()) })));
+        b.groups.set_sink(std::sync::Arc::new(|_, _, _| Box::pin(async { Ok(()) })));
         b.groups.load(0, &[], 0);
         assert!(coordinator(&b, &m).is_none());
         b.store.set_replica_state(OFFSETS_TOPIC, 0, owner, &state).unwrap();

@@ -325,7 +325,7 @@ impl Store {
             // Stop in-flight appends and checkpoints from writing into the dir (or a recreated one).
             p.log.lock().unwrap().deleted = true;
             p.readable.notify_waiters(); // waiting fetches answer now, not at their deadline
-            *p.ckpt.lock().unwrap() = (i64::MAX, i64::MAX);
+            *p.ckpt.lock().unwrap() = (i64::MAX, i64::MAX, i64::MAX);
             fs::remove_dir_all(self.dir.join(format!("{name}-{i}")))?;
         }
         Ok(())
@@ -986,6 +986,22 @@ impl Store {
 
 #[cfg(test)]
 mod tests;
+
+/// Checks for the scheduler (schedule.rs), which appends to topics on behalf of clients.
+impl Store {
+    /// The error a produce of `batch` to `topic` gets from record validation (Kafka's
+    /// LogValidator, under the topic's current config); Ok if the topic is not here.
+    pub fn check_append(&self, topic: &str, batch: &[u8]) -> Result<(), i16> {
+        let Some(p) = self.partition(topic, 0) else { return Ok(()) };
+        let cfg = p.log.lock().unwrap().cfg.clone();
+        validate::batch(batch, &cfg, now_ms()).map(|_| ())
+    }
+
+    /// The topic's max.message.bytes, if it is here.
+    pub fn max_message_bytes(&self, topic: &str) -> Option<u64> {
+        Some(self.partition(topic, 0)?.log.lock().unwrap().cfg.max_message_bytes)
+    }
+}
 
 /// Reads for share groups (share.rs), which acquire records on the partition leader.
 impl Store {

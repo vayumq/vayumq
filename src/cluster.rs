@@ -1579,12 +1579,20 @@ pub fn run(b: Arc<Broker>, listener: tokio::net::TcpListener, sec: Arc<crate::au
         let mut last_save = Instant::now();
         loop {
             for (topic, partition, leader_epoch, epoch, isr) in b2.store.isr_proposals() {
-                let c = c2.clone();
-                let cmd = Cmd::AlterIsr { topic, partition, leader: c.me, leader_epoch, epoch, isr };
+                let (b, c) = (b2.clone(), c2.clone());
+                let cmd = Cmd::AlterIsr {
+                    topic: topic.clone(),
+                    partition,
+                    leader: c.me,
+                    leader_epoch,
+                    epoch,
+                    isr: isr.clone(),
+                };
                 tokio::spawn(async move {
                     tracing::info!("ISR change: {cmd}");
                     if let Err((code, msg)) = c.propose(cmd).await {
                         tracing::info!("ISR change refused: {code} {msg}");
+                        b.store.isr_refused(&topic, partition, leader_epoch, epoch, &isr, code);
                     }
                 });
             }
@@ -1780,6 +1788,10 @@ async fn handle(b: &Arc<Broker>, c: &Arc<Cluster>, kind: u8, body: Vec<u8>) -> i
 #[derive(serde::Serialize, serde::Deserialize)]
 pub struct ForwardHeader {
     pub principal: String,
+    /// The client's address, for host-based ACLs (EnvelopeRequest.client_host_address). Absent
+    /// from 0.4 nodes and the console: 127.0.0.1, as before.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host: Option<std::net::IpAddr>,
 }
 
 /// rpc::FORWARD: run one Kafka request as `principal`, as the client listener would.
@@ -1788,18 +1800,25 @@ async fn forwarded(b: &Arc<Broker>, sec: Arc<crate::auth::Security>, body: Vec<u
     let head = body.get(4..4usize.saturating_add(n)).ok_or_else(|| io::Error::other("short forward header"))?;
     let h: ForwardHeader = serde_json::from_slice(head).map_err(io::Error::other)?;
     let frame = bytes::Bytes::from(body).slice(4 + n..);
-    let sess = crate::auth::Session::new(sec, h.principal, std::net::Ipv4Addr::LOCALHOST.into(), b.port, false);
+    let host = h.host.unwrap_or(std::net::Ipv4Addr::LOCALHOST.into());
+    let sess = crate::auth::Session::new(sec, h.principal, host, b.port, false);
     let reply = crate::server::handle(b, &sess, crate::share::next_conn_id(), frame).await.map_err(io::Error::other)?;
     reply.await.and_then(|frame| frame.forwarded(b)).map_err(io::Error::other)
 }
 
 /// A Kafka-protocol connection to node `id` that runs every request there as `principal`, over
 /// the internal port (rpc::FORWARD): what `client::Conn` speaks, without a client listener or
-/// credentials. One request at a time, like the console's use of a connection.
-pub async fn forward_conn(c: &Cluster, id: i32, principal: &str) -> anyhow::Result<crate::client::Conn> {
+/// credentials. One request at a time, like the console's use of a connection. `host`: the
+/// client's address, which host-based ACLs see there.
+pub async fn forward_conn(
+    c: &Cluster,
+    id: i32,
+    principal: &str,
+    host: Option<std::net::IpAddr>,
+) -> anyhow::Result<crate::client::Conn> {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let addr = c.addr_of(id).ok_or_else(|| anyhow::anyhow!("no internal address for node {id}"))?;
-    let head = serde_json::to_vec(&ForwardHeader { principal: principal.to_string() })?;
+    let head = serde_json::to_vec(&ForwardHeader { principal: principal.to_string(), host })?;
     let (ours, theirs) = tokio::io::duplex(1 << 16);
     let (mut rd, mut wr) = tokio::io::split(ours);
     tokio::spawn(async move {
@@ -2025,10 +2044,11 @@ pub enum Records {
     Snapshot(Vec<u8>),
 }
 
-/// Cluster mode: where a coordinator's records go instead of its local file. Resolves once they
-/// are durable on the in-sync replicas.
+/// Cluster mode: where a coordinator's records go instead of its local file: (partition, leader
+/// epoch it was loaded in, records). Resolves once they are durable on the in-sync replicas;
+/// refused if the partition's leader epoch is no longer that one.
 pub type Sink =
-    Arc<dyn Fn(i32, Records) -> std::pin::Pin<Box<dyn Future<Output = io::Result<()>> + Send>> + Send + Sync>;
+    Arc<dyn Fn(i32, i32, Records) -> std::pin::Pin<Box<dyn Future<Output = io::Result<()>> + Send>> + Send + Sync>;
 
 /// The coordinator partition of a group or transactional id among `n`: Kafka's
 /// `Utils.abs(key.hashCode()) % n` (GroupCoordinatorService.partitionFor,
@@ -2050,7 +2070,7 @@ const SNAPSHOT_BATCH: usize = 512 << 10;
 /// snapshot restates state already in the log, so it changes nothing.
 pub(crate) fn sink(b: &Arc<Broker>, topic: &'static str) -> Sink {
     let weak = Arc::downgrade(b);
-    Arc::new(move |p, records| {
+    Arc::new(move |p, epoch, records| {
         let weak = weak.clone();
         Box::pin(async move {
             let b = weak.upgrade().ok_or_else(|| io::Error::other("shutting down"))?;
@@ -2073,7 +2093,7 @@ pub(crate) fn sink(b: &Arc<Broker>, topic: &'static str) -> Sink {
                 )
                 .map_err(io::Error::other)?;
                 let (base, end, epoch) =
-                    b.store.append_internal(topic, p, &batch, next, timeout).await.map_err(failed)?;
+                    b.store.append_internal(topic, p, &batch, next, Some(epoch), timeout).await.map_err(failed)?;
                 first.get_or_insert((base, epoch));
                 next = Some(end);
             }
@@ -2548,7 +2568,7 @@ pub(crate) mod tests {
         let start = b.store.share_log_start(OFFSETS_TOPIC, 0).unwrap();
         assert!(start > 250, "log start {start}");
         b.groups.unload(0);
-        b.groups.load(0, &load_frames(&b, OFFSETS_TOPIC, 0).unwrap(), 4);
+        b.groups.load(0, &load_frames(&b, OFFSETS_TOPIC, 0).unwrap(), 3);
         let o = b.groups.offsets();
         assert_eq!(o.all("g"), [("t".into(), 0, c(299)), ("t".into(), 1, c(598))]);
         assert!(o.groups(0).iter().all(|(g, _)| g == "g"));
@@ -2559,7 +2579,7 @@ pub(crate) mod tests {
         o.delete_group("g").await.unwrap();
         assert!(b.store.share_log_start(OFFSETS_TOPIC, 0).unwrap() > before);
         b.groups.unload(0);
-        b.groups.load(0, &load_frames(&b, OFFSETS_TOPIC, 0).unwrap(), 5);
+        b.groups.load(0, &load_frames(&b, OFFSETS_TOPIC, 0).unwrap(), 3);
         assert!(b.groups.offsets().groups(0).is_empty());
         std::fs::remove_dir_all(dir).unwrap();
     }
@@ -2659,5 +2679,89 @@ pub(crate) mod tests {
         for bad in ["1@h1", "x@h:1", "1@h:1,1@h:2", "h:1", "-1@h:1", "1@h:99999"] {
             assert!(parse_peers(bad).is_err(), "{bad}");
         }
+    }
+
+    /// Kafka's EnvelopeRequest carries client_host_address, and the forwarded request is
+    /// authorized with it. Before, a request the HTTP proxy forwarded to another node was checked
+    /// as host 127.0.0.1: an ACL allowing only 127.0.0.1 let any client through.
+    #[tokio::test]
+    async fn forwarded_requests_keep_the_client_address() {
+        use crate::auth::acl;
+        use bytes::BufMut;
+        use kafka_protocol::messages::*;
+        use kafka_protocol::protocol::{Decodable, Encodable, StrBytes};
+        let dir = std::env::temp_dir().join(format!("vayu-forward-host-{}", uuid::Uuid::new_v4()));
+        let b = Arc::new(Broker { cluster: None, ..broker(&dir) });
+        b.store.create_topic("t", 1).unwrap();
+        let only_local = acl::Acl {
+            resource_type: acl::TOPIC,
+            name: "t".into(),
+            pattern: acl::LITERAL,
+            principal: "User:alice".into(),
+            host: "127.0.0.1".into(),
+            operation: acl::DESCRIBE,
+            permission: acl::ALLOW,
+        };
+        std::fs::write(dir.join(crate::auth::ACLS_FILE), serde_json::to_vec(&[only_local]).unwrap()).unwrap();
+        let cfg = crate::auth::Config { authorizer: true, ..Default::default() };
+        let sec = Arc::new(crate::auth::Security::open(&dir, cfg).unwrap());
+        let topic_error = |host: &'static str| {
+            let (b, sec) = (b.clone(), sec.clone());
+            async move {
+                let mut f = bytes::BytesMut::new();
+                RequestHeader::default()
+                    .with_request_api_key(ApiKey::Metadata as i16)
+                    .with_request_api_version(12)
+                    .with_correlation_id(1)
+                    .encode(&mut f, 2)
+                    .unwrap();
+                let topic = metadata_request::MetadataRequestTopic::default()
+                    .with_name(Some(StrBytes::from_static_str("t").into()));
+                MetadataRequest::default().with_topics(Some(vec![topic])).encode(&mut f, 12).unwrap();
+                let head = format!(r#"{{"principal":"User:alice","host":"{host}"}}"#);
+                let mut body = bytes::BytesMut::new();
+                body.put_u32(head.len() as u32);
+                body.put_slice(head.as_bytes());
+                body.put_slice(&f);
+                let reply = forwarded(&b, sec, body.to_vec()).await.unwrap();
+                let mut r = bytes::Bytes::from(reply).slice(4..);
+                ResponseHeader::decode(&mut r, 1).unwrap();
+                MetadataResponse::decode(&mut r, 12).unwrap().topics[0].error_code
+            }
+        };
+        assert_eq!(topic_error("127.0.0.1").await, 0);
+        assert_eq!(topic_error("10.1.2.3").await, 29, "TOPIC_AUTHORIZATION_FAILED from another host");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Kafka's CoordinatorRuntime fences a write by the epoch the coordinator was loaded in. A
+    /// commit that passed the check under the state loaded in epoch 3 must not be appended (and
+    /// acknowledged, and applied to that discarded state) once the leader is in epoch 4: the
+    /// state loaded in epoch 4 never sees it and its next snapshot drops it from the log.
+    #[tokio::test]
+    async fn coordinator_writes_are_fenced_by_the_loaded_epoch() {
+        use crate::group::offsets::Committed;
+        let dir = std::env::temp_dir().join(format!("vayu-coord-fence-{}", Uuid::new_v4()));
+        let b = Arc::new(broker(&dir));
+        b.store.create_topic(OFFSETS_TOPIC, 1).unwrap();
+        let mut state =
+            ReplicaState { role: Role::Leader, leader_epoch: 3, partition_epoch: 3, replicas: vec![2], isr: vec![2] };
+        b.store.set_replica_state(OFFSETS_TOPIC, 0, 2, &state).unwrap();
+        b.groups.set_sink(sink(&b, OFFSETS_TOPIC));
+        b.groups.load(0, &[], 3);
+        let c = |offset| Committed { offset, leader_epoch: -1, metadata: String::new(), topic_id: None };
+        b.groups.offsets().commit("g", vec![("t".into(), 0, c(1))]).await.unwrap();
+        // Leadership moved away and back: epoch 4, not loaded yet.
+        state.leader_epoch = 4;
+        state.partition_epoch = 4;
+        b.store.set_replica_state(OFFSETS_TOPIC, 0, 2, &state).unwrap();
+        let end = || b.store.follower_position(OFFSETS_TOPIC, 0).unwrap().0;
+        let before = end();
+        assert!(b.groups.offsets().commit("g", vec![("t".into(), 0, c(2))]).await.is_err(), "stale commit fenced");
+        assert_eq!(end(), before, "nothing appended");
+        b.groups.load(0, &load_frames(&b, OFFSETS_TOPIC, 0).unwrap(), 4);
+        b.groups.offsets().commit("g", vec![("t".into(), 0, c(3))]).await.unwrap();
+        assert_eq!(b.groups.offsets().get("g", "t", 0), Some(c(3)));
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }

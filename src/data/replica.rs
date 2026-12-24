@@ -35,6 +35,7 @@ pub const NOT_ENOUGH_REPLICAS: i16 = 19;
 pub const NOT_ENOUGH_REPLICAS_AFTER_APPEND: i16 = 20;
 pub const FENCED_LEADER_EPOCH: i16 = 74;
 pub const UNKNOWN_LEADER_EPOCH: i16 = 75;
+const INELIGIBLE_REPLICA: i16 = 107;
 
 /// A follower drops out of the ISR when it has not caught up to the leader's log end for this
 /// long (Kafka replica.lag.time.max.ms, default 30 s). Dead brokers leave sooner: the controller
@@ -42,9 +43,9 @@ pub const UNKNOWN_LEADER_EPOCH: i16 = 75;
 // Limit: fixed 10 s, a topic/broker setting if someone needs to tune it
 pub const REPLICA_LAG_MAX: Duration = Duration::from_secs(10);
 /// An ISR change proposed to the controller and not seen in metadata yet is retried after this.
-const ALTER_RETRY: Duration = Duration::from_secs(5);
+pub(super) const ALTER_RETRY: Duration = Duration::from_secs(5);
 /// A follower joins the ISR only on a fetch at most this old (a live one long-polls every 0.5 s).
-const JOIN_FETCH_AGE: Duration = Duration::from_secs(2);
+pub(super) const JOIN_FETCH_AGE: Duration = Duration::from_secs(2);
 const EPOCHS: &str = "leader-epoch-checkpoint";
 /// Last known high watermark of every replicated partition (Kafka's replication-offset-checkpoint).
 const HW_FILE: &str = "replication-offset-checkpoint";
@@ -84,11 +85,27 @@ pub(super) struct Repl {
     pub(super) followers: HashMap<i32, Follower>,
     /// When the last ISR change was proposed; cleared once metadata shows a new partition epoch.
     alter_pending: Option<Instant>,
+    /// The ISR change in flight (PendingExpandIsr / PendingShrinkIsr): until metadata shows a new
+    /// partition epoch or the controller refuses it, the high watermark waits for its members too.
+    proposed: Option<Vec<i32>>,
     /// Metadata has given this partition a role since the process started.
     assigned: bool,
 }
 
 impl Repl {
+    /// Leader: a replica outside the ISR that is caught up and still fetching (isFollowerInSync:
+    /// at the high watermark as of its fetch and past the start of this leader's epoch; isCaughtUp:
+    /// not lagging, so a member just shrunk out for lag neither holds the high watermark nor
+    /// rejoins at once).
+    fn can_join(&self, id: i32, f: &Follower, now: Instant) -> bool {
+        !self.isr.contains(&id)
+            && f.leo >= 0
+            && now - f.caught_up <= REPLICA_LAG_MAX
+            && f.leo >= f.hw_then
+            && f.leo >= self.leader_epoch_start
+            && now - f.last_fetch <= JOIN_FETCH_AGE // still fetching: not a dead node's last word
+    }
+
     /// A cluster partition before metadata says anything: serves nothing.
     pub(super) fn offline(me: i32) -> Repl {
         Repl {
@@ -101,6 +118,7 @@ impl Repl {
             replicas: vec![],
             followers: HashMap::new(),
             alter_pending: None,
+            proposed: None,
             assigned: false,
         }
     }
@@ -113,7 +131,7 @@ pub(super) struct Follower {
     /// Its log start as of its last fetch, -1 until then (Replica.logStartOffset).
     log_start: i64,
     pub(super) caught_up: Instant,
-    last_fetch: Instant,
+    pub(super) last_fetch: Instant,
     leader_leo_then: i64,
     hw_then: i64,
 }
@@ -163,9 +181,16 @@ impl Log {
         match &self.repl {
             None => self.hw = self.hw.max(self.durable),
             Some(r) if r.role == Role::Leader && r.isr.len() >= self.cfg.min_isr => {
+                // Partition.maybeIncrementLeaderHW: every member of the maximal ISR (committed
+                // ISR plus a change in flight; a shrink keeps the old members until it commits)
+                // and every replica about to join (shouldWaitForReplicaToJoinIsr).
+                let now = Instant::now();
+                let joining = r.followers.iter().filter(|(id, f)| r.can_join(**id, f, now)).map(|(id, _)| id);
                 let lowest = r
                     .isr
                     .iter()
+                    .chain(r.proposed.iter().flatten())
+                    .chain(joining)
                     .filter(|id| **id != r.me)
                     .map(|id| r.followers.get(id).map_or(-1, |f| f.leo))
                     .fold(self.durable, i64::min);
@@ -342,8 +367,9 @@ impl Partition {
             }
         }
         repl.replicas = st.replicas.clone();
-        if repl.partition_epoch != st.partition_epoch {
+        if new_term || repl.partition_epoch != st.partition_epoch {
             repl.alter_pending = None;
+            repl.proposed = None;
         }
         (repl.role, repl.leader_epoch, repl.partition_epoch) = (st.role, st.leader_epoch, st.partition_epoch);
         repl.isr = st.isr.clone();
@@ -438,6 +464,13 @@ impl Partition {
         if r.alter_pending.is_some_and(|t| now - t < ALTER_RETRY) {
             return None;
         }
+        // Unanswered: it may still commit, so send the same change again rather than a new one
+        // (AlterPartitionManager retries the in-flight request until it gets an answer).
+        if let Some(isr) = r.proposed.clone() {
+            let out = (r.leader_epoch, r.partition_epoch, isr);
+            log.repl.as_mut().expect("invariant: checked above").alter_pending = Some(now);
+            return Some(out);
+        }
         // An ISR member that has not fetched yet keeps its place for the lag time (Replica.isCaughtUp
         // with lastCaughtUpTime from makeLeader), instead of being shrunk out at the first tick.
         let in_sync =
@@ -451,13 +484,7 @@ impl Partition {
             // Caught up means at the high watermark *when its fetch arrived* (Kafka checks in
             // updateFollowerFetchState): compared with the high watermark now, a follower of a
             // partition taking writes would almost never be seen caught up on a tick.
-            .filter(|(id, f)| {
-                !r.isr.contains(id)
-                    && f.leo >= 0
-                    && f.leo >= f.hw_then
-                    && f.leo >= r.leader_epoch_start
-                    && now - f.last_fetch <= JOIN_FETCH_AGE // still fetching: not a dead node's last word
-            })
+            .filter(|(id, f)| r.can_join(**id, f, now))
             .map(|(id, _)| *id)
             .collect();
         joining.sort();
@@ -465,9 +492,29 @@ impl Partition {
         if isr == r.isr {
             return None;
         }
-        let out = (r.leader_epoch, r.partition_epoch, isr);
-        log.repl.as_mut().expect("invariant: checked above").alter_pending = Some(now);
+        let out = (r.leader_epoch, r.partition_epoch, isr.clone());
+        let repl = log.repl.as_mut().expect("invariant: checked above");
+        (repl.alter_pending, repl.proposed) = (Some(now), Some(isr));
         Some(out)
+    }
+
+    /// The controller refused an ISR change. Only INELIGIBLE_REPLICA says it was not applied and
+    /// never will be: back to the committed ISR (Partition.handleAlterPartitionError). Any other
+    /// answer waits for metadata.
+    pub(super) fn isr_refused(&self, leader_epoch: i32, partition_epoch: i32, isr: &[i32], code: i16) {
+        let mut log = self.log.lock().unwrap();
+        let Some(r) = log.repl.as_mut() else { return };
+        if code != INELIGIBLE_REPLICA
+            || (r.leader_epoch, r.partition_epoch) != (leader_epoch, partition_epoch)
+            || r.proposed.as_deref() != Some(isr)
+        {
+            return;
+        }
+        r.proposed = None;
+        if log.update_hw() {
+            drop(log);
+            self.hw_moved.notify_waiters();
+        }
     }
 
     /// Follower: appends the leader's batches as they are. Batches this log already has are
@@ -596,6 +643,10 @@ impl Partition {
         }
         log.epochs.retain(|e| e.1 < offset);
         save_epochs(&self.dir, &log.epochs)?;
+        // Held until the reopen: a checkpoint captured before this point (fsyncing outside the
+        // log lock) is refused, and none lands between removing the file and reopening.
+        let mut ckpt = self.ckpt.lock().unwrap();
+        ckpt.0 += 1;
         match fs::remove_file(self.dir.join(CHECKPOINT)) {
             Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
             _ => File::open(&self.dir)?.sync_all()?,
@@ -605,7 +656,8 @@ impl Partition {
         new.repl = log.repl.take();
         new.hw = log.hw.min(new.next);
         *log = new;
-        *self.ckpt.lock().unwrap() = fresh.ckpt.into_inner().unwrap();
+        let (_, next, base) = fresh.ckpt.into_inner().unwrap();
+        (ckpt.1, ckpt.2) = (next, base);
         Ok(())
     }
 }
@@ -792,6 +844,13 @@ impl Store {
         Ok(Some(target))
     }
 
+    /// Leader: the controller refused an ISR change from `isr_proposals`.
+    pub fn isr_refused(&self, topic: &str, p: i32, leader_epoch: i32, partition_epoch: i32, isr: &[i32], code: i16) {
+        if let Some(part) = self.partition(topic, p) {
+            part.isr_refused(leader_epoch, partition_epoch, isr, code);
+        }
+    }
+
     /// Leader: ISR changes to propose, as (topic, partition, leader epoch, partition epoch, ISR).
     pub fn isr_proposals(&self) -> Vec<(String, i32, i32, i32, Vec<i32>)> {
         let now = Instant::now();
@@ -823,26 +882,32 @@ impl Store {
         expect_next: Option<i64>,
         timeout: Duration,
     ) -> i16 {
-        match self.append_internal(topic, p, batch, expect_next, timeout).await {
+        match self.append_internal(topic, p, batch, expect_next, None, timeout).await {
             Ok(_) => 0,
             Err(code) => code,
         }
     }
 
     /// `append_replicated_at`, returning (base offset, log end after the batch, leader epoch).
+    /// With `leader_epoch`, refused with FENCED_LEADER_EPOCH unless this node leads in it.
     pub async fn append_internal(
         &self,
         topic: &str,
         p: i32,
         batch: &[u8],
         expect_next: Option<i64>,
+        leader_epoch: Option<i32>,
         timeout: Duration,
     ) -> Result<(i64, i64, Option<i32>), i16> {
         let part = self.partition(topic, p).ok_or(UNKNOWN_TOPIC_OR_PARTITION)?;
         if super::disk::full() {
             return Err(KAFKA_STORAGE_ERROR);
         }
-        let (base, target, epoch) = part.append_as_leader_at(batch, true, None, expect_next)?;
+        let fence = |e: Option<i32>| match leader_epoch {
+            Some(want) if e != Some(want) => Err(FENCED_LEADER_EPOCH),
+            _ => Ok(()),
+        };
+        let (base, target, epoch) = part.append_checked(batch, true, None, expect_next, false, fence)?;
         match self.finish_internal_append(part, target, epoch, timeout).await {
             0 => Ok((base, target, epoch)),
             code => Err(code),

@@ -48,14 +48,27 @@ pub(super) async fn cleaner(topics: std::sync::Weak<Topics>) {
         let Some(topics) = topics.upgrade() else { return };
         let parts: Vec<_> = topics.read().unwrap().values().flat_map(|t| t.parts.clone()).collect();
         drop(topics);
-        let _ = tokio::task::spawn_blocking(move || {
-            for p in parts {
-                if let Err(e) = clean(&p, now_ms()) {
-                    tracing::error!("{}: compaction: {e}", p.dir.display());
-                }
+        let _ = tokio::task::spawn_blocking(move || clean_all(&parts, now_ms())).await;
+    }
+}
+
+/// One cleaner pass. A partition whose data cannot be read back, or whose cleaning panics, is
+/// logged and skipped from then on, and the others are still cleaned (LogCleaner's
+/// LogCleaningException: markPartitionUncleanable). Other errors (I/O) are retried next pass.
+fn clean_all(parts: &[Arc<Partition>], now: i64) {
+    use std::sync::atomic::Ordering::Relaxed;
+    for p in parts.iter().filter(|p| !p.uncleanable.load(Relaxed)) {
+        let e = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| clean(p, now))) {
+            Ok(Ok(_)) => continue,
+            Ok(Err(e)) if e.kind() != io::ErrorKind::InvalidData => {
+                tracing::error!("{}: compaction: {e}", p.dir.display());
+                continue;
             }
-        })
-        .await;
+            Ok(Err(e)) => e.to_string(),
+            Err(_) => "panicked".to_string(),
+        };
+        p.uncleanable.store(true, Relaxed);
+        tracing::error!("{}: compaction: {e}; this partition is not compacted again until restart", p.dir.display());
     }
 }
 
@@ -139,7 +152,8 @@ pub(super) struct Rec {
 /// The batch's records, decompressed (DefaultRecordBatch.streamingIterator, DefaultRecord.readFrom).
 // Limit: decompresses a whole batch into memory (Kafka does too, into its record list); stream if huge batches matter
 pub(super) fn decode(b: &[u8]) -> io::Result<(Vec<u8>, Vec<Rec>)> {
-    let src = &b[HEADER..];
+    let bad = |_| io::Error::new(io::ErrorKind::InvalidData, "bad record in stored batch");
+    let src = b.get(HEADER..).ok_or_else(|| bad(0))?;
     let mut data = vec![];
     match i16_at(b, 21) & 7 {
         0 => data.extend_from_slice(src),
@@ -148,7 +162,6 @@ pub(super) fn decode(b: &[u8]) -> io::Result<(Vec<u8>, Vec<Rec>)> {
         3 => _ = lz4_flex::frame::FrameDecoder::new(src).read_to_end(&mut data)?,
         _ => _ = zstd::stream::read::Decoder::new(src)?.read_to_end(&mut data)?,
     }
-    let bad = |_| io::Error::new(io::ErrorKind::InvalidData, "bad record in stored batch");
     let mut recs = vec![];
     let mut r: &[u8] = &data;
     let at = |r: &[u8]| data.len() - r.len();
@@ -159,6 +172,9 @@ pub(super) fn decode(b: &[u8]) -> io::Result<(Vec<u8>, Vec<Rec>)> {
             return Err(bad(0));
         }
         let mut f = &data[at(r)..end];
+        if !validate::record_fits(f) {
+            return Err(bad(0));
+        }
         f = &f[1..]; // attributes
         let ts_delta = validate::varlong(&mut f).map_err(bad)?;
         let offset_delta = validate::varint(&mut f).map_err(bad)?;
@@ -338,7 +354,7 @@ pub(super) fn read_offset(dir: &Path) -> Option<i64> {
 /// One cleaning pass over the partition if it is dirty enough (Cleaner.doClean). Returns whether it cleaned.
 fn clean(p: &Partition, now: i64) -> io::Result<bool> {
     // Never past the segment the recovery checkpoint names: it may be resumed mid-file after a crash.
-    let ckpt_base = p.ckpt.lock().unwrap().1;
+    let ckpt_base = p.ckpt.lock().unwrap().2;
     let (cfg, segs, hw, last_batches, aborted_txns) = {
         let log = p.log.lock().unwrap();
         if log.deleted || !log.cfg.compact {
@@ -747,6 +763,52 @@ pub(super) mod tests {
         put(p, &batch(-1, -1, 0, now, &[("roll", Some("x"))])).await;
         let mut log = p.log.lock().unwrap();
         p.roll(&mut log).unwrap();
+    }
+
+    /// DefaultRecord.readFrom (what LogCleaner reads with): the fields must fill exactly the
+    /// record's length. Produce reads compressed records as a stream and ignores the length
+    /// (readPartiallyFrom), so a stored batch can hold a wrong one; decode panicked on length 0.
+    #[test]
+    fn decode_refuses_records_whose_length_does_not_match() {
+        for (len, codec) in [(0, 1), (2, 1), (40, 1), (0, 0)] {
+            let mut rec = record(0, 0, Some(b"k"), b"v");
+            rec[0] = len; // record length varint (zigzag), fields unchanged
+            let b = encode(codec, -1, -1, -1, now_ms(), &[rec, record(1, 0, Some(b"k"), b"w")]);
+            let r = std::panic::catch_unwind(|| decode(&b).map(|_| ()));
+            assert_eq!(
+                r.ok().and_then(|r| r.err()).map(|e| e.kind()),
+                Some(io::ErrorKind::InvalidData),
+                "length {len}"
+            );
+        }
+        assert!(decode(&[0; 20]).is_err(), "shorter than a batch header");
+    }
+
+    /// LogCleaner: a partition that fails to clean is marked uncleanable and the pass goes on to
+    /// the next. Before, the decode panic ended the whole pass, every 15 s, at the same partition.
+    #[tokio::test]
+    async fn bad_partition_does_not_stop_the_others() {
+        let now = now_ms();
+        let (d1, d2) = (tmpdir("uncleanable-bad"), tmpdir("uncleanable-good"));
+        let bad = Arc::new(Partition::open(&d1, cfg(&[])).unwrap());
+        let good = Arc::new(Partition::open(&d2, cfg(&[])).unwrap());
+        let mut rec = record(0, 0, Some(b"k"), b"v");
+        rec[0] = 0; // record length 0: produce accepts it in a compressed batch
+        put(&bad, &encode(1, -1, -1, -1, now, &[rec])).await;
+        for p in [&bad, &good] {
+            for v in ["1", "2", "3"] {
+                put(p, &batch(-1, -1, 0, now, &[("a", Some(v))])).await;
+            }
+            seal_all(p, now).await;
+        }
+        let records = |p: &Partition| read_all(p).len();
+        let before = records(&good);
+        clean_all(&[bad.clone(), good.clone()], now);
+        assert!(bad.uncleanable.load(std::sync::atomic::Ordering::Relaxed));
+        assert!(records(&good) < before, "the good partition was cleaned");
+        clean_all(std::slice::from_ref(&bad), now); // skipped, no error again
+        fs::remove_dir_all(&d1).unwrap();
+        fs::remove_dir_all(&d2).unwrap();
     }
 
     /// CleanerTest.testAbortMarkerRemoval / testCommittedTransactionSpanningSegments-style: an

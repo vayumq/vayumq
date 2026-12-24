@@ -119,6 +119,8 @@ pub struct Offsets {
     compact_min: AtomicU64,
 }
 
+pub(crate) const INVALID_PRODUCER_EPOCH: i16 = 47;
+
 #[derive(Default)]
 struct Mem {
     // Ordered so a capped metrics scrape picks the same groups between scrapes and on failover.
@@ -126,6 +128,11 @@ struct Mem {
     groups: HashMap<String, GroupMeta>,
     /// Transactional commits by producer id, until their transaction ends.
     pending: HashMap<i64, Vec<(String, String, i32, Committed)>>,
+    /// The newest producer epoch of each pending transaction's commits: markers of older
+    /// transactions are fenced by it (ProducerStateManager on __consumer_offsets).
+    // Limit: in memory only (the commit record has no room for it that 0.4 can read), so after
+    // a reload the late-marker check is off for the transactions open then.
+    pending_epoch: HashMap<i64, i16>,
     share: crate::share::state::Store,
     consumer: HashMap<String, bytes::Bytes>,
 }
@@ -135,7 +142,8 @@ enum Rec {
     Delete(String),
     DeleteTopic(String),
     Group(String, GroupMeta),
-    TxnCommit(i64, String, String, i32, Committed),
+    /// Producer id, producer epoch (not written: -1 when replayed), group, topic, partition, commit.
+    TxnCommit(i64, i16, String, String, i32, Committed),
     TxnEnd(i64, bool),
     Share(crate::share::state::Rec),
     Consumer(String, bytes::Bytes),
@@ -198,7 +206,7 @@ fn frame(out: &mut Vec<u8>, rec: &Rec) {
                 put_bytes(&mut p, &mm.assignment);
             }
         }
-        Rec::TxnCommit(pid, g, t, part, c) => {
+        Rec::TxnCommit(pid, _, g, t, part, c) => {
             p.push(4);
             p.extend_from_slice(&pid.to_be_bytes());
             put_str(&mut p, g);
@@ -297,7 +305,7 @@ fn parse(p: &[u8]) -> Option<Rec> {
         4 => {
             let (pid, g, t, part) = (r.i64()?, r.str()?, r.str()?, r.i32()?);
             let c = read_commit(&mut r)?;
-            Some(Rec::TxnCommit(pid, g, t, part, c))
+            Some(Rec::TxnCommit(pid, -1, g, t, part, c))
         }
         5 => Some(Rec::TxnEnd(r.i64()?, r.take(1)?[0] != 0)),
         10 => crate::share::state::Rec::decode(r.0).map(Rec::Share),
@@ -343,8 +351,13 @@ fn apply(map: &mut Mem, rec: Rec) {
                 map.groups.insert(g, m);
             }
         }
-        Rec::TxnCommit(pid, g, t, p, c) => map.pending.entry(pid).or_default().push((g, t, p, c)),
+        Rec::TxnCommit(pid, epoch, g, t, p, c) => {
+            map.pending.entry(pid).or_default().push((g, t, p, c));
+            let e = map.pending_epoch.entry(pid).or_insert(epoch);
+            *e = (*e).max(epoch);
+        }
         Rec::TxnEnd(pid, commit) => {
+            map.pending_epoch.remove(&pid);
             for (g, t, p, c) in map.pending.remove(&pid).unwrap_or_default() {
                 if commit {
                     map.offsets.entry(g).or_default().insert((t, p), c);
@@ -364,7 +377,7 @@ const MAX_STR: usize = u16::MAX as usize;
 
 fn too_long(rec: &Rec) -> bool {
     match rec {
-        Rec::Commit(g, t, _, c) | Rec::TxnCommit(_, g, t, _, c) => {
+        Rec::Commit(g, t, _, c) | Rec::TxnCommit(_, _, g, t, _, c) => {
             [g, t, &c.metadata].iter().any(|s| s.len() > MAX_STR)
         }
         Rec::TxnEnd(..) => false,
@@ -395,7 +408,7 @@ fn snapshot(map: &Mem) -> Vec<u8> {
     }
     for (pid, commits) in &map.pending {
         for (g, t, p, c) in commits {
-            frame(&mut buf, &Rec::TxnCommit(*pid, g.clone(), t.clone(), *p, c.clone()));
+            frame(&mut buf, &Rec::TxnCommit(*pid, -1, g.clone(), t.clone(), *p, c.clone()));
         }
     }
     for r in map.share.records() {
@@ -473,7 +486,7 @@ impl Offsets {
 
     /// Cluster mode: partition `p` as read back from the replicated log (a new coordinator
     /// loading, Kafka's GroupMetadataManager.loadGroupsAndOffsets); replaces what was loaded.
-    pub fn reload(&self, p: i32, frames: &[u8]) {
+    pub fn reload(&self, p: i32, frames: &[u8], epoch: i32) {
         let mut map = Mem::default();
         let mut at = 0;
         while let Some(hdr) = frames.get(at..at + 8) {
@@ -486,7 +499,7 @@ impl Offsets {
             }
             at += 8 + len;
         }
-        let part = Part { log: tokio::sync::Mutex::new(Log::replicated(frames.len())), mem: Mutex::new(map) };
+        let part = Part { log: tokio::sync::Mutex::new(Log::replicated(frames.len(), epoch)), mem: Mutex::new(map) };
         self.parts.lock().unwrap().insert(p, Arc::new(part));
     }
 
@@ -614,16 +627,39 @@ impl Offsets {
 
     /// Durably records transactional commits of producer `pid`; they apply when its
     /// transaction commits (`end_txn`).
-    pub async fn txn_commit(&self, pid: i64, group: &str, entries: Vec<(String, i32, Committed)>) -> io::Result<()> {
-        let recs = entries.into_iter().map(|(t, p, c)| Rec::TxnCommit(pid, group.to_string(), t, p, c)).collect();
+    pub async fn txn_commit(
+        &self,
+        pid: i64,
+        epoch: i16,
+        group: &str,
+        entries: Vec<(String, i32, Committed)>,
+    ) -> io::Result<()> {
+        let recs =
+            entries.into_iter().map(|(t, p, c)| Rec::TxnCommit(pid, epoch, group.to_string(), t, p, c)).collect();
         self.append(group, recs).await
     }
 
-    /// The transaction of `pid` ended (its marker for offsets partition `p`): its pending commits
-    /// there apply (`commit`) or are dropped. Err: `p` is not loaded here, or the write failed.
-    pub async fn end_txn(&self, pid: i64, commit: bool, p: i32) -> io::Result<()> {
-        self.append_with(p, |m| if m.pending.contains_key(&pid) { vec![Rec::TxnEnd(pid, commit)] } else { vec![] })
-            .await
+    /// The transaction of `pid` ended (its marker for offsets partition `p`, at producer epoch
+    /// `epoch`): its pending commits there apply (`commit`) or are dropped. Ok(INVALID_PRODUCER_EPOCH):
+    /// the marker is older than the pending commits (ProducerStateManager's marker check:
+    /// transactions V2 markers must be newer than the data, V1 ones not older), so it belongs
+    /// to an earlier transaction and is ignored. Err: `p` is not loaded here, or the write failed.
+    pub async fn end_txn(&self, pid: i64, epoch: i16, tv2: bool, commit: bool, p: i32) -> io::Result<i16> {
+        let mut code = 0;
+        self.append_with(p, |m| {
+            if !m.pending.contains_key(&pid) {
+                return vec![];
+            }
+            let pending = m.pending_epoch.get(&pid).copied().unwrap_or(-1);
+            let retry = epoch == pending && epoch == i16::MAX; // V2 cannot bump past the last epoch
+            if epoch < pending || (tv2 && epoch == pending && !retry) {
+                code = INVALID_PRODUCER_EPOCH;
+                return vec![];
+            }
+            vec![Rec::TxnEnd(pid, commit)]
+        })
+        .await?;
+        Ok(code)
     }
 
     /// A transaction has an offset of this group and partition pending (OffsetFetch with
@@ -800,8 +836,8 @@ mod tests {
         bytes.push(1);
         assert!(parse(&bytes[8..]).is_none());
         o.commit("a", vec![("t".into(), 0, legacy.clone())]).await.unwrap();
-        o.txn_commit(3, "b", vec![("t".into(), 2, c(7))]).await.unwrap();
-        o.end_txn(3, true, 0).await.unwrap();
+        o.txn_commit(3, 0, "b", vec![("t".into(), 2, c(7))]).await.unwrap();
+        o.end_txn(3, 0, false, true, 0).await.unwrap();
         drop(o);
         for _ in 0..2 {
             let o = Offsets::open(&dir).unwrap();
@@ -838,9 +874,9 @@ mod tests {
         o.delete_offsets("a", vec![("t".into(), 0)]).await.unwrap();
         o.commit(&"x".repeat(256), vec![("t".into(), 0, c(0))]).await.unwrap();
         o.commit("bad-partition", vec![("t".into(), -1, c(0))]).await.unwrap();
-        o.txn_commit(13, "bad-offset", vec![("t".into(), 0, c(-92))]).await.unwrap();
+        o.txn_commit(13, 0, "bad-offset", vec![("t".into(), 0, c(-92))]).await.unwrap();
         assert!(matches!(o.lag_offsets(), (rows, true) if rows.is_empty()));
-        o.end_txn(13, true, 0).await.unwrap();
+        o.end_txn(13, 0, false, true, 0).await.unwrap();
         assert!(matches!(o.lag_offsets(), (rows, true) if rows.is_empty()));
         o.delete_group(&"x".repeat(256)).await.unwrap();
         o.commit(&"y".repeat(255), vec![("t".into(), 0, c(0))]).await.unwrap();
@@ -883,7 +919,7 @@ mod tests {
         store(&o, "g", meta.clone()).await;
         o.commit("gone", vec![("t".into(), 0, c(5))]).await.unwrap();
         o.delete_group("gone").await.unwrap();
-        o.txn_commit(9, "g", vec![("t".into(), 1, c(40))]).await.unwrap();
+        o.txn_commit(9, 0, "g", vec![("t".into(), 1, c(40))]).await.unwrap();
         for i in 0..1000 {
             o.commit("g", vec![("t".into(), 0, c(i))]).await.unwrap();
         }
@@ -893,7 +929,7 @@ mod tests {
         assert_eq!(o.get("g", "t", 0), Some(c(999)));
         assert_eq!(o.groups(0), vec![("g".to_string(), Stored::Classic(meta))]);
         assert!(o.pending("g", "t", 1));
-        o.end_txn(9, true, 0).await.unwrap();
+        o.end_txn(9, 0, false, true, 0).await.unwrap();
         assert_eq!(o.get("g", "t", 1), Some(c(40)));
         fs::remove_dir_all(&dir).unwrap();
     }
@@ -908,7 +944,7 @@ mod tests {
         let o = Offsets::open(&dir).unwrap();
         let written: Arc<M<Vec<(i32, bool)>>> = Default::default();
         let w = written.clone();
-        o.set_sink(Arc::new(move |p, r| {
+        o.set_sink(Arc::new(move |p, _, r| {
             w.lock().unwrap().push((p, matches!(r, crate::cluster::Records::Snapshot(_))));
             Box::pin(async { Ok(()) })
         }));
@@ -919,25 +955,25 @@ mod tests {
         );
         let (p1, p2) = (o.partition(g1), o.partition(&g2));
         assert!(o.commit(g1, vec![("t".into(), 0, c(1))]).await.is_err(), "partition not loaded");
-        o.reload(p1, &[]);
-        o.reload(p2, &[]);
+        o.reload(p1, &[], 0);
+        o.reload(p2, &[], 0);
         o.commit(g1, vec![("t".into(), 0, c(1))]).await.unwrap();
         o.commit(&g2, vec![("t".into(), 0, c(2))]).await.unwrap();
-        o.txn_commit(5, g1, vec![("t".into(), 1, c(10))]).await.unwrap();
-        o.txn_commit(5, &g2, vec![("t".into(), 1, c(20))]).await.unwrap();
+        o.txn_commit(5, 0, g1, vec![("t".into(), 1, c(10))]).await.unwrap();
+        o.txn_commit(5, 0, &g2, vec![("t".into(), 1, c(20))]).await.unwrap();
         assert_eq!(*written.lock().unwrap(), [(p1, false), (p2, false), (p1, false), (p2, false)]);
-        o.end_txn(5, true, p1).await.unwrap();
+        o.end_txn(5, 0, false, true, p1).await.unwrap();
         assert_eq!(o.get(g1, "t", 1), Some(c(10)));
         assert_eq!(o.get(&g2, "t", 1), None);
         assert!(o.pending(&g2, "t", 1), "the other partition's commit waits for its own marker");
-        o.end_txn(5, false, p2).await.unwrap();
+        o.end_txn(5, 0, false, false, p2).await.unwrap();
         assert!(!o.pending(&g2, "t", 1));
         assert_eq!(o.groups(p1).len(), 1);
         o.unload(p1);
         assert_eq!(o.get(g1, "t", 0), None);
         assert_eq!(o.get(&g2, "t", 0), Some(c(2)));
         assert_eq!(o.lag_offsets().0.len(), 1);
-        assert!(o.end_txn(5, true, p1).await.is_err());
+        assert!(o.end_txn(5, 0, false, true, p1).await.is_err());
         fs::remove_dir_all(&dir).ok();
     }
 
@@ -950,14 +986,14 @@ mod tests {
         let o = Offsets::open(&dir).unwrap();
         let log: Arc<M<Vec<u8>>> = Default::default();
         let l = log.clone();
-        o.set_sink(Arc::new(move |_, r| {
+        o.set_sink(Arc::new(move |_, _, r| {
             if let crate::cluster::Records::Append(b) = r {
                 l.lock().unwrap().extend(b);
             }
             Box::pin(async { Ok(()) })
         }));
         o.set_partitions(1);
-        o.reload(0, &[]);
+        o.reload(0, &[], 0);
         let (old, new) = (Uuid::from_u128(1), Uuid::from_u128(2));
         let with = |n, id| Committed { topic_id: id, ..c(n) };
         o.commit("g", vec![("gone".into(), 0, with(1, Some(old)))]).await.unwrap();
@@ -979,7 +1015,7 @@ mod tests {
         let before = log.lock().unwrap().len();
         o.drop_deleted(0, &live).await.unwrap();
         assert_eq!(log.lock().unwrap().len(), before, "nothing left to drop: nothing written");
-        o.reload(0, &log.lock().unwrap());
+        o.reload(0, &log.lock().unwrap(), 0);
         check(&o);
         fs::remove_dir_all(&dir).ok();
     }
@@ -1050,13 +1086,13 @@ mod tests {
     async fn transactional_commits() {
         let dir = tmpdir("txn");
         let o = Offsets::open(&dir).unwrap();
-        o.txn_commit(7, "g", vec![("t".into(), 0, c(5))]).await.unwrap();
-        o.txn_commit(8, "g", vec![("t".into(), 1, c(6))]).await.unwrap();
-        o.txn_commit(9, "g", vec![("t".into(), 2, c(7))]).await.unwrap();
+        o.txn_commit(7, 0, "g", vec![("t".into(), 0, c(5))]).await.unwrap();
+        o.txn_commit(8, 0, "g", vec![("t".into(), 1, c(6))]).await.unwrap();
+        o.txn_commit(9, 0, "g", vec![("t".into(), 2, c(7))]).await.unwrap();
         assert_eq!(o.get("g", "t", 0), None);
         assert!(o.pending("g", "t", 0));
-        o.end_txn(7, true, 0).await.unwrap();
-        o.end_txn(8, false, 0).await.unwrap();
+        o.end_txn(7, 0, false, true, 0).await.unwrap();
+        o.end_txn(8, 0, false, false, 0).await.unwrap();
         assert_eq!(o.get("g", "t", 0), Some(c(5)));
         assert_eq!(o.get("g", "t", 1), None);
         assert!(!o.pending("g", "t", 0) && !o.pending("g", "t", 1));
@@ -1064,8 +1100,30 @@ mod tests {
         let o = Offsets::open(&dir).unwrap();
         assert_eq!(o.get("g", "t", 0), Some(c(5)));
         assert!(o.pending("g", "t", 2));
-        o.end_txn(9, true, 0).await.unwrap();
+        o.end_txn(9, 0, false, true, 0).await.unwrap();
         assert_eq!(o.get("g", "t", 2), Some(c(7)));
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// T1 (Kafka appends markers to __consumer_offsets through ProducerStateManager, which refuses
+    /// an older producer epoch): a late abort marker of transaction 1 must not drop transaction
+    /// 2's pending commits. With transactions V2 every transaction has a new epoch and its markers
+    /// a newer one still; with V1 a fenced producer's markers carry the old epoch.
+    #[tokio::test]
+    async fn late_marker_of_an_older_transaction_is_fenced() {
+        let dir = tmpdir("txn-fenced");
+        let o = Offsets::open(&dir).unwrap();
+        // V2: transaction 1 ran at epoch 4 (markers at 5); transaction 2 runs at epoch 5.
+        o.txn_commit(3, 5, "g", vec![("t".into(), 0, c(10))]).await.unwrap();
+        assert_eq!(o.end_txn(3, 5, true, false, 0).await.unwrap(), INVALID_PRODUCER_EPOCH);
+        assert!(o.pending("g", "t", 0), "transaction 2's commit survives the late marker");
+        assert_eq!(o.end_txn(3, 6, true, true, 0).await.unwrap(), 0);
+        assert_eq!(o.get("g", "t", 0), Some(c(10)));
+        // V1: a producer fenced at epoch 7 by a new one at 8.
+        o.txn_commit(4, 8, "g", vec![("t".into(), 1, c(20))]).await.unwrap();
+        assert_eq!(o.end_txn(4, 7, false, false, 0).await.unwrap(), INVALID_PRODUCER_EPOCH);
+        assert_eq!(o.end_txn(4, 8, false, true, 0).await.unwrap(), 0);
+        assert_eq!(o.get("g", "t", 1), Some(c(20)));
         fs::remove_dir_all(&dir).unwrap();
     }
 

@@ -165,10 +165,12 @@ pub(super) struct Partition {
     pub(super) log: Mutex<Log>,
     /// Serializes fsyncs so concurrent producers share one (group commit).
     pub(super) sync: tokio::sync::Mutex<()>,
-    /// (next offset, segment base) of the newest checkpoint written (i64::MAX once deleted);
-    /// serializes checkpoint writes. Both only grow, so the cleaner may rewrite any segment
-    /// below the base: no checkpoint will ever name a position in it again.
-    pub(super) ckpt: Mutex<(i64, i64)>,
+    /// (truncations, next offset, segment base) of the newest checkpoint written (i64::MAX once
+    /// deleted); serializes checkpoint writes. Next and base only grow between truncations, so
+    /// the cleaner may rewrite any segment below the base: no checkpoint will ever name a
+    /// position in it again. A truncation bumps the count, so a checkpoint captured before it
+    /// is never written after it.
+    pub(super) ckpt: Mutex<(i64, i64, i64)>,
     /// Traffic counters for the console / `/metrics`.
     pub(super) rates: crate::metrics::Rates,
     /// Woken when `hw` moves or the replication role changes (acks=all waits on it).
@@ -177,6 +179,9 @@ pub(super) struct Partition {
     /// read past the high watermark), `hw` or the last stable offset moving, a role change. Fetches
     /// long-poll only on the partitions they read, as Kafka's DelayedFetch is keyed by partition.
     pub(super) readable: Notify,
+    /// Compaction failed on bad data or panicked here: the cleaner skips this partition from
+    /// now on (LogCleanerManager.markPartitionUncleanable).
+    pub(super) uncleanable: std::sync::atomic::AtomicBool,
 }
 
 impl Partition {
@@ -345,15 +350,16 @@ impl Partition {
             dir: dir.to_path_buf(),
             log: Mutex::new(log),
             sync: tokio::sync::Mutex::new(()),
-            ckpt: Mutex::new((-1, -1)),
+            ckpt: Mutex::new((0, -1, -1)),
             rates: Default::default(),
             hw_moved: Notify::new(),
             readable: Notify::new(),
+            uncleanable: Default::default(),
         };
         let log = p.log.lock().unwrap();
         match ckpt_key {
-            Some(key) if key.0 == log.next && scanned == 0 => *p.ckpt.lock().unwrap() = key,
-            _ => p.write_checkpoint((log.next, log.active().base), &encode_checkpoint(&log))?,
+            Some(key) if key.0 == log.next && scanned == 0 => *p.ckpt.lock().unwrap() = (0, key.0, key.1),
+            _ => p.write_checkpoint((0, log.next, log.active().base), &encode_checkpoint(&log))?,
         }
         drop(log);
         Ok(p)
@@ -397,10 +403,10 @@ impl Partition {
         Ok(log.start)
     }
 
-    pub(super) fn write_checkpoint(&self, key: (i64, i64), bytes: &[u8]) -> io::Result<()> {
+    pub(super) fn write_checkpoint(&self, key: (i64, i64, i64), bytes: &[u8]) -> io::Result<()> {
         let mut last = self.ckpt.lock().unwrap();
         if key < *last {
-            return Ok(()); // a newer one (or deletion) won the race
+            return Ok(()); // a newer one (or a truncation, or deletion) won the race
         }
         write_atomic(&self.dir, CHECKPOINT, bytes)?;
         *last = key;
@@ -409,17 +415,21 @@ impl Partition {
 
     /// Periodic checkpoint: fsync the active segment, then record everything up to now as recovered.
     pub(super) fn checkpoint(&self) -> io::Result<()> {
-        let (next, bytes, seg) = {
-            let log = self.log.lock().unwrap();
-            if log.deleted || log.next <= self.ckpt.lock().unwrap().0 {
-                return Ok(());
-            }
-            (log.next, encode_checkpoint(&log), log.active().clone())
-        };
+        let Some((key, bytes, seg)) = self.capture_checkpoint() else { return Ok(()) };
         if let Err(e) = seg.sync() {
             fatal("fsync", e);
         }
-        self.write_checkpoint((next, seg.base), &bytes)
+        self.write_checkpoint(key, &bytes)
+    }
+
+    /// What `checkpoint` writes, taken under the log lock; None if nothing is new.
+    pub(super) fn capture_checkpoint(&self) -> Option<((i64, i64, i64), Vec<u8>, Segment)> {
+        let log = self.log.lock().unwrap();
+        let (truncations, last, _) = *self.ckpt.lock().unwrap();
+        if log.deleted || log.next <= last {
+            return None;
+        }
+        Some(((truncations, log.next, log.active().base), encode_checkpoint(&log), log.active().clone()))
     }
 
     /// Seal the active segment and start a new one at `log.next`, with a checkpoint there
@@ -434,7 +444,8 @@ impl Partition {
         s.timeindex.set_len(0)?;
         File::open(&self.dir)?.sync_all()?;
         log.segs.push(Segment { index_len: 0, timeindex_len: 0, ..s });
-        self.write_checkpoint((log.next, log.next), &encode_checkpoint(log))
+        let truncations = self.ckpt.lock().unwrap().0;
+        self.write_checkpoint((truncations, log.next, log.next), &encode_checkpoint(log))
     }
 
     /// Delete whole segments past retention.ms / retention.bytes. Returns how many.
