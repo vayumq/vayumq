@@ -37,6 +37,8 @@ use crate::{console, metrics, registry, server::Broker};
 const MAX_BODY: usize = 16 << 20;
 const CONTENT_TYPE: &str = "application/vnd.kafka.v2+json";
 const CALL_TIMEOUT: Duration = Duration::from_secs(40);
+/// Largest produce batch, well under the default max.message.bytes (1 MiB).
+const BATCH: usize = 512 << 10;
 
 /// An HTTP error: status, REST Proxy error code and message.
 #[derive(Debug)]
@@ -606,21 +608,50 @@ async fn publish(k: &Kafka, topic: &str, fixed: Option<i32>, format: Format, bod
     }
     let mut offsets = vec![Value::Null; records.len()];
     let now = client::now_ms();
-    // Partitions are sent one request per partition, in order; a partition's records are one batch.
+    // Partitions are sent in order, each in batches that fit the topic's max.message.bytes (61 is
+    // the batch header), as a producer splits by batch.size. The local config is unknown when
+    // another node has the topic: BATCH then. After a failed batch the rest of that partition is
+    // not sent (keeps order).
+    let limit = k.b.store.max_message_bytes(topic).map_or(BATCH, |m| (m.saturating_sub(61) as usize).min(BATCH));
     for (p, recs) in batches {
-        let idx: Vec<usize> = recs.iter().map(|r| r.0).collect();
-        let result = match client::encode_records(recs.into_iter().map(|(_, k, v, h)| (k, v, h)), now) {
-            Ok(batch) => k.conn(leaders[&p], async |c| c.produce(topic, p, batch, -1).await).await,
-            Err(e) => Err(e),
-        };
-        for (j, i) in idx.iter().enumerate() {
-            offsets[*i] = match &result {
-                Ok(base) => json!({"partition": p, "offset": base + j as i64}),
-                Err(e) => {
-                    let retriable = matches!(client::error_code(e), Some(6 | 7 | 14 | 15 | 19 | 20 | 74 | 75));
-                    json!({"partition": p, "offset": null, "error_code": if retriable { 2 } else { 1 }, "error": format!("{e:#}")})
+        let mut chunks: Vec<Vec<_>> = vec![Vec::new()];
+        let mut size = 0;
+        for r in recs {
+            let len = 32
+                + r.1.as_ref().map_or(0, |b| b.len())
+                + r.2.as_ref().map_or(0, |b| b.len())
+                + r.3.iter().map(|(n, v)| n.len() + v.as_ref().map_or(0, |v| v.len()) + 8).sum::<usize>();
+            let last = chunks.last_mut().expect("invariant: never empty");
+            if !last.is_empty() && size + len > limit {
+                chunks.push(Vec::new());
+                size = 0;
+            }
+            size += len;
+            chunks.last_mut().expect("invariant: never empty").push(r);
+        }
+        let mut failed: Option<Value> = None;
+        for recs in chunks {
+            let idx: Vec<usize> = recs.iter().map(|r| r.0).collect();
+            let result = match &failed {
+                Some(e) => Err(e.clone()),
+                None => match client::encode_records(recs.into_iter().map(|(_, k, v, h)| (k, v, h)), now) {
+                    Ok(batch) => k.conn(leaders[&p], async |c| c.produce(topic, p, batch, -1).await).await,
+                    Err(e) => Err(e),
                 }
+                .map_err(|e| {
+                    let retriable = matches!(client::error_code(&e), Some(6 | 7 | 14 | 15 | 19 | 20 | 74 | 75));
+                    json!({"partition": p, "offset": null, "error_code": if retriable { 2 } else { 1 }, "error": format!("{e:#}")})
+                }),
             };
+            if let Err(e) = &result {
+                failed = Some(e.clone());
+            }
+            for (j, i) in idx.iter().enumerate() {
+                offsets[*i] = match &result {
+                    Ok(base) => json!({"partition": p, "offset": base + j as i64}),
+                    Err(e) => e.clone(),
+                };
+            }
         }
     }
     let status = if offsets.iter().any(|o| o.get("error").is_some()) { 422 } else { 200 };

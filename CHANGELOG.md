@@ -94,6 +94,9 @@ All notable changes to VayuMQ are listed here. The format follows
 - HTTP Proxy: a consumer whose position was on a transaction marker, or on a batch emptied by
   compaction, followed by a batch over 1 MiB never moved on and got no records again. The position
   now moves past every whole batch a fetch returns.
+- HTTP Proxy: a produce request whose records for one partition added up to more than the topic's
+  max.message.bytes failed for every record with MESSAGE_TOO_LARGE. Records are now sent in
+  batches that fit the topic's limit, at most 512 KiB.
 
 ## [0.4.0] - 2026-12-20
 

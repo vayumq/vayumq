@@ -861,4 +861,22 @@ mod tests {
         assert_eq!(got[0]["offset"], 1, "{got:.200}");
         let _ = std::fs::remove_dir_all(dir);
     }
+
+    // A request bigger than max.message.bytes for one partition is sent in several batches.
+    #[tokio::test]
+    async fn publish_splits_large_requests() {
+        let (p, caller, dir) = proxy("split");
+        p.broker.store.create_topic("events", 1).unwrap();
+        let small = [("max.message.bytes".to_string(), (64 << 10).to_string())];
+        p.broker.store.create_topic_with_configs("small", 1, &small).unwrap();
+        let value = super::super::B64.encode([b'x'; 500]);
+        let records: Vec<Value> = (0..3000).map(|_| json!({"value": value})).collect();
+        let body = json!({"records": records});
+        for topic in ["events", "small"] {
+            let (status, out) = super::super::publish(&caller.kafka, topic, None, Format::Binary, &body).await.unwrap();
+            assert_eq!(status, 200, "{topic}: {:.300}", out["offsets"][0]);
+            assert_eq!(out["offsets"][2999]["offset"], 2999);
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
 }
