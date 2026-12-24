@@ -107,6 +107,8 @@ All notable changes to VayuMQ are listed here. The format follows
 - HTTP Proxy: nothing limited how many consumer instances a client could create, and each
   subscribed one is a group member. A proxy now holds at most 10,000 instances, 1,000 per user,
   and answers 429 past that.
+- Tests: the OAUTHBEARER failure log test sometimes missed its log lines when another test logged
+  the same line first.
 
 ## [0.4.0] - 2026-12-20
 
