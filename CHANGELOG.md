@@ -41,6 +41,9 @@ All notable changes to VayuMQ are listed here. The format follows
 - Compaction: a compressed batch with a wrong record length, which produce accepts, made the
   cleaner panic and stop compacting every partition after it. Such a partition is now logged and
   skipped, and the others are still compacted.
+- A few connections that sent only the length of a large request held the shared request memory
+  for ever and stalled every client. Request memory is now reserved as bytes arrive, and a request
+  that stops arriving for 30 seconds closes its connection.
 
 ## [0.4.0] - 2026-12-20
 
