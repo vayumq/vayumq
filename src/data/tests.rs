@@ -2968,6 +2968,23 @@ mod journal_tests {
         p.read_upto(0, 1 << 20, true, Upto::End).unwrap().1.to_vec()
     }
 
+    /// A hold (a produce still queuing) delays an idle writer only briefly, even if never released.
+    #[tokio::test]
+    async fn a_held_writer_still_writes() {
+        let dir = tmpdir("journal-hold");
+        let store = Store::open_with(&dir, true).unwrap();
+        store.create_topic("t", 1).unwrap();
+        let p = store.partition("t", 0).unwrap();
+        let hold = store.journal_hold();
+        let t0 = std::time::Instant::now();
+        append(&p, &batch(-1, -1, -1, 1, 100)).await.unwrap();
+        assert!(t0.elapsed() < Duration::from_secs(1), "{:?}", t0.elapsed());
+        drop(hold);
+        append(&p, &batch(-1, -1, -1, 1, 100)).await.unwrap();
+        assert_eq!(log_end(&p).1, 2);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
     /// Closed journal files go once a maintenance pass fsynced every segment.
     #[tokio::test]
     async fn maintenance_trims_closed_files() {

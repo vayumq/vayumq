@@ -18,11 +18,8 @@ use super::*;
 pub(super) const DIR: &str = "journal";
 /// A new file once the current one is this big.
 const ROTATE_AT: u64 = 64 << 20;
-/// A writer woken from idle waits until nothing was queued for this long (at most `SETTLE_MAX`)
-/// before it starts the round: a produce appends to its partitions one after the other, and all of
-/// them should share one fdatasync, not two.
-const SETTLE_QUIET: Duration = Duration::from_micros(50);
-const SETTLE_MAX: Duration = Duration::from_micros(500);
+/// A writer woken from idle waits at most this long for requests still queuing (`Journal::hold`).
+const SETTLE_MAX: Duration = Duration::from_millis(1);
 /// len, crc, kind, topic id, partition, generation.
 pub(super) const HEAD: usize = 4 + 4 + 1 + 16 + 4 + 4;
 /// A batch whose leader epoch field is not assigned (single node).
@@ -54,6 +51,8 @@ struct Queue {
     buf: Vec<u8>,
     /// Bytes ever queued: the position after the last record.
     end: u64,
+    /// Requests queuing records right now (`Journal::hold`).
+    holds: usize,
 }
 
 impl Journal {
@@ -141,18 +140,20 @@ impl Journal {
         }
     }
 
-    /// Waits until the queue stops growing (`SETTLE_QUIET`). Busy rounds skip this: what queues
-    /// up during an fdatasync goes into the next round anyway.
+    /// Marks a request that queues records for several partitions, one after the other, until
+    /// the returned guard drops. A writer woken from idle waits for it (at most `SETTLE_MAX`), so
+    /// the request's records share one fdatasync instead of two. Busy rounds don't wait: what
+    /// queues up during an fdatasync goes into the next round anyway.
+    pub(super) fn hold(self: &Arc<Self>) -> Hold {
+        self.queue.lock().unwrap().holds += 1;
+        Hold(self.clone())
+    }
+
     fn settle<'a>(&'a self, mut q: std::sync::MutexGuard<'a, Queue>) -> std::sync::MutexGuard<'a, Queue> {
         let start = std::time::Instant::now();
-        let (mut end, mut since) = (q.end, start);
-        while since.elapsed() < SETTLE_QUIET && start.elapsed() < SETTLE_MAX {
-            drop(q);
-            std::thread::yield_now();
-            q = self.queue.lock().unwrap();
-            if q.end != end {
-                (end, since) = (q.end, std::time::Instant::now());
-            }
+        while q.holds > 0 {
+            let Some(left) = SETTLE_MAX.checked_sub(start.elapsed()) else { break };
+            q = self.queued.wait_timeout(q, left).unwrap().0;
         }
         q
     }
@@ -161,6 +162,16 @@ impl Journal {
     pub(super) fn closed(&self) -> Vec<PathBuf> {
         let current = self.current.load(Relaxed);
         files(&self.dir).unwrap_or_default().into_iter().filter(|(s, _)| *s < current).map(|(_, p)| p).collect()
+    }
+}
+
+/// See `Journal::hold`.
+pub(super) struct Hold(Arc<Journal>);
+
+impl Drop for Hold {
+    fn drop(&mut self) {
+        self.0.queue.lock().unwrap().holds -= 1;
+        self.0.queued.notify_one();
     }
 }
 

@@ -21,9 +21,10 @@ the format and code are our own.
    queue position (LSN) of its partition's last record.
 3. One writer thread drains the queue: one `pwrite` of everything queued, one `fdatasync`, then it
    publishes the new durable LSN. Producers that arrive during a round go into the next one.
-   A writer woken from idle first waits until the queue stops growing (50 µs quiet, at most
-   500 µs): a produce queues its partitions one after the other, and they should share one
-   fdatasync. Without this, in-flight 1 gave no gain (two fdatasyncs per request).
+   A produce queues its partitions one after the other and holds the writer meanwhile: a
+   writer woken from idle waits for the produces still queuing (at most 1 ms), so that one
+   request's partitions share one fdatasync. Without this, in-flight 1 gained nothing (two
+   fdatasyncs per request); a fixed 50 µs quiet window helped only in some runs.
 4. `make_durable` waits for the durable LSN to pass the partition's last LSN, then moves
    `durable` and the high watermark as today. acks=1 and acks=all keep their meaning: the
    leader's ack waits for its journal fsync; acks=all also waits for the ISR, whose followers

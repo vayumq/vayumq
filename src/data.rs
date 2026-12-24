@@ -377,6 +377,12 @@ impl Store {
         Ok(())
     }
 
+    /// With the journal: hold its writer while this request appends to its partitions
+    /// (`Journal::hold`).
+    fn journal_hold(&self) -> Option<journal::Hold> {
+        self.journal.as_ref().map(|j| j.hold())
+    }
+
     /// Effective topic configs (explicit overrides + defaults), e.g. retention.ms,
     /// retention.bytes, segment.bytes, cleanup.policy. None if the topic doesn't exist.
     /// Each entry: (name, value, is_default).
@@ -616,6 +622,7 @@ pub fn produce_txn(
     let mut responses = vec![];
     let acks_all = req.acks == -1;
     let timeout = Duration::from_millis(req.timeout_ms.max(0) as u64);
+    let hold = b.store.journal_hold();
     for t in req.topic_data {
         let mut parts = vec![];
         for p in t.partition_data {
@@ -669,6 +676,7 @@ pub fn produce_txn(
         }
         responses.push(TopicProduceResponse::default().with_name(own(&t.name)).with_partition_responses(parts));
     }
+    drop(hold); // every record of this request is queued
     let b = b.clone();
     if !pending.is_empty() {
         b.store.appended.notify_waiters();
