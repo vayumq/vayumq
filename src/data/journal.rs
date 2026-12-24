@@ -18,6 +18,11 @@ use super::*;
 pub(super) const DIR: &str = "journal";
 /// A new file once the current one is this big.
 const ROTATE_AT: u64 = 64 << 20;
+/// A writer woken from idle waits until nothing was queued for this long (at most `SETTLE_MAX`)
+/// before it starts the round: a produce appends to its partitions one after the other, and all of
+/// them should share one fdatasync, not two.
+const SETTLE_QUIET: Duration = Duration::from_micros(50);
+const SETTLE_MAX: Duration = Duration::from_micros(500);
 /// len, crc, kind, topic id, partition, generation.
 pub(super) const HEAD: usize = 4 + 4 + 1 + 16 + 4 + 4;
 /// A batch whose leader epoch field is not assigned (single node).
@@ -107,11 +112,14 @@ impl Journal {
         loop {
             let (buf, end) = {
                 let mut q = self.queue.lock().unwrap();
-                while q.buf.is_empty() {
-                    if Arc::strong_count(&self) == 1 {
-                        return; // the store is gone (tests)
+                if q.buf.is_empty() {
+                    while q.buf.is_empty() {
+                        if Arc::strong_count(&self) == 1 {
+                            return; // the store is gone (tests)
+                        }
+                        q = self.queued.wait_timeout(q, Duration::from_secs(1)).unwrap().0;
                     }
-                    q = self.queued.wait_timeout(q, Duration::from_secs(1)).unwrap().0;
+                    q = self.settle(q);
                 }
                 (std::mem::replace(&mut q.buf, std::mem::take(&mut spare)), q.end)
             };
@@ -131,6 +139,22 @@ impl Journal {
             spare = buf;
             spare.clear();
         }
+    }
+
+    /// Waits until the queue stops growing (`SETTLE_QUIET`). Busy rounds skip this: what queues
+    /// up during an fdatasync goes into the next round anyway.
+    fn settle<'a>(&'a self, mut q: std::sync::MutexGuard<'a, Queue>) -> std::sync::MutexGuard<'a, Queue> {
+        let start = std::time::Instant::now();
+        let (mut end, mut since) = (q.end, start);
+        while since.elapsed() < SETTLE_QUIET && start.elapsed() < SETTLE_MAX {
+            drop(q);
+            std::thread::yield_now();
+            q = self.queue.lock().unwrap();
+            if q.end != end {
+                (end, since) = (q.end, std::time::Instant::now());
+            }
+        }
+        q
     }
 
     /// Files no longer written to.

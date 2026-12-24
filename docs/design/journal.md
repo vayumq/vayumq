@@ -9,9 +9,10 @@ With fsync before ack, every produce fdatasyncs each partition it wrote. A reque
 acked batch is also appended to one file per node, and that file is the only one fdatasynced
 before the ack. Segments are still written as today (page cache) and fsynced in the background.
 
-Kafka has no journal (it acks before fsync by default). The idea of one shared log in front of
-per-partition storage is common (databases' WAL; Redpanda and Iggy discuss it); the format and
-code here are our own.
+Kafka has no journal (it acks before fsync by default). The writer loop (drain the queue, one
+write, one fdatasync, wake every waiter) is the idea of Iggy's per-partition WAL writer, applied
+to one file per node; Iggy itself has no journal shared across partitions. Nothing was copied;
+the format and code are our own.
 
 ## Write path
 
@@ -20,13 +21,17 @@ code here are our own.
    queue position (LSN) of its partition's last record.
 3. One writer thread drains the queue: one `pwrite` of everything queued, one `fdatasync`, then it
    publishes the new durable LSN. Producers that arrive during a round go into the next one.
+   A writer woken from idle first waits until the queue stops growing (50 µs quiet, at most
+   500 µs): a produce queues its partitions one after the other, and they should share one
+   fdatasync. Without this, in-flight 1 gave no gain (two fdatasyncs per request).
 4. `make_durable` waits for the durable LSN to pass the partition's last LSN, then moves
    `durable` and the high watermark as today. acks=1 and acks=all keep their meaning: the
    leader's ack waits for its journal fsync; acks=all also waits for the ISR, whose followers
    journal their own appends the same way.
 
-Topics with `flush.messages` above 1 (ack before fsync) skip the journal. Changing a topic between
-the two modes fsyncs its segments first, so the journal never has to cover older writes.
+Topics with `flush.messages` above 1 (ack before fsync) skip the journal. Switching a topic back
+to fsync before ack fsyncs its active segment first, so the journal never has to cover writes
+acked before an fsync.
 
 ## Record
 
