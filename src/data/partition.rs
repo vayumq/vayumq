@@ -719,14 +719,14 @@ impl Partition {
     /// was written). Concurrent callers share one fsync (group commit).
     pub(super) async fn flush(self: Arc<Self>, target: i64) {
         let _g = self.sync.lock().await;
-        let (next, file) = {
+        let (next, file, truncations) = {
             let mut log = self.log.lock().unwrap();
             log.flush_pending = false;
             if log.synced >= target.min(log.next) || log.deleted || log.offline {
                 return; // someone else's fsync already covered us
             }
             // Earlier segments were fsynced when they were rolled.
-            (log.next, log.active().log.clone())
+            (log.next, log.active().log.clone(), log.truncations)
         };
         let synced = tokio::task::spawn_blocking(move || {
             #[cfg(test)]
@@ -740,6 +740,9 @@ impl Partition {
             fatal("fsync", e);
         }
         let mut log = self.log.lock().unwrap();
+        if log.truncations != truncations {
+            return; // the log was cut and reloaded meanwhile: `next` may be past its end
+        }
         log.synced = log.synced.max(next);
         log.durable = log.durable.max(next);
         if log.update_hw() {
