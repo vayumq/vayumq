@@ -508,6 +508,14 @@ impl Offsets {
         self.parts.lock().unwrap().remove(&p);
     }
 
+    /// Runs `f` while the log of `group`'s partition is held (tests: a write queued behind it).
+    #[cfg(test)]
+    pub(super) async fn with_log_held<T>(&self, group: &str, f: impl Future<Output = T>) -> T {
+        let part = self.part(self.partition(group)).expect("loaded");
+        let _held = part.log.lock().await;
+        f.await
+    }
+
     fn part(&self, p: i32) -> Option<Arc<Part>> {
         self.parts.lock().unwrap().get(&p).cloned()
     }
@@ -603,9 +611,30 @@ impl Offsets {
     }
 
     /// Durably records the commits; they become visible once written.
+    #[cfg(test)]
     pub async fn commit(&self, group: &str, entries: Vec<(String, i32, Committed)>) -> io::Result<()> {
-        let recs = entries.into_iter().map(|(t, p, c)| Rec::Commit(group.to_string(), t, p, c)).collect();
-        self.append(group, recs).await
+        self.commit_if(group, entries, |_| Ok(())).await.map(drop)
+    }
+
+    /// `commit`, after `check` passes with the log held, so no other write of the partition
+    /// (a rebalance's group record, another commit) comes between the check and this write.
+    /// Ok(Err(code)): refused, nothing written.
+    pub async fn commit_if(
+        &self,
+        group: &str,
+        entries: Vec<(String, i32, Committed)>,
+        check: impl FnOnce(&[(String, i32, Committed)]) -> Result<(), i16>,
+    ) -> io::Result<Result<(), i16>> {
+        let mut res = Ok(());
+        self.append_with(self.partition(group), |_| {
+            res = check(&entries);
+            if res.is_err() {
+                return vec![];
+            }
+            entries.into_iter().map(|(t, p, c)| Rec::Commit(group.to_string(), t, p, c)).collect()
+        })
+        .await?;
+        Ok(res)
     }
 
     /// Durably records a group's metadata snapshot, taken by `snapshot` once this writer holds the

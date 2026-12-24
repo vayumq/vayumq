@@ -128,6 +128,9 @@ All notable changes to VayuMQ are listed here. The format follows
 - Replication: a fenced broker (or one in controlled shutdown) that kept fetching could hold a
   partition's high watermark back as a replica about to join the ISR. As in Kafka, fenced
   brokers are no longer eligible to join.
+- Consumer groups: an offset commit checked just before a rebalance completed could still be
+  written after it, with the old generation, and move the new owner's offset back. The check now
+  runs again with the offsets log held, right before the write.
 
 ## [0.4.0] - 2026-12-20
 

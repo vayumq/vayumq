@@ -794,12 +794,34 @@ pub async fn offset_commit(b: &Broker, r: OffsetCommitRequest, v: i16) -> Offset
             .collect();
         topics.push(OffsetCommitResponseTopic::default().with_name(t.name).with_partitions(parts));
     }
-    if !entries.is_empty()
-        && let Err(e) = b.groups.offsets.commit(&group, entries).await
-    {
-        tracing::error!("persist offsets for group {group}: {e}");
+    if !entries.is_empty() {
+        // Checked again with the offsets log held: a rebalance that completed while this
+        // commit waited for the log must refuse it (Kafka validates and writes in one event).
+        let recheck = |entries: &[(String, i32, Committed)]| {
+            let groups = b.groups.groups.lock().unwrap();
+            if let Some(g) = groups.consumer.get(&group) {
+                if let Some(m) = g.validate_commit(&r.member_id, epoch, v)? {
+                    for (_, p, c) in entries {
+                        ConsumerGroup::partition_ok(m, epoch, c.topic_id, *p)?;
+                    }
+                }
+                Ok(())
+            } else if let Some(g) = groups.classic.get(&group) {
+                g.validate_commit(&r.member_id, r.group_instance_id.as_deref(), epoch)
+            } else {
+                Ok(()) // deleted meanwhile: a commit recreates it, as before
+            }
+        };
+        let code = match b.groups.offsets.commit_if(&group, entries, recheck).await {
+            Ok(Ok(())) => 0,
+            Ok(Err(code)) => code,
+            Err(e) => {
+                tracing::error!("persist offsets for group {group}: {e}");
+                NOT_COORDINATOR // Kafka maps a storage error on commit to this
+            }
+        };
         for p in topics.iter_mut().flat_map(|t| t.partitions.iter_mut()).filter(|p| p.error_code == 0) {
-            p.error_code = NOT_COORDINATOR; // Kafka maps a storage error on commit to this
+            p.error_code = code;
         }
     }
     OffsetCommitResponse::default().with_topics(topics)
