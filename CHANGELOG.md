@@ -6,6 +6,29 @@ All notable changes to VayuMQ are listed here. The format follows
 
 ## [Unreleased]
 
+## [0.6.0] - 2026-12-25
+
+Speed and hardening release, and the broker becomes one focused program. The web console, Postgres
+CDC and the Helm chart move to their own repositories, MCP runs as its own process, and the Kafka
+client the CLI uses is its own crate. Plaintext fetches are zero-copy, compressed produce uses less
+CPU, and idle consumers cost less. A fourth audit against Apache Kafka's code fixed how the broker
+handles idle, slow and hostile connections. New topic configs (`compression.type`, `flush.messages`,
+`flush.ms`) turn on at metadata level 8, once every node runs 0.6; until then a node can go back to
+0.5. 0.5.0 -> 0.6.0 with rollbacks is tested under load.
+
+### Performance
+
+Measured on one 8-core laptop, median of 3 interleaved runs:
+
+- Zero-copy fetch with sendfile on plaintext connections on Linux (Kafka's `transferFrom`):
+  20 consumers read 1,140 MB/s instead of 909, with about 10% of the broker CPU (2.1 s instead of
+  21.3 s). TLS, SASL and macOS keep the copying path.
+- Fetch reads no longer zero the buffer before reading the file: 36% less broker user CPU (6.5 s to 4.2 s).
+- A fetch waiting for data wakes only when its own partitions get records: with 200 idle consumers
+  the broker used 2.6 s of CPU instead of 5.8 s during a 500k-record run.
+- LZ4 batches from Java clients are validated with a faster block reader: 1,251 MB/s instead of
+  1,122 in fast mode, with 37% less broker user CPU. Batches are still stored as sent.
+
 ### Added
 
 - Topic config `compression.type`, as in Apache Kafka®: batches in another codec are stored recompressed
@@ -582,7 +605,8 @@ First public release.
   directory per broker; rebalancing counts partitions, not load. Do not run critical production workloads on it yet.
 - Share groups have no scheduled (delayed) delivery yet.
 
-[Unreleased]: https://github.com/vayumq/vayumq/compare/v0.5.0...HEAD
+[Unreleased]: https://github.com/vayumq/vayumq/compare/v0.6.0...HEAD
+[0.6.0]: https://github.com/vayumq/vayumq/compare/v0.5.0...v0.6.0
 [0.5.0]: https://github.com/vayumq/vayumq/compare/v0.4.0...v0.5.0
 [0.4.0]: https://github.com/vayumq/vayumq/compare/v0.3.1...v0.4.0
 [0.3.1]: https://github.com/vayumq/vayumq/compare/v0.3.0...v0.3.1
