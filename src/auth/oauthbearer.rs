@@ -365,7 +365,9 @@ impl Jwks {
     async fn open(url: &str, allow_http: bool, interval: Duration) -> Result<Arc<Self>> {
         let url = Self::endpoint(url, allow_http)?;
         // Limit: bundled public roots only. A private JWKS CA would need its own trust configuration.
-        let builder = HttpsConnectorBuilder::new().with_webpki_roots();
+        let builder = HttpsConnectorBuilder::new()
+            .with_provider_and_webpki_roots(crate::auth::tls::provider())
+            .map_err(|e| anyhow::anyhow!("OAUTHBEARER TLS setup: {e}"))?;
         let connector = if url.scheme_str() == Some("https") { builder.https_only() } else { builder.https_or_http() };
         let client = Client::builder(TokioExecutor::new())
             .build::<_, Empty<Bytes>>(connector.enable_http1().enable_http2().build());
