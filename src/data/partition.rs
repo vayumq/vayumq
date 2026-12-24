@@ -173,6 +173,10 @@ pub(super) struct Partition {
     pub(super) rates: crate::metrics::Rates,
     /// Woken when `hw` moves or the replication role changes (acks=all waits on it).
     pub(super) hw_moved: Notify,
+    /// Woken when a fetch waiting on this partition may have something new: an append (followers
+    /// read past the high watermark), `hw` or the last stable offset moving, a role change. Fetches
+    /// long-poll only on the partitions they read, as Kafka's DelayedFetch is keyed by partition.
+    pub(super) readable: Notify,
 }
 
 impl Partition {
@@ -344,6 +348,7 @@ impl Partition {
             ckpt: Mutex::new((-1, -1)),
             rates: Default::default(),
             hw_moved: Notify::new(),
+            readable: Notify::new(),
         };
         let log = p.log.lock().unwrap();
         match ckpt_key {
@@ -352,6 +357,12 @@ impl Partition {
         }
         drop(log);
         Ok(p)
+    }
+
+    /// `hw` moved or the replication role changed: wake acks=all waiters and waiting fetches.
+    pub(super) fn hw_changed(&self) {
+        self.hw_moved.notify_waiters();
+        self.readable.notify_waiters();
     }
 
     pub(super) fn log_start(&self) -> i64 {
@@ -628,7 +639,7 @@ impl Partition {
             if log.cfg.ack_before_fsync() {
                 log.durable = log.durable.max(target);
                 if log.update_hw() {
-                    self.hw_moved.notify_waiters();
+                    self.hw_changed();
                 }
                 if !log.flush_pending {
                     log.flush_pending = true;
@@ -679,7 +690,7 @@ impl Partition {
         log.synced = log.synced.max(next);
         log.durable = log.durable.max(next);
         if log.update_hw() {
-            self.hw_moved.notify_waiters();
+            self.hw_changed();
         }
     }
 
