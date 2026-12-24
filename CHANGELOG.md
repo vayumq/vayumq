@@ -6,6 +6,16 @@ All notable changes to VayuMQ are listed here. The format follows
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-12-24
+
+Fix and operations release: maintenance mode, recovering partitions from lost brokers,
+cancelling a decommission, SSL principal mapping, and an optional Schema Registry and HTTP
+Proxy. A full audit of the broker against Apache Kafka's code fixed two data-loss bugs in
+replication and storage and nine more (listed under Fixed). The new features turn on
+(metadata levels 6 and 7) once every node runs 0.5; until then a node can go back to 0.4.
+0.4.0 -> 0.5.0 with rollbacks is tested under load. In 0.6 the console, MCP server and
+Postgres CDC move out of the broker into their own programs.
+
 ### Added
 
 - [SSL principal mapping](docs/security.md#ssl-principal-mapping) for client certificates
@@ -440,7 +450,8 @@ First public release.
   directory per broker; rebalancing counts partitions, not load. Do not run critical production workloads on it yet.
 - Share groups have no scheduled (delayed) delivery yet.
 
-[Unreleased]: https://github.com/vayumq/vayumq/compare/v0.4.0...HEAD
+[Unreleased]: https://github.com/vayumq/vayumq/compare/v0.5.0...HEAD
+[0.5.0]: https://github.com/vayumq/vayumq/compare/v0.4.0...v0.5.0
 [0.4.0]: https://github.com/vayumq/vayumq/compare/v0.3.1...v0.4.0
 [0.3.1]: https://github.com/vayumq/vayumq/compare/v0.3.0...v0.3.1
 [0.3.0]: https://github.com/vayumq/vayumq/compare/v0.2.0...v0.3.0
