@@ -169,6 +169,10 @@ struct Start {
     /// Per-IP exceptions, e.g. 10.0.0.5:500,::1:0 (Kafka max.connections.per.ip.overrides)
     #[arg(long, env = "VAYUMQ_MAX_CONNECTIONS_PER_IP_OVERRIDES", default_value = "")]
     max_connections_per_ip_overrides: String,
+    /// Close a client connection after this long without a request or reply (Kafka
+    /// connections.max.idle.ms); -1 never closes
+    #[arg(long, env = "VAYUMQ_CONNECTIONS_MAX_IDLE_MS", default_value_t = server::DEFAULT_CONNECTIONS_MAX_IDLE_MS, allow_negative_numbers = true)]
+    connections_max_idle_ms: i64,
     /// Bytes of client requests held in memory at once, over all connections; beyond it the
     /// broker reads no more requests until replies go out (Kafka queued.max.request.bytes)
     #[arg(long, env = "VAYUMQ_QUEUED_MAX_REQUEST_BYTES", default_value_t = server::DEFAULT_QUEUED_MAX_REQUEST_BYTES)]
@@ -491,6 +495,7 @@ async fn start(s: Start) -> anyhow::Result<()> {
         .validator(sasl && s.sasl_enabled_mechanisms.iter().any(|m| m == auth::oauthbearer::MECHANISM))
         .await?;
     server::set_queued_max_request_bytes(s.queued_max_request_bytes);
+    server::set_connections_max_idle_ms(s.connections_max_idle_ms);
     anyhow::Context::with_context(std::fs::create_dir_all(&s.data_dir), || {
         format!("creating data dir {}", s.data_dir)
     })?;

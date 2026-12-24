@@ -661,6 +661,9 @@ impl Partition {
         if let Some(e) = epoch {
             buf[12..16].copy_from_slice(&e.to_be_bytes()); // partitionLeaderEpoch, outside the CRC
         }
+        // A failed roll exits, out of file descriptors (EMFILE) too, as Kafka: LocalLog sends the
+        // IOException to LogDirFailureChannel, the log dir goes offline, and a broker whose only
+        // log dir also holds its metadata halts (ReplicaManager.handleLogDirFailure).
         if log.should_roll(buf.len(), h.max_ts, base + h.last_delta as i64)
             && let Err(e) = self.roll(log)
         {

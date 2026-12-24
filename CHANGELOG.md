@@ -16,6 +16,32 @@ All notable changes to VayuMQ are listed here. The format follows
 - Delegation tokens (KIP-48): create, renew, expire and describe them, and log in with one over
   SCRAM. Off until `--delegation-token-secret-key` is set; metadata level 9.
   [Security](docs/security.md#delegation-tokens)
+
+## [0.6.0] - 2026-12-25
+
+Speed and hardening release, and the broker becomes one focused program. The web console, Postgres
+CDC and the Helm chart move to their own repositories, MCP runs as its own process, and the Kafka
+client the CLI uses is its own crate. Plaintext fetches are zero-copy, compressed produce uses less
+CPU, and idle consumers cost less. A fourth audit against Apache Kafka's code fixed how the broker
+handles idle, slow and hostile connections. New topic configs (`compression.type`, `flush.messages`,
+`flush.ms`) turn on at metadata level 8, once every node runs 0.6; until then a node can go back to
+0.5. 0.5.0 -> 0.6.0 with rollbacks is tested under load.
+
+### Performance
+
+Measured on one 8-core laptop, median of 3 interleaved runs:
+
+- Zero-copy fetch with sendfile on plaintext connections on Linux (Kafka's `transferFrom`):
+  20 consumers read 1,140 MB/s instead of 909, with about 10% of the broker CPU (2.1 s instead of
+  21.3 s). TLS, SASL and macOS keep the copying path.
+- Fetch reads no longer zero the buffer before reading the file: 36% less broker user CPU (6.5 s to 4.2 s).
+- A fetch waiting for data wakes only when its own partitions get records: with 200 idle consumers
+  the broker used 2.6 s of CPU instead of 5.8 s during a 500k-record run.
+- LZ4 batches from Java clients are validated with a faster block reader: 1,251 MB/s instead of
+  1,122 in fast mode, with 37% less broker user CPU. Batches are still stored as sent.
+
+### Added
+
 - Topic config `compression.type`, as in Apache Kafka®: batches in another codec are stored recompressed
   in the topic's codec. `compression.gzip.level` and `compression.zstd.level` set the level.
 - Read-only HTTP admin API with `vayu start --admin [ADDR]` (default `127.0.0.1:9644`):
@@ -23,6 +49,9 @@ All notable changes to VayuMQ are listed here. The format follows
   produce latency samples). [Security](docs/security.md#http-admin-api)
 
 ### Changed
+
+- Dependencies updated (apache-avro 0.23, rmcp 3.15, hyper-rustls 0.27.11, tracing, libc). Schema
+  Registry and HTTP Proxy now refuse an Avro decimal given as an empty string.
 
 - `vayu --tls` without `--ca` now trusts the public CAs (webpki-roots) instead of failing.
 - The web console no longer runs inside the broker (0.6). It is being rewritten as a separate
@@ -53,6 +82,11 @@ All notable changes to VayuMQ are listed here. The format follows
 
 ### Fixed
 
+- `vayu mcp --http` with SASL: after 256 distinct logins every new one got 503 until a restart.
+  The least recently used login is now dropped instead, and a kept login is checked with the
+  cluster again after 5 minutes, so a changed password stops working.
+- Rolling upgrade from 0.5: `flush.messages` and `flush.ms` are now refused with INVALID_CONFIG
+  until metadata level 8, like `compression.type`. Before, 0.5 nodes could not create such a topic.
 - Schema Registry: a JSON Schema with many patternProperties compiled every pattern again for each
   property it checked, without counting the work, which could hold up every registry request for
   minutes. Patterns are now compiled once and each one tried counts toward the comparison limit.
@@ -124,6 +158,22 @@ All notable changes to VayuMQ are listed here. The format follows
 - Schema Registry: JSON Schema compatibility refused two safe loosenings: a draft-4 boolean
   `exclusiveMaximum`/`exclusiveMinimum` going from true to false, and `multipleOf` changed to a
   divisor that floating point does not divide exactly (0.3 to 0.1).
+
+### Security
+
+- Client connections with no request or reply for 10 minutes are now closed, as Kafka's
+  `connections.max.idle.ms` (`--connections-max-idle-ms`). Before, idle connections were kept
+  for ever, and enough of them ran the broker out of file descriptors.
+- One connection could hold the whole request memory pool by pipelining big requests behind a
+  reply that never came (a fetch waiting for ever), and every client stalled. Like Kafka, a
+  connection now reads its next request only once the previous one's memory is freed.
+- Thousands of connections that each started a request and sent a byte every few seconds held
+  64 KiB of request memory each, for ever, and could stall every client. A request now holds
+  memory only for bytes that arrived, and must arrive whole within 30 seconds.
+- Admin API, Schema Registry, HTTP Proxy and MCP HTTP had no timeouts or connection limit: a client
+  that never finished its request headers held the connection for ever. Headers now must arrive
+  within 30 seconds, a connection quiet for 2 minutes is closed, and each server holds at most
+  1,024 connections. An accept error no longer stops the admin API, registry or proxy.
 
 ## [0.5.0] - 2026-12-24
 
@@ -569,7 +619,8 @@ First public release.
   directory per broker; rebalancing counts partitions, not load. Do not run critical production workloads on it yet.
 - Share groups have no scheduled (delayed) delivery yet.
 
-[Unreleased]: https://github.com/vayumq/vayumq/compare/v0.5.0...HEAD
+[Unreleased]: https://github.com/vayumq/vayumq/compare/v0.6.0...HEAD
+[0.6.0]: https://github.com/vayumq/vayumq/compare/v0.5.0...v0.6.0
 [0.5.0]: https://github.com/vayumq/vayumq/compare/v0.4.0...v0.5.0
 [0.4.0]: https://github.com/vayumq/vayumq/compare/v0.3.1...v0.4.0
 [0.3.1]: https://github.com/vayumq/vayumq/compare/v0.3.0...v0.3.1

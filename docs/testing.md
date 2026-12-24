@@ -41,7 +41,7 @@ machine. This is not an independent Jepsen analysis.
 
 ## Status
 
-**0.5.0 is ready for production pilots.** Use it for development, CI, internal tools and
+**0.6.0 is ready for production pilots.** Use it for development, CI, internal tools and
 workloads you can pilot first. For business-critical production, start with a pilot and talk
 to us: [vayumq.com/enterprise](https://vayumq.com/enterprise/).
 
