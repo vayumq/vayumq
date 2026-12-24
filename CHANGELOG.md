@@ -131,6 +131,10 @@ All notable changes to VayuMQ are listed here. The format follows
 - Consumer groups: an offset commit checked just before a rebalance completed could still be
   written after it, with the old generation, and move the new owner's offset back. The check now
   runs again with the offsets log held, right before the write.
+- Share groups: a member that joined without changing the target assignment (for example the
+  first member, subscribed only to a topic that does not exist yet) got member epoch 0 back, so
+  its next heartbeat counted as a new join. The group epoch now goes up for every new member and
+  subscription change, as in Kafka.
 
 ## [0.4.0] - 2026-12-20
 
