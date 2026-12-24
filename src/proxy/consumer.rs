@@ -406,7 +406,7 @@ impl Consumer {
                     Err(e) if matches!(client::error_code(&e), Some(6 | 3)) => continue,
                     Err(e) => return Err(e.into()),
                 };
-                for client::Fetched { partition: p, records: recs, .. } in parts {
+                for client::Fetched { partition: p, records: recs, next: end, .. } in parts {
                     for r in recs {
                         next.insert((topic.clone(), p), r.offset + 1);
                         bytes += r.key.as_ref().map_or(0, |b| b.len()) + r.value.as_ref().map_or(0, |b| b.len());
@@ -430,6 +430,12 @@ impl Consumer {
                         if bytes >= max_bytes {
                             break 'poll;
                         }
+                    }
+                    // Every record came back: move past the whole batches too, so a control batch
+                    // or one emptied by compaction is not fetched again (Kafka CompletedFetch).
+                    if let Some(end) = end {
+                        let at = next.entry((topic.clone(), p)).or_insert(end);
+                        *at = (*at).max(end);
                     }
                 }
             }
@@ -823,6 +829,36 @@ mod tests {
         }
         assert!(task.is_none(), "a member task runs for a deleted instance");
         assert_eq!(subscribed.unwrap_err().status, 404);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    // A position on a control batch moves past it, also when the next batch is too big to
+    // come back in the same fetch (Kafka CompletedFetch moves to the batch's next offset).
+    #[tokio::test]
+    async fn records_move_past_a_marker() {
+        let (p, caller, dir) = proxy("marker");
+        let big = [("max.message.bytes".to_string(), (5 << 20).to_string())];
+        p.broker.store.create_topic_with_configs("t", 1, &big).unwrap();
+        assert_eq!(p.broker.store.write_marker("t", 0, 7, 0, 0, true, false, Duration::from_secs(5)).await, 0);
+        let value = bytes::Bytes::from(vec![b'x'; 2 << 20]);
+        let batch = client::encode_records([(None, Some(value), Default::default())], 0).unwrap();
+        let r = caller.kafka.call(0, client::produce_request("t", vec![(0, batch)], -1)).await.unwrap();
+        assert_eq!(r.responses[0].partition_responses[0].error_code, 0);
+        let q = HashMap::new();
+        let run = async |method: hyper::Method, path: &[&str], body: Value| {
+            p.consumers(&caller, &method, path, &body, None, &q).await
+        };
+        run(hyper::Method::POST, &["g"], json!({"name": "c1"})).await.unwrap();
+        let assign = json!({"partitions": [{"topic": "t", "partition": 0}]});
+        run(hyper::Method::POST, &["g", "instances", "c1", "assignments"], assign).await.unwrap();
+        let mut got = Value::Null;
+        for _ in 0..3 {
+            got = run(hyper::Method::GET, &["g", "instances", "c1", "records"], Value::Null).await.unwrap().1;
+            if got.as_array().is_some_and(|a| !a.is_empty()) {
+                break;
+            }
+        }
+        assert_eq!(got[0]["offset"], 1, "{got:.200}");
         let _ = std::fs::remove_dir_all(dir);
     }
 }

@@ -91,6 +91,9 @@ All notable changes to VayuMQ are listed here. The format follows
 - HTTP Proxy: a subscribe that raced a DELETE of its consumer instance (or its idle expiry) could
   start a group member nobody could reach or stop, which held its partitions until a restart.
   Requests now check under the instance lock that the instance still exists.
+- HTTP Proxy: a consumer whose position was on a transaction marker, or on a batch emptied by
+  compaction, followed by a batch over 1 MiB never moved on and got no records again. The position
+  now moves past every whole batch a fetch returns.
 
 ## [0.4.0] - 2026-12-20
 
