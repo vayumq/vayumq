@@ -151,6 +151,8 @@ All notable changes to VayuMQ are listed here. The format follows
 - Schema Registry: Protobuf maps were checked for a label change, so moving an unchanged
   `map<string, int32>` from proto2 to proto3 was refused with FIELD_LABEL_ALTER. Map keys and
   values are now compared by type only, as Karapace does.
+- Schema Registry: a JSON Schema property that became required was refused when its default
+  was on the schema its `$ref` points to. That default now counts, as in Karapace.
 
 ## [0.4.0] - 2026-12-20
 

@@ -86,6 +86,11 @@ fn display(v: &Value) -> String {
     }
 }
 
+/// A `default` on the property or on what its `$ref` points to (Karapace inlines refs first).
+fn has_default(n: Node) -> bool {
+    n.value.get("default").is_some() || n.resolve().is_ok_and(|n| n.value.get("default").is_some())
+}
+
 fn strings(v: &Value) -> BTreeSet<&str> {
     v.as_array().into_iter().flatten().filter_map(Value::as_str).collect()
 }
@@ -318,7 +323,7 @@ impl<'a> Comparison<'a> {
                 // Karapace's checks for closed readers and empty schemas.
                 if !r.open()
                     || value.as_object().is_some_and(|obj| obj.is_empty())
-                    || required.contains(name.as_str()) && value.get("default").is_none()
+                    || required.contains(name.as_str()) && !has_default(r.child(value))
                 {
                     restricted.push(name.as_str());
                 }
@@ -344,7 +349,7 @@ impl<'a> Comparison<'a> {
             self.issue(&properties, "property_added_to_open_content_model", message);
         }
         for name in required.difference(&was_required) {
-            if rp[*name].get("default").is_some() {
+            if has_default(r.child(&rp[*name])) {
                 continue;
             }
             if wp.get(*name).is_some() {

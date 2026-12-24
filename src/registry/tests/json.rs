@@ -563,3 +563,19 @@ fn enum_and_const_with_type() {
         assert_eq!(got.is_ok(), ok, "{writer} -> {reader}: {got:?}");
     }
 }
+
+// J9: a newly required property whose default lives behind its $ref has a default (Karapace
+// inlines references first).
+#[test]
+fn required_property_default_behind_a_reference() {
+    let db = &mut Store::default();
+    post(db, PATH, body(json!({"type":"object","properties":{"a":{"type":"string"}}})));
+    let reader = json!({
+        "type":"object",
+        "properties":{"a":{"$ref":"#/$defs/A"}},
+        "required":["a"],
+        "$defs":{"A":{"type":"string","default":"x"}}
+    });
+    let got = request(db, Method::POST, PATH, body(reader));
+    assert!(got.is_ok(), "{got:?}");
+}
