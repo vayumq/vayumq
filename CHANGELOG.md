@@ -53,6 +53,8 @@ All notable changes to VayuMQ are listed here. The format follows
   topic, too large) stopped its schedule partition for good. Such records are now refused when
   scheduled, and one the target refuses later is skipped, logged, audited and counted in
   `vayu_schedule_undeliverable_total`.
+- Quotas: a client that changed its client id on every connection under a default client-id
+  quota grew broker memory without limit. Idle quota buckets are now dropped.
 
 ## [0.4.0] - 2026-12-20
 
