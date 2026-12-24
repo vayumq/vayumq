@@ -55,6 +55,8 @@ All notable changes to VayuMQ are listed here. The format follows
   `vayu_schedule_undeliverable_total`.
 - Quotas: a client that changed its client id on every connection under a default client-id
   quota grew broker memory without limit. Idle quota buckets are now dropped.
+- HTTP Proxy: requests forwarded to another node were checked against ACLs as host 127.0.0.1,
+  so host-based ACLs did not apply. The client's address now goes with them.
 
 ## [0.4.0] - 2026-12-20
 

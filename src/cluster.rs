@@ -1816,6 +1816,10 @@ async fn handle(b: &Arc<Broker>, c: &Arc<Cluster>, kind: u8, body: Vec<u8>) -> i
 #[derive(serde::Serialize, serde::Deserialize)]
 pub struct ForwardHeader {
     pub principal: String,
+    /// The client's address, for host-based ACLs (EnvelopeRequest.client_host_address). Absent
+    /// from 0.4 nodes and the console: 127.0.0.1, as before.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host: Option<std::net::IpAddr>,
 }
 
 /// rpc::FORWARD: run one Kafka request as `principal`, as the client listener would.
@@ -1824,18 +1828,25 @@ async fn forwarded(b: &Arc<Broker>, sec: Arc<crate::auth::Security>, body: Vec<u
     let head = body.get(4..4usize.saturating_add(n)).ok_or_else(|| io::Error::other("short forward header"))?;
     let h: ForwardHeader = serde_json::from_slice(head).map_err(io::Error::other)?;
     let frame = bytes::Bytes::from(body).slice(4 + n..);
-    let sess = crate::auth::Session::new(sec, h.principal, std::net::Ipv4Addr::LOCALHOST.into(), b.port, false);
+    let host = h.host.unwrap_or(std::net::Ipv4Addr::LOCALHOST.into());
+    let sess = crate::auth::Session::new(sec, h.principal, host, b.port, false);
     let reply = crate::server::handle(b, &sess, crate::share::next_conn_id(), frame).await.map_err(io::Error::other)?;
     reply.await.and_then(|frame| frame.forwarded(b)).map_err(io::Error::other)
 }
 
 /// A Kafka-protocol connection to node `id` that runs every request there as `principal`, over
 /// the internal port (rpc::FORWARD): what `client::Conn` speaks, without a client listener or
-/// credentials. One request at a time, like the console's use of a connection.
-pub async fn forward_conn(c: &Cluster, id: i32, principal: &str) -> anyhow::Result<crate::client::Conn> {
+/// credentials. One request at a time, like the console's use of a connection. `host`: the
+/// client's address, which host-based ACLs see there.
+pub async fn forward_conn(
+    c: &Cluster,
+    id: i32,
+    principal: &str,
+    host: Option<std::net::IpAddr>,
+) -> anyhow::Result<crate::client::Conn> {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let addr = c.addr_of(id).ok_or_else(|| anyhow::anyhow!("no internal address for node {id}"))?;
-    let head = serde_json::to_vec(&ForwardHeader { principal: principal.to_string() })?;
+    let head = serde_json::to_vec(&ForwardHeader { principal: principal.to_string(), host })?;
     let (ours, theirs) = tokio::io::duplex(1 << 16);
     let (mut rd, mut wr) = tokio::io::split(ours);
     tokio::spawn(async move {
@@ -2695,5 +2706,58 @@ pub(crate) mod tests {
         for bad in ["1@h1", "x@h:1", "1@h:1,1@h:2", "h:1", "-1@h:1", "1@h:99999"] {
             assert!(parse_peers(bad).is_err(), "{bad}");
         }
+    }
+
+    /// Kafka's EnvelopeRequest carries client_host_address, and the forwarded request is
+    /// authorized with it. Before, a request the HTTP proxy forwarded to another node was checked
+    /// as host 127.0.0.1: an ACL allowing only 127.0.0.1 let any client through.
+    #[tokio::test]
+    async fn forwarded_requests_keep_the_client_address() {
+        use crate::auth::acl;
+        use bytes::BufMut;
+        use kafka_protocol::messages::*;
+        use kafka_protocol::protocol::{Decodable, Encodable, StrBytes};
+        let dir = std::env::temp_dir().join(format!("vayu-forward-host-{}", uuid::Uuid::new_v4()));
+        let b = Arc::new(Broker { cluster: None, ..broker(&dir) });
+        b.store.create_topic("t", 1).unwrap();
+        let only_local = acl::Acl {
+            resource_type: acl::TOPIC,
+            name: "t".into(),
+            pattern: acl::LITERAL,
+            principal: "User:alice".into(),
+            host: "127.0.0.1".into(),
+            operation: acl::DESCRIBE,
+            permission: acl::ALLOW,
+        };
+        std::fs::write(dir.join(crate::auth::ACLS_FILE), serde_json::to_vec(&[only_local]).unwrap()).unwrap();
+        let cfg = crate::auth::Config { authorizer: true, ..Default::default() };
+        let sec = Arc::new(crate::auth::Security::open(&dir, cfg).unwrap());
+        let topic_error = |host: &'static str| {
+            let (b, sec) = (b.clone(), sec.clone());
+            async move {
+                let mut f = bytes::BytesMut::new();
+                RequestHeader::default()
+                    .with_request_api_key(ApiKey::Metadata as i16)
+                    .with_request_api_version(12)
+                    .with_correlation_id(1)
+                    .encode(&mut f, 2)
+                    .unwrap();
+                let topic = metadata_request::MetadataRequestTopic::default()
+                    .with_name(Some(StrBytes::from_static_str("t").into()));
+                MetadataRequest::default().with_topics(Some(vec![topic])).encode(&mut f, 12).unwrap();
+                let head = format!(r#"{{"principal":"User:alice","host":"{host}"}}"#);
+                let mut body = bytes::BytesMut::new();
+                body.put_u32(head.len() as u32);
+                body.put_slice(head.as_bytes());
+                body.put_slice(&f);
+                let reply = forwarded(&b, sec, body.to_vec()).await.unwrap();
+                let mut r = bytes::Bytes::from(reply).slice(4..);
+                ResponseHeader::decode(&mut r, 1).unwrap();
+                MetadataResponse::decode(&mut r, 12).unwrap().topics[0].error_code
+            }
+        };
+        assert_eq!(topic_error("127.0.0.1").await, 0);
+        assert_eq!(topic_error("10.1.2.3").await, 29, "TOPIC_AUTHORIZATION_FAILED from another host");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

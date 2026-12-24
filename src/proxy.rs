@@ -196,7 +196,7 @@ impl Kafka {
         if let Some(c) = &self.b.cluster
             && node != c.me
         {
-            return crate::cluster::forward_conn(c, node, &self.principal).await;
+            return crate::cluster::forward_conn(c, node, &self.principal, Some(self.ip)).await;
         }
         // This node: frames go straight to the request handler, no socket and no login.
         let (ours, theirs) = tokio::io::duplex(1 << 16);

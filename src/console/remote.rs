@@ -143,7 +143,7 @@ impl Remote {
     async fn connect(&self, node: i32) -> Result<Conn> {
         if let Some((c, principal)) = &self.via {
             let id = if node == BOOTSTRAP { c.me } else { node };
-            let conn = tokio::time::timeout(CONNECT_TIMEOUT, crate::cluster::forward_conn(c, id, principal))
+            let conn = tokio::time::timeout(CONNECT_TIMEOUT, crate::cluster::forward_conn(c, id, principal, None))
                 .await
                 .map_err(|_| anyhow!("node {id}: no answer within {} s", CONNECT_TIMEOUT.as_secs()))??;
             if node == BOOTSTRAP {
