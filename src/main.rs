@@ -141,6 +141,23 @@ struct Start {
     /// connections.max.reauth.ms, KIP-368). 0 = no broker limit, OAuth tokens still expire
     #[arg(long, env = "VAYUMQ_CONNECTIONS_MAX_REAUTH_MS", default_value_t = 0)]
     connections_max_reauth_ms: i64,
+    /// Secret that signs delegation tokens, the same on every node (Kafka
+    /// delegation.token.secret.key). Without it delegation tokens are off. Prefer the variable:
+    /// a flag shows in the process list
+    #[arg(long, env = "VAYUMQ_DELEGATION_TOKEN_SECRET_KEY", hide_env_values = true)]
+    delegation_token_secret_key: Option<String>,
+    /// Longest a delegation token can live, renewals included (Kafka delegation.token.max.lifetime.ms)
+    #[arg(long, env = "VAYUMQ_DELEGATION_TOKEN_MAX_LIFETIME_MS", default_value_t = auth::token::DEFAULT_MAX_LIFETIME_MS,
+        value_parser = clap::value_parser!(i64).range(1..))]
+    delegation_token_max_lifetime_ms: i64,
+    /// How long a delegation token is valid before it must be renewed (Kafka delegation.token.expiry.time.ms)
+    #[arg(long, env = "VAYUMQ_DELEGATION_TOKEN_EXPIRY_TIME_MS", default_value_t = auth::token::DEFAULT_EXPIRY_MS,
+        value_parser = clap::value_parser!(i64).range(1..))]
+    delegation_token_expiry_time_ms: i64,
+    /// How often expired delegation tokens are removed (Kafka delegation.token.expiry.check.interval.ms)
+    #[arg(long, env = "VAYUMQ_DELEGATION_TOKEN_EXPIRY_CHECK_INTERVAL_MS", default_value_t = auth::token::DEFAULT_CHECK_INTERVAL_MS,
+        value_parser = clap::value_parser!(i64).range(1..))]
+    delegation_token_expiry_check_interval_ms: i64,
     /// Most client connections open at once; new ones are closed beyond it (Kafka
     /// max.connections). Default: no limit
     #[arg(long, env = "VAYUMQ_MAX_CONNECTIONS")]
@@ -495,8 +512,18 @@ async fn start(s: Start) -> anyhow::Result<()> {
                 per_ip_overrides: quota::parse_ip_overrides(&s.max_connections_per_ip_overrides)
                     .map_err(|e| e.context("--max-connections-per-ip-overrides"))?,
             },
+            // DelegationTokenManagerConfigs: an empty key disables tokens too.
+            tokens: s.delegation_token_secret_key.as_ref().filter(|k| !k.is_empty()).map(|k| {
+                auth::token::TokenConfig {
+                    secret: k.as_bytes().to_vec(),
+                    max_lifetime_ms: s.delegation_token_max_lifetime_ms,
+                    expiry_ms: s.delegation_token_expiry_time_ms,
+                    check_interval_ms: s.delegation_token_expiry_check_interval_ms,
+                }
+            }),
         },
     )?);
+    auth::token::spawn_expiry(sec.clone());
     let tls = match (&s.ssl_cert, &s.ssl_key) {
         (Some(c), Some(k)) => Some(auth::tls::server_config(c, k, s.ssl_ca.as_deref(), s.ssl_client_auth)?),
         _ => None,

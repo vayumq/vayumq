@@ -128,8 +128,7 @@ For example, Kafka's default local `OAuthBearerLoginModule` can generate a test 
 that has no ACL at all. Manage ACLs with `kafka-acls.sh`, the Admin API or `vayu acl`.
 
 - Resource types: `TOPIC`, `GROUP`, `CLUSTER` (named `kafka-cluster`), `TRANSACTIONAL_ID`,
-  `DELEGATION_TOKEN` and `USER`. VayuMQ stores and lists bindings for the last two, but it has
-  no delegation-token APIs, so nothing checks them yet.
+  `DELEGATION_TOKEN` and `USER` (see [Delegation tokens](#delegation-tokens)).
 - Patterns: `LITERAL` (including `*`) and `PREFIXED`. `MATCH` and `ANY` work in DescribeAcls and
   DeleteAcls filters.
 - Operations: every Kafka operation, including `CREATE_TOKENS`, `DESCRIBE_TOKENS` and
@@ -217,6 +216,44 @@ Differences from Kafka:
 - A cluster takes `request_percentage` and `controller_mutation_rate` only once every node runs 0.7 and the upgrade is
   finalized (metadata level 9).
 
+## Delegation tokens
+
+Delegation tokens (KIP-48) let a client log in with SCRAM using a short-lived token instead of
+a password, as in Kafka. They are off until every node has the same secret:
+
+| Flag | Environment variable | Kafka setting | Default |
+|---|---|---|---|
+| `--delegation-token-secret-key` | `VAYUMQ_DELEGATION_TOKEN_SECRET_KEY` | `delegation.token.secret.key` | none (tokens off) |
+| `--delegation-token-max-lifetime-ms` | `VAYUMQ_DELEGATION_TOKEN_MAX_LIFETIME_MS` | `delegation.token.max.lifetime.ms` | 7 days |
+| `--delegation-token-expiry-time-ms` | `VAYUMQ_DELEGATION_TOKEN_EXPIRY_TIME_MS` | `delegation.token.expiry.time.ms` | 1 day |
+| `--delegation-token-expiry-check-interval-ms` | `VAYUMQ_DELEGATION_TOKEN_EXPIRY_CHECK_INTERVAL_MS` | `delegation.token.expiry.check.interval.ms` | 1 hour |
+
+Set the secret with the environment variable: a flag shows in the process list. Changing it
+invalidates every token.
+
+```sh
+kafka-delegation-tokens.sh --bootstrap-server localhost:9092 --command-config alice.properties \
+  --create --max-life-time-period -1 --renewer-principal User:bob
+```
+
+A client logs in with the token id as username, the HMAC as password and `tokenauth="true"` in
+its `ScramLoginModule` options, over any SCRAM mechanism. It acts as the token's owner until the
+token expires. Renew, expire and describe work as in Kafka:
+
+- Tokens can be requested only over SASL, or SSL with a client certificate, and never over a
+  connection that logged in with a token (`DELEGATION_TOKEN_REQUEST_NOT_ALLOWED`).
+- A user may create tokens for itself. Creating one for another owner needs `CREATE_TOKENS` on
+  that `USER` resource (e.g. `User:alice`).
+- The owner and renewers can renew, expire and describe a token. Others need `DESCRIBE` on the
+  `DELEGATION_TOKEN` (its id) or `DESCRIBE_TOKENS` on the owner's `USER` resource to describe it.
+- Tokens are kept in the cluster metadata without their HMAC. Each node computes the HMAC from
+  the secret. The controller (or a single node) removes expired tokens every check interval.
+- A cluster accepts tokens once every node runs 0.7 and the upgrade is finalized (metadata
+  level 9). Before that, token requests get `UNSUPPORTED_VERSION`.
+
+Difference from Kafka: a token past its expiry is refused at login right away. Kafka still
+accepts it until the next expiry check removes it.
+
 ## Connection limits
 
 Like Kafka's `ConnectionQuotas`:
@@ -293,7 +330,8 @@ A denied permission check produces a line like this one.
   Computing authorized operations, and CreateTopics deciding whether to return a new topic's
   configs, are not attempts and produce no denial, as in Kafka.
 - Successful admin operations use `create_topic` (including automatic creation), `delete_topic`,
-  `alter_configs`, `create_acl`, `delete_acl`, `alter_user` or `alter_quota`. Validation-only
+  `alter_configs`, `create_acl`, `delete_acl`, `alter_user`, `alter_quota`, `create_token`,
+  `renew_token` or `expire_token` (the resource is the token id). Validation-only
   requests and failed resources produce no change event. Configuration and credential
   values are omitted. Offline edits to a stopped broker are outside this stream.
 

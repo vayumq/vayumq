@@ -415,6 +415,15 @@ impl Cluster {
         self.meta.lock().unwrap().clone()
     }
 
+    /// The delegation tokens, without copying the rest of the metadata.
+    pub fn tokens(&self) -> crate::auth::token::Tokens {
+        self.meta.lock().unwrap().tokens.clone()
+    }
+
+    pub fn meta_allows_tokens(&self) -> bool {
+        self.meta.lock().unwrap().tokens_allowed()
+    }
+
     /// Each broker's recorded rack, without copying the metadata.
     pub fn racks(&self) -> HashMap<i32, String> {
         let m = self.meta.lock().unwrap();

@@ -13,6 +13,9 @@ All notable changes to VayuMQ are listed here. The format follows
   level 9). [Security](docs/security.md#client-quotas)
 - `controller_mutation_rate` client quota (KIP-599): partitions created or deleted per second,
   `THROTTLING_QUOTA_EXCEEDED` for clients that support it. Metadata level 9.
+- Delegation tokens (KIP-48): create, renew, expire and describe them, and log in with one over
+  SCRAM. Off until `--delegation-token-secret-key` is set; metadata level 9.
+  [Security](docs/security.md#delegation-tokens)
 - Topic config `compression.type`, as in Apache Kafka®: batches in another codec are stored recompressed
   in the topic's codec. `compression.gzip.level` and `compression.zstd.level` set the level.
 - Read-only HTTP admin API with `vayu start --admin [ADDR]` (default `127.0.0.1:9644`):

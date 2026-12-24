@@ -23,6 +23,7 @@ pub mod oauthbearer;
 pub mod principal;
 pub mod scram;
 pub mod tls;
+pub mod token;
 
 use std::collections::{BTreeMap, HashMap};
 use std::io::Write;
@@ -87,6 +88,8 @@ pub struct Config {
     pub oauthbearer: Option<Arc<oauthbearer::Validator>>,
     /// max.connections, max.connections.per.ip, max.connections.per.ip.overrides
     pub connections: crate::quota::ConnectionLimits,
+    /// Delegation tokens (delegation.token.*); None without a secret key.
+    pub tokens: Option<token::TokenConfig>,
 }
 
 /// Synchronous, local decision. No name means Kafka's authorizeByResourceType.
@@ -102,6 +105,8 @@ pub struct Security {
     users: RwLock<Users>,
     acls: Arc<RwLock<Vec<Acl>>>,
     quotas: RwLock<Vec<crate::quota::Quota>>,
+    /// Delegation tokens of a single node (a cluster keeps them in its metadata).
+    tokens: RwLock<token::Tokens>,
     pub cfg: Config,
     failures: Mutex<HashMap<IpAddr, (u32, Instant)>>,
     /// Set in cluster mode: users and ACLs live in the replicated metadata.
@@ -143,8 +148,12 @@ fn save_acls(dir: &Path, a: &[Acl]) -> Result<()> {
 }
 
 fn save_quotas(dir: &Path, q: &[crate::quota::Quota]) -> Result<()> {
+    save_json(dir, QUOTAS_FILE, &q)
+}
+
+fn save_json(dir: &Path, name: &str, v: &impl serde::Serialize) -> Result<()> {
     std::fs::create_dir_all(dir)?;
-    Ok(write_atomic(dir, QUOTAS_FILE, &serde_json::to_vec_pretty(q)?)?)
+    Ok(write_atomic(dir, name, &serde_json::to_vec_pretty(v)?)?)
 }
 
 /// The credential changes that turn `cur` into `next`: Some = add or replace, None = remove.
@@ -176,6 +185,7 @@ impl Security {
         let users = load_users(dir)?;
         let acls = Arc::new(RwLock::new(load(dir, ACLS_FILE)?));
         let quotas = load(dir, QUOTAS_FILE)?;
+        let tokens = load(dir, token::TOKENS_FILE)?;
         Ok(Security {
             dir: dir.to_path_buf(),
             users: RwLock::new(users),
@@ -183,6 +193,7 @@ impl Security {
             acls,
             audit: OnceLock::new(),
             quotas: RwLock::new(quotas),
+            tokens: RwLock::new(tokens),
             cfg,
             failures: Mutex::default(),
             cluster: OnceLock::new(),
@@ -201,6 +212,7 @@ impl Security {
             acls,
             audit: OnceLock::new(),
             quotas: RwLock::default(),
+            tokens: RwLock::default(),
             cfg,
             failures: Mutex::default(),
             cluster: OnceLock::new(),
@@ -471,6 +483,19 @@ impl Authz {
     }
 }
 
+/// SCRAM client-first with a blocking-pool lookup: a token's credential costs PBKDF2.
+async fn first_scram(
+    sec: &Arc<Security>,
+    m: Mechanism,
+    msg: Bytes,
+) -> Result<(Vec<u8>, scram::ScramPending), &'static str> {
+    let sec = sec.clone();
+    let lookup = move |u: &str, token: bool| if token { sec.token_credential(u, m) } else { sec.credential(u, m) };
+    tokio::task::spawn_blocking(move || scram::server_first(m, &msg, lookup))
+        .await
+        .unwrap_or(Err("Authentication failed"))
+}
+
 enum State {
     Start,
     Plain,
@@ -496,6 +521,8 @@ pub struct Session {
     mechanism: Option<String>,
     expires: Option<tokio::time::Instant>,
     token_expires_ms: Option<i64>,
+    /// Logged in with a delegation token (KafkaPrincipal.tokenAuthenticated).
+    token_auth: bool,
 }
 
 impl Session {
@@ -513,7 +540,13 @@ impl Session {
             mechanism: None,
             expires: None,
             token_expires_ms: None,
+            token_auth: false,
         }
+    }
+
+    /// Delegation token requests are allowed on this connection (KafkaApis.allowTokenRequests).
+    pub fn token_requests_allowed(&self) -> bool {
+        token::requests_allowed(self.sasl, self.token_auth, &self.az.principal)
     }
 
     pub fn authenticated(&self) -> bool {
@@ -599,6 +632,7 @@ impl Session {
         }
         let mut life = sec.cfg.reauth_ms;
         let mut token_expires_ms = None;
+        let mut token_auth = false;
         let outcome: Result<(String, Bytes), Option<&'static str>> =
             match std::mem::replace(&mut self.state, State::Start) {
                 State::Plain => match scram::parse_plain(&r.auth_bytes) {
@@ -610,16 +644,27 @@ impl Session {
                         if ok { Ok((user, Bytes::new())) } else { Err(None) }
                     }
                 },
-                State::HandshakedScram(m) => match scram::server_first(m, &r.auth_bytes, |u| sec.credential(u, m)) {
+                State::HandshakedScram(m) => match first_scram(&sec, m, r.auth_bytes.clone()).await {
                     Ok((reply, pending)) => {
                         self.state = State::Scram(Box::new(pending));
                         return (resp.with_auth_bytes(reply.into()), true);
                     }
                     Err(e) => Err(Some(e)),
                 },
-                State::Scram(p) => match scram::server_final(*p, &r.auth_bytes) {
-                    Ok((user, reply)) => Ok((user, reply.into())),
-                    Err(_) => Err(None),
+                State::Scram(p) => match (p.token, scram::server_final(*p, &r.auth_bytes)) {
+                    // ScramSaslServer: a token logs in as its owner, until the token expires.
+                    (true, Ok((id, reply))) => match sec.token_owner(&id) {
+                        Some((owner, expiry)) => {
+                            token_auth = true;
+                            token_expires_ms = Some(expiry);
+                            let left = (expiry - token::now_ms()).max(0);
+                            life = if life > 0 { life.min(left) } else { left };
+                            Ok((owner, reply.into()))
+                        }
+                        None => Err(None),
+                    },
+                    (false, Ok((user, reply))) => Ok((user, reply.into())),
+                    (_, Err(_)) => Err(None),
                 },
                 State::OAuth => match oauthbearer::initial_response(&r.auth_bytes) {
                     None => Err(Some("Invalid OAUTHBEARER client first message")),
@@ -673,6 +718,7 @@ impl Session {
                 self.authenticated = true;
                 self.state = State::Done;
                 self.token_expires_ms = token_expires_ms;
+                self.token_auth = token_auth;
                 let now = tokio::time::Instant::now();
                 self.expires = (life > 0).then(|| now.checked_add(Duration::from_millis(life as u64)).unwrap_or(now));
                 self.az.login_event(&mech, "success", phase);

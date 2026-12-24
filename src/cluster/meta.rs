@@ -131,6 +131,9 @@ pub struct Meta {
     /// Client quotas (Kafka's ClientQuotaRecord), the same on every node.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub quotas: Vec<crate::quota::Quota>,
+    /// Delegation tokens (Kafka's DelegationTokenRecord), without their HMACs.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub tokens: crate::auth::token::Tokens,
     /// ISR transitions applied to the metadata image, carried across controller failover.
     #[serde(default, skip_serializing_if = "IsrChanges::is_empty")]
     pub isr_changes: IsrChanges,
@@ -347,6 +350,10 @@ pub enum Cmd {
     AlterQuotas {
         ops: Vec<crate::quota::Op>,
     },
+    /// Level 9: create, renew, expire or remove delegation tokens.
+    AlterTokens {
+        change: crate::auth::token::Change,
+    },
 }
 
 impl Cmd {
@@ -361,6 +368,7 @@ impl Cmd {
                 COMPRESSION_LEVEL
             }
             Cmd::AlterQuotas { ops } if new_quota_key(ops).is_some() => LEVEL_9,
+            Cmd::AlterTokens { .. } => LEVEL_9,
             Cmd::Reassign { drain: Some(_), .. } | Cmd::SetDrain { .. } | Cmd::Maintenance { .. } => OPERATIONS_LEVEL,
             Cmd::Reassign { .. }
             | Cmd::Elect { .. }
@@ -797,6 +805,10 @@ impl Meta {
                 crate::quota::apply(&mut self.quotas, ops);
                 Ok(())
             }
+            Cmd::AlterTokens { change } => {
+                crate::auth::token::apply(&mut self.tokens, change);
+                Ok(())
+            }
         }
     }
 
@@ -925,6 +937,11 @@ impl Meta {
             self.version
         );
         (UNSUPPORTED_VERSION, msg)
+    }
+
+    /// Delegation tokens can be stored (level 9: 0.6 nodes can't read them).
+    pub fn tokens_allowed(&self) -> bool {
+        self.version >= LEVEL_9
     }
 
     /// Quota keys the finalized level allows (INVALID_REQUEST otherwise, as AlterClientQuotas
@@ -2011,6 +2028,33 @@ mod tests {
         m.apply(&Cmd::SetVersion { level: 9 }).unwrap();
         m.apply(&set(Some(50.0))).unwrap();
         assert_eq!(m.quotas[0].values[crate::quota::REQUEST_PERCENTAGE], 50.0);
+    }
+
+    /// Delegation tokens are level 9 (a 0.6 node would drop them) and kept without an HMAC.
+    #[test]
+    fn tokens_need_level_9() {
+        use crate::auth::token::{Change, TokenInfo};
+        let mut m = Meta::default();
+        m.apply(&Cmd::SetVersion { level: 8 }).unwrap();
+        assert!(!m.tokens_allowed());
+        let info = TokenInfo {
+            owner: "User:alice".into(),
+            requester: "User:alice".into(),
+            renewers: vec![],
+            issue_ms: 1,
+            expiry_ms: 2,
+            max_ms: 3,
+        };
+        let put = Cmd::AlterTokens { change: Change::Put("t1".into(), info.clone()) };
+        assert_eq!(put.level(), 9);
+        m.apply(&Cmd::SetVersion { level: 9 }).unwrap();
+        assert!(m.tokens_allowed());
+        m.apply(&put).unwrap();
+        assert_eq!(m.tokens["t1"], info);
+        let json = serde_json::to_string(&m).unwrap();
+        assert!(json.contains("\"tokens\"") && !json.contains("hmac"));
+        m.apply(&Cmd::AlterTokens { change: Change::Remove(vec!["t1".into()]) }).unwrap();
+        assert!(m.tokens.is_empty() && !serde_json::to_string(&m).unwrap().contains("\"tokens\""));
     }
 
     /// Level 8: a 0.5 node refuses compression.type and the level configs (validate_config), so

@@ -356,7 +356,8 @@ VayuMQ uses one range per broker, from zero to its advertised maximum.
   IncrementalAlterConfigs refuse them with `INVALID_CONFIG`: "needs every node on 0.6; finalize
   the upgrade first"). Level 9: 0.7, the `request_percentage` and `controller_mutation_rate` client quotas; below it
   AlterClientQuotas refuses it with `INVALID_REQUEST`: "needs every node on 0.7; finalize the
-  upgrade first". `Meta::version` is the
+  upgrade first". Level 9 also stores delegation tokens; below it token requests get
+  `UNSUPPORTED_VERSION`, as Kafka's do before its metadata version supports them. `Meta::version` is the
   cluster's finalized level, 0 for clusters made before levels existed.
 - A command above the finalized level is refused before it reaches the log (`Cluster::propose`
   and the controller both check, `UNSUPPORTED_VERSION`), so a node still on the old binary never
@@ -770,6 +771,9 @@ OffsetFetch and start reporting lag on the next commit.
   `request_percentage` charges the time tokio spends running a request's tasks, not a handler
   thread's time. `controller_mutation_rate` is counted by the broker that receives the
   request, not cluster-wide on the controller as in Kafka ([Security](security.md#client-quotas)).
+- Delegation tokens: the controller removes expired ones every check interval, as in Kafka.
+  A node finds a token by its HMAC with a scan over all tokens (renew, expire), fine for
+  thousands, not millions.
 - Clock skew and disk faults (fsync errors, torn writes beyond the tail) are not injected.
 
 ## Dependencies added

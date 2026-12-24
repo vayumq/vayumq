@@ -58,6 +58,11 @@ const SUPPORTED: &[(ApiKey, i16, i16)] = &[
     // Client quotas (quota.rs); kafka-configs.sh --describe --entity-type users needs Describe.
     (ApiKey::DescribeClientQuotas, 0, 1),
     (ApiKey::AlterClientQuotas, 0, 1),
+    // Delegation tokens (auth/token.rs), Kafka 4's versions.
+    (ApiKey::CreateDelegationToken, 1, 3),
+    (ApiKey::RenewDelegationToken, 1, 2),
+    (ApiKey::ExpireDelegationToken, 1, 2),
+    (ApiKey::DescribeDelegationToken, 1, 3),
 ];
 
 fn supported() -> impl Iterator<Item = &'static (ApiKey, i16, i16)> {
@@ -961,6 +966,26 @@ async fn request(
                 DescribeTopicPartitionsResponse::default()
             });
             ready(done(ResponseKind::DescribeTopicPartitions(resp)))
+        }
+        RequestKind::CreateDelegationToken(r) => {
+            let allowed = sess.token_requests_allowed();
+            Box::pin(
+                async move { done(ResponseKind::CreateDelegationToken(auth::token::create(&az, r, allowed).await)) },
+            )
+        }
+        RequestKind::RenewDelegationToken(r) => {
+            let allowed = sess.token_requests_allowed();
+            Box::pin(async move { done(ResponseKind::RenewDelegationToken(auth::token::renew(&az, r, allowed).await)) })
+        }
+        RequestKind::ExpireDelegationToken(r) => {
+            let allowed = sess.token_requests_allowed();
+            Box::pin(
+                async move { done(ResponseKind::ExpireDelegationToken(auth::token::expire(&az, r, allowed).await)) },
+            )
+        }
+        RequestKind::DescribeDelegationToken(r) => {
+            let resp = auth::token::describe(&az, &r, sess.token_requests_allowed(), version);
+            ready(done(ResponseKind::DescribeDelegationToken(resp)))
         }
         // Only reached on listeners without SASL (SASL listeners answer these in `sasl`), as Kafka.
         RequestKind::SaslHandshake(_) => ready(done(ResponseKind::SaslHandshake(
