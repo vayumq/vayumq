@@ -329,12 +329,17 @@ for topic in vayu.schedule __vayu_schedule_state; do
 done
 phase 'Checked DeleteTopics protection'
 
-# Force a durable intent whose append fails, then replace its target by name. Its old
-# payload cannot be replayed into the recreated topic and it cannot block the next intent.
+# A record the target accepted when it was scheduled but refuses when due (its size limit dropped
+# in between) is skipped and logged; it does not block the partition, and a recreated target with
+# the same name gets only records scheduled for it. (A record the target refuses already when it
+# is scheduled is refused at produce time: see the DeleteTopics check above for the error path.)
 REPLACED=scheduled-replacement
 new_bootstrap=localhost:$(client_port "$new")
 run_cli topic create "$REPLACED" --partitions 3 --replication-factor 3 -b "$new_bootstrap" || fail "create replacement target"
 wait_until 30 full_isr "$REPLACED" "$new" || fail "replacement target did not reach full ISR"
+skip_due=$(($(date +%s%3N) + 30000))
+printf '%0256d\n' 0 | run_cli produce "$REPLACED" --partition 0 --deliver-at "$skip_due" -b "$new_bootstrap" ||
+  fail "produce record for replacement target"
 controller=$(controller_on "$new") || fail "no controller before target replacement"
 python3 -E "$WORK/fence.py" "$WORK" "$PB" "$controller" "$REPLACED" limit-target || fail "limit replacement target"
 target_limited() {
@@ -345,22 +350,19 @@ target_limited() {
   done
 }
 wait_until 15 target_limited || fail "replacement target did not apply size limit"
-phase 'Replacement target ready with reduced message limit'
-printf '%0256d\n' 0 | run_cli produce "$REPLACED" --partition 0 --deliver-at 0 -b "$new_bootstrap" ||
-  fail "produce record for replacement target"
-# A controller election after SIGCONT can move the schedule partition again.
-wait_until 45 grep -q "vayu.schedule-0.*replaying intent to $REPLACED-.*error 10" "$WORK"/n*.log ||
-  fail "the scheduler did not replay the undeliverable intent"
-phase 'Scheduler encountered the durable intent rejected by the target'
-run_cli topic delete "$REPLACED" -b "$new_bootstrap" || fail "delete target with a pending intent"
+[ "$(date +%s%3N)" -lt "$skip_due" ] || fail "size limit applied only after the record was due; raise the delay"
+phase 'Replacement target limited before the record was due'
+wait_until 75 grep -q "target $REPLACED[^ ]* refuses the scheduled record (error 10); skipping it" "$WORK"/n*.log ||
+  fail "the scheduler did not skip the record its target refuses"
+phase 'Scheduler skipped the record the target refuses'
+run_cli topic delete "$REPLACED" -b "$new_bootstrap" || fail "delete target"
 run_cli topic create "$REPLACED" --partitions 3 --replication-factor 3 -b "$new_bootstrap" ||
-  fail "recreate target with a pending intent"
+  fail "recreate target"
 wait_until 30 full_isr "$REPLACED" "$new" || fail "recreated target did not reach full ISR"
 printf 'after-recreation\n' | run_cli produce "$REPLACED" --partition 0 --deliver-at 0 -b "$new_bootstrap" ||
   fail "produce for recreated target"
-wait_until 45 grep -q "vayu.schedule-0.*dropping .* scheduled records for deleted target $REPLACED-" "$WORK"/n*.log ||
-  fail "the scheduler did not resolve the pending intent against the deleted topic id"
-phase 'Scheduler discarded the old topic incarnation'
+wait_until 45 run_cli consume "$REPLACED" --from-beginning --max-messages 1 --timeout-ms 3000 -b "$new_bootstrap" >/dev/null ||
+  fail "recreated target got nothing"
 run_cli consume "$REPLACED" --from-beginning --timeout-ms 6000 -b "$new_bootstrap" > "$WORK/replaced" ||
   fail "read recreated target"
 [ "$(cat "$WORK/replaced")" = after-recreation ] || fail "incorrect records on the recreated target"
