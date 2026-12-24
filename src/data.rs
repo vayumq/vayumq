@@ -72,7 +72,7 @@ use producer_state::*;
 use replica::*;
 use segment::*;
 
-pub(crate) use compact::compress;
+pub(crate) use compact::recompress;
 pub use producer_state::{PRODUCER_ID_EXPIRATION_CHECK_MS, PRODUCER_ID_EXPIRATION_MS};
 pub use replica::{NOT_LEADER_OR_FOLLOWER, ReplicaFetch, ReplicaFetched, ReplicaState, Role};
 

@@ -153,15 +153,7 @@ pub(super) struct Rec {
 // Limit: decompresses a whole batch into memory (Kafka does too, into its record list); stream if huge batches matter
 pub(super) fn decode(b: &[u8]) -> io::Result<(Vec<u8>, Vec<Rec>)> {
     let bad = |_| io::Error::new(io::ErrorKind::InvalidData, "bad record in stored batch");
-    let src = b.get(HEADER..).ok_or_else(|| bad(0))?;
-    let mut data = vec![];
-    match i16_at(b, 21) & 7 {
-        0 => data.extend_from_slice(src),
-        1 => _ = flate2::read::MultiGzDecoder::new(src).read_to_end(&mut data)?,
-        2 => _ = validate::Snappy::new(src).read_to_end(&mut data)?,
-        3 => _ = lz4_flex::frame::FrameDecoder::new(src).read_to_end(&mut data)?,
-        _ => _ = zstd::stream::read::Decoder::new(src)?.read_to_end(&mut data)?,
-    }
+    let data = decompress(b)?;
     let mut recs = vec![];
     let mut r: &[u8] = &data;
     let at = |r: &[u8]| data.len() - r.len();
@@ -190,12 +182,45 @@ pub(super) fn decode(b: &[u8]) -> io::Result<(Vec<u8>, Vec<Rec>)> {
     Ok((data, recs))
 }
 
+/// The batch's records section, decompressed.
+fn decompress(b: &[u8]) -> io::Result<Vec<u8>> {
+    let src = b.get(HEADER..).ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "short batch"))?;
+    let mut data = vec![];
+    match i16_at(b, 21) & 7 {
+        0 => data.extend_from_slice(src),
+        1 => _ = flate2::read::MultiGzDecoder::new(src).read_to_end(&mut data)?,
+        2 => _ = validate::Snappy::new(src).read_to_end(&mut data)?,
+        3 => _ = lz4_flex::frame::FrameDecoder::new(src).read_to_end(&mut data)?,
+        _ => _ = zstd::stream::read::Decoder::new(src)?.read_to_end(&mut data)?,
+    }
+    Ok(data)
+}
+
+/// The batch with its records section in `codec` at `level` (None: the codec's default), as
+/// LogValidator.buildRecordsAndAssignOffsets rebuilds it: records, timestamps, flags and producer
+/// fields stay; length, codec bits and CRC are rewritten.
+pub(crate) fn recompress(b: &[u8], codec: i16, level: Option<i32>) -> io::Result<Vec<u8>> {
+    let mut out = b[..HEADER].to_vec();
+    out.extend(compress_at(codec, &decompress(b)?, level)?);
+    let len = (out.len() - 12) as i32;
+    out[8..12].copy_from_slice(&len.to_be_bytes());
+    out[21..23].copy_from_slice(&(i16_at(b, 21) & !7 | codec).to_be_bytes());
+    recrc(&mut out);
+    Ok(out)
+}
+
 /// Compress `data` as Kafka's producer does for codec 1-4 (snappy in snappy-java's framing).
 pub(crate) fn compress(codec: i16, data: &[u8]) -> io::Result<Vec<u8>> {
+    compress_at(codec, data, None)
+}
+
+/// `compress` at a gzip (1-9) or zstd level; None or another codec: the default level.
+fn compress_at(codec: i16, data: &[u8], level: Option<i32>) -> io::Result<Vec<u8>> {
     Ok(match codec {
         0 => data.to_vec(),
         1 => {
-            let mut e = flate2::write::GzEncoder::new(vec![], flate2::Compression::default());
+            let level = level.map_or(flate2::Compression::default(), |l| flate2::Compression::new(l as u32));
+            let mut e = flate2::write::GzEncoder::new(vec![], level);
             e.write_all(data)?;
             e.finish()?
         }
@@ -213,7 +238,7 @@ pub(crate) fn compress(codec: i16, data: &[u8]) -> io::Result<Vec<u8>> {
             e.write_all(data)?;
             e.finish().map_err(io::Error::other)?
         }
-        _ => zstd::encode_all(data, 3)?,
+        _ => zstd::encode_all(data, level.unwrap_or(3))?,
     })
 }
 

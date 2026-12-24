@@ -13,6 +13,10 @@ use super::*;
 /// Topic configs VayuMQ honours, with Kafka's defaults (LogConfig.java). Anything else is rejected.
 pub const TOPIC_CONFIGS: &[(&str, &str)] = &[
     ("cleanup.policy", "delete"),
+    // producer keeps the producer's codec; any other codec recompresses batches not already in it.
+    ("compression.type", "producer"),
+    ("compression.gzip.level", "-1"),
+    ("compression.zstd.level", "3"),
     ("delete.retention.ms", "86400000"),
     // VayuMQ fsyncs before every ack (1). Above 1 a topic acks without waiting for fsync, which
     // then runs after this many records or flush.ms, whichever comes first (Kafka's semantics).
@@ -61,6 +65,20 @@ pub fn validate_config(name: &str, value: &str) -> Result<(), String> {
                 Err(_) => invalid("Not a number of type DOUBLE"),
             };
         }
+        // BrokerCompressionType.names(); GZIP.levelValidator.
+        "compression.type" => {
+            return match value.trim() {
+                "uncompressed" | "zstd" | "lz4" | "snappy" | "gzip" | "producer" => Ok(()),
+                _ => invalid("String must be one of: uncompressed, zstd, lz4, snappy, gzip, producer"),
+            };
+        }
+        "compression.gzip.level" => {
+            return match value.trim().parse::<i32>() {
+                Ok(v) if v == -1 || (1..=9).contains(&v) => Ok(()),
+                Ok(_) => invalid("Value must be between 1 and 9 or equal to -1"),
+                Err(_) => invalid("Not a number of type INT"),
+            };
+        }
         "message.timestamp.type" => {
             return match value.trim() {
                 "CreateTime" | "LogAppendTime" => Ok(()),
@@ -84,7 +102,7 @@ pub fn validate_config(name: &str, value: &str) -> Result<(), String> {
         _ if !TOPIC_CONFIGS.iter().any(|c| c.0 == name) => return unsupported_config(name),
         _ => {}
     }
-    let int = matches!(name, "max.message.bytes" | "segment.bytes");
+    let int = matches!(name, "max.message.bytes" | "segment.bytes" | "compression.zstd.level");
     let Ok(v) = value.trim().parse::<i64>() else {
         return invalid(if int { "Not a number of type INT" } else { "Not a number of type LONG" });
     };
@@ -93,6 +111,7 @@ pub fn validate_config(name: &str, value: &str) -> Result<(), String> {
         "segment.bytes" => (1 << 20, i32::MAX as i64),
         "min.insync.replicas" | "max.compaction.lag.ms" | "segment.ms" | "flush.messages" => (1, i64::MAX),
         "retention.ms" => (-1, i64::MAX),
+        "compression.zstd.level" => (-131072, 22), // ZSTD.levelValidator
         "retention.bytes" => (i64::MIN, i64::MAX),
         _ => (0, i64::MAX), // the remaining *.ms configs
     };
@@ -214,6 +233,10 @@ pub(super) struct LogConfig {
     pub(super) max_compaction_lag_ms: i64,
     pub(super) min_cleanable_ratio: f64,
     pub(super) max_message_bytes: u64,
+    /// compression.type: the codec batches are stored in, None for producer (as sent).
+    pub(super) compression: Option<i16>,
+    /// compression.gzip.level / compression.zstd.level for that codec; None: the default.
+    pub(super) compression_level: Option<i32>,
     /// message.timestamp.type is LogAppendTime.
     pub(super) log_append_time: bool,
     pub(super) ts_before_ms: i64,
@@ -250,6 +273,19 @@ impl LogConfig {
             max_compaction_lag_ms: num("max.compaction.lag.ms"),
             min_cleanable_ratio: get("min.cleanable.dirty.ratio").trim().parse().unwrap_or(0.5),
             max_message_bytes: num("max.message.bytes") as u64,
+            compression: match get("compression.type").trim() {
+                "uncompressed" => Some(0),
+                "gzip" => Some(1),
+                "snappy" => Some(2),
+                "lz4" => Some(3),
+                "zstd" => Some(4),
+                _ => None,
+            },
+            compression_level: match get("compression.type").trim() {
+                "gzip" => Some(num("compression.gzip.level") as i32).filter(|l| *l > 0),
+                "zstd" => Some(num("compression.zstd.level") as i32),
+                _ => None,
+            },
             log_append_time: get("message.timestamp.type").trim() == "LogAppendTime",
             ts_before_ms: num("message.timestamp.before.max.ms"),
             ts_after_ms: num("message.timestamp.after.max.ms"),
