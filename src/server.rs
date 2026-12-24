@@ -1008,7 +1008,13 @@ fn encode(
     version: i16,
     generation: Option<u64>,
 ) -> Result<Frame> {
-    let mut out = BytesMut::new();
+    // A fetch response is mostly record bytes: size the buffer once, not by doubling (each
+    // doubling copied everything so far; that was most of encode's memcpy in a fetch profile).
+    let body = match &resp {
+        ResponseKind::Fetch(r) => r.compute_size(version).unwrap_or(0),
+        _ => 0,
+    };
+    let mut out = BytesMut::with_capacity(64 + body);
     out.put_i32(0); // length placeholder
     ResponseHeader::default().with_correlation_id(correlation_id).encode(&mut out, header_version)?;
     resp.encode(&mut out, version)?;
