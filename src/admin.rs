@@ -607,6 +607,9 @@ async fn alter_topic(
         if let Err((code, msg)) = crate::cluster::meta::check_schedule_configs(&name, &configs) {
             return (code, Some(msg));
         }
+        if let Err((code, msg)) = c.meta().check_topic_configs(configs.keys()) {
+            return (code, Some(msg));
+        }
         if validate_only {
             return (0, None);
         }

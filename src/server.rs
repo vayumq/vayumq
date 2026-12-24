@@ -1569,6 +1569,10 @@ async fn create_topics(b: &Broker, req: CreateTopicsRequest) -> CreateTopicsResp
                 (INVALID_REPLICATION_FACTOR, Some(msg))
             } else if let Some(reason) = bad_config {
                 (INVALID_CONFIG, Some(reason))
+            } else if let Some(Err((code, msg))) =
+                b.cluster.as_ref().map(|c| c.meta().check_topic_configs(configs.iter().map(|c| &c.0)))
+            {
+                (code, Some(msg))
             } else if let Some(msg) =
                 flush_refused(b, &name, configs.iter().find(|c| c.0 == "flush.messages").map(|c| c.1.as_str()))
             {
