@@ -351,8 +351,8 @@ VayuMQ uses one range per broker, from zero to its advertised maximum.
   level 3 client-chosen replicas in `CreateTopic` and `AddPartitions`; level 4 enables leader
   leases; level 5 creates the coordinator topics with 16 partitions and places replicas by rack.
   Level 6 enables `Maintenance`, `SetDrain` and guarded `Reassign` commands; level 7 `Recover`;
-  level 8 the topic configs `compression.type`, `compression.gzip.level` and
-  `compression.zstd.level`, which 0.5 refuses. Below level 8, CreateTopics, AlterConfigs and
+  level 8 the topic configs `compression.type`, `compression.gzip.level`,
+  `compression.zstd.level`, `flush.messages` and `flush.ms`, which 0.5 refuses. Below level 8, CreateTopics, AlterConfigs and
   IncrementalAlterConfigs refuse them with `INVALID_CONFIG`: "needs every node on 0.6; finalize
   the upgrade first"). `Meta::version` is the
   cluster's finalized level, 0 for clusters made before levels existed.

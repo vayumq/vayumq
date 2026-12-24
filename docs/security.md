@@ -183,6 +183,7 @@ Like Kafka's `ConnectionQuotas`:
 | `--max-connections-per-ip-overrides 10.0.0.5:500,::1:0` | `max.connections.per.ip.overrides` | the new connection is closed |
 | `connection_creation_rate` client quota on an IP | KIP-612 IP quota | the connection is held, unread, for its throttle time, then closed |
 | `--queued-max-request-bytes` (default 512 MiB, at least 100 MiB) | `queued.max.request.bytes` | no connection reads its next request until replies free memory |
+| `--connections-max-idle-ms` (default 600000, 10 min; -1 never) | `connections.max.idle.ms` | a connection with no request or reply for that long is closed |
 
 Fetch responses are capped at 55 MiB whatever the client asks (Kafka's broker
 `fetch.max.bytes`); a first batch bigger than that still goes out whole. The connection limits
@@ -197,6 +198,15 @@ kafka-configs.sh --bootstrap-server localhost:9092 --alter --entity-type ips --e
 kafka-configs.sh --bootstrap-server localhost:9092 --alter --entity-type ips --entity-default \
   --add-config connection_creation_rate=100
 ```
+
+Each connection holds a file descriptor, and a broker that runs out of them stops: like Kafka,
+a segment that cannot be rolled ends the process. Raise the open-file limit (the broker warns
+at startup when it is low) or set `--max-connections`. An accept that fails for lack of file
+descriptors is retried, and the listener keeps serving.
+
+The HTTP servers (admin API, Schema Registry, HTTP Proxy, MCP) close a connection whose request
+headers take over 30 seconds (an idle keep-alive connection included) or that sends and receives
+nothing for 2 minutes. Each holds at most 1,024 connections; past that a new one is closed.
 
 Differences from Kafka:
 

@@ -23,8 +23,6 @@ use base64::{Engine, engine::general_purpose::STANDARD as B64};
 use bytes::Bytes;
 use http_body_util::{BodyExt, Full, Limited};
 use hyper::{Method, Request, Response, StatusCode, body::Incoming, header};
-use hyper_util::rt::{TokioExecutor, TokioIo};
-use hyper_util::server::conn::auto::Builder;
 use kafka_protocol::messages::*;
 use kafka_protocol::protocol::StrBytes;
 use serde_json::{Value, json};
@@ -346,24 +344,14 @@ pub async fn serve(
     });
     tokio::spawn(consumer::expire(proxy.clone()));
     let acceptor = tls.map(tokio_rustls::TlsAcceptor::from);
-    loop {
-        let (socket, peer) = listener.accept().await?;
-        let (proxy, acceptor) = (proxy.clone(), acceptor.clone());
-        tokio::spawn(async move {
-            let service = hyper::service::service_fn(move |req| {
-                let proxy = proxy.clone();
-                async move { Ok::<_, Infallible>(proxy.respond(req, peer.ip()).await) }
-            });
-            let server = Builder::new(TokioExecutor::new());
-            if let Some(acceptor) = acceptor {
-                if let Ok(Ok(tls)) = tokio::time::timeout(Duration::from_secs(10), acceptor.accept(socket)).await {
-                    let _ = server.serve_connection(TokioIo::new(tls), service).await;
-                }
-            } else {
-                let _ = server.serve_connection(TokioIo::new(socket), service).await;
-            }
-        });
-    }
+    let service = move |peer: std::net::SocketAddr| {
+        let proxy = proxy.clone();
+        hyper::service::service_fn(move |req| {
+            let proxy = proxy.clone();
+            async move { Ok::<_, Infallible>(proxy.respond(req, peer.ip()).await) }
+        })
+    };
+    match http::serve(listener, acceptor, "HTTP proxy", service).await {}
 }
 
 impl Proxy {

@@ -30,8 +30,6 @@ use anyhow::Context;
 use bytes::Bytes;
 use http_body_util::{BodyExt, Full, Limited};
 use hyper::{Request, Response, StatusCode, body::Incoming, header};
-use hyper_util::rt::{TokioExecutor, TokioIo};
-use hyper_util::server::conn::auto::Builder;
 use serde_json::json;
 use tokio::sync::Mutex;
 use uuid::Uuid;
@@ -343,22 +341,12 @@ pub async fn serve(
     let replica = Mutex::new(initialize(&broker).await?);
     let registry = Arc::new(Registry { broker, security, public, replica });
     let _ = RUNNING.set(registry.clone());
-    loop {
-        let (socket, peer) = listener.accept().await?;
-        let (registry, acceptor) = (registry.clone(), acceptor.clone());
-        tokio::spawn(async move {
-            let service = hyper::service::service_fn(move |req| {
-                let registry = registry.clone();
-                async move { Ok::<_, Infallible>(registry.respond(req, peer.ip()).await) }
-            });
-            let server = Builder::new(TokioExecutor::new());
-            if let Some(acceptor) = acceptor {
-                if let Ok(Ok(tls)) = tokio::time::timeout(Duration::from_secs(10), acceptor.accept(socket)).await {
-                    let _ = server.serve_connection(TokioIo::new(tls), service).await;
-                }
-            } else {
-                let _ = server.serve_connection(TokioIo::new(socket), service).await;
-            }
-        });
-    }
+    let service = move |peer: std::net::SocketAddr| {
+        let registry = registry.clone();
+        hyper::service::service_fn(move |req| {
+            let registry = registry.clone();
+            async move { Ok::<_, Infallible>(registry.respond(req, peer.ip()).await) }
+        })
+    };
+    match crate::auth::http::serve(listener, acceptor, "schema registry", service).await {}
 }
