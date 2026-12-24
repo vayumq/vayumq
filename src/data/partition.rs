@@ -841,7 +841,8 @@ fn read_at(file: &File, len: usize, pos: u64) -> io::Result<Vec<u8>> {
     let mut buf = Vec::with_capacity(len);
     while buf.len() < len {
         let at = (pos + buf.len() as u64) as libc::off_t;
-        let spare = buf.spare_capacity_mut();
+        let left = len - buf.len();
+        let spare = &mut buf.spare_capacity_mut()[..left]; // capacity may exceed len: never read past it
         // SAFETY: pread writes at most spare.len() bytes into the spare capacity, and only the
         // bytes it reports written are added to the length below.
         let n = unsafe { libc::pread(file.as_raw_fd(), spare.as_mut_ptr().cast(), spare.len(), at) };
