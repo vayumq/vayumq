@@ -85,6 +85,9 @@ All notable changes to VayuMQ are listed here. The format follows
 - Group and transaction coordinators: a write that started before leadership of its partition
   moved away and back could be acknowledged and then lost. Coordinator writes are now refused
   outside the leader epoch the partition was loaded in.
+- Schema Registry: a JSON Schema with many patternProperties compiled every pattern again for each
+  property it checked, without counting the work, which could hold up every registry request for
+  minutes. Patterns are now compiled once and each one tried counts toward the comparison limit.
 
 ## [0.4.0] - 2026-12-20
 

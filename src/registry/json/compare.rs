@@ -5,7 +5,7 @@
 //! The reader comes first. Keep Karapace's diagnostic codes and message text,
 //! including "None" (the previous value) for newly introduced assertions.
 
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 
 use regex_automata::{Anchored, Input, meta::Regex};
 use serde_json::Value;
@@ -55,17 +55,6 @@ impl<'a> Node<'a> {
             && (self.get("additionalProperties").is_null() || self.get("additionalProperties") == true)
     }
 
-    fn fallback(self, name: &str) -> Option<Self> {
-        for (pattern, sub) in self.get("patternProperties").as_object().into_iter().flatten() {
-            if let Ok(re) = Regex::new(pattern)
-                && re.is_match(Input::new(name).anchored(Anchored::Yes))
-            {
-                return Some(self.child(sub));
-            }
-        }
-        self.value.get("additionalProperties").map(|v| self.child(v))
-    }
-
     // Canonicalize the 2019-09 split, giving legacy dependencies precedence.
     fn dependencies(self) -> BTreeMap<&'a str, &'a Value> {
         ["dependentRequired", "dependentSchemas", "dependencies"]
@@ -106,6 +95,8 @@ struct Comparison<'a> {
     active: Vec<(Node<'a>, Node<'a>)>,
     issues: Vec<String>,
     steps: usize,
+    // patternProperties, compiled once per comparison (None: not a valid regex).
+    patterns: HashMap<&'a str, Option<Regex>>,
 }
 
 // Limit: bound both recursive descent and the cross product of union branches.
@@ -131,6 +122,21 @@ impl<'a> Comparison<'a> {
             "type_changed",
             format!("type {} is not compatible with type {}", label(reader), label(writer)),
         );
+    }
+
+    // Each pattern tried counts as a step, so many patterns times many names hits the limit.
+    fn fallback(&mut self, node: Node<'a>, name: &str) -> Option<Node<'a>> {
+        for (pattern, sub) in node.get("patternProperties").as_object().into_iter().flatten() {
+            self.steps += 1;
+            if self.steps > MAX_STEPS {
+                return None;
+            }
+            let re = self.patterns.entry(pattern).or_insert_with(|| Regex::new(pattern).ok());
+            if re.as_ref().is_some_and(|re| re.is_match(Input::new(name).anchored(Anchored::Yes))) {
+                return Some(node.child(sub));
+            }
+        }
+        node.value.get("additionalProperties").map(|v| node.child(v))
     }
 
     // Branch comparisons are tentative. Discard diagnostics for failed matches.
@@ -304,7 +310,7 @@ impl<'a> Comparison<'a> {
                 {
                     restricted.push(name.as_str());
                 }
-            } else if let Some(old) = w.fallback(name)
+            } else if let Some(old) = self.fallback(w, name)
                 && old.value != false
                 && !self.accepts(r.child(value), old)
             {
@@ -345,7 +351,7 @@ impl<'a> Comparison<'a> {
                     continue;
                 }
                 let field = format!("{properties}/{name}");
-                if let Some(new) = r.fallback(name) {
+                if let Some(new) = self.fallback(r, name) {
                     let before = self.issues.len();
                     self.compare(new, w.child(value), &field);
                     if self.issues.len() != before {

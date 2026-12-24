@@ -521,3 +521,16 @@ fn tuple_and_object_constraints() {
         assert!(err.message.contains(kind), "{err:?}");
     }
 }
+
+// Each patternProperties lookup is work. A closed object with many patterns
+// and many unmatched properties must hit the comparison limit, not run on.
+#[test]
+fn pattern_scans_count_toward_the_limit() {
+    let db = &mut Store::default();
+    let patterns: serde_json::Map<String, Value> = (0..400).map(|i| (format!("^p{i}$"), json!({}))).collect();
+    let properties: serde_json::Map<String, Value> = (0..400).map(|i| (format!("q{i}"), json!({}))).collect();
+    post(db, PATH, body(json!({"type":"object","patternProperties":patterns,"additionalProperties":false})));
+    let reader = json!({"type":"object","properties":properties,"additionalProperties":false});
+    let err = request(db, Method::POST, PATH, body(reader)).unwrap_err();
+    assert!(err.message.contains("comparison limit exceeded"), "{err:?}");
+}
