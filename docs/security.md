@@ -184,6 +184,7 @@ broker enforces them for its own connections, as Kafka does. A throttled client 
 | `producer_byte_rate` | produce request bytes per second |
 | `consumer_byte_rate` | fetch response bytes per second |
 | `request_percentage` | request handling time, in percent of one thread (KIP-124) |
+| `controller_mutation_rate` | partitions created or deleted per second by CreateTopics, CreatePartitions and DeleteTopics (KIP-599) |
 
 ```sh
 kafka-configs.sh --bootstrap-server localhost:9092 --alter --entity-type users --entity-name alice \
@@ -198,13 +199,22 @@ not counted, like Kafka's purgatory. Encoding and sending the response are not c
 Produce with `acks=0` is exempt. `vayu_request_handler_seconds_total`,
 `vayu_quota_throttled_total` and `vayu_quota_throttle_time_ms_total` are on `/metrics`.
 
+`controller_mutation_rate` is a token bucket that holds 11 seconds of quota, as in Kafka. Each
+topic is charged its partition count after validation, `validate_only` requests too. Clients
+that know `THROTTLING_QUOTA_EXCEEDED` (CreateTopics v6+, DeleteTopics v5+, CreatePartitions
+v3+) get it for every topic asked for while the bucket is below zero, and the Java admin client
+retries after the throttle. Older versions are always served and only throttled.
+
 Differences from Kafka:
 
-- Rates are token buckets that hold one second of quota. Kafka averages over 11 one-second
+- Kafka counts `controller_mutation_rate` on the active controller, for the whole cluster. VayuMQ
+  counts it on the broker that receives the request, so a client that spreads its requests over
+  N brokers gets up to N times the rate.
+- Byte and request rates are token buckets that hold one second of quota. Kafka averages over 11 one-second
   samples, with the same long-run rate.
 - A fetch over its byte or request quota is still answered with its records, then throttled.
   Kafka answers it empty.
-- A cluster takes `request_percentage` only once every node runs 0.7 and the upgrade is
+- A cluster takes `request_percentage` and `controller_mutation_rate` only once every node runs 0.7 and the upgrade is
   finalized (metadata level 9).
 
 ## Connection limits

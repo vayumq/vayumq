@@ -7,7 +7,10 @@
 #   3. kafka-consumer-perf-test.sh with that client id reads at about consumer_byte_rate,
 #   4. request_percentage (KIP-124) for another client id: its producer reports a throttle time,
 #      the fast one does not,
-#   5. deleting the quotas removes them everywhere.
+#   5. controller_mutation_rate=1 (KIP-599) for a client id: once its 11-partition burst is spent,
+#      its next CreateTopics gets THROTTLING_QUOTA_EXCEEDED until the bucket is back at zero;
+#      another client id creates at once,
+#   6. deleting the quotas removes them everywhere.
 #   PORT_BASE=39092 DATA=/var/tmp/vayu-quota tests/quotas.sh
 set -u
 source "$(dirname "$0")/lib-cluster.sh"
@@ -94,7 +97,26 @@ kafka kafka-configs.sh --bootstrap-server "localhost:$(client_port 3)" --alter -
   --delete-config request_percentage || fail "delete request_percentage"
 echo "PASS: request_percentage throttles its client id only, at most one second"
 
-# 5. Delete: gone from every node.
+# 5. controller_mutation_rate: 20 partitions take the bucket from 11 to -9, so the next create is
+# refused (strict, CreateTopics v6+; kafka-topics.sh does not retry it) until ~9 s have passed.
+kafka kafka-configs.sh --bootstrap-server "localhost:$(client_port 1)" --alter --entity-type clients --entity-name "mut-$$" \
+  --add-config controller_mutation_rate=1 || fail "controller_mutation_rate"
+for c in "mut-$$" "free-$$"; do echo "client.id=$c" > "$WORK/$c.properties"; done
+for _ in $(seq 20); do describe_c 2 "mut-$$" | grep -q "controller_mutation_rate=1" && break; sleep 0.5; done
+create() { # client topic: create a 20-partition topic through node 2
+  kafka kafka-topics.sh --bootstrap-server "localhost:$(client_port 2)" --command-config "/work/$1.properties" \
+    --create --topic "$2" --partitions 20 --replication-factor 1 2>&1
+}
+create "mut-$$" "mut-a-$$" | grep -q "Created topic" || fail "first create"
+t0=$SECONDS
+out=$(create "mut-$$" "mut-b-$$")
+echo "$out" | grep -q "throttling quota has been exceeded" || fail "second create not refused: $out"
+create "free-$$" "free-a-$$" | grep -q "Created topic" || fail "another client id was throttled"
+sleep $((10 - (SECONDS - t0) > 0 ? 10 - (SECONDS - t0) : 0))
+create "mut-$$" "mut-b-$$" | grep -q "Created topic" || fail "still refused after the throttle time"
+echo "PASS: controller_mutation_rate refuses its client id with THROTTLING_QUOTA_EXCEEDED until the bucket refills"
+
+# 6. Delete: gone from every node.
 kafka kafka-configs.sh --bootstrap-server "localhost:$(client_port 3)" --alter --entity-type clients --entity-name "$CLIENT" \
   --delete-config producer_byte_rate,consumer_byte_rate || fail "delete"
 for i in $NODES; do

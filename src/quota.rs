@@ -47,9 +47,14 @@ pub const PRODUCER_BYTE_RATE: &str = "producer_byte_rate";
 pub const CONSUMER_BYTE_RATE: &str = "consumer_byte_rate";
 pub const CONNECTION_CREATION_RATE: &str = "connection_creation_rate";
 pub const REQUEST_PERCENTAGE: &str = "request_percentage";
+pub const CONTROLLER_MUTATION_RATE: &str = "controller_mutation_rate";
 /// Quota keys added in 0.7: a cluster takes them only from metadata level 9 (`Cmd::level`), so
 /// a quota is never set that a 0.6 node would keep but not enforce.
-pub const NEW_KEYS: &[&str] = &[REQUEST_PERCENTAGE];
+pub const NEW_KEYS: &[&str] = &[REQUEST_PERCENTAGE, CONTROLLER_MUTATION_RATE];
+const THROTTLING_QUOTA_EXCEEDED: i16 = 89;
+/// Kafka's controller.quota.window.num (11) times controller.quota.window.size.seconds (1): the
+/// controller_mutation_rate bucket holds 11 seconds of quota (TokenBucket.burst).
+const MUTATION_BURST_SECS: f64 = 11.0;
 const USER: &str = "user";
 const CLIENT_ID: &str = "client-id";
 const IP: &str = "ip";
@@ -124,8 +129,11 @@ fn validate(e: &alter_client_quotas_request::EntryData) -> Result<Vec<Op>, (i16,
     {
         return bad(format!("{n} is not a valid IP or resolvable host."));
     }
-    let keys: &[&str] =
-        if ip { &[CONNECTION_CREATION_RATE] } else { &[PRODUCER_BYTE_RATE, CONSUMER_BYTE_RATE, REQUEST_PERCENTAGE] };
+    let keys: &[&str] = if ip {
+        &[CONNECTION_CREATION_RATE]
+    } else {
+        &[PRODUCER_BYTE_RATE, CONSUMER_BYTE_RATE, REQUEST_PERCENTAGE, CONTROLLER_MUTATION_RATE]
+    };
     let mut ops = vec![];
     for op in &e.ops {
         let key = op.key.to_string();
@@ -143,9 +151,9 @@ fn validate(e: &alter_client_quotas_request::EntryData) -> Result<Vec<Op>, (i16,
         if v <= 0.0 {
             return bad(format!("Quota {key} must be greater than 0"));
         }
-        // QuotaConfig: request_percentage is a DOUBLE (any finite value > 0); the byte rates are
-        // LONGs and connection_creation_rate an INT, whole numbers.
-        if key != REQUEST_PERCENTAGE {
+        // QuotaConfig: request_percentage and controller_mutation_rate are DOUBLEs (any finite
+        // value > 0); the byte rates are LONGs and connection_creation_rate an INT, whole numbers.
+        if key != REQUEST_PERCENTAGE && key != CONTROLLER_MUTATION_RATE {
             if ip && v > i32::MAX as f64 {
                 return bad(format!("Proposed value for {key} is too large for an INT."));
             }
@@ -308,8 +316,8 @@ static LIMITER: LazyLock<Mutex<Limiter>> = LazyLock::new(Mutex::default);
 
 /// Throttles by quota (produce, fetch, request): how many and their total milliseconds (Kafka's
 /// per-client throttle-time sensors, summed over clients).
-pub static THROTTLES: [(AtomicU64, AtomicU64); 3] = [const { (AtomicU64::new(0), AtomicU64::new(0)) }; 3];
-pub const THROTTLE_LABELS: [&str; 3] = ["produce", "fetch", "request"];
+pub static THROTTLES: [(AtomicU64, AtomicU64); 4] = [const { (AtomicU64::new(0), AtomicU64::new(0)) }; 4];
+pub const THROTTLE_LABELS: [&str; 4] = ["produce", "fetch", "request", "controller_mutation"];
 /// Request handler time in nanoseconds: [counted against request quotas, exempt] (Kafka's
 /// request-time and exempt-request-time).
 pub static REQUEST_TIME_NS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
@@ -319,6 +327,7 @@ fn note_throttle(key: &str, t: Duration) {
         PRODUCER_BYTE_RATE => 0,
         CONSUMER_BYTE_RATE => 1,
         REQUEST_PERCENTAGE => 2,
+        CONTROLLER_MUTATION_RATE => 3,
         _ => return,
     };
     if !t.is_zero() {
@@ -338,22 +347,93 @@ pub fn record(quotas: &[Quota], key: &'static str, user: &str, client: &str, amo
 
 fn take(quotas: &[Quota], key: &'static str, user: &str, client: &str, amount: f64) -> Duration {
     let Some((rate, (bu, bc))) = resolve(quotas, user, client, key) else { return Duration::ZERO };
+    with_bucket(key, bu, bc, rate, |tokens| {
+        *tokens -= amount;
+        if *tokens >= 0.0 { Duration::ZERO } else { Duration::from_secs_f64(-*tokens / rate) }
+    })
+}
+
+/// Most tokens a bucket holds: one second of quota, 11 for controller_mutation_rate.
+fn burst(key: &str, rate: f64) -> f64 {
+    if key == CONTROLLER_MUTATION_RATE { rate * MUTATION_BURST_SECS } else { rate }
+}
+
+/// Run `f` on the tokens of (key, user, client)'s bucket, refilled to now.
+fn with_bucket<R>(key: &'static str, bu: String, bc: String, rate: f64, f: impl FnOnce(&mut f64) -> R) -> R {
     let now = Instant::now();
     let mut l = LIMITER.lock().unwrap();
     if l.buckets.len() >= l.sweep_at.max(1024) {
         // A bucket that refilled is the same as none (a new one starts full): drop those, as
         // Kafka expires idle quota sensors. Amortized: the next sweep waits for twice as many.
-        l.buckets.retain(|_, (rate, tokens, at)| *tokens + (now - *at).as_secs_f64() * *rate < *rate);
+        l.buckets.retain(|k, (rate, tokens, at)| *tokens + (now - *at).as_secs_f64() * *rate < burst(k.0, *rate));
         l.sweep_at = 2 * l.buckets.len();
     }
-    let b = l.buckets.entry((key, bu, bc)).or_insert((rate, rate, now));
+    let full = burst(key, rate);
+    let b = l.buckets.entry((key, bu, bc)).or_insert((rate, full, now));
     if b.0 != rate {
-        *b = (rate, rate, now); // a changed quota starts afresh
+        *b = (rate, full, now); // a changed quota starts afresh
     }
-    b.1 = (b.1 + (now - b.2).as_secs_f64() * rate).min(rate);
+    b.1 = (b.1 + (now - b.2).as_secs_f64() * rate).min(full);
     b.2 = now;
-    b.1 -= amount;
-    if b.1 >= 0.0 { Duration::ZERO } else { Duration::from_secs_f64(-b.1 / rate) }
+    f(&mut b.1)
+}
+
+/// TokenBucket with StrictControllerMutationQuota.record (check, then record) or
+/// PermissiveControllerMutationQuota.record (record, then check): Ok(throttle), or Err(throttle)
+/// when strict refuses because the bucket is already below zero. The throttle is the deficit
+/// over the rate (ControllerMutationQuotaManager.throttleTimeMs).
+fn mutate(tokens: &mut f64, permits: f64, rate: f64, strict: bool) -> Result<Duration, Duration> {
+    let deficit = |t: f64| Duration::from_secs_f64((-t).max(0.0) / rate);
+    if strict && *tokens < 0.0 {
+        return Err(deficit(*tokens));
+    }
+    *tokens -= permits;
+    Ok(if strict { Duration::ZERO } else { deficit(*tokens) })
+}
+
+/// One request's ControllerMutationQuota (KIP-599): partitions created or deleted by CreateTopics,
+/// CreatePartitions and DeleteTopics count against controller_mutation_rate. Strict for request
+/// versions that know THROTTLING_QUOTA_EXCEEDED (a mutation is refused while the bucket is below
+/// zero), permissive before them (recorded, only throttled).
+pub struct Mutations {
+    quota: Option<(f64, (String, String))>,
+    strict: bool,
+    /// Throttle time and when it was recorded (AbstractControllerMutationQuota.lastThrottleTimeMs).
+    throttle: Option<(Duration, Instant)>,
+}
+
+impl Mutations {
+    /// ControllerMutationQuotaManager.newQuotaFor(session, header, strictSinceVersion).
+    pub fn new(quotas: &[Quota], user: &str, client: &str, strict: bool) -> Mutations {
+        Mutations { quota: resolve(quotas, user, client, CONTROLLER_MUTATION_RATE), strict, throttle: None }
+    }
+
+    #[cfg(test)]
+    pub fn unbounded() -> Mutations {
+        Mutations { quota: None, strict: false, throttle: None }
+    }
+
+    /// Charge `partitions` (ControllerRequestContext.applyPartitionChangeQuota): the error a
+    /// strict quota answers for this topic, THROTTLING_QUOTA_EXCEEDED.
+    pub fn record(&mut self, partitions: i32) -> Result<(), (i16, String)> {
+        let Some((rate, (bu, bc))) = self.quota.clone() else { return Ok(()) };
+        let r =
+            with_bucket(CONTROLLER_MUTATION_RATE, bu, bc, rate, |t| mutate(t, partitions as f64, rate, self.strict));
+        let (Ok(t) | Err(t)) = r;
+        if !t.is_zero() {
+            self.throttle = Some((t, Instant::now()));
+        }
+        r.map(drop).map_err(|_| (THROTTLING_QUOTA_EXCEEDED, "The throttling quota has been exceeded.".into()))
+    }
+
+    /// The throttle for the response, less the time since it was recorded
+    /// (AbstractControllerMutationQuota.throttleTime); mutes the connection for it.
+    pub fn finish(&self, conn: u64) -> i32 {
+        let t = self.throttle.map_or(Duration::ZERO, |(t, at)| t.saturating_sub(at.elapsed()));
+        note_throttle(CONTROLLER_MUTATION_RATE, t);
+        mute(conn, t);
+        t.as_millis().min(i32::MAX as u128) as i32
+    }
 }
 
 /// Time spent polling one request's futures ([`timed`]): VayuMQ's stand-in for Kafka's request
@@ -717,7 +797,8 @@ mod tests {
         assert_eq!(code(entry(&[("user", None)], &[(REQUEST_PERCENTAGE, 1e300, false)])), 0);
         assert_eq!(code(entry(&[("user", None)], &[(REQUEST_PERCENTAGE, 0.0, false)])), INVALID_REQUEST);
         assert_eq!(code(entry(&[("ip", None)], &[(REQUEST_PERCENTAGE, 50.0, false)])), INVALID_REQUEST);
-        assert_eq!(code(entry(&[("user", None)], &[("controller_mutation_rate", 5.0, false)])), INVALID_REQUEST);
+        assert_eq!(code(entry(&[("user", None)], &[(CONTROLLER_MUTATION_RATE, 0.5, false)])), 0);
+        assert_eq!(code(entry(&[("ip", None)], &[(CONTROLLER_MUTATION_RATE, 5.0, false)])), INVALID_REQUEST);
         assert_eq!(code(entry(&[("user", None)], &[(CONSUMER_BYTE_RATE, 0.0, false)])), INVALID_REQUEST);
         assert_eq!(code(entry(&[("user", None)], &[(CONSUMER_BYTE_RATE, 1.5, false)])), INVALID_REQUEST);
         assert_eq!(code(entry(&[("user", None)], &[(CONSUMER_BYTE_RATE, f64::INFINITY, false)])), INVALID_REQUEST);
@@ -975,5 +1056,35 @@ mod tests {
         set_throttle(&mut r, 300);
         set_throttle(&mut r, 100);
         assert!(matches!(r, ResponseKind::Metadata(m) if m.throttle_time_ms == 300));
+    }
+
+    /// ControllerMutationQuotaManagerTest testStrict/testPermissiveControllerMutationQuotaViolation:
+    /// rate 10, a bucket of 100, three records of 90.
+    #[test]
+    fn mutation_quota_strict_and_permissive() {
+        let ms = |r: Result<Duration, Duration>| r.map(|d| d.as_millis()).map_err(|d| d.as_millis());
+        let mut t = 100.0;
+        assert_eq!(ms(mutate(&mut t, 90.0, 10.0, true)), Ok(0));
+        assert_eq!(ms(mutate(&mut t, 90.0, 10.0, true)), Ok(0), "accepted: the bucket was not below zero");
+        assert_eq!(ms(mutate(&mut t, 90.0, 10.0, true)), Err(8000));
+        assert_eq!(t, -80.0, "a refused mutation is not recorded");
+        let mut t = 100.0;
+        assert_eq!(ms(mutate(&mut t, 90.0, 10.0, false)), Ok(0));
+        assert_eq!(ms(mutate(&mut t, 90.0, 10.0, false)), Ok(8000));
+        assert_eq!(ms(mutate(&mut t, 90.0, 10.0, false)), Ok(17000), "permissive never refuses");
+    }
+
+    /// Through Mutations: the burst is 11 seconds of quota, then strict requests get
+    /// THROTTLING_QUOTA_EXCEEDED; no quota, no limit.
+    #[test]
+    fn mutations_per_client() {
+        let mut q = vec![];
+        apply(&mut q, &[(ent(&[("client-id", Some("mut-test"))]), CONTROLLER_MUTATION_RATE.into(), Some(1.0))]);
+        let mut m = Mutations::new(&q, "u", "mut-test", true);
+        assert!(m.record(11).is_ok() && m.record(1).is_ok(), "11 tokens, then one below zero is still allowed");
+        assert_eq!(m.record(1).unwrap_err().0, THROTTLING_QUOTA_EXCEEDED);
+        assert!(m.finish(0) > 900, "about one second to get back to zero");
+        let mut free = Mutations::new(&q, "u", "other", true);
+        assert!((0..100).all(|_| free.record(1000).is_ok()) && free.finish(0) == 0);
     }
 }

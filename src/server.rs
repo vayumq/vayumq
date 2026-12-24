@@ -510,10 +510,16 @@ async fn request(
     };
     // RequestHandlerHelper.sendResponseMaybeThrottle: charge the request quota, mute the
     // connection for the throttle and return it for the response's throttle_time_ms.
+    let user: Arc<str> = quota::user_of(&sess.az.principal).into();
+    let client: Arc<str> = header.client_id.as_deref().unwrap_or("").into();
+    // ControllerMutationQuotaManager.newQuotaFor: strict from the request version that knows
+    // THROTTLING_QUOTA_EXCEEDED (ControllerApis: CreateTopics 6, DeleteTopics 5, CreatePartitions 3).
+    let mutations = |strict_since: i16| {
+        sess.az.sec.with_quotas(|q| quota::Mutations::new(q, &user, &client, version >= strict_since))
+    };
     let charge = {
         let sec = sess.az.sec.clone();
-        let user: Arc<str> = quota::user_of(&sess.az.principal).into();
-        let client: Arc<str> = header.client_id.as_deref().unwrap_or("").into();
+        let (user, client) = (user.clone(), client.clone());
         move |exempt: bool| -> i32 {
             let t = sec.with_quotas(|q| quota::charge_request(q, &user, &client, busy.so_far(), exempt));
             quota::mute(conn, t);
@@ -556,9 +562,11 @@ async fn request(
         }
         RequestKind::CreateTopics(mut r) => {
             let denied = apis::create_topics(&az, &mut r);
+            let mut q = mutations(6);
             Box::pin(async move {
                 let apply = !r.validate_only;
-                let mut resp = create_topics(&b, r).await;
+                let mut resp = create_topics(&b, r, &mut q).await;
+                resp.throttle_time_ms = q.finish(conn);
                 if apply {
                     for t in resp.topics.iter().filter(|t| t.error_code == 0) {
                         az.changed("create_topic", &t.name);
@@ -803,8 +811,10 @@ async fn request(
         }
         RequestKind::DeleteTopics(mut r) => {
             let denied = apis::delete_topics(&b, &az, &mut r);
+            let mut q = mutations(5);
             Box::pin(async move {
-                let mut resp = admin::delete_topics(&b, r, version).await;
+                let mut resp = admin::delete_topics(&b, r, &mut q).await;
+                resp.throttle_time_ms = q.finish(conn);
                 for name in resp.responses.iter().filter(|t| t.error_code == 0).filter_map(|t| t.name.as_ref()) {
                     az.changed("delete_topic", name);
                 }
@@ -836,8 +846,10 @@ async fn request(
         }
         RequestKind::CreatePartitions(mut r) => {
             let denied = apis::create_partitions(&az, &mut r);
+            let mut q = mutations(3);
             Box::pin(async move {
-                let mut resp = admin::create_partitions(&b, r, version).await;
+                let mut resp = admin::create_partitions(&b, r, &mut q).await;
+                resp.throttle_time_ms = q.finish(conn);
                 resp.results.extend(denied);
                 done(ResponseKind::CreatePartitions(resp))
             })
@@ -1539,7 +1551,7 @@ async fn metadata(b: &Broker, req: MetadataRequest, az: &auth::Authz, port: i32)
         .with_topics(topics)
 }
 
-async fn create_topics(b: &Broker, req: CreateTopicsRequest) -> CreateTopicsResponse {
+async fn create_topics(b: &Broker, req: CreateTopicsRequest, q: &mut quota::Mutations) -> CreateTopicsResponse {
     const INVALID_CONFIG: i16 = 40;
     const POLICY_VIOLATION: i16 = 44;
     // Whole request is rejected when its total partition count is too high (Kafka
@@ -1627,6 +1639,9 @@ async fn create_topics(b: &Broker, req: CreateTopicsRequest) -> CreateTopicsResp
                 flush_refused(b, &name, configs.iter().find(|c| c.0 == "flush.messages").map(|c| c.1.as_str()))
             {
                 (POLICY_VIOLATION, Some(msg))
+            } else if let Err((code, msg)) = q.record(n) {
+                // ReplicationControlManager.createTopic: after validation, before validate_only.
+                (code, Some(msg))
             } else if req.validate_only {
                 (0, None)
             } else if let Some(c) = &b.cluster {
@@ -2399,7 +2414,7 @@ mod tests {
             let req = CreateTopicsRequest::default()
                 .with_validate_only(validate_only)
                 .with_topics(cases.iter().map(|c| c.0.clone()).collect());
-            let resp = create_topics(&b, req).await;
+            let resp = create_topics(&b, req, &mut quota::Mutations::unbounded()).await;
             for (r, (_, want)) in resp.topics.iter().zip(&cases) {
                 assert_eq!(
                     r.error_code,
@@ -2416,7 +2431,9 @@ mod tests {
         // Over the per-request cap: the whole request fails.
         let req = CreateTopicsRequest::default()
             .with_topics(vec![t("big", data::MAX_PARTITIONS_PER_REQUEST, 1), t("one", 1, 1)]);
-        assert!(create_topics(&b, req).await.topics.iter().all(|r| r.error_code == 44));
+        assert!(
+            create_topics(&b, req, &mut quota::Mutations::unbounded()).await.topics.iter().all(|r| r.error_code == 44)
+        );
         // Metadata for an unknown topic with an illegal name (KafkaApis.getTopicMetadata).
         let md = MetadataRequest::default().with_allow_auto_topic_creation(true).with_topics(Some(vec![
             kafka_protocol::messages::metadata_request::MetadataRequestTopic::default()
@@ -2485,7 +2502,7 @@ mod tests {
             ),
         ];
         let req = CreateTopicsRequest::default().with_topics(cases.iter().map(|c| c.0.clone()).collect());
-        let resp = create_topics(&b, req).await;
+        let resp = create_topics(&b, req, &mut quota::Mutations::unbounded()).await;
         for (r, (_, code, msg)) in resp.topics.iter().zip(&cases) {
             assert_eq!((r.error_code, r.error_message.as_deref().unwrap_or("")), (*code, *msg), "{}", r.name.as_str());
         }
@@ -2521,7 +2538,10 @@ mod tests {
         assert_eq!(schedule::reject_invalid(&b, &mut r)[0].1.error_code, INVALID_TOPIC_EXCEPTION);
         let del =
             DeleteTopicsRequest::default().with_topic_names(vec![TopicName(StrBytes::from_static_str(CDC_STATE))]);
-        assert_eq!(crate::admin::delete_topics(&b, del, 5).await.responses[0].error_code, 44);
+        assert_eq!(
+            crate::admin::delete_topics(&b, del, &mut quota::Mutations::unbounded()).await.responses[0].error_code,
+            44
+        );
         let p = DeleteRecordsPartition::default().with_offset(-1);
         let t = DeleteRecordsTopic::default().with_name(TopicName(StrBytes::from_static_str(CDC_STATE)));
         let req = DeleteRecordsRequest::default().with_topics(vec![t.with_partitions(vec![p])]);

@@ -354,7 +354,7 @@ VayuMQ uses one range per broker, from zero to its advertised maximum.
   level 8 the topic configs `compression.type`, `compression.gzip.level` and
   `compression.zstd.level`, which 0.5 refuses. Below level 8, CreateTopics, AlterConfigs and
   IncrementalAlterConfigs refuse them with `INVALID_CONFIG`: "needs every node on 0.6; finalize
-  the upgrade first"). Level 9: 0.7, the `request_percentage` client quota; below it
+  the upgrade first"). Level 9: 0.7, the `request_percentage` and `controller_mutation_rate` client quotas; below it
   AlterClientQuotas refuses it with `INVALID_REQUEST`: "needs every node on 0.7; finalize the
   upgrade first". `Meta::version` is the
   cluster's finalized level, 0 for clusters made before levels existed.
@@ -768,7 +768,8 @@ OffsetFetch and start reporting lag on the next commit.
   can delay delivery after the final check.
 - Client quotas are enforced by each broker for its own connections, as in Kafka.
   `request_percentage` charges the time tokio spends running a request's tasks, not a handler
-  thread's time ([Security](security.md#client-quotas)).
+  thread's time. `controller_mutation_rate` is counted by the broker that receives the
+  request, not cluster-wide on the controller as in Kafka ([Security](security.md#client-quotas)).
 - Clock skew and disk faults (fsync errors, torn writes beyond the tail) are not injected.
 
 ## Dependencies added
