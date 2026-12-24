@@ -112,6 +112,9 @@ All notable changes to VayuMQ are listed here. The format follows
 - Replication: a follower whose append failed partway through a fetch reply reported the batches
   it had written to the leader without fsyncing them first, so the leader could count them as
   replicated. They are now fsynced, and a follower whose partition went offline stops fetching.
+- Compaction: on a compact-only topic the list of aborted transactions was never pruned, so it
+  grew with every abort and was rewritten into every checkpoint. Compaction now drops entries
+  whose data it removed.
 
 ## [0.4.0] - 2026-12-20
 

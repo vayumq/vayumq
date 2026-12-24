@@ -471,9 +471,12 @@ fn clean(p: &Partition, now: i64) -> io::Result<bool> {
             return Ok(false);
         }
     }
-    let log = p.log.lock().unwrap();
+    let mut log = p.log.lock().unwrap();
     if !log.deleted {
         write_atomic(&p.dir, CLEANER_CHECKPOINT, end.to_string().as_bytes())?;
+        // Every segment below `end` was cleaned, so a transaction aborted before it has no data
+        // left (Kafka's cleaner rewrites the transaction index the same way).
+        log.aborted.retain(|a| a.last >= end);
     }
     tracing::info!(
         "{}: cleaned {} segments into {}: {before} -> {after} bytes",
@@ -846,7 +849,11 @@ pub(super) mod tests {
         put(&p, &batch(-1, -1, 0, now, &[("c", Some("1"))])).await;
         seal_all(&p, now).await;
         let markers_before = read_all(&p).iter().filter(|r| r.1.starts_with('\0')).count();
+        assert_eq!(p.log.lock().unwrap().aborted.len(), 1);
         assert!(clean(&p, now).unwrap());
+        // D10: the aborted data is gone, so its entry goes too (else it grows for ever on a
+        // compact-only topic and is rewritten into every checkpoint).
+        assert_eq!(p.log.lock().unwrap().aborted.len(), 0, "aborted list pruned");
         let all = read_all(&p);
         let data: Vec<(String, Option<String>)> =
             all.iter().filter(|r| !r.1.starts_with('\0')).map(|r| (r.1.clone(), r.2.clone())).collect();
