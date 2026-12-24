@@ -1,6 +1,22 @@
 # VayuMQ: `docker build -t vayumq .` then `docker run -p 9092:9092 vayumq`
-FROM rust:1-slim-trixie AS build
+# Releases use Dockerfile.release, which packages the prebuilt release binaries instead.
+FROM rust:1-slim-trixie AS chef
+# Optional: --build-arg CARGO_BUILD_JOBS=4 to cap compile parallelism.
+ARG CARGO_BUILD_JOBS
+RUN cargo install cargo-chef --locked
 WORKDIR /src
+
+FROM chef AS plan
+COPY Cargo.toml Cargo.lock ./
+COPY crates crates
+COPY src src
+RUN cargo chef prepare --recipe-path recipe.json
+
+# Dependencies get their own layer, so a source-only change reuses it from the build cache.
+FROM chef AS build
+ARG CARGO_BUILD_JOBS
+COPY --from=plan /src/recipe.json recipe.json
+RUN cargo chef cook --release --locked --recipe-path recipe.json
 COPY Cargo.toml Cargo.lock ./
 COPY crates crates
 COPY src src

@@ -1,0 +1,18 @@
+# Release image: packages the binaries the release workflow already built natively, so the
+# multi-arch build only copies files (no Rust compile under QEMU). Expects dist/<arch>/vayu,
+# arch as in $TARGETARCH (amd64, arm64). For a build from source, use Dockerfile.
+# Same runtime as Dockerfile; keep the two in step.
+FROM gcr.io/distroless/cc-debian13:nonroot
+ARG TARGETARCH
+LABEL org.opencontainers.image.vendor="Cubiconix Technologies Private Limited" \
+      org.opencontainers.image.source="https://github.com/vayumq/vayumq" \
+      org.opencontainers.image.description="VayuMQ: Kafka-compatible streaming in one Rust binary" \
+      org.opencontainers.image.licenses="AGPL-3.0-only"
+COPY dist/${TARGETARCH}/vayu /usr/local/bin/vayu
+# Empty /data owned by the runtime user: the base image's empty home dir is the one we can copy.
+COPY --from=gcr.io/distroless/cc-debian13:nonroot --chown=65532:65532 /home/nonroot /data
+ENV VAYUMQ_LISTEN=0.0.0.0:9092 VAYUMQ_DATA_DIR=/data VAYUMQ_ADVERTISED_HOST=localhost
+VOLUME /data
+EXPOSE 9092
+ENTRYPOINT ["/usr/local/bin/vayu"]
+CMD ["start"]
