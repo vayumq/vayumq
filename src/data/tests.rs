@@ -567,6 +567,32 @@ async fn truncation_never_changes_the_bytes_of_a_zero_copy_range() {
     fs::remove_dir_all(&dir).unwrap();
 }
 
+/// LogValidator keeps a compressed v2 batch as sent (no recompression) when its offsets and
+/// timestamps are already right: only the base offset and leader epoch, outside the CRC, change.
+#[tokio::test]
+async fn compressed_batches_are_stored_as_sent() {
+    let dir = tmpdir("compressed-as-sent");
+    let p = Arc::new(Partition::open(&dir, cfg(1 << 20)).unwrap());
+    let ts = now_ms();
+    let recs: Vec<_> = (0..50).map(|i| validate::tests::record(i, 0, None, &[b'a' + (i % 26) as u8; 200])).collect();
+    let mut sent = vec![];
+    for codec in 1..5 {
+        let b = validate::tests::encode(codec, -1, -1, -1, ts, &recs);
+        append(&p, &b).await.unwrap();
+        sent.push(b);
+    }
+    let (_, stored) = p.read(0, 1 << 20, true).unwrap();
+    let mut at = 0;
+    for (i, b) in sent.iter().enumerate() {
+        let s = &stored[at..at + b.len()];
+        assert_eq!(i64_at(s, 0), 50 * i as i64);
+        assert_eq!((&s[8..12], &s[16..]), (&b[8..12], &b[16..]), "codec {}", i + 1);
+        at += b.len();
+    }
+    assert_eq!(at, stored.len());
+    fs::remove_dir_all(&dir).unwrap();
+}
+
 /// UnifiedLog.truncateTo resets the recovery point under the log lock. `checkpoint` captures
 /// under the log lock, then fsyncs and writes without it; a follower truncation in between used
 /// to let the stale checkpoint land (its guard compared offsets, and truncation lowers them). After

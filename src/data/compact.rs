@@ -191,7 +191,7 @@ pub(super) fn decode(b: &[u8]) -> io::Result<(Vec<u8>, Vec<Rec>)> {
 }
 
 /// Compress `data` as Kafka's producer does for codec 1-4 (snappy in snappy-java's framing).
-pub(super) fn compress(codec: i16, data: &[u8]) -> io::Result<Vec<u8>> {
+pub(crate) fn compress(codec: i16, data: &[u8]) -> io::Result<Vec<u8>> {
     Ok(match codec {
         0 => data.to_vec(),
         1 => {
