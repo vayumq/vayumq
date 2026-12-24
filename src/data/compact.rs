@@ -806,7 +806,7 @@ pub(super) mod tests {
         clean_all(&[bad.clone(), good.clone()], now);
         assert!(bad.uncleanable.load(std::sync::atomic::Ordering::Relaxed));
         assert!(records(&good) < before, "the good partition was cleaned");
-        clean_all(&[bad.clone()], now); // skipped, no error again
+        clean_all(std::slice::from_ref(&bad), now); // skipped, no error again
         fs::remove_dir_all(&d1).unwrap();
         fs::remove_dir_all(&d2).unwrap();
     }

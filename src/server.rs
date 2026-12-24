@@ -2390,7 +2390,7 @@ mod tests {
         let mut idle = vec![];
         for _ in 0..6 {
             let mut s = tokio::net::TcpStream::connect(&addr).await.unwrap();
-            s.write_all(&((100 << 20) as i32).to_be_bytes()).await.unwrap(); // length only, then nothing
+            s.write_all(&(100i32 << 20).to_be_bytes()).await.unwrap(); // length only, then nothing
             idle.push(s);
         }
         tokio::time::sleep(std::time::Duration::from_millis(300)).await;
