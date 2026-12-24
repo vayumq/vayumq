@@ -125,6 +125,9 @@ All notable changes to VayuMQ are listed here. The format follows
 - Replication: a follower told its log diverged could truncate after it had just become the
   leader, cutting the new leader's log and its new epoch, so other followers could not catch
   up. Truncation now only runs while the node still follows in the epoch it fetched in.
+- Replication: a fenced broker (or one in controlled shutdown) that kept fetching could hold a
+  partition's high watermark back as a replica about to join the ISR. As in Kafka, fenced
+  brokers are no longer eligible to join.
 
 ## [0.4.0] - 2026-12-20
 

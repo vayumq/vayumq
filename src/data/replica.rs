@@ -90,15 +90,18 @@ pub(super) struct Repl {
     proposed: Option<Vec<i32>>,
     /// Metadata has given this partition a role since the process started.
     assigned: bool,
+    /// Fenced brokers (also every broker in controlled shutdown): never join the ISR.
+    ineligible: Vec<i32>,
 }
 
 impl Repl {
     /// Leader: a replica outside the ISR that is caught up and still fetching (isFollowerInSync:
     /// at the high watermark as of its fetch and past the start of this leader's epoch; isCaughtUp:
     /// not lagging, so a member just shrunk out for lag neither holds the high watermark nor
-    /// rejoins at once).
+    /// rejoins at once); isReplicaIsrEligible: not fenced.
     fn can_join(&self, id: i32, f: &Follower, now: Instant) -> bool {
         !self.isr.contains(&id)
+            && !self.ineligible.contains(&id)
             && f.leo >= 0
             && now - f.caught_up <= REPLICA_LAG_MAX
             && f.leo >= f.hw_then
@@ -120,6 +123,7 @@ impl Repl {
             alter_pending: None,
             proposed: None,
             assigned: false,
+            ineligible: vec![],
         }
     }
 }
@@ -384,6 +388,18 @@ impl Partition {
         drop(log);
         self.hw_changed();
         Ok(())
+    }
+
+    /// Brokers the metadata shows fenced (Partition.isReplicaIsrEligible): they neither join the
+    /// ISR nor hold the high watermark as joiners.
+    pub(super) fn set_ineligible(&self, ids: &[i32]) {
+        let mut log = self.log.lock().unwrap();
+        let Some(r) = log.repl.as_mut().filter(|r| r.ineligible != ids) else { return };
+        r.ineligible = ids.to_vec();
+        if log.update_hw() {
+            drop(log);
+            self.hw_changed();
+        }
     }
 
     /// acks=all: wait until the high watermark covers `target` while this node is still leader in
@@ -678,8 +694,24 @@ impl Store {
         let Some(part) = self.partition(topic, p) else { return Ok(()) };
         let saved = self.saved_hw.lock().unwrap().get(&(topic.to_string(), p)).copied();
         part.set_state(me, st, saved)?; // wakes the partition's fetches
+        part.set_ineligible(&self.ineligible.lock().unwrap());
         self.appended.notify_waiters();
         Ok(())
+    }
+
+    /// The brokers metadata shows fenced, for every local partition (see `Partition::set_ineligible`).
+    pub fn set_ineligible_replicas(&self, ids: Vec<i32>) {
+        let mut cur = self.ineligible.lock().unwrap();
+        if *cur == ids {
+            return;
+        }
+        *cur = ids;
+        for t in self.topics.read().unwrap().values() {
+            for part in &t.parts {
+                part.set_ineligible(&cur);
+            }
+        }
+        self.appended.notify_waiters();
     }
 
     /// This node's role for the partition and its leader epoch, if the partition exists here.

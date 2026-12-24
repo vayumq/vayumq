@@ -1867,6 +1867,7 @@ fn reconcile(
     let m = Arc::new(c.meta());
     *c.metrics_image.lock().unwrap() = Some((revision, m.clone()));
     c.update_throttle(&m);
+    b.store.set_ineligible_replicas(m.brokers.iter().filter(|(_, b)| b.fenced).map(|(id, _)| *id).collect());
     for (name, t) in &m.topics {
         // One topic failing (a disk error, a bad config) must not keep every topic after it
         // from being followed: report it and go on (retried on the next pass).

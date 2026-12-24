@@ -2324,6 +2324,23 @@ mod replication {
         assert_eq!(l.isr_proposal(Instant::now()), Some((0, 1, vec![1, 2])));
     }
 
+    /// D8 follow-up, Partition.isReplicaIsrEligible: a fenced broker (also one in controlled
+    /// shutdown) that keeps fetching neither joins the ISR nor holds the high watermark.
+    #[tokio::test]
+    async fn fenced_replica_does_not_hold_the_high_watermark() {
+        let l = part("repl-fenced-joiner", "1");
+        l.set_state(1, &st(Role::Leader, 0, 1, &[1]), None).unwrap();
+        lead(&l, 1).await;
+        l.note_fetch(&fetch(2, 0, 1, 0)).unwrap();
+        l.set_ineligible(&[2]);
+        lead(&l, 3).await;
+        assert_eq!(hw(&l), 4, "fenced joiner ignored");
+        assert_eq!(l.isr_proposal(Instant::now()), None);
+        l.set_ineligible(&[]); // unfenced
+        l.note_fetch(&fetch(2, 0, 4, 0)).unwrap();
+        assert_eq!(l.isr_proposal(Instant::now()), Some((0, 1, vec![1, 2])));
+    }
+
     /// PendingShrinkIsr.maximalIsr is the old ISR: with one proposal that drops a lagging member
     /// and adds a caught-up one, the high watermark waits for both until it commits.
     #[tokio::test]

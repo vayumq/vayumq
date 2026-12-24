@@ -142,6 +142,8 @@ pub struct Store {
     /// Cluster mode: this node's id. Partitions then start Offline (serve nothing) until the
     /// cluster metadata gives them a role.
     cluster_node: Mutex<Option<i32>>,
+    /// Fenced brokers, from the cluster metadata (`set_ineligible_replicas`).
+    ineligible: Mutex<Vec<i32>>,
 }
 
 impl Store {
@@ -193,6 +195,7 @@ impl Store {
             appended: Notify::new(),
             saved_hw: Mutex::new(load_hws(dir)),
             cluster_node: Mutex::new(None),
+            ineligible: Mutex::new(vec![]),
         })
     }
 
