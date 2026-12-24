@@ -620,7 +620,7 @@ pub fn produce_txn(
                 Err(code) => r.with_error_code(code).with_base_offset(-1).with_log_start_offset(-1),
             });
         }
-        responses.push(TopicProduceResponse::default().with_name(t.name).with_partition_responses(parts));
+        responses.push(TopicProduceResponse::default().with_name(own(&t.name)).with_partition_responses(parts));
     }
     let b = b.clone();
     if !pending.is_empty() {
@@ -641,6 +641,12 @@ pub fn produce_txn(
         }
         ProduceResponse::default().with_responses(responses)
     }
+}
+
+/// A copy of a request's topic name: the request's own shares the request's bytes, which a
+/// reply waiting on fsync or replication would otherwise keep (and its connection muted).
+pub(crate) fn own(name: &TopicName) -> TopicName {
+    TopicName(kafka_protocol::protocol::StrBytes::from_string(name.to_string()))
 }
 
 /// Fetch: whole batches from each partition up to the high watermark; long-polls up to

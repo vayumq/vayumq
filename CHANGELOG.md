@@ -124,6 +124,9 @@ All notable changes to VayuMQ are listed here. The format follows
 - Client connections with no request or reply for 10 minutes are now closed, as Kafka's
   `connections.max.idle.ms` (`--connections-max-idle-ms`). Before, idle connections were kept
   for ever, and enough of them ran the broker out of file descriptors.
+- One connection could hold the whole request memory pool by pipelining big requests behind a
+  reply that never came (a fetch waiting for ever), and every client stalled. Like Kafka, a
+  connection now reads its next request only once the previous one's memory is freed.
 
 ## [0.5.0] - 2026-12-24
 

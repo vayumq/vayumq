@@ -282,6 +282,10 @@ const MAX_IN_FLIGHT: usize = 64;
 /// immediately, then queues the reply; the writer awaits replies in order. So fsyncs
 /// of back-to-back produces overlap and get grouped, while order is preserved.
 ///
+/// A connection holds one request's memory at most: it reads its next request only once the
+/// previous one's bytes are freed, when nothing refers to them any more (a handled produce) or
+/// when its reply is written. Kafka mutes a channel from each request until its response is sent.
+///
 /// On SASL listeners nothing but ApiVersions, SaslHandshake and SaslAuthenticate is served
 /// until authentication completes; those are answered by the reader itself, in order, so a
 /// pipelining client can never get a request in ahead of its login.
@@ -315,7 +319,8 @@ where
     let opened = tokio::time::Instant::now();
     let last_io = Arc::new(std::sync::atomic::AtomicU64::new(0));
     let touch = move |at: &std::sync::atomic::AtomicU64| at.store(opened.elapsed().as_millis() as u64, Relaxed);
-    type Queued = (Reply, Option<metrics::RequestTimer>, tokio::sync::OwnedSemaphorePermit);
+    type Queued = (Reply, Option<metrics::RequestTimer>, Release);
+    let one = Arc::new(tokio::sync::Semaphore::new(1)); // the connection's request slot
     let (tx, mut rx) = tokio::sync::mpsc::channel::<Queued>(MAX_IN_FLIGHT);
     let writer_broker = broker.clone();
     let written = last_io.clone();
@@ -323,7 +328,7 @@ where
         let mut wr = wr;
         // Each reply goes out as soon as it's ready (like Kafka's one send per response);
         // buffering until the queue drained held finished acks behind slower replies.
-        while let Some((reply, _timer, _bytes)) = rx.recv().await {
+        while let Some((reply, _timer, _release)) = rx.recv().await {
             reply.await?.write(&writer_broker, &mut wr).await?;
             touch(&written);
         }
@@ -332,6 +337,8 @@ where
     let read = async {
         let mut deadline = tokio::time::Instant::now() + PRE_AUTH_TIMEOUT;
         loop {
+            // Muted until the previous request's memory is freed.
+            let slot = one.clone().acquire_owned().await.expect("invariant: never closed");
             let authed = sess.authenticated();
             let authenticating = sess.oauth_exchange();
             let bounded = !authed || authenticating;
@@ -367,6 +374,9 @@ where
                 body.await?
             };
             let key = if len >= 2 { i16::from_be_bytes([frame[0], frame[1]]) } else { -1 };
+            let held = Arc::new(std::sync::Mutex::new(Some((permit, slot))));
+            let (frame, release) =
+                (Bytes::from_owner(Request { bytes: frame, _release: Release(held.clone()) }), Release(held));
             let timer = metrics::RequestTimer::start(key);
             let is_sasl = key == ApiKey::SaslHandshake as i16 || key == ApiKey::SaslAuthenticate as i16;
             if sess.sasl && (is_sasl || authenticating || (!authed && key != ApiKey::ApiVersions as i16)) {
@@ -375,14 +385,14 @@ where
                     sess.log_failure("request before authentication completed");
                     bail!("{:?} before authentication completed for {:?}", ApiKey::try_from(key), sess.az.principal);
                 }
-                let (reply, keep) = sasl(&mut sess, Bytes::from(frame)).await.map_err(|_| {
+                let (reply, keep) = sasl(&mut sess, frame).await.map_err(|_| {
                     sess.log_failure("malformed SASL request");
                     anyhow::anyhow!("malformed SASL request")
                 })?;
                 if authed && !authenticating && sess.oauth_exchange() {
                     deadline = tokio::time::Instant::now() + PRE_AUTH_TIMEOUT;
                 }
-                if tx.send((ready(Ok(reply)), timer, permit)).await.is_err() || !keep {
+                if tx.send((ready(Ok(reply)), timer, release)).await.is_err() || !keep {
                     return Ok(());
                 }
                 continue;
@@ -391,10 +401,10 @@ where
             if sess.expired() {
                 bail!("SASL session expired for {:?} without re-authentication", sess.az.principal);
             }
-            let reply = handle(&broker, &sess, conn, Bytes::from(frame))
+            let reply = handle(&broker, &sess, conn, frame)
                 .await
                 .with_context(|| format!("Kafka request from {:?} failed", sess.az.principal))?;
-            if tx.send((reply, timer, permit)).await.is_err() {
+            if tx.send((reply, timer, release)).await.is_err() {
                 return Ok(()); // writer died; its error is reported below
             }
         }
@@ -430,6 +440,28 @@ where
         writer.await??;
     }
     res
+}
+
+/// A request's pool reservation and its connection's request slot. Both the request's bytes and
+/// its queued reply hold a `Release`; the first dropped frees them.
+struct Release(Arc<std::sync::Mutex<Option<(tokio::sync::OwnedSemaphorePermit, tokio::sync::OwnedSemaphorePermit)>>>);
+
+impl Drop for Release {
+    fn drop(&mut self) {
+        self.0.lock().unwrap().take();
+    }
+}
+
+/// A request's bytes; the decoded request's fields share them.
+struct Request {
+    bytes: Vec<u8>,
+    _release: Release,
+}
+
+impl AsRef<[u8]> for Request {
+    fn as_ref(&self) -> &[u8] {
+        &self.bytes
+    }
 }
 
 /// Reads a request body of `len` bytes. Request memory is reserved as the buffer grows (doubling,
@@ -592,6 +624,7 @@ pub(crate) async fn handle(b: &Arc<Broker>, sess: &auth::Session, conn: u64, mut
             let acks0 = r.acks == 0;
             let mut rejected = apis::produce(&az, &mut r);
             rejected.extend(schedule::reject_invalid(&b, &mut r)); // bad vayu.schedule requests
+            let rejected: Vec<_> = rejected.into_iter().map(|(t, p)| (data::own(&t), p)).collect();
             let t0 = std::time::Instant::now();
             // A transactional produce is first verified with the transaction coordinator; the
             // connection reads nothing else meanwhile, so appends keep request order (Kafka mutes
@@ -2791,6 +2824,103 @@ mod tests {
         let r = tokio::time::timeout(std::time::Duration::from_secs(1), c.read(&mut [0u8; 1])).await;
         let _ = std::fs::remove_dir_all(&dir);
         assert!(matches!(r, Ok(Ok(0))), "idle connection still open: {r:?}");
+    }
+
+    /// An ApiVersions v0 frame padded with zeros to `len` bytes (padding is ignored).
+    fn padded(cid: i32, len: usize) -> Vec<u8> {
+        let mut f = frame(ApiVersionsRequest::default(), 0, cid);
+        f.resize(len, 0);
+        let n = (len - 4) as i32;
+        f[..4].copy_from_slice(&n.to_be_bytes());
+        f
+    }
+
+    /// Kafka mutes a connection from a request until its response is sent (SocketServer), so one
+    /// connection holds one request's memory at most. Before, requests pipelined behind a reply that
+    /// never comes (a fetch waiting for ever) kept theirs, and one connection drained the pool.
+    #[tokio::test(start_paused = true)]
+    async fn one_connection_holds_one_request_of_memory() {
+        let (b, dir) = test_broker("a4-mute");
+        b.store.create_topic("t", 1).unwrap();
+        let size = 4 << 20;
+        let pool = Arc::new(tokio::sync::Semaphore::new(size));
+        let (mut a, _ta) = duplex_conn(b.clone(), pool.clone());
+        let p = fetch_request::FetchPartition::default().with_partition(0).with_partition_max_bytes(1 << 20);
+        let t = fetch_request::FetchTopic::default().with_topic(client::topic_name("t")).with_partitions(vec![p]);
+        let fetch = FetchRequest::default().with_topics(vec![t]).with_max_wait_ms(i32::MAX).with_min_bytes(1);
+        let fetch = frame(fetch.with_max_bytes(1 << 20), 4, 1);
+        a.write_all(&fetch).await.unwrap();
+        let _writer = tokio::spawn(async move {
+            for cid in 2..6 {
+                a.write_all(&padded(cid, 1 << 20)).await.unwrap();
+            }
+            a
+        });
+        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+        let held = size - pool.available_permits();
+        assert!(held <= fetch.len(), "one connection holds {held} bytes of requests");
+        let (mut c, _tc) = duplex_conn(b, pool);
+        c.write_all(&frame(ApiVersionsRequest::default(), 0, 7)).await.unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(answered(&mut c).await, Some(7), "another client is answered");
+    }
+
+    /// A produce frees its request bytes once appended, before its ack, so a connection keeps
+    /// pipelining produces while their fsyncs run (the connection is muted only while they live).
+    #[tokio::test]
+    async fn handled_produce_keeps_no_request_bytes() {
+        struct Flagged(Vec<u8>, Arc<std::sync::atomic::AtomicBool>);
+        impl AsRef<[u8]> for Flagged {
+            fn as_ref(&self) -> &[u8] {
+                &self.0
+            }
+        }
+        impl Drop for Flagged {
+            fn drop(&mut self) {
+                self.1.store(true, Relaxed);
+            }
+        }
+        let (b, dir) = test_broker("a4-produce");
+        b.store.create_topic("t", 1).unwrap();
+        let session = auth::Session::new(
+            Arc::new(Security::disabled()),
+            "User:ANONYMOUS".into(),
+            std::net::Ipv4Addr::LOCALHOST.into(),
+            0,
+            false,
+        );
+        let batch = client::encode_batch([(None, Some(Bytes::from_static(b"v")))], client::now_ms()).unwrap();
+        let parts = [("t", 0), ("t", 5), ("unknown", 0)]; // appended, no such partition, no such topic
+        for (topic, partition) in parts {
+            let req = frame(client::produce_request(topic, vec![(partition, batch.clone())], -1), 3, 30);
+            let freed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let bytes = Bytes::from_owner(Flagged(req[4..].to_vec(), freed.clone()));
+            let reply = handle(&b, &session, share::next_conn_id(), bytes).await.unwrap();
+            assert!(freed.load(Relaxed), "{topic}-{partition}: request bytes kept until the ack");
+            reply.await.unwrap();
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Requests pipelined behind a slow reply still go ahead when they hold no request memory
+    /// once handled: their replies come back in order.
+    #[tokio::test(start_paused = true)]
+    async fn handled_requests_still_pipeline_behind_a_slow_reply() {
+        let (b, dir) = test_broker("a4-pipeline");
+        let size = 4 << 20;
+        let pool = Arc::new(tokio::sync::Semaphore::new(size));
+        let (mut a, _ta) = duplex_conn(b, pool.clone());
+        let fetch = FetchRequest::default().with_max_wait_ms(3_000).with_min_bytes(1);
+        a.write_all(&frame(fetch, 4, 1)).await.unwrap();
+        for cid in 2..6 {
+            a.write_all(&padded(cid, 1 << 20)).await.unwrap();
+        }
+        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+        assert_eq!(pool.available_permits(), size, "nothing held while the fetch waits");
+        for cid in 1..6 {
+            assert_eq!(answered(&mut a).await, Some(cid));
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// A request whose body stops arriving is dropped after BODY_TIMEOUT, releasing what it held.
