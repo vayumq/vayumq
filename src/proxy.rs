@@ -595,7 +595,7 @@ async fn publish(k: &Kafka, topic: &str, fixed: Option<i32>, format: Format, bod
             Some(Value::Null) | None => match (fixed, &key) {
                 (Some(p), _) => p,
                 (None, Some(key)) => (crate::cli::murmur2(key) & 0x7fff_ffff) % n,
-                (None, None) => (i as i32 + rand_start()) % n,
+                (None, None) => keyless(i, rand_start(), n),
             },
             Some(p) => p
                 .as_i64()
@@ -659,6 +659,11 @@ async fn publish(k: &Kafka, topic: &str, fixed: Option<i32>, format: Format, bod
     Ok((status, json!({"key_schema_id": ids[0], "value_schema_id": ids[1], "offsets": offsets})))
 }
 
+/// The partition of the `i`-th keyless record of a request starting at `start`.
+fn keyless(i: usize, start: i32, n: i32) -> i32 {
+    ((i as i64 + start as i64) % n as i64) as i32
+}
+
 /// Spreads keyless records of different requests over partitions.
 fn rand_start() -> i32 {
     use std::sync::atomic::{AtomicI32, Ordering::Relaxed};
@@ -669,6 +674,16 @@ fn rand_start() -> i32 {
 #[cfg(test)]
 mod tests {
     use super::Format;
+
+    /// P3: the counter near i32::MAX plus the record index overflowed (a negative partition,
+    /// then a panic on the leader lookup; debug builds panic on the add).
+    #[test]
+    fn keyless_partition_never_overflows() {
+        for (i, start) in [(0, 0), (1, i32::MAX), (5, i32::MAX - 2), (10_000, i32::MAX)] {
+            let p = super::keyless(i, start, 3);
+            assert!((0..3).contains(&p), "{i} + {start} -> {p}");
+        }
+    }
 
     #[test]
     fn media_types() {

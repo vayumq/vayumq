@@ -138,6 +138,8 @@ All notable changes to VayuMQ are listed here. The format follows
 - Consumer groups: when writing a consumer group's state failed, the group was marked for a
   retry only after the offsets log was released, so a heartbeat queued behind the write could
   find nothing to write and answer with state that was not durable. It is now marked before.
+- HTTP Proxy: after about 2 billion keyless records, a produce request with more than one
+  keyless record could pick a negative partition and drop the request.
 
 ## [0.4.0] - 2026-12-20
 
