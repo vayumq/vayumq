@@ -55,9 +55,14 @@ const SUPPORTED: &[(ApiKey, i16, i16)] = &[
     (ApiKey::DeleteAcls, 1, 3),
     (ApiKey::DescribeUserScramCredentials, 0, 0),
     (ApiKey::AlterUserScramCredentials, 0, 0),
-    // Answered with no quotas (none exist); kafka-configs.sh --describe --entity-type users needs it.
+    // Client quotas (quota.rs); kafka-configs.sh --describe --entity-type users needs Describe.
     (ApiKey::DescribeClientQuotas, 0, 1),
     (ApiKey::AlterClientQuotas, 0, 1),
+    // Delegation tokens (auth/token.rs), Kafka 4's versions.
+    (ApiKey::CreateDelegationToken, 1, 3),
+    (ApiKey::RenewDelegationToken, 1, 2),
+    (ApiKey::ExpireDelegationToken, 1, 2),
+    (ApiKey::DescribeDelegationToken, 1, 3),
 ];
 
 fn supported() -> impl Iterator<Item = &'static (ApiKey, i16, i16)> {
@@ -542,8 +547,21 @@ async fn sasl(sess: &mut auth::Session, mut frame: Bytes) -> Result<(Frame, bool
 }
 
 /// Decode one request frame, do its ordered part now, and return the reply
-/// (the full response frame, length prefix included).
-pub(crate) async fn handle(b: &Arc<Broker>, sess: &auth::Session, conn: u64, mut frame: Bytes) -> Result<Reply> {
+/// (the full response frame, length prefix included). The time spent polling both counts
+/// against the client's request_percentage quota (`quota::Busy`).
+pub(crate) async fn handle(b: &Arc<Broker>, sess: &auth::Session, conn: u64, frame: Bytes) -> Result<Reply> {
+    let busy = Arc::new(quota::Busy::default());
+    let reply = quota::timed(&busy, request(b, sess, conn, frame, busy.clone())).await?;
+    Ok(Box::pin(async move { quota::timed(&busy, reply).await }))
+}
+
+async fn request(
+    b: &Arc<Broker>,
+    sess: &auth::Session,
+    conn: u64,
+    mut frame: Bytes,
+    busy: Arc<quota::Busy>,
+) -> Result<Reply> {
     if frame.len() < 8 {
         bail!("short frame");
     }
@@ -575,7 +593,31 @@ pub(crate) async fn handle(b: &Arc<Broker>, sess: &auth::Session, conn: u64, mut
         ApiKey::Produce | ApiKey::Fetch | ApiKey::ListOffsets => b.cluster.as_ref().map(|c| c.lease_generation()),
         _ => None,
     };
-    let done = move |resp| encode(cid, hv, resp, version, generation);
+    // RequestHandlerHelper.sendResponseMaybeThrottle: charge the request quota, mute the
+    // connection for the throttle and return it for the response's throttle_time_ms.
+    let user: Arc<str> = quota::user_of(&sess.az.principal).into();
+    let client: Arc<str> = header.client_id.as_deref().unwrap_or("").into();
+    // ControllerMutationQuotaManager.newQuotaFor: strict from the request version that knows
+    // THROTTLING_QUOTA_EXCEEDED (ControllerApis: CreateTopics 6, DeleteTopics 5, CreatePartitions 3).
+    let mutations = |strict_since: i16| {
+        sess.az.sec.with_quotas(|q| quota::Mutations::new(q, &user, &client, version >= strict_since))
+    };
+    let charge = {
+        let sec = sess.az.sec.clone();
+        let (user, client) = (user.clone(), client.clone());
+        move |exempt: bool| -> i32 {
+            let t = sec.with_quotas(|q| quota::charge_request(q, &user, &client, busy.so_far(), exempt));
+            quota::mute(conn, t);
+            t.as_millis() as i32
+        }
+    };
+    let done = {
+        let charge = charge.clone();
+        move |mut resp: ResponseKind| {
+            quota::set_throttle(&mut resp, charge(false));
+            encode(cid, hv, resp, version, generation)
+        }
+    };
     let b = b.clone();
     // Authorization (KafkaApis): filter the request, run the handler, merge the denials back.
     let az = sess.az.clone();
@@ -605,9 +647,11 @@ pub(crate) async fn handle(b: &Arc<Broker>, sess: &auth::Session, conn: u64, mut
         }
         RequestKind::CreateTopics(mut r) => {
             let denied = apis::create_topics(&az, &mut r);
+            let mut q = mutations(6);
             Box::pin(async move {
                 let apply = !r.validate_only;
-                let mut resp = create_topics(&b, r).await;
+                let mut resp = create_topics(&b, r, &mut q).await;
+                resp.throttle_time_ms = q.finish(conn);
                 if apply {
                     for t in resp.topics.iter().filter(|t| t.error_code == 0) {
                         az.changed("create_topic", &t.name);
@@ -639,10 +683,15 @@ pub(crate) async fn handle(b: &Arc<Broker>, sess: &auth::Session, conn: u64, mut
                 metrics::PRODUCE_LATENCY.record(t0.elapsed());
                 // ClientQuotaManager: the request's bytes count against producer_byte_rate.
                 let user = quota::user_of(&az.principal);
-                let t = az.sec.with_quotas(|q| quota::record(q, quota::PRODUCER_BYTE_RATE, user, &client, size));
+                let t = az.sec.with_quotas(|q| quota::record(q, quota::PRODUCER_BYTE_RATE, user, &client, size as f64));
                 resp.throttle_time_ms = t.as_millis().min(i32::MAX as u128) as i32;
                 throttle(conn, t, version >= 6).await;
-                if acks0 { Ok(Frame::default()) } else { done(ResponseKind::Produce(resp)) }
+                if acks0 {
+                    charge(true); // KafkaApis: the request quota is not enforced for acks=0
+                    Ok(Frame::default())
+                } else {
+                    done(ResponseKind::Produce(resp))
+                }
             })
         }
         RequestKind::Fetch(mut r) => {
@@ -678,11 +727,14 @@ pub(crate) async fn handle(b: &Arc<Broker>, sess: &auth::Session, conn: u64, mut
                     .filter_map(|p| p.records.as_ref())
                     .map(|r| r.len())
                     .sum();
-                let t = az.sec.with_quotas(|q| quota::record(q, quota::CONSUMER_BYTE_RATE, &user, &client, bytes));
+                let t =
+                    az.sec.with_quotas(|q| quota::record(q, quota::CONSUMER_BYTE_RATE, &user, &client, bytes as f64));
                 resp.throttle_time_ms = t.as_millis().min(i32::MAX as u128) as i32;
                 b.store.count_fetch(&resp, &ranges);
                 throttle(conn, t, version >= 8).await;
-                encode_with(cid, hv, ResponseKind::Fetch(resp), version, generation, &ranges)
+                let mut resp = ResponseKind::Fetch(resp);
+                quota::set_throttle(&mut resp, charge(false));
+                encode_with(cid, hv, resp, version, generation, &ranges)
             })
         }
         RequestKind::ListOffsets(mut r) => {
@@ -845,8 +897,10 @@ pub(crate) async fn handle(b: &Arc<Broker>, sess: &auth::Session, conn: u64, mut
         }
         RequestKind::DeleteTopics(mut r) => {
             let denied = apis::delete_topics(&b, &az, &mut r);
+            let mut q = mutations(5);
             Box::pin(async move {
-                let mut resp = admin::delete_topics(&b, r, version).await;
+                let mut resp = admin::delete_topics(&b, r, &mut q).await;
+                resp.throttle_time_ms = q.finish(conn);
                 for name in resp.responses.iter().filter(|t| t.error_code == 0).filter_map(|t| t.name.as_ref()) {
                     az.changed("delete_topic", name);
                 }
@@ -878,8 +932,10 @@ pub(crate) async fn handle(b: &Arc<Broker>, sess: &auth::Session, conn: u64, mut
         }
         RequestKind::CreatePartitions(mut r) => {
             let denied = apis::create_partitions(&az, &mut r);
+            let mut q = mutations(3);
             Box::pin(async move {
-                let mut resp = admin::create_partitions(&b, r, version).await;
+                let mut resp = admin::create_partitions(&b, r, &mut q).await;
+                resp.throttle_time_ms = q.finish(conn);
                 resp.results.extend(denied);
                 done(ResponseKind::CreatePartitions(resp))
             })
@@ -931,8 +987,11 @@ pub(crate) async fn handle(b: &Arc<Broker>, sess: &auth::Session, conn: u64, mut
                     e.error_message = Some(StrBytes::from_string(msg.clone()));
                 }
             };
+            let level = b.cluster.as_ref().map_or(Ok(()), |c| c.meta().check_quota_ops(&ops));
             if !az.cluster(acl::ALTER_CONFIGS) {
                 fail(&mut entries, auth::CLUSTER_AUTHORIZATION_FAILED, "Cluster authorization failed.".into());
+            } else if let Err((code, msg)) = level {
+                fail(&mut entries, code, msg);
             } else if !r.validate_only
                 && let Err(e) = az.sec.alter_quotas(ops).await
             {
@@ -988,6 +1047,26 @@ pub(crate) async fn handle(b: &Arc<Broker>, sess: &auth::Session, conn: u64, mut
                 DescribeTopicPartitionsResponse::default()
             });
             ready(done(ResponseKind::DescribeTopicPartitions(resp)))
+        }
+        RequestKind::CreateDelegationToken(r) => {
+            let allowed = sess.token_requests_allowed();
+            Box::pin(
+                async move { done(ResponseKind::CreateDelegationToken(auth::token::create(&az, r, allowed).await)) },
+            )
+        }
+        RequestKind::RenewDelegationToken(r) => {
+            let allowed = sess.token_requests_allowed();
+            Box::pin(async move { done(ResponseKind::RenewDelegationToken(auth::token::renew(&az, r, allowed).await)) })
+        }
+        RequestKind::ExpireDelegationToken(r) => {
+            let allowed = sess.token_requests_allowed();
+            Box::pin(
+                async move { done(ResponseKind::ExpireDelegationToken(auth::token::expire(&az, r, allowed).await)) },
+            )
+        }
+        RequestKind::DescribeDelegationToken(r) => {
+            let resp = auth::token::describe(&az, &r, sess.token_requests_allowed(), version);
+            ready(done(ResponseKind::DescribeDelegationToken(resp)))
         }
         // Only reached on listeners without SASL (SASL listeners answer these in `sasl`), as Kafka.
         RequestKind::SaslHandshake(_) => ready(done(ResponseKind::SaslHandshake(
@@ -1578,7 +1657,7 @@ async fn metadata(b: &Broker, req: MetadataRequest, az: &auth::Authz, port: i32)
         .with_topics(topics)
 }
 
-async fn create_topics(b: &Broker, req: CreateTopicsRequest) -> CreateTopicsResponse {
+async fn create_topics(b: &Broker, req: CreateTopicsRequest, q: &mut quota::Mutations) -> CreateTopicsResponse {
     const INVALID_CONFIG: i16 = 40;
     const POLICY_VIOLATION: i16 = 44;
     // Whole request is rejected when its total partition count is too high (Kafka
@@ -1666,6 +1745,9 @@ async fn create_topics(b: &Broker, req: CreateTopicsRequest) -> CreateTopicsResp
                 flush_refused(b, &name, configs.iter().find(|c| c.0 == "flush.messages").map(|c| c.1.as_str()))
             {
                 (POLICY_VIOLATION, Some(msg))
+            } else if let Err((code, msg)) = q.record(n) {
+                // ReplicationControlManager.createTopic: after validation, before validate_only.
+                (code, Some(msg))
             } else if req.validate_only {
                 (0, None)
             } else if let Some(c) = &b.cluster {
@@ -2438,7 +2520,7 @@ mod tests {
             let req = CreateTopicsRequest::default()
                 .with_validate_only(validate_only)
                 .with_topics(cases.iter().map(|c| c.0.clone()).collect());
-            let resp = create_topics(&b, req).await;
+            let resp = create_topics(&b, req, &mut quota::Mutations::unbounded()).await;
             for (r, (_, want)) in resp.topics.iter().zip(&cases) {
                 assert_eq!(
                     r.error_code,
@@ -2455,7 +2537,9 @@ mod tests {
         // Over the per-request cap: the whole request fails.
         let req = CreateTopicsRequest::default()
             .with_topics(vec![t("big", data::MAX_PARTITIONS_PER_REQUEST, 1), t("one", 1, 1)]);
-        assert!(create_topics(&b, req).await.topics.iter().all(|r| r.error_code == 44));
+        assert!(
+            create_topics(&b, req, &mut quota::Mutations::unbounded()).await.topics.iter().all(|r| r.error_code == 44)
+        );
         // Metadata for an unknown topic with an illegal name (KafkaApis.getTopicMetadata).
         let md = MetadataRequest::default().with_allow_auto_topic_creation(true).with_topics(Some(vec![
             kafka_protocol::messages::metadata_request::MetadataRequestTopic::default()
@@ -2524,7 +2608,7 @@ mod tests {
             ),
         ];
         let req = CreateTopicsRequest::default().with_topics(cases.iter().map(|c| c.0.clone()).collect());
-        let resp = create_topics(&b, req).await;
+        let resp = create_topics(&b, req, &mut quota::Mutations::unbounded()).await;
         for (r, (_, code, msg)) in resp.topics.iter().zip(&cases) {
             assert_eq!((r.error_code, r.error_message.as_deref().unwrap_or("")), (*code, *msg), "{}", r.name.as_str());
         }
@@ -2560,7 +2644,10 @@ mod tests {
         assert_eq!(schedule::reject_invalid(&b, &mut r)[0].1.error_code, INVALID_TOPIC_EXCEPTION);
         let del =
             DeleteTopicsRequest::default().with_topic_names(vec![TopicName(StrBytes::from_static_str(CDC_STATE))]);
-        assert_eq!(crate::admin::delete_topics(&b, del, 5).await.responses[0].error_code, 44);
+        assert_eq!(
+            crate::admin::delete_topics(&b, del, &mut quota::Mutations::unbounded()).await.responses[0].error_code,
+            44
+        );
         let p = DeleteRecordsPartition::default().with_offset(-1);
         let t = DeleteRecordsTopic::default().with_name(TopicName(StrBytes::from_static_str(CDC_STATE)));
         let req = DeleteRecordsRequest::default().with_topics(vec![t.with_partitions(vec![p])]);

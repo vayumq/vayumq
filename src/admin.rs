@@ -4,6 +4,7 @@
 //! Admin APIs: DescribeConfigs, IncrementalAlterConfigs, AlterConfigs, DeleteTopics,
 //! CreatePartitions, DescribeCluster, DeleteRecords. Storage-side work lives in `data.rs`.
 
+use crate::quota;
 use kafka_protocol::messages::create_partitions_response::CreatePartitionsTopicResult;
 use kafka_protocol::messages::delete_records_response::{DeleteRecordsPartitionResult, DeleteRecordsTopicResult};
 use kafka_protocol::messages::delete_topics_response::DeletableTopicResult;
@@ -648,7 +649,9 @@ pub async fn delete_topic(b: &Broker, name: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
-pub async fn delete_topics(b: &Broker, r: DeleteTopicsRequest, _v: i16) -> DeleteTopicsResponse {
+/// `q`: the topics' partitions count against controller_mutation_rate (ReplicationControlManager
+/// .deleteTopic).
+pub async fn delete_topics(b: &Broker, r: DeleteTopicsRequest, q: &mut quota::Mutations) -> DeleteTopicsResponse {
     // v6+ names topics by name or id; older versions by name only.
     let wanted: Vec<(Option<String>, Uuid)> = if r.topics.is_empty() {
         r.topic_names.iter().map(|n| (Some(n.to_string()), Uuid::nil())).collect()
@@ -674,6 +677,8 @@ pub async fn delete_topics(b: &Broker, r: DeleteTopicsRequest, _v: i16) -> Delet
                     } else if crate::server::old_cdc_topic(&t.name) {
                         out.with_error_code(POLICY_VIOLATION)
                             .with_error_message(Some(s(format!("Cannot delete {}: vayu-connect imports it", t.name))))
+                    } else if let Err((code, msg)) = q.record(t.partitions) {
+                        out.with_error_code(code).with_error_message(Some(s(msg)))
                     } else {
                         match delete_topic(b, &t.name).await {
                             Ok(()) => out,
@@ -716,13 +721,20 @@ pub async fn delete_records(b: &Broker, r: DeleteRecordsRequest, _v: i16) -> Del
     DeleteRecordsResponse::default().with_topics(topics.collect())
 }
 
-pub async fn create_partitions(b: &Broker, r: CreatePartitionsRequest, _v: i16) -> CreatePartitionsResponse {
+/// `q`: the added partitions count against controller_mutation_rate (ReplicationControlManager
+/// .createPartitions, after validation and before validate_only).
+pub async fn create_partitions(
+    b: &Broker,
+    r: CreatePartitionsRequest,
+    q: &mut quota::Mutations,
+) -> CreatePartitionsResponse {
     let results = r
         .topics
         .into_iter()
         .map(|t| {
             let name = t.name.to_string();
-            let (code, msg, assignment) = match check_partitions(b, &name, &t) {
+            let checked = check_partitions(b, &name, &t).and_then(|(a, add)| q.record(add).map(|()| a));
+            let (code, msg, assignment) = match checked {
                 Err((code, msg)) => (code, Some(msg), vec![]),
                 Ok(_) if r.validate_only => (0, None, vec![]),
                 Ok(assignment) if b.cluster.is_some() => (-2, None, assignment), // proposed below
@@ -763,12 +775,13 @@ pub async fn create_partitions(b: &Broker, r: CreatePartitionsRequest, _v: i16) 
 }
 
 /// One topic of a CreatePartitions request, checked in ReplicationControlManager.createPartitions'
-/// order. Ok: the new partitions' replicas as the client gave them (empty: placed by the controller).
+/// order. Ok: the new partitions' replicas as the client gave them (empty: placed by the controller),
+/// and how many are added.
 fn check_partitions(
     b: &Broker,
     name: &str,
     t: &create_partitions_request::CreatePartitionsTopic,
-) -> Result<Vec<Vec<i32>>, (i16, String)> {
+) -> Result<(Vec<Vec<i32>>, i32), (i16, String)> {
     let Some(info) = b.topic_info(name) else {
         return Err((UNKNOWN_TOPIC_OR_PARTITION, format!("unknown topic {name}")));
     };
@@ -804,7 +817,7 @@ fn check_partitions(
             None => crate::cluster::Meta::single(b.node_id).assign(have, &assignment, Some(1))?,
         };
     }
-    Ok(assignment)
+    Ok((assignment, add))
 }
 
 pub async fn describe_cluster(b: &Broker, r: DescribeClusterRequest, _v: i16) -> DescribeClusterResponse {
@@ -1115,7 +1128,7 @@ mod tests {
                 ],
                 false,
             ),
-            3,
+            &mut quota::Mutations::unbounded(),
         )
         .await;
         assert_eq!(
@@ -1128,10 +1141,19 @@ mod tests {
                 POLICY_VIOLATION
             ]
         );
-        assert_eq!(codes(create_partitions(&b, req(vec![cp("t", 3, Some(0))], true), 3).await), [0]);
+        assert_eq!(
+            codes(
+                create_partitions(&b, req(vec![cp("t", 3, Some(0))], true), &mut quota::Mutations::unbounded()).await
+            ),
+            [0]
+        );
         // ReplicationControlManager.createPartitions' messages: one assignment per new partition.
-        let r =
-            create_partitions(&b, req(vec![cp("t", 5, Some(0)), cp("t", 2, None), cp("t", 1, None)], true), 3).await;
+        let r = create_partitions(
+            &b,
+            req(vec![cp("t", 5, Some(0)), cp("t", 2, None), cp("t", 1, None)], true),
+            &mut quota::Mutations::unbounded(),
+        )
+        .await;
         let got: Vec<_> = r.results.iter().map(|x| (x.error_code, x.error_message.as_deref().unwrap_or(""))).collect();
         assert_eq!(
             got,
@@ -1147,7 +1169,12 @@ mod tests {
         assert_eq!(b.store.topic("t").unwrap().partitions, 2);
         assert_eq!(
             codes(
-                create_partitions(&b, req(vec![cp("t", 2 + data::MAX_PARTITIONS_PER_REQUEST, None)], false), 3).await
+                create_partitions(
+                    &b,
+                    req(vec![cp("t", 2 + data::MAX_PARTITIONS_PER_REQUEST, None)], false),
+                    &mut quota::Mutations::unbounded()
+                )
+                .await
             ),
             [0]
         );
@@ -1156,20 +1183,24 @@ mod tests {
             DeleteTopicState::default().with_topic_id(Uuid::new_v4()),
             DeleteTopicState::default().with_name(Some(TopicName(s("nope")))),
         ]);
-        let out = delete_topics(&b, r, 6).await.responses;
+        let out = delete_topics(&b, r, &mut quota::Mutations::unbounded()).await.responses;
         assert_eq!((out[0].error_code, out[1].error_code), (UNKNOWN_TOPIC_ID, UNKNOWN_TOPIC_OR_PARTITION));
         let id = b.store.topic("t").unwrap().id;
         let out = delete_topics(
             &b,
             DeleteTopicsRequest::default().with_topics(vec![DeleteTopicState::default().with_topic_id(id)]),
-            6,
+            &mut quota::Mutations::unbounded(),
         )
         .await
         .responses;
         assert_eq!((out[0].error_code, out[0].name.as_ref().map(|n| n.to_string())), (0, Some("t".into())));
-        let again = delete_topics(&b, DeleteTopicsRequest::default().with_topic_names(vec![TopicName(s("t"))]), 5)
-            .await
-            .responses;
+        let again = delete_topics(
+            &b,
+            DeleteTopicsRequest::default().with_topic_names(vec![TopicName(s("t"))]),
+            &mut quota::Mutations::unbounded(),
+        )
+        .await
+        .responses;
         assert_eq!(again[0].error_code, UNKNOWN_TOPIC_OR_PARTITION);
         let _ = std::fs::remove_dir_all(&dir);
     }

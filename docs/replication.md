@@ -346,7 +346,7 @@ check to `FeatureControlManager.reasonNotSupported`, which checks the ranges in
 `ClusterControlManager.processRegistrationFeature` refuses incompatible registrations.
 VayuMQ uses one range per broker, from zero to its advertised maximum.
 
-- `meta::LEVEL` is the newest metadata level a binary reads and writes (8: level 1 brought
+- `meta::LEVEL` is the newest metadata level a binary reads and writes (9: level 1 brought
   reassignment fields, the commands above and dynamic broker configs; level 2 client quotas;
   level 3 client-chosen replicas in `CreateTopic` and `AddPartitions`; level 4 enables leader
   leases; level 5 creates the coordinator topics with 16 partitions and places replicas by rack.
@@ -354,7 +354,10 @@ VayuMQ uses one range per broker, from zero to its advertised maximum.
   level 8 the topic configs `compression.type`, `compression.gzip.level`,
   `compression.zstd.level`, `flush.messages` and `flush.ms`, which 0.5 refuses. Below level 8, CreateTopics, AlterConfigs and
   IncrementalAlterConfigs refuse them with `INVALID_CONFIG`: "needs every node on 0.6; finalize
-  the upgrade first"). `Meta::version` is the
+  the upgrade first"). Level 9: 0.7, the `request_percentage` and `controller_mutation_rate` client quotas; below it
+  AlterClientQuotas refuses it with `INVALID_REQUEST`: "needs every node on 0.7; finalize the
+  upgrade first". Level 9 also stores delegation tokens; below it token requests get
+  `UNSUPPORTED_VERSION`, as Kafka's do before its metadata version supports them. `Meta::version` is the
   cluster's finalized level, 0 for clusters made before levels existed.
 - A command above the finalized level is refused before it reaches the log (`Cluster::propose`
   and the controller both check, `UNSUPPORTED_VERSION`), so a node still on the old binary never
@@ -376,7 +379,7 @@ VayuMQ uses one range per broker, from zero to its advertised maximum.
   (every node logs `cluster: metadata level N -> M`) there is no way back: the old binary stops at
   startup with "run a newer VayuMQ" and the node is fine again on the new one. `OLD_VERSION="0.2.0
   0.3.1" ROLLBACK=1 tests/upgrade.sh` runs the whole chain under load with both rollbacks.
-  After level 8 a node can no longer go back to 0.5. A single node (no cluster) has no
+  After level 8 a node can no longer go back to 0.5, after level 9 not to 0.6. A single node (no cluster) has no
   finalization step, so the configs work there at once.
 
 Leader leases are gated by level 4. While any node still runs 0.2 the cluster stays below it
@@ -764,6 +767,13 @@ OffsetFetch and start reporting lag on the next commit.
 - Lease safety requires every broker to have applied metadata level 4. A host
   suspend that stops the monotonic clock violates the drift bound. TCP and scheduling
   can delay delivery after the final check.
+- Client quotas are enforced by each broker for its own connections, as in Kafka.
+  `request_percentage` charges the time tokio spends running a request's tasks, not a handler
+  thread's time. `controller_mutation_rate` is counted by the broker that receives the
+  request, not cluster-wide on the controller as in Kafka ([Security](security.md#client-quotas)).
+- Delegation tokens: the controller removes expired ones every check interval, as in Kafka.
+  A node finds a token by its HMAC with a scan over all tokens (renew, expire), fine for
+  thousands, not millions.
 - Clock skew and disk faults (fsync errors, torn writes beyond the tail) are not injected.
 
 ## Dependencies added

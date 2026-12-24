@@ -575,6 +575,27 @@ fn write_broker(s: &mut String, b: &Broker, uptime: Duration, data_dir_bytes: u6
         "Client partition operations refused because the leader lease expired or was revoked.",
         vec![(String::new(), LEASE_EXPIRED.load(Relaxed).to_string())],
     );
+    let throttles = crate::quota::THROTTLE_LABELS.iter().zip(&crate::quota::THROTTLES);
+    let (counts, ms): (Vec<_>, Vec<_>) = throttles
+        .map(|(q, (n, ms))| {
+            let l = format!("{{quota=\"{q}\"}}");
+            ((l.clone(), n.load(Relaxed).to_string()), (l, ms.load(Relaxed).to_string()))
+        })
+        .unzip();
+    family(s, "vayu_quota_throttled_total", "counter", "Responses throttled by a client quota.", counts);
+    family(s, "vayu_quota_throttle_time_ms_total", "counter", "Throttle time handed out by client quotas.", ms);
+    family(
+        s,
+        "vayu_request_handler_seconds_total",
+        "counter",
+        "Time spent handling client requests (polling their tasks), as charged to request_percentage quotas; exempt: produce with acks=0.",
+        [("false", 0), ("true", 1)]
+            .map(|(l, i)| {
+                let ns = crate::quota::REQUEST_TIME_NS[i].load(Relaxed);
+                (format!("{{exempt=\"{l}\"}}"), (ns as f64 / 1e9).to_string())
+            })
+            .into(),
+    );
     let (c, sum) = PRODUCE_LATENCY.snapshot();
     let mut rows = vec![];
     let mut cum = 0u64;

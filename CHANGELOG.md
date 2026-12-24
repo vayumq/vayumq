@@ -6,6 +6,17 @@ All notable changes to VayuMQ are listed here. The format follows
 
 ## [Unreleased]
 
+### Added
+
+- `request_percentage` client quota (KIP-124): request handling time per user or client id,
+  throttled with `throttle_time_ms`. A cluster takes it once every node runs 0.7 (metadata
+  level 9). [Security](docs/security.md#client-quotas)
+- `controller_mutation_rate` client quota (KIP-599): partitions created or deleted per second,
+  `THROTTLING_QUOTA_EXCEEDED` for clients that support it. Metadata level 9.
+- Delegation tokens (KIP-48): create, renew, expire and describe them, and log in with one over
+  SCRAM. Off until `--delegation-token-secret-key` is set; metadata level 9.
+  [Security](docs/security.md#delegation-tokens)
+
 ## [0.6.0] - 2026-12-25
 
 Speed and hardening release, and the broker becomes one focused program. The web console, Postgres

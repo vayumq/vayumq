@@ -116,8 +116,18 @@ impl ScramClient {
         Self::with_nonce(m, user, password, &B64.encode(random(24)))
     }
 
+    /// Log in with a delegation token: its id and base64 HMAC, with the `tokenauth=true`
+    /// extension (Kafka ScramLoginModule tokenauth).
+    pub fn new_token(m: Mechanism, token_id: &str, hmac_b64: &str) -> (ScramClient, Vec<u8>) {
+        Self::with_nonce_ext(m, token_id, hmac_b64, &B64.encode(random(24)), ",tokenauth=true")
+    }
+
     fn with_nonce(m: Mechanism, user: &str, password: &str, cnonce: &str) -> (ScramClient, Vec<u8>) {
-        let first_bare = format!("n={},r={cnonce}", encode_name(user));
+        Self::with_nonce_ext(m, user, password, cnonce, "")
+    }
+
+    fn with_nonce_ext(m: Mechanism, user: &str, password: &str, cnonce: &str, ext: &str) -> (ScramClient, Vec<u8>) {
+        let first_bare = format!("n={},r={cnonce}{ext}", encode_name(user));
         let msg = format!("n,,{first_bare}").into_bytes();
         (
             ScramClient {

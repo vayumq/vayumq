@@ -119,14 +119,17 @@ pub struct ScramPending {
     client_first_bare: String,
     server_first: String,
     nonce: String,
+    /// The client asked for delegation token authentication (`tokenauth=true` extension).
+    pub token: bool,
 }
 
 /// Handles client-first: returns server-first and the state for the final step.
-/// `lookup` returns the user's credential for this mechanism.
+/// `lookup(name, token)` returns the credential of the user (or, with `token`, the delegation
+/// token id) for this mechanism.
 pub fn server_first(
     m: Mechanism,
     msg: &[u8],
-    lookup: impl Fn(&str) -> Option<Credential>,
+    lookup: impl Fn(&str, bool) -> Option<Credential>,
 ) -> Result<(Vec<u8>, ScramPending), &'static str> {
     server_first_with(m, msg, lookup, &B64.encode(random(24)))
 }
@@ -134,7 +137,7 @@ pub fn server_first(
 fn server_first_with(
     m: Mechanism,
     msg: &[u8],
-    lookup: impl Fn(&str) -> Option<Credential>,
+    lookup: impl Fn(&str, bool) -> Option<Credential>,
     server_nonce: &str,
 ) -> Result<(Vec<u8>, ScramPending), &'static str> {
     const BAD: &str = "Invalid SCRAM client first message";
@@ -149,17 +152,22 @@ fn server_first_with(
     let name = f.next().and_then(|x| x.strip_prefix("n=")).ok_or(BAD)?;
     let cnonce = f.next().and_then(|x| x.strip_prefix("r=")).filter(|n| printable(n)).ok_or(BAD)?;
     let user = decode_name(name).filter(|u| !u.is_empty()).ok_or(BAD)?;
+    // ScramExtensions after the nonce; only tokenauth is used (Boolean.parseBoolean), others ignored.
+    let token = f.any(|x| x.split_once('=').is_some_and(|(k, v)| k == "tokenauth" && v.eq_ignore_ascii_case("true")));
     if !authz.is_empty() && authz.strip_prefix("a=").and_then(decode_name).as_deref() != Some(user.as_str()) {
         return Err("Authentication failed: Client requested an authorization id that is different from username");
     }
-    let (cred, known) = match lookup(&user) {
+    let (cred, known) = match lookup(&user, token) {
         Some(c) => (c, true),
         None => (unknown_user_credential(m, &user), false),
     };
     let nonce = format!("{cnonce}{server_nonce}");
     let server_first = format!("r={nonce},s={},i={}", B64.encode(&cred.salt), cred.iterations);
     let reply = server_first.clone().into_bytes();
-    Ok((reply, ScramPending { m, user, known, cred, gs2, client_first_bare: bare.to_string(), server_first, nonce }))
+    Ok((
+        reply,
+        ScramPending { m, user, known, cred, gs2, client_first_bare: bare.to_string(), server_first, nonce, token },
+    ))
 }
 
 /// Handles client-final: verifies the proof and returns (user, server-final).
@@ -208,7 +216,7 @@ mod tests {
         let (reply, p) = server_first_with(
             m,
             c1.as_bytes(),
-            |u| (u == "user").then(|| cred.clone()),
+            |u, _| (u == "user").then(|| cred.clone()),
             "%hvYDpWUa2RaTCAfuxFIlj)hNlF$k0",
         )
         .unwrap();
@@ -220,18 +228,18 @@ mod tests {
         let (_, p) = server_first_with(
             m,
             c1.as_bytes(),
-            |_| Some(Credential { salt: salt.clone(), ..bad.clone() }),
+            |_, _| Some(Credential { salt: salt.clone(), ..bad.clone() }),
             "%hvYDpWUa2RaTCAfuxFIlj)hNlF$k0",
         )
         .unwrap();
         assert!(server_final(p, c2.as_bytes()).is_err());
-        let (_, p) = server_first_with(m, c1.as_bytes(), |_| Some(cred.clone()), "X").unwrap();
+        let (_, p) = server_first_with(m, c1.as_bytes(), |_, _| Some(cred.clone()), "X").unwrap();
         assert!(server_final(p, c2.as_bytes()).is_err());
-        let (r, p) = server_first_with(m, c1.as_bytes(), |_| None, "%hvYDpWUa2RaTCAfuxFIlj)hNlF$k0").unwrap();
+        let (r, p) = server_first_with(m, c1.as_bytes(), |_, _| None, "%hvYDpWUa2RaTCAfuxFIlj)hNlF$k0").unwrap();
         assert!(String::from_utf8(r).unwrap().contains(",i=4096"));
         assert!(server_final(p, c2.as_bytes()).is_err());
         let (_, p) =
-            server_first_with(m, c1.as_bytes(), |_| Some(cred.clone()), "%hvYDpWUa2RaTCAfuxFIlj)hNlF$k0").unwrap();
+            server_first_with(m, c1.as_bytes(), |_, _| Some(cred.clone()), "%hvYDpWUa2RaTCAfuxFIlj)hNlF$k0").unwrap();
         assert!(server_final(p, c2.replace("c=biws", "c=eSws").as_bytes()).is_err());
     }
 
@@ -243,7 +251,7 @@ mod tests {
         assert!(verify_password(m, &cred, "s3cret"));
         assert!(!verify_password(m, &cred, "s3cre"));
         let (mut cl, first) = ScramClient::new(m, "al,i=ce", "s3cret");
-        let (sf, p) = server_first(m, &first, |u| (u == "al,i=ce").then(|| cred.clone())).unwrap();
+        let (sf, p) = server_first(m, &first, |u, _| (u == "al,i=ce").then(|| cred.clone())).unwrap();
         let cf = cl.final_message(&sf).unwrap();
         let (user, fin) = server_final(p, &cf).unwrap();
         assert_eq!(user, "al,i=ce");
@@ -251,11 +259,11 @@ mod tests {
         // Unknown users get a stable fake salt (no enumeration by salt changes).
         assert_eq!(unknown_user_credential(m, "x"), unknown_user_credential(m, "x"));
         // authzid must match the user.
-        assert!(server_first(m, b"n,a=bob,n=alice,r=abc", |_| None).is_err());
-        assert!(server_first(m, b"n,a=alice,n=alice,r=abc", |_| None).is_ok());
+        assert!(server_first(m, b"n,a=bob,n=alice,r=abc", |_, _| None).is_err());
+        assert!(server_first(m, b"n,a=alice,n=alice,r=abc", |_, _| None).is_ok());
         // Channel binding ("p=") is not supported; garbage is rejected.
         for bad in [&b"p=tls-unique,,n=a,r=b"[..], b"n,,n=,r=b", b"n,,n=a", b"n,,n=a,r=", b"\xff", b""] {
-            assert!(server_first(m, bad, |_| None).is_err(), "{bad:?}");
+            assert!(server_first(m, bad, |_, _| None).is_err(), "{bad:?}");
         }
     }
 
@@ -282,5 +290,22 @@ mod tests {
         assert_eq!(parse_plain(b"\0alice\0"), None);
         assert_eq!(parse_plain(b"alice"), None);
         assert_eq!(parse_plain(b"\0al\xffice\0pw"), None);
+    }
+
+    /// Kafka ScramSaslServer with `tokenauth=true`: the extension after the nonce selects the
+    /// token lookup and is part of the signed client-first-bare.
+    #[test]
+    fn token_auth_extension() {
+        let m = Mechanism::Sha256;
+        let cred = new_credential(m, "hmac-b64", 4096);
+        let (mut cl, first) = ScramClient::new_token(m, "token-id", "hmac-b64");
+        assert!(String::from_utf8_lossy(&first).ends_with(",tokenauth=true"));
+        let (sf, p) = server_first(m, &first, |u, token| (u == "token-id" && token).then(|| cred.clone())).unwrap();
+        assert!(p.token);
+        let (id, fin) = server_final(p, &cl.final_message(&sf).unwrap()).unwrap();
+        assert_eq!(id, "token-id");
+        cl.verify(&fin).unwrap();
+        let (_, p) = server_first(m, b"n,,n=u,r=abc,tokenauth=false,x=1", |_, t| (!t).then(|| cred.clone())).unwrap();
+        assert!(!p.token && p.known);
     }
 }

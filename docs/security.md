@@ -128,8 +128,7 @@ For example, Kafka's default local `OAuthBearerLoginModule` can generate a test 
 that has no ACL at all. Manage ACLs with `kafka-acls.sh`, the Admin API or `vayu acl`.
 
 - Resource types: `TOPIC`, `GROUP`, `CLUSTER` (named `kafka-cluster`), `TRANSACTIONAL_ID`,
-  `DELEGATION_TOKEN` and `USER`. VayuMQ stores and lists bindings for the last two, but it has
-  no delegation-token APIs, so nothing checks them yet.
+  `DELEGATION_TOKEN` and `USER` (see [Delegation tokens](#delegation-tokens)).
 - Patterns: `LITERAL` (including `*`) and `PREFIXED`. `MATCH` and `ANY` work in DescribeAcls and
   DeleteAcls filters.
 - Operations: every Kafka operation, including `CREATE_TOKENS`, `DESCRIBE_TOKENS` and
@@ -171,6 +170,89 @@ Differences from Kafka:
   SASL user. Failed logins count toward the broker's IP rate limit.
 - With `--authorizer`, the caller needs `DESCRIBE` on the cluster, as for Kafka's
   DescribeCluster. Without a login the caller is `User:ANONYMOUS`.
+
+## Client quotas
+
+Set them with `kafka-configs.sh` or the Admin API (AlterClientQuotas) for a user, a client id,
+both, or their defaults. Kafka's precedence applies. In a cluster they are replicated, and each
+broker enforces them for its own connections, as Kafka does. A throttled client gets
+`throttle_time_ms` and the connection reads nothing more until that time has passed (KIP-219).
+
+| Quota | Counts |
+|---|---|
+| `producer_byte_rate` | produce request bytes per second |
+| `consumer_byte_rate` | fetch response bytes per second |
+| `request_percentage` | request handling time, in percent of one thread (KIP-124) |
+| `controller_mutation_rate` | partitions created or deleted per second by CreateTopics, CreatePartitions and DeleteTopics (KIP-599) |
+
+```sh
+kafka-configs.sh --bootstrap-server localhost:9092 --alter --entity-type users --entity-name alice \
+  --add-config request_percentage=50
+```
+
+Kafka charges the time a request handler thread spends on a request. VayuMQ has no handler
+threads. It charges the time tokio spends running the request's tasks until the response is
+built: decoding, authorization and the handler. Waiting for replication, a long poll or Raft is
+not counted, like Kafka's purgatory. Encoding and sending the response are not counted either.
+`request_percentage=200` is two cores' worth. The throttle is at most one second, as in Kafka.
+Produce with `acks=0` is exempt. `vayu_request_handler_seconds_total`,
+`vayu_quota_throttled_total` and `vayu_quota_throttle_time_ms_total` are on `/metrics`.
+
+`controller_mutation_rate` is a token bucket that holds 11 seconds of quota, as in Kafka. Each
+topic is charged its partition count after validation, `validate_only` requests too. Clients
+that know `THROTTLING_QUOTA_EXCEEDED` (CreateTopics v6+, DeleteTopics v5+, CreatePartitions
+v3+) get it for every topic asked for while the bucket is below zero, and the Java admin client
+retries after the throttle. Older versions are always served and only throttled.
+
+Differences from Kafka:
+
+- Kafka counts `controller_mutation_rate` on the active controller, for the whole cluster. VayuMQ
+  counts it on the broker that receives the request, so a client that spreads its requests over
+  N brokers gets up to N times the rate.
+- Byte and request rates are token buckets that hold one second of quota. Kafka averages over 11 one-second
+  samples, with the same long-run rate.
+- A fetch over its byte or request quota is still answered with its records, then throttled.
+  Kafka answers it empty.
+- A cluster takes `request_percentage` and `controller_mutation_rate` only once every node runs 0.7 and the upgrade is
+  finalized (metadata level 9).
+
+## Delegation tokens
+
+Delegation tokens (KIP-48) let a client log in with SCRAM using a short-lived token instead of
+a password, as in Kafka. They are off until every node has the same secret:
+
+| Flag | Environment variable | Kafka setting | Default |
+|---|---|---|---|
+| `--delegation-token-secret-key` | `VAYUMQ_DELEGATION_TOKEN_SECRET_KEY` | `delegation.token.secret.key` | none (tokens off) |
+| `--delegation-token-max-lifetime-ms` | `VAYUMQ_DELEGATION_TOKEN_MAX_LIFETIME_MS` | `delegation.token.max.lifetime.ms` | 7 days |
+| `--delegation-token-expiry-time-ms` | `VAYUMQ_DELEGATION_TOKEN_EXPIRY_TIME_MS` | `delegation.token.expiry.time.ms` | 1 day |
+| `--delegation-token-expiry-check-interval-ms` | `VAYUMQ_DELEGATION_TOKEN_EXPIRY_CHECK_INTERVAL_MS` | `delegation.token.expiry.check.interval.ms` | 1 hour |
+
+Set the secret with the environment variable: a flag shows in the process list. Changing it
+invalidates every token.
+
+```sh
+kafka-delegation-tokens.sh --bootstrap-server localhost:9092 --command-config alice.properties \
+  --create --max-life-time-period -1 --renewer-principal User:bob
+```
+
+A client logs in with the token id as username, the HMAC as password and `tokenauth="true"` in
+its `ScramLoginModule` options, over any SCRAM mechanism. It acts as the token's owner until the
+token expires. Renew, expire and describe work as in Kafka:
+
+- Tokens can be requested only over SASL, or SSL with a client certificate, and never over a
+  connection that logged in with a token (`DELEGATION_TOKEN_REQUEST_NOT_ALLOWED`).
+- A user may create tokens for itself. Creating one for another owner needs `CREATE_TOKENS` on
+  that `USER` resource (e.g. `User:alice`).
+- The owner and renewers can renew, expire and describe a token. Others need `DESCRIBE` on the
+  `DELEGATION_TOKEN` (its id) or `DESCRIBE_TOKENS` on the owner's `USER` resource to describe it.
+- Tokens are kept in the cluster metadata without their HMAC. Each node computes the HMAC from
+  the secret. The controller (or a single node) removes expired tokens every check interval.
+- A cluster accepts tokens once every node runs 0.7 and the upgrade is finalized (metadata
+  level 9). Before that, token requests get `UNSUPPORTED_VERSION`.
+
+Difference from Kafka: a token past its expiry is refused at login right away. Kafka still
+accepts it until the next expiry check removes it.
 
 ## Connection limits
 
@@ -258,7 +340,8 @@ A denied permission check produces a line like this one.
   Computing authorized operations, and CreateTopics deciding whether to return a new topic's
   configs, are not attempts and produce no denial, as in Kafka.
 - Successful admin operations use `create_topic` (including automatic creation), `delete_topic`,
-  `alter_configs`, `create_acl`, `delete_acl`, `alter_user` or `alter_quota`. Validation-only
+  `alter_configs`, `create_acl`, `delete_acl`, `alter_user`, `alter_quota`, `create_token`,
+  `renew_token` or `expire_token` (the resource is the token id). Validation-only
   requests and failed resources produce no change event. Configuration and credential
   values are omitted. Offline edits to a stopped broker are outside this stream.
 
