@@ -132,10 +132,8 @@ pub async fn topic(bootstrap: &str, cmd: Topic) -> Result<()> {
             if code == 36 && if_not_exists {
                 return Ok(());
             }
-            if let (true, Some(msg)) = (code != 0, msg) {
-                bail!("create topic {topic}: {msg}");
-            }
-            check(code, &format!("create topic {topic}"))?;
+            // The broker's message with the error name and code kept (scripts and error_code() use them).
+            check(code, &format!("create topic {topic}{}", msg.map(|m| format!(": {m}")).unwrap_or_default()))?;
             println!("Created topic {topic}.");
         }
         Topic::List => {
