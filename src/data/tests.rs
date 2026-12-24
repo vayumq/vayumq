@@ -563,7 +563,7 @@ async fn truncation_never_changes_the_bytes_of_a_zero_copy_range() {
 
     // Cut below what was handed out (committed records: only a forced unclean leader does
     // that), then write other batches at the same positions.
-    p.truncate_to(4).unwrap();
+    p.truncate_to(4, None).unwrap();
     for _ in 0..2 {
         append(&p, &batch(-1, -1, -1, 3, 200)).await.unwrap();
     }
@@ -577,7 +577,7 @@ async fn truncation_never_changes_the_bytes_of_a_zero_copy_range() {
     let (_, _, low, _) = p.fetch_range(0, one, false, false).unwrap();
     let low = low.unwrap();
     let before = fs::metadata(&path).unwrap().ino();
-    p.truncate_to(6).unwrap();
+    p.truncate_to(6, None).unwrap();
     assert_eq!(fs::metadata(&path).unwrap().ino(), before, "cut in place");
     assert_eq!(low.read().unwrap(), &all[..one]);
     assert!(!fs::read_dir(&dir).unwrap().any(|e| e.unwrap().path().to_string_lossy().ends_with(".cut")));
