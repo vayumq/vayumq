@@ -573,7 +573,7 @@ impl Proxy {
                         "IllegalStateError: You must choose only one way to configure your consumer: (1) subscribe to specific topics by name, (2) subscribe to topics matching a regex pattern, (3) assign itself specific topic-partitions.",
                     ));
                 }
-                let mut st = c.st.lock().await;
+                let mut st = self.lock(&key, &c).await?;
                 if st.manual {
                     return Err(Error::conflict(
                         "Subscription to topics, partitions and pattern are mutually exclusive",
@@ -581,7 +581,7 @@ impl Proxy {
                 }
                 st.topics = topics;
                 st.pattern = pattern;
-                drop(st);
+                // Under `st`, so DELETE's leave either aborts this task or ran before the check.
                 let mut task = c.member.lock().unwrap();
                 if task.is_none() {
                     *task = Some(tokio::spawn(member(c.clone())));
@@ -589,7 +589,7 @@ impl Proxy {
                 empty()
             }
             (&M::GET, ["subscription"]) => {
-                let st = c.st.lock().await;
+                let st = self.lock(&key, &c).await?;
                 let mut topics: BTreeSet<&str> = st.topics.iter().map(String::as_str).collect();
                 if st.pattern.is_some() {
                     topics.extend(st.assigned.iter().map(|(t, _)| t.as_str()));
@@ -597,7 +597,7 @@ impl Proxy {
                 ok(json!({"topics": topics}))
             }
             (&M::DELETE, ["subscription"]) => {
-                let mut st = c.st.lock().await;
+                let mut st = self.lock(&key, &c).await?;
                 c.leave(&mut st).await;
                 st.topics.clear();
                 st.pattern = None;
@@ -605,7 +605,7 @@ impl Proxy {
             }
             (&M::POST, ["assignments"]) => {
                 let parts = tps(body, "partitions")?;
-                let mut st = c.st.lock().await;
+                let mut st = self.lock(&key, &c).await?;
                 if st.subscribed() {
                     return Err(Error::conflict(
                         "Subscription to topics, partitions and pattern are mutually exclusive",
@@ -618,13 +618,13 @@ impl Proxy {
                 empty()
             }
             (&M::GET, ["assignments"]) => {
-                let st = c.st.lock().await;
+                let st = self.lock(&key, &c).await?;
                 let parts: Vec<Value> = st.assigned.iter().map(|(t, p)| json!({"topic": t, "partition": p})).collect();
                 ok(json!({"partitions": parts}))
             }
             (&M::POST, ["positions"]) => {
                 let seeks = tps(body, "offsets")?;
-                let mut st = c.st.lock().await;
+                let mut st = self.lock(&key, &c).await?;
                 for (tp, off) in seeks {
                     let off =
                         off.filter(|o| *o >= 0).ok_or_else(|| Error::internal("offset must be a positive number"))?;
@@ -637,7 +637,7 @@ impl Proxy {
             }
             (&M::POST, ["positions", end @ ("beginning" | "end")]) => {
                 let parts: Vec<Tp> = tps(body, "partitions")?.into_iter().map(|(tp, _)| tp).collect();
-                let mut st = c.st.lock().await;
+                let mut st = self.lock(&key, &c).await?;
                 if let Some(tp) = parts.iter().find(|tp| !st.assigned.contains(*tp)) {
                     return Err(Error::conflict(format!(
                         "Trying to reset unassigned partitions to {end}: {}-{}",
@@ -649,7 +649,7 @@ impl Proxy {
                 empty()
             }
             (&M::POST, ["offsets"]) => {
-                let mut st = c.st.lock().await;
+                let mut st = self.lock(&key, &c).await?;
                 let offsets: Vec<(Tp, i64)> = if body.get("offsets").is_some() {
                     tps(body, "offsets")?
                         .into_iter()
@@ -663,7 +663,7 @@ impl Proxy {
             }
             (&M::GET, ["offsets"]) => {
                 let parts: Vec<Tp> = tps(body, "partitions")?.into_iter().map(|(tp, _)| tp).collect();
-                let mut st = c.st.lock().await;
+                let mut st = self.lock(&key, &c).await?;
                 let got = c.committed(&mut st, &parts).await?;
                 let offsets: Vec<Value> = got
                     .into_iter()
@@ -692,6 +692,20 @@ impl Proxy {
             }
             _ => Err(Error::not_found(404, "HTTP 404 Not Found")),
         }
+    }
+
+    /// Locks an instance. DELETE or expiry may have removed it while this request waited:
+    /// then it is gone (as Karapace, which looks it up again under the instance lock).
+    async fn lock<'c>(
+        &self,
+        key: &(String, String),
+        c: &'c Arc<Consumer>,
+    ) -> Result<tokio::sync::MutexGuard<'c, State>> {
+        let st = c.st.lock().await;
+        if !self.consumers.0.lock().unwrap().get(key).is_some_and(|x| Arc::ptr_eq(x, c)) {
+            return Err(Error::not_found(40403, format!("Consumer {} not found in group {}", key.1, key.0)));
+        }
+        Ok(st)
     }
 
     /// POST /consumers/{group}
@@ -739,5 +753,76 @@ impl Proxy {
         );
         let base_uri = format!("{}/consumers/{group}/instances/{name}", caller.host);
         Ok((200, json!({"instance_id": name, "base_uri": base_uri})))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{auth::Security, data, group, server::Broker};
+
+    fn proxy(name: &str) -> (Arc<Proxy>, Caller, std::path::PathBuf) {
+        let dir = std::env::temp_dir().join(format!("vayumq-proxy-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let broker = Arc::new(Broker {
+            store: data::Store::open(&dir).unwrap(),
+            groups: group::Coordinator::open(&dir).unwrap(),
+            txn: crate::txn::Coordinator::open(&dir).unwrap(),
+            node_id: 0,
+            host: "localhost".into(),
+            port: 0,
+            default_partitions: 1,
+            cluster: None,
+        });
+        let security = Arc::new(Security::disabled());
+        let kafka = Arc::new(Kafka {
+            b: broker.clone(),
+            sec: security.clone(),
+            principal: "User:ANONYMOUS".into(),
+            ip: std::net::Ipv4Addr::LOCALHOST.into(),
+            slots: Default::default(),
+        });
+        let p = Proxy {
+            broker,
+            security,
+            public: false,
+            tls: false,
+            clients: Default::default(),
+            consumers: Default::default(),
+        };
+        (Arc::new(p), Caller { kafka, host: "http://localhost".into() }, dir)
+    }
+
+    // DELETE and expiry remove the instance, then leave under its lock. A subscribe that
+    // already holds the instance and gets the lock after that must not start a member.
+    #[tokio::test]
+    async fn subscribe_after_delete_starts_no_member() {
+        let (p, caller, dir) = proxy("closed");
+        let body = json!({"name": "c1", "format": "binary"});
+        p.consumers(&caller, &hyper::Method::POST, &["g"], &body, None, &HashMap::new()).await.unwrap();
+        let key = ("g".to_string(), "c1".to_string());
+        let c = p.consumers.0.lock().unwrap()[&key].clone();
+        let mut st = c.st.lock().await;
+        let subscribe = {
+            let p = p.clone();
+            tokio::spawn(async move {
+                let path = ["g", "instances", "c1", "subscription"];
+                let body = json!({"topics": ["t"]});
+                p.consumers(&caller, &hyper::Method::POST, &path, &body, None, &HashMap::new()).await.map(|r| r.0)
+            })
+        };
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        // The body of DELETE, run while the subscribe waits for the lock.
+        p.consumers.0.lock().unwrap().remove(&key);
+        c.leave(&mut st).await;
+        drop(st);
+        let subscribed = subscribe.await.unwrap();
+        let task = c.member.lock().unwrap().take();
+        if let Some(t) = &task {
+            t.abort();
+        }
+        assert!(task.is_none(), "a member task runs for a deleted instance");
+        assert_eq!(subscribed.unwrap_err().status, 404);
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

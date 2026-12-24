@@ -88,6 +88,9 @@ All notable changes to VayuMQ are listed here. The format follows
 - Schema Registry: a JSON Schema with many patternProperties compiled every pattern again for each
   property it checked, without counting the work, which could hold up every registry request for
   minutes. Patterns are now compiled once and each one tried counts toward the comparison limit.
+- HTTP Proxy: a subscribe that raced a DELETE of its consumer instance (or its idle expiry) could
+  start a group member nobody could reach or stop, which held its partitions until a restart.
+  Requests now check under the instance lock that the instance still exists.
 
 ## [0.4.0] - 2026-12-20
 
