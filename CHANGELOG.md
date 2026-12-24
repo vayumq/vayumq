@@ -9,7 +9,8 @@ All notable changes to VayuMQ are listed here. The format follows
 ### Added
 
 - `request_percentage` client quota (KIP-124): request handling time per user or client id,
-  throttled with `throttle_time_ms`. [Security](docs/security.md#client-quotas)
+  throttled with `throttle_time_ms`. A cluster takes it once every node runs 0.7 (metadata
+  level 9). [Security](docs/security.md#client-quotas)
 - Topic config `compression.type`, as in Apache Kafka®: batches in another codec are stored recompressed
   in the topic's codec. `compression.gzip.level` and `compression.zstd.level` set the level.
 - Read-only HTTP admin API with `vayu start --admin [ADDR]` (default `127.0.0.1:9644`):

@@ -42,12 +42,13 @@ pub const NO_LEADER: i32 = -1;
 /// Level 4: leader leases. Level 5: coordinator topics created with `COORDINATOR_PARTITIONS`,
 /// and rack-aware replica placement (`RACK`). Level 6: maintenance and cancellable drains.
 /// Level 7: recovering from permanently lost brokers (`Recover`). Level 8 (0.6): the topic configs
-/// in `COMPRESSION_CONFIGS` (0.5 refuses them, so it would not create such a topic) and the quota
-/// keys in `quota::NEW_KEYS` (0.5 would keep them but not enforce them).
-pub const LEVEL: u32 = 8;
+/// in `COMPRESSION_CONFIGS` (0.5 refuses them, so it would not create such a topic). Level 9
+/// (0.7): the quota keys in `quota::NEW_KEYS` (0.6 would keep them but not enforce them).
+pub const LEVEL: u32 = 9;
 const OPERATIONS_LEVEL: u32 = 6;
 const RECOVER_LEVEL: u32 = 7;
 const COMPRESSION_LEVEL: u32 = 8;
+const LEVEL_9: u32 = 9;
 /// Topic configs from level 8: a 0.5 node's `validate_config` refuses them.
 const COMPRESSION_CONFIGS: &[&str] = &["compression.type", "compression.gzip.level", "compression.zstd.level"];
 pub const DRAIN: &str = "vayu.drain";
@@ -359,11 +360,7 @@ impl Cmd {
             {
                 COMPRESSION_LEVEL
             }
-            Cmd::AlterQuotas { ops }
-                if ops.iter().any(|(_, k, v)| v.is_some() && crate::quota::NEW_KEYS.contains(&k.as_str())) =>
-            {
-                COMPRESSION_LEVEL
-            }
+            Cmd::AlterQuotas { ops } if new_quota_key(ops).is_some() => LEVEL_9,
             Cmd::Reassign { drain: Some(_), .. } | Cmd::SetDrain { .. } | Cmd::Maintenance { .. } => OPERATIONS_LEVEL,
             Cmd::Reassign { .. }
             | Cmd::Elect { .. }
@@ -377,6 +374,11 @@ impl Cmd {
             _ => 0,
         }
     }
+}
+
+/// A quota key set by `ops` that needs level 9.
+fn new_quota_key(ops: &[crate::quota::Op]) -> Option<&str> {
+    ops.iter().find(|(_, k, v)| v.is_some() && crate::quota::NEW_KEYS.contains(&k.as_str())).map(|(_, k, _)| k.as_str())
 }
 
 /// Ok, or a Kafka error code and message.
@@ -912,12 +914,32 @@ impl Meta {
         {
             return e;
         }
+        if let Cmd::AlterQuotas { ops } = cmd
+            && let Err(e) = self.check_quota_ops(ops)
+        {
+            return e;
+        }
         let msg = format!(
             "this needs metadata level {} but the cluster is at {}: finish upgrading every node first",
             cmd.level(),
             self.version
         );
         (UNSUPPORTED_VERSION, msg)
+    }
+
+    /// Quota keys the finalized level allows (INVALID_REQUEST otherwise, as AlterClientQuotas
+    /// answers an unknown key), checked before validate_only answers as well as on propose.
+    pub fn check_quota_ops(&self, ops: &[crate::quota::Op]) -> Reply {
+        match new_quota_key(ops) {
+            Some(k) if self.version < LEVEL_9 => err(
+                INVALID_REQUEST,
+                format!(
+                    "{k} needs every node on 0.7; finalize the upgrade first (metadata level {LEVEL_9}, the cluster is at {})",
+                    self.version
+                ),
+            ),
+            _ => Ok(()),
+        }
     }
 
     /// Topic configs the finalized level allows (INVALID_CONFIG otherwise), checked before
@@ -1973,24 +1995,27 @@ mod tests {
         assert!(m.live().contains(&3));
     }
 
-    /// Level 8: a 0.5 node refuses compression.type and the level configs (validate_config), so
-    /// they stay out of the log, with INVALID_CONFIG, until every node runs 0.6 and the level is
-    /// finalized. Other configs are not gated.
+    /// Level 9: request_percentage and controller_mutation_rate wait for every node on 0.7.
     #[test]
-    fn new_quota_keys_need_level_8() {
+    fn new_quota_keys_need_level_9() {
         let mut m = Meta::default();
-        m.apply(&Cmd::SetVersion { level: 7 }).unwrap();
+        m.apply(&Cmd::SetVersion { level: 8 }).unwrap();
         let set = |v| Cmd::AlterQuotas {
             ops: vec![([("user".into(), None)].into(), crate::quota::REQUEST_PERCENTAGE.into(), v)],
         };
-        assert_eq!(set(Some(50.0)).level(), 8);
-        assert_eq!(m.apply(&set(Some(50.0))).unwrap_err().0, UNSUPPORTED_VERSION);
+        assert_eq!(set(Some(50.0)).level(), 9);
+        let (code, msg) = m.apply(&set(Some(50.0))).unwrap_err();
+        assert_eq!(code, INVALID_REQUEST);
+        assert!(msg.contains("needs every node on 0.7"), "{msg}");
         assert_eq!(set(None).level(), 2, "removing one is always fine");
-        m.apply(&Cmd::SetVersion { level: 8 }).unwrap();
+        m.apply(&Cmd::SetVersion { level: 9 }).unwrap();
         m.apply(&set(Some(50.0))).unwrap();
         assert_eq!(m.quotas[0].values[crate::quota::REQUEST_PERCENTAGE], 50.0);
     }
 
+    /// Level 8: a 0.5 node refuses compression.type and the level configs (validate_config), so
+    /// they stay out of the log, with INVALID_CONFIG, until every node runs 0.6 and the level is
+    /// finalized. Other configs are not gated.
     #[test]
     fn compression_configs_need_level_8() {
         let mut m = cluster(3);

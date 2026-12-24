@@ -47,8 +47,8 @@ pub const PRODUCER_BYTE_RATE: &str = "producer_byte_rate";
 pub const CONSUMER_BYTE_RATE: &str = "consumer_byte_rate";
 pub const CONNECTION_CREATION_RATE: &str = "connection_creation_rate";
 pub const REQUEST_PERCENTAGE: &str = "request_percentage";
-/// Quota keys added in 0.6: a cluster takes them only from metadata level 8 (`Cmd::level`), so
-/// a quota is never set that a 0.5 node would ignore.
+/// Quota keys added in 0.7: a cluster takes them only from metadata level 9 (`Cmd::level`), so
+/// a quota is never set that a 0.6 node would keep but not enforce.
 pub const NEW_KEYS: &[&str] = &[REQUEST_PERCENTAGE];
 const USER: &str = "user";
 const CLIENT_ID: &str = "client-id";

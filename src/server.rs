@@ -889,8 +889,11 @@ async fn request(
                     e.error_message = Some(StrBytes::from_string(msg.clone()));
                 }
             };
+            let level = b.cluster.as_ref().map_or(Ok(()), |c| c.meta().check_quota_ops(&ops));
             if !az.cluster(acl::ALTER_CONFIGS) {
                 fail(&mut entries, auth::CLUSTER_AUTHORIZATION_FAILED, "Cluster authorization failed.".into());
+            } else if let Err((code, msg)) = level {
+                fail(&mut entries, code, msg);
             } else if !r.validate_only
                 && let Err(e) = az.sec.alter_quotas(ops).await
             {

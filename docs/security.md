@@ -204,8 +204,8 @@ Differences from Kafka:
   samples, with the same long-run rate.
 - A fetch over its byte or request quota is still answered with its records, then throttled.
   Kafka answers it empty.
-- A cluster takes `request_percentage` only once every node runs 0.6 and the upgrade is
-  finalized (metadata level 8).
+- A cluster takes `request_percentage` only once every node runs 0.7 and the upgrade is
+  finalized (metadata level 9).
 
 ## Connection limits
 
