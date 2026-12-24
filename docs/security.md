@@ -204,6 +204,10 @@ a segment that cannot be rolled ends the process. Raise the open-file limit (the
 at startup when it is low) or set `--max-connections`. An accept that fails for lack of file
 descriptors is retried, and the listener keeps serving.
 
+The HTTP servers (admin API, Schema Registry, HTTP Proxy, MCP) close a connection whose request
+headers take over 30 seconds (an idle keep-alive connection included) or that sends and receives
+nothing for 2 minutes. Each holds at most 1,024 connections; past that a new one is closed.
+
 Differences from Kafka:
 
 - At `max.connections`, Kafka stops accepting until a connection closes. VayuMQ never stalls its

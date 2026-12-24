@@ -130,6 +130,10 @@ All notable changes to VayuMQ are listed here. The format follows
 - Thousands of connections that each started a request and sent a byte every few seconds held
   64 KiB of request memory each, for ever, and could stall every client. A request now holds
   memory only for bytes that arrived, and must arrive whole within 30 seconds.
+- Admin API, Schema Registry, HTTP Proxy and MCP HTTP had no timeouts or connection limit: a client
+  that never finished its request headers held the connection for ever. Headers now must arrive
+  within 30 seconds, a connection quiet for 2 minutes is closed, and each server holds at most
+  1,024 connections. An accept error no longer stops the admin API, registry or proxy.
 
 ## [0.5.0] - 2026-12-24
 

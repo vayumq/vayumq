@@ -26,8 +26,6 @@ use anyhow::Context;
 use bytes::Bytes;
 use http_body_util::Full;
 use hyper::{HeaderMap, Method, Request, Response, StatusCode, body::Incoming, header};
-use hyper_util::rt::{TokioExecutor, TokioIo};
-use hyper_util::server::conn::auto::Builder;
 use serde_json::{Value, json};
 
 use crate::auth::{Security, acl, http};
@@ -70,25 +68,14 @@ pub async fn serve(
     );
     let admin = Admin::start(b, sec, public, insecure_no_auth);
     tracing::info!("admin API on {}://{addr}", if tls.is_some() { "https" } else { "http" });
-    let acceptor = tls.map(tokio_rustls::TlsAcceptor::from);
-    loop {
-        let (socket, peer) = listener.accept().await?;
-        let (admin, acceptor) = (admin.clone(), acceptor.clone());
-        tokio::spawn(async move {
-            let service = hyper::service::service_fn(move |req: Request<Incoming>| {
-                let admin = admin.clone();
-                async move { Ok::<_, Infallible>(admin.respond(req, peer.ip()).await) }
-            });
-            let server = Builder::new(TokioExecutor::new());
-            if let Some(acceptor) = acceptor {
-                if let Ok(Ok(tls)) = tokio::time::timeout(Duration::from_secs(10), acceptor.accept(socket)).await {
-                    let _ = server.serve_connection(TokioIo::new(tls), service).await;
-                }
-            } else {
-                let _ = server.serve_connection(TokioIo::new(socket), service).await;
-            }
-        });
-    }
+    let service = move |peer: std::net::SocketAddr| {
+        let admin = admin.clone();
+        hyper::service::service_fn(move |req: Request<Incoming>| {
+            let admin = admin.clone();
+            async move { Ok::<_, Infallible>(admin.respond(req, peer.ip()).await) }
+        })
+    };
+    match http::serve(listener, tls.map(tokio_rustls::TlsAcceptor::from), "admin API", service).await {}
 }
 
 impl Admin {
@@ -337,6 +324,26 @@ mod tests {
         }
         let (s, _, body) = a.handle(&Method::GET, &path.parse().unwrap(), &h, "127.0.0.1".parse().unwrap()).await;
         (s, serde_json::from_slice(&body).unwrap_or(Value::Null))
+    }
+
+    /// Request headers must arrive within 30 s (hyper's header_read_timeout only applies with a
+    /// timer): a client that never finishes them is dropped. Before, it held its connection for ever.
+    #[tokio::test(start_paused = true)]
+    async fn unfinished_request_headers_close_the_connection() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let (a, dir) = admin(false, false).await;
+        let addr = "127.0.0.1:58391";
+        tokio::spawn(serve(a.b.clone(), addr, a.sec.clone(), None, false));
+        let mut s = loop {
+            match tokio::net::TcpStream::connect(addr).await {
+                Ok(s) => break s,
+                Err(_) => tokio::time::sleep(Duration::from_millis(10)).await,
+            }
+        };
+        s.write_all(b"GET /v1/overview HTTP/1.1\r\nHost: localhost\r\n").await.unwrap();
+        let r = tokio::time::timeout(Duration::from_secs(40), s.read_to_end(&mut vec![])).await;
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(matches!(r, Ok(Ok(_))), "connection still open after 40 s: {r:?}");
     }
 
     #[tokio::test]

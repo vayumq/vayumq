@@ -122,8 +122,6 @@ type Response = hyper::Response<http_body_util::combinators::BoxBody<Bytes, std:
 /// the SASL login (same mechanism and TLS) of the user's own MCP service, so the cluster's ACLs
 /// apply per user and sessions of one user are invisible to another.
 async fn serve_http(addr: &str, bootstrap: &str, opts: Opts, sec: client::Security) -> Result<()> {
-    use hyper_util::rt::{TokioExecutor, TokioIo};
-    use hyper_util::server::conn::auto::Builder;
     use rmcp::transport::streamable_http_server::{
         StreamableHttpServerConfig, StreamableHttpService, session::local::LocalSessionManager,
     };
@@ -156,19 +154,10 @@ async fn serve_http(addr: &str, bootstrap: &str, opts: Opts, sec: client::Securi
         if opts.allow_writes { "enabled" } else { "disabled" },
         if mech.is_some() { "each request logs in as its HTTP Basic user" } else { "no login" }
     );
-    loop {
-        // An accept error (out of fds, peer reset) must not end the MCP server (Kafka's Acceptor).
-        let (sock, peer) = match listener.accept().await {
-            Ok(c) => c,
-            Err(e) => {
-                tracing::warn!("MCP accept: {e}");
-                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-                continue;
-            }
-        };
+    let service = move |peer: std::net::SocketAddr| {
         let (anon, users, make, bootstrap, tls, mech, opts) =
             (anon.clone(), users.clone(), make.clone(), bootstrap.clone(), tls.clone(), mech.clone(), opts.clone());
-        let svc = hyper::service::service_fn(move |mut req: hyper::Request<hyper::body::Incoming>| {
+        hyper::service::service_fn(move |mut req: hyper::Request<hyper::body::Incoming>| {
             req.extensions_mut().insert(peer.ip());
             let (anon, users, make, bootstrap, tls, mech, opts) =
                 (anon.clone(), users.clone(), make.clone(), bootstrap.clone(), tls.clone(), mech.clone(), opts.clone());
@@ -201,11 +190,9 @@ async fn serve_http(addr: &str, bootstrap: &str, opts: Opts, sec: client::Securi
                     Err(s) => error(s, "no bootstrap broker answered"),
                 })
             }
-        });
-        tokio::spawn(async move {
-            let _ = Builder::new(TokioExecutor::new()).serve_connection(TokioIo::new(sock), svc).await;
-        });
-    }
+        })
+    };
+    match crate::auth::http::serve(listener, None, "MCP", service).await {}
 }
 
 /// Log in to the first bootstrap broker that answers. Err: 401 refused, 502 none answered.
