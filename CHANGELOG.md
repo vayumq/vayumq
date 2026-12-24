@@ -100,6 +100,8 @@ All notable changes to VayuMQ are listed here. The format follows
 - Consumer groups: when a restarted static member took over its old member id in a stable classic
   group, the change was not written, so after a coordinator restart or failover the fenced old
   process could commit offsets again. The change is now written before the JoinGroup is answered.
+- Scheduler: after the wall clock stepped back, a scheduled record that was read but not yet
+  delivered could be deleted by log cleanup and lost on a crash. Cleanup now keeps it.
 
 ## [0.4.0] - 2026-12-20
 

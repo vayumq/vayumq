@@ -1243,7 +1243,9 @@ impl Sched {
     /// Offsets below this are delivered and not needed for replay.
     fn low_watermark(&self) -> i64 {
         let heap_min = self.heap.iter().map(|e| e.0.1).min().unwrap_or(i64::MAX);
-        heap_min.min(self.far_from.unwrap_or(i64::MAX)).min(self.intent_min).min(self.s)
+        // Late records are past S but in no intent yet (plan waits while the clock is behind them).
+        let late_min = self.late.first().map_or(i64::MAX, |r| r.offset);
+        heap_min.min(self.far_from.unwrap_or(i64::MAX)).min(self.intent_min).min(late_min).min(self.s)
     }
 }
 
@@ -2059,6 +2061,29 @@ mod tests {
         at(&b, "again", 3000).await;
         assert_eq!(tick(&mut s, &b, 3000).await, 1);
         assert_eq!(target(&b).await, ["again"]);
+        drop((s, b));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A late record buffered while the clock is behind it (plan waits) is not delivered yet, so
+    /// GC must keep it even when nothing else pins the log (an intent left empty by a deleted
+    /// target, no pending records).
+    #[tokio::test]
+    async fn gc_keeps_late_records() {
+        let dir = tmpdir("gc-late");
+        let b = broker(&dir);
+        let mut s = Sched::recover(&b, 0, INDEX_CAP, None).await.unwrap();
+        at(&b, "gone", 1000).await;
+        b.store.delete_topic("t").unwrap();
+        assert_eq!(tick(&mut s, &b, 5000).await, 0);
+        assert_eq!(s.intent_min, i64::MAX);
+        b.store.create_topic("t", 3).unwrap();
+        at(&b, "late", 3000).await; // offset 1, behind the cursor
+        assert!(!s.scan(&b, 0, 3000).await.unwrap());
+        assert_eq!(s.late.len(), 1);
+        assert_eq!(s.step(&b, 2999).await.unwrap(), 0, "clock stepped back: plan waits");
+        assert!(s.low_watermark() <= 1, "GC would delete the late record: low {}", s.low_watermark());
+        assert_eq!(s.step(&b, 3000).await.unwrap(), 1);
         drop((s, b));
         std::fs::remove_dir_all(&dir).unwrap();
     }
