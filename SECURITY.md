@@ -19,7 +19,7 @@ releases are not patched. Please upgrade to the latest release.
   maintainers see it until a fix is out.
 
 Include what you can: the version or commit, how VayuMQ was started (flags, listeners, TLS/SASL,
-console or MCP enabled), steps to reproduce or a proof of concept, and the impact you see.
+admin API, Schema Registry, HTTP Proxy or `vayu mcp`), steps to reproduce or a proof of concept, and the impact you see.
 A partial report is still welcome.
 
 ## What happens next
@@ -32,8 +32,8 @@ A partial report is still welcome.
 ## Scope notes
 
 The defaults are for a trusted network: with no `--listen` security settings the broker accepts
-PLAINTEXT connections without authentication, like Apache Kafka. For anything reachable from an
+PLAINTEXT connections without authentication, like Apache Kafka®. For anything reachable from an
 untrusted network enable TLS, SASL and ACLs (see the security guide). Reports that only show
 that an unauthenticated default listener is unauthenticated are not vulnerabilities, but
-anything that gets past an *enabled* control (TLS, SASL, ACLs, console login, MCP read-only mode,
+anything that gets past an *enabled* control (TLS, SASL, ACLs, admin API login, MCP read-only mode,
 data masking) is, as is any way to crash the broker or lose acknowledged data from the network.

@@ -53,9 +53,8 @@ Group totals sum only the partitions with samples.
   append the UUID after the existing metadata. Older brokers can read the offset.
   An older commit still works for consumers and begins reporting lag at its next
   commit. This prevents attaching an old commit to a recreated topic.
-- Topic, partition or connector detail is capped independently at 10,000 local
-  topics, 10,000 partition flags per family and 256 connectors, in name and
-  partition order. Broker traffic and health totals include all partitions.
+- Topic and partition detail is capped independently at 10,000 local
+  topics and 10,000 partition flags per family, in name and partition order. Broker traffic and health totals include all partitions.
 
 Topic counters include the active topic UUID. Update queries that group by all
 labels if they should combine multiple incarnations of a name. On deletion the
@@ -74,7 +73,7 @@ to counters for rates, and aggregate request histogram buckets by
 | `vayu_uptime_seconds` | Gauge | | Seconds since the admin API started (with the broker). |
 | `vayu_messages_in_total` | Counter | | Records accepted for append by the produce path, including internal produce calls and accepted retries. |
 | `vayu_bytes_in_total` | Counter | | Record-batch bytes accepted by the produce path, with the same scope as messages in. |
-| `vayu_messages_out_total` | Counter | | Records in Kafka Fetch responses, including any records before the requested offset in the first returned batch. |
+| `vayu_messages_out_total` | Counter | | Records in Apache Kafka® Fetch responses, including any records before the requested offset in the first returned batch. |
 | `vayu_bytes_out_total` | Counter | | Record-batch bytes in Kafka Fetch responses. Internal replica fetches use a separate path. |
 | `vayu_topic_messages_in_total` | Counter | `topic`, `topic_id` | Produced records by topic. A broker restart resets the counter. A recreated topic starts a new series. |
 | `vayu_topic_bytes_in_total` | Counter | `topic`, `topic_id` | Produced record-batch bytes by topic. |
@@ -98,7 +97,7 @@ to counters for rates, and aggregate request histogram buckets by
 | `vayu_leader_partitions` | Gauge | `node_id` | Partitions led by the reporting broker. |
 | `vayu_consumer_group_lag` | Gauge | `group`, `topic`, `partition` | The current leader's latest `READ_UNCOMMITTED` ListOffsets position (high watermark) minus the committed next offset, floored at zero. Applies to classic and consumer-protocol groups with a commit. A missing commit, unknown topic UUID or unavailable partition has no sample. |
 | `vayu_consumer_group_lag_truncated` | Gauge | | 1 for a tuple or label limit, legacy commit or failed peer call as described above. |
-| `vayu_metrics_truncated` | Gauge | | 1 if topic, partition or connector detail exceeded its limit. |
+| `vayu_metrics_truncated` | Gauge | | 1 if topic or partition detail exceeded its limit. |
 | `vayu_data_dir_bytes` | Gauge | | Bytes under the broker data directory, refreshed every 10 seconds. |
 | `vayu_disk_free_bytes` | Gauge | | Bytes available to the broker on the data directory filesystem, sampled at scrape time. The sample is absent if filesystem statistics are unavailable. |
 | `vayu_schedule_pending` | Gauge | | Scheduled records in this broker's in-memory delivery indexes. In a cluster, only locally led `vayu.schedule` partitions contribute. Entries beyond the index horizon are excluded. |

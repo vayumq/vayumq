@@ -1,6 +1,6 @@
 # vayumq-protocol
 
-Kafka wire-protocol message types and their encoders/decoders, used by VayuMQ.
+Apache Kafka® wire-protocol message types and their encoders/decoders, used by VayuMQ.
 
 This is VayuMQ's maintained copy of [kafka-protocol-rs](https://github.com/tychedelia/kafka-protocol-rs)
 (MIT OR Apache-2.0, see `LICENSE-MIT`, `LICENSE-APACHE` and `AUTHORS`). It starts from upstream

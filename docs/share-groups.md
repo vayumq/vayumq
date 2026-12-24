@@ -1,6 +1,6 @@
 # Share groups (queues)
 
-VayuMQ supports Kafka share groups (KIP-932, "queues for Kafka", GA in Kafka 4.1+). Consumers in
+VayuMQ supports Apache Kafka® share groups (KIP-932, "queues for Kafka", GA in Kafka 4.1+). Consumers in
 a share group read the same partitions together: each record goes to one consumer at a time, and
 each consumer acknowledges records one by one. A record that is not acknowledged in time goes to
 another consumer. Unmodified Kafka clients work: `KafkaShareConsumer` (kafka-clients 4.1+) and

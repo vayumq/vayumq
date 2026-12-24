@@ -1,6 +1,5 @@
 # Testing
 
-
 The tests break the broker on purpose and check that no acknowledged write is lost. Every test
 below is a script you can run yourself.
 
@@ -9,7 +8,7 @@ below is a script you can run yourself.
 | [`tests/crash.sh`](../tests/crash.sh) | `kill -9` a single node under load, 5 times | 340,216 acked, 0 lost, 0 duplicated |
 | [`tests/failover.sh`](../tests/failover.sh) | `kill -9` the partition leader of a 3-node cluster, 10 times | 799,358 acked, 0 lost, 0 duplicated |
 | [`tests/partition.sh`](../tests/partition.sh) | Cut, slow and pause network links between nodes, 82 rounds | 6,536,860 acked, 0 lost, 0 duplicated |
-| [`tests/jepsen/`](../tests/jepsen/) | Jepsen's Kafka test suite, 5 nodes: partitions, kill, pause, transactions | 0.3.0 release: queue valid: 99,928 ok operations; 35 kills, 27 pauses, 60 partitions; transactions valid: 33,833 ok operations; 26 kills, 31 pauses, 64 partitions; list-append valid (Elle, strict serializable): 27,180 ok operations; 16 kills, 16 pauses, 30 partitions |
+| [`tests/jepsen/`](../tests/jepsen/) | Jepsen's Apache Kafka® test suite, 5 nodes: partitions, kill, pause, transactions | 0.3.0 release: queue valid: 99,928 ok operations; 35 kills, 27 pauses, 60 partitions; transactions valid: 33,833 ok operations; 26 kills, 31 pauses, 64 partitions; list-append valid (Elle, strict serializable): 27,180 ok operations; 16 kills, 16 pauses, 30 partitions |
 | [`tests/transactions.sh`](../tests/transactions.sh) | `kill -9` the transaction coordinator and leaders | 6,000 of 6,000 read exactly once |
 | [`compat/run.sh`](../compat/) | 25 scenarios across 5 Kafka clients, plus a perf test | 26 of 26 pass |
 | [`compat/admin-scripts.sh`](../compat/README.md#admin-scripts) | Apache Kafka 4.3.1 admin tools against a 3-node cluster, output checked | 18 of 18 scenarios pass |
@@ -68,33 +67,3 @@ to us: [vayumq.com/enterprise](https://vayumq.com/enterprise/).
   [Full list](replication.md#not-done-yet-honest-list)
 
 The roadmap is in [DESIGN.md](../DESIGN.md#roadmap).
-
-## Status in detail
-
-**0.5.0 is ready for production pilots.** Use it for development, CI, internal tools and
-workloads you can pilot first. For business-critical production, start with a pilot and talk
-to us: [vayumq.com/enterprise](https://vayumq.com/enterprise/).
-
-- **Single node and clusters** are both tested for every release: crashes, `kill -9`
-  failover, network faults, controlled restarts, auto-repair, rack failover, rolling upgrades
-  with rollback, and Jepsen's Kafka test suite (valid on 0.3.0).
-  [Design and limits](replication.md)
-- **Run clusters the usual way:** 3 or more nodes in separate racks or zones, `acks=all` and
-  `min.insync.replicas=2`, SIGTERM for restarts, and `--auto-repair-after-secs 900` for nodes
-  that die for good.
-- **Scheduled delivery** runs on a single node or a cluster; a new leader takes over on
-  failover.
-- **Across separate servers:** 3 VMs on AWS, one node each, a producer on a fourth. 12 rounds
-  of kill -9, 30-second network cuts (iptables) and restarts per run: 3,698,766 and 3,702,657
-  records acknowledged with acks=all, every one read back, 0 lost, 0 duplicated, 0 out of order.
-- **Not proven yet:** there is no independent Jepsen analysis (our own Jepsen runs pass on
-  current code); the longest finished soak is 16 hours, on an early 0.4 build (a 3-day soak is
-  running on AWS).
-- **Not supported yet:** Kerberos (GSSAPI), delegation tokens, Kafka Streams groups (KIP-1071),
-  tiered storage, eligible leader replicas (KIP-966), `request_percentage` and
-  `controller_mutation_rate` quotas. A cluster upgraded from 0.3 keeps one partition each in
-  `__consumer_offsets` and `__transaction_state`.
-  [Full list](replication.md#not-done-yet-honest-list)
-
-The roadmap is in [DESIGN.md](../DESIGN.md#roadmap).
-

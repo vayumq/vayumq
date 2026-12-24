@@ -1,6 +1,6 @@
 # Schema Registry for Avro, Protobuf and JSON Schema
 
-Start the registry alongside the Kafka listener.
+Start the registry alongside the Apache Kafka® listener.
 
 ```sh
 vayu start --data-dir ./data --schema-registry

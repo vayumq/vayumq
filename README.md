@@ -3,7 +3,7 @@
   <img src="assets/logo.svg" alt="VayuMQ" width="260">
 </picture>
 
-A Kafka-compatible event broker in a single Rust binary.
+An Apache Kafka®-compatible event broker in a single Rust binary.
 
 [![CI](https://github.com/vayumq/vayumq/actions/workflows/ci.yml/badge.svg)](https://github.com/vayumq/vayumq/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/release/vayumq/vayumq)](https://github.com/vayumq/vayumq/releases/latest)

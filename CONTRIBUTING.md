@@ -1,6 +1,6 @@
 # Contributing to VayuMQ
 
-VayuMQ is a Kafka-compatible broker written from scratch in Rust. Almost every part has a
+VayuMQ is an Apache Kafka®-compatible broker written from scratch in Rust. Almost every part has a
 counterpart in Apache Kafka, and the code names that counterpart so you can read the two side by
 side. This page is the map.
 
@@ -99,7 +99,7 @@ Fetch is the mirror image: `data::fetch` reads whole batches below the high wate
 |---|---|---|
 | Unit + property tests | `CARGO_INCREMENTAL=0 cargo test --release --bin vayu` | ~2 min; includes child-process fault tests (disk full, fsync failure, fd exhaustion) |
 | Fuzz | `FUZZ_PORT_BASE=21650 cargo test --release --test fuzz` | starts brokers on FUZZ_PORT_BASE..+3; pick your own base when running beside other checkouts |
-| Client compatibility | `VAYUMQ_LISTEN=127.0.0.1:9492 target/release/vayu start` then `BOOTSTRAP=localhost:9492 compat/run.sh` | Java, librdkafka (Python), franz-go, kafkajs in Docker; 25 scenarios plus a perf test |
+| Client compatibility | `VAYUMQ_LISTEN=127.0.0.1:9492 target/release/vayu start` then `BOOTSTRAP=localhost:9492 compat/run.sh` | Kafka CLI tools, Java, librdkafka (Python), franz-go, kafkajs in Docker; 25 scenarios plus a perf test |
 | Crash (kill -9) | `PORT=9492 KILLS=5 tests/crash.sh` | idempotent acks=all producer; must report 0 lost, 0 duplicated |
 | 3-node cluster | `tests/cluster.sh` | ports 29192-29393, data in /var/tmp/vayu-repl; replicas must be byte-identical |
 | Failover (kill -9 the leader) | `ROUNDS=10 tests/failover.sh` | must report 0 lost, 0 duplicated; groups resume; nothing acked with 2 of 3 down |
@@ -130,4 +130,5 @@ Property tests use `proptest`. A failure prints the minimal input and saves it u
 - **Limit notes.** A deliberate shortcut with a known limit gets a `// Limit:` comment
   naming the limit and the upgrade path, e.g.
   `// Limit: one global Notify, per-partition wakeups if many idle consumers`.
-- No `unsafe`.
+- No `unsafe` beyond system calls and the zero-copy fetch path; each block has a `// SAFETY:`
+  comment saying why it holds.

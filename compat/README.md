@@ -1,6 +1,6 @@
 # Client compatibility suite
 
-Proves the core promise: unmodified Kafka clients in several languages work against VayuMQ
+Proves the core promise: unmodified Apache Kafka® clients in several languages work against VayuMQ
 by changing only the bootstrap address. Every client runs in a pinned Docker image with
 `--network host`; nothing is installed on the host beyond Docker and the Rust toolchain.
 

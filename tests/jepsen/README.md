@@ -1,6 +1,6 @@
 # Jepsen
 
-Runs [Jepsen's Kafka test suite](https://github.com/jepsen-io/redpanda) against a 5-node VayuMQ
+Runs [Jepsen's Apache Kafka® test suite](https://github.com/jepsen-io/redpanda) against a 5-node VayuMQ
 cluster in Docker. The suite talks to VayuMQ with the official Java client, exactly as it talks to
 Kafka and Redpanda; `vayumq.clj` only tells it how to install, start, kill and pause `vayu`.
 
