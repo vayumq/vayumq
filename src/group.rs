@@ -620,7 +620,10 @@ pub async fn join_group(b: &Broker, r: JoinGroupRequest, v: i16, client: (String
     let joined = b.groups.join(r, v, client, &|| Topics::new(b.topic_infos()));
     let stored = b.groups.persist(&group).await;
     let mut resp = match joined {
-        Joined::Parked(rx) => rx.await.unwrap_or_else(|_| join_err(UNKNOWN_MEMBER_ID, "")),
+        Joined::Parked(rx) => match (rx.await, stored) {
+            (Ok(resp), Err(code)) if resp.error_code == 0 => join_err(code, &member),
+            (resp, _) => resp.unwrap_or_else(|_| join_err(UNKNOWN_MEMBER_ID, "")),
+        },
         Joined::Answered(resp) => match stored {
             Ok(()) => resp,
             Err(code) => join_err(code, &member),

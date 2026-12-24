@@ -97,6 +97,9 @@ All notable changes to VayuMQ are listed here. The format follows
 - HTTP Proxy: a produce request whose records for one partition added up to more than the topic's
   max.message.bytes failed for every record with MESSAGE_TOO_LARGE. Records are now sent in
   batches that fit the topic's limit, at most 512 KiB.
+- Consumer groups: when a restarted static member took over its old member id in a stable classic
+  group, the change was not written, so after a coordinator restart or failover the fenced old
+  process could commit offsets again. The change is now written before the JoinGroup is answered.
 
 ## [0.4.0] - 2026-12-20
 
