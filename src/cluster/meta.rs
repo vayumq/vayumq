@@ -41,8 +41,9 @@ pub const NO_LEADER: i32 = -1;
 /// client quotas. Level 3: manual replica assignment in CreateTopic and AddPartitions.
 /// Level 4: leader leases. Level 5: coordinator topics created with `COORDINATOR_PARTITIONS`,
 /// and rack-aware replica placement (`RACK`). Level 6: maintenance and cancellable drains.
-/// Level 7: recovering from permanently lost brokers (`Recover`). Level 8: the topic configs in
-/// `COMPRESSION_CONFIGS` (0.5 refuses them, so it would not create such a topic).
+/// Level 7: recovering from permanently lost brokers (`Recover`). Level 8 (0.6): the topic configs
+/// in `COMPRESSION_CONFIGS` (0.5 refuses them, so it would not create such a topic) and the quota
+/// keys in `quota::NEW_KEYS` (0.5 would keep them but not enforce them).
 pub const LEVEL: u32 = 8;
 const OPERATIONS_LEVEL: u32 = 6;
 const RECOVER_LEVEL: u32 = 7;
@@ -355,6 +356,11 @@ impl Cmd {
             Cmd::Recover { .. } => RECOVER_LEVEL,
             Cmd::CreateTopic { configs, .. } | Cmd::SetConfigs { configs, .. }
                 if configs.keys().any(|k| COMPRESSION_CONFIGS.contains(&k.as_str())) =>
+            {
+                COMPRESSION_LEVEL
+            }
+            Cmd::AlterQuotas { ops }
+                if ops.iter().any(|(_, k, v)| v.is_some() && crate::quota::NEW_KEYS.contains(&k.as_str())) =>
             {
                 COMPRESSION_LEVEL
             }
@@ -1970,6 +1976,21 @@ mod tests {
     /// Level 8: a 0.5 node refuses compression.type and the level configs (validate_config), so
     /// they stay out of the log, with INVALID_CONFIG, until every node runs 0.6 and the level is
     /// finalized. Other configs are not gated.
+    #[test]
+    fn new_quota_keys_need_level_8() {
+        let mut m = Meta::default();
+        m.apply(&Cmd::SetVersion { level: 7 }).unwrap();
+        let set = |v| Cmd::AlterQuotas {
+            ops: vec![([("user".into(), None)].into(), crate::quota::REQUEST_PERCENTAGE.into(), v)],
+        };
+        assert_eq!(set(Some(50.0)).level(), 8);
+        assert_eq!(m.apply(&set(Some(50.0))).unwrap_err().0, UNSUPPORTED_VERSION);
+        assert_eq!(set(None).level(), 2, "removing one is always fine");
+        m.apply(&Cmd::SetVersion { level: 8 }).unwrap();
+        m.apply(&set(Some(50.0))).unwrap();
+        assert_eq!(m.quotas[0].values[crate::quota::REQUEST_PERCENTAGE], 50.0);
+    }
+
     #[test]
     fn compression_configs_need_level_8() {
         let mut m = cluster(3);

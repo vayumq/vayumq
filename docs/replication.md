@@ -352,7 +352,7 @@ VayuMQ uses one range per broker, from zero to its advertised maximum.
   leases; level 5 creates the coordinator topics with 16 partitions and places replicas by rack.
   Level 6 enables `Maintenance`, `SetDrain` and guarded `Reassign` commands; level 7 `Recover`;
   level 8 the topic configs `compression.type`, `compression.gzip.level` and
-  `compression.zstd.level`, which 0.5 refuses. Below level 8, CreateTopics, AlterConfigs and
+  `compression.zstd.level`, which 0.5 refuses, and the `request_percentage` client quota. Below level 8, CreateTopics, AlterConfigs and
   IncrementalAlterConfigs refuse them with `INVALID_CONFIG`: "needs every node on 0.6; finalize
   the upgrade first"). `Meta::version` is the
   cluster's finalized level, 0 for clusters made before levels existed.
@@ -764,6 +764,9 @@ OffsetFetch and start reporting lag on the next commit.
 - Lease safety requires every broker to have applied metadata level 4. A host
   suspend that stops the monotonic clock violates the drift bound. TCP and scheduling
   can delay delivery after the final check.
+- Client quotas are enforced by each broker for its own connections, as in Kafka.
+  `request_percentage` charges the time tokio spends running a request's tasks, not a handler
+  thread's time ([Security](security.md#client-quotas)).
 - Clock skew and disk faults (fsync errors, torn writes beyond the tail) are not injected.
 
 ## Dependencies added

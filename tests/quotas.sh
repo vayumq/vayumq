@@ -5,7 +5,9 @@
 #   2. kafka-producer-perf-test.sh with that client id, unlimited throughput, is held near the
 #      quota on its partition's leader; another client id is not throttled,
 #   3. kafka-consumer-perf-test.sh with that client id reads at about consumer_byte_rate,
-#   4. deleting the quotas removes them everywhere.
+#   4. request_percentage (KIP-124) for another client id: its producer reports a throttle time,
+#      the fast one does not,
+#   5. deleting the quotas removes them everywhere.
 #   PORT_BASE=39092 DATA=/var/tmp/vayu-quota tests/quotas.sh
 set -u
 source "$(dirname "$0")/lib-cluster.sh"
@@ -21,9 +23,10 @@ kafka() { # tool args...
   shift
   docker run --rm --network host -v "$WORK:/work" "$KAFKA_IMAGE" "/opt/kafka/bin/$tool" "$@"
 }
-describe() { # node: the client quotas as that node reports them
-  kafka kafka-configs.sh --bootstrap-server "localhost:$(client_port "$1")" --describe --entity-type clients --entity-name "$CLIENT" 2>&1
+describe_c() { # node client: the client id's quotas as that node reports them
+  kafka kafka-configs.sh --bootstrap-server "localhost:$(client_port "$1")" --describe --entity-type clients --entity-name "$2" 2>&1
 }
+describe() { describe_c "$1" "$CLIENT"; }
 mb_per_s() { awk -F'[(,]' '/records\/sec/ { for (i = 1; i <= NF; i++) if ($i ~ /MB\/sec/) { sub(/ *MB\/sec.*/, "", $i); print $i + 0; exit } }' "$1"; }
 
 (cd "$ROOT" && CARGO_INCREMENTAL=0 ~/.cargo/bin/cargo build -q --release) || exit 1
@@ -71,7 +74,27 @@ echo "consumer: $CLIENT $c MB/s"
 awk -v c="$c" 'BEGIN { exit !(c > 0.12 && c < 0.35) }' || fail "throttled consumer at $c MB/s: $(cat "$WORK/consume")"
 echo "PASS: consumer throttled to the quota"
 
-# 4. Delete: gone from every node.
+# 4. request_percentage: 0.01% is 0.1 ms of request handling per second, so a producer sending
+# acks=all batches is throttled at once (the producer's produce-throttle-time-max metric).
+kafka kafka-configs.sh --bootstrap-server "localhost:$(client_port 2)" --alter --entity-type clients --entity-name "busy-$$" \
+  --add-config request_percentage=0.01 || fail "request_percentage"
+for i in $NODES; do
+  for _ in $(seq 20); do describe_c "$i" "busy-$$" | grep -q "request_percentage=0.01" && break; sleep 0.5; done
+  describe_c "$i" "busy-$$" | grep -q "request_percentage=0.01" || fail "node $i: $(describe_c "$i" "busy-$$")"
+done
+throttle_max() { # client id: the producer's produce-throttle-time-max after 2000 small records
+  kafka kafka-producer-perf-test.sh --topic "$TOPIC" --num-records 2000 --record-size 100 --throughput 1000 --print-metrics \
+    --producer-props bootstrap.servers="$BOOTSTRAP" acks=all linger.ms=0 client.id="$1" 2>&1 |
+    awk '/produce-throttle-time-max/ { v = $NF } END { print v + 0 }'
+}
+busy=$(throttle_max "busy-$$") free=$(throttle_max "free-$$")
+echo "request_percentage=0.01: busy-$$ throttle max $busy ms, free-$$ $free ms"
+awk -v b="$busy" -v f="$free" 'BEGIN { exit !(b > 0 && b <= 1000 && f == 0) }' || fail "request quota throttle $busy / $free"
+kafka kafka-configs.sh --bootstrap-server "localhost:$(client_port 3)" --alter --entity-type clients --entity-name "busy-$$" \
+  --delete-config request_percentage || fail "delete request_percentage"
+echo "PASS: request_percentage throttles its client id only, at most one second"
+
+# 5. Delete: gone from every node.
 kafka kafka-configs.sh --bootstrap-server "localhost:$(client_port 3)" --alter --entity-type clients --entity-name "$CLIENT" \
   --delete-config producer_byte_rate,consumer_byte_rate || fail "delete"
 for i in $NODES; do

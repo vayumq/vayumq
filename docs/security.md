@@ -172,6 +172,41 @@ Differences from Kafka:
 - With `--authorizer`, the caller needs `DESCRIBE` on the cluster, as for Kafka's
   DescribeCluster. Without a login the caller is `User:ANONYMOUS`.
 
+## Client quotas
+
+Set them with `kafka-configs.sh` or the Admin API (AlterClientQuotas) for a user, a client id,
+both, or their defaults. Kafka's precedence applies. In a cluster they are replicated, and each
+broker enforces them for its own connections, as Kafka does. A throttled client gets
+`throttle_time_ms` and the connection reads nothing more until that time has passed (KIP-219).
+
+| Quota | Counts |
+|---|---|
+| `producer_byte_rate` | produce request bytes per second |
+| `consumer_byte_rate` | fetch response bytes per second |
+| `request_percentage` | request handling time, in percent of one thread (KIP-124) |
+
+```sh
+kafka-configs.sh --bootstrap-server localhost:9092 --alter --entity-type users --entity-name alice \
+  --add-config request_percentage=50
+```
+
+Kafka charges the time a request handler thread spends on a request. VayuMQ has no handler
+threads. It charges the time tokio spends running the request's tasks until the response is
+built: decoding, authorization and the handler. Waiting for replication, a long poll or Raft is
+not counted, like Kafka's purgatory. Encoding and sending the response are not counted either.
+`request_percentage=200` is two cores' worth. The throttle is at most one second, as in Kafka.
+Produce with `acks=0` is exempt. `vayu_request_handler_seconds_total`,
+`vayu_quota_throttled_total` and `vayu_quota_throttle_time_ms_total` are on `/metrics`.
+
+Differences from Kafka:
+
+- Rates are token buckets that hold one second of quota. Kafka averages over 11 one-second
+  samples, with the same long-run rate.
+- A fetch over its byte or request quota is still answered with its records, then throttled.
+  Kafka answers it empty.
+- A cluster takes `request_percentage` only once every node runs 0.6 and the upgrade is
+  finalized (metadata level 8).
+
 ## Connection limits
 
 Like Kafka's `ConnectionQuotas`:

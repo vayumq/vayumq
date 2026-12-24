@@ -17,14 +17,23 @@
 //! creation rate is held, unread, for its throttle time and then closed, as Kafka's Acceptor does.
 //! The accept loop never waits: Kafka's acceptor blocks while the broker is at max.connections,
 //! VayuMQ closes the new connection instead.
-// Limits: no `request_percentage` or `controller_mutation_rate` quotas, no broker-wide
+//!
+//! `request_percentage` (KIP-124, ClientRequestQuotaManager): Kafka charges the time a request
+//! handler thread spends on a request (Request.requestThreadTimeNanos), as a percentage of one
+//! thread. VayuMQ has no handler threads: it charges the time tokio spends polling the request's
+//! futures (decode, authorization, the handler) until the response is built ([`Busy`]). Waits
+//! (replication acks, long polls, Raft) are not polled time, as purgatory time is not thread time
+//! in Kafka. Encoding and sending the response are not counted (Kafka records its network thread
+//! time without throttling). The throttle is capped at the one-second quota window, as Kafka's.
+// Limits: no broker-wide
 // max.connection.creation.rate; rates are token buckets holding one second of quota, not Kafka's
 // 11 one-second samples (the same long-run rate, smaller bursts); quotas are per broker, as in
 // Kafka. IP quota entities must be addresses (Kafka also resolves host names).
 
 use std::collections::{BTreeMap, HashMap};
+use std::future::Future;
 use std::net::IpAddr;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
@@ -37,6 +46,10 @@ use serde::{Deserialize, Serialize};
 pub const PRODUCER_BYTE_RATE: &str = "producer_byte_rate";
 pub const CONSUMER_BYTE_RATE: &str = "consumer_byte_rate";
 pub const CONNECTION_CREATION_RATE: &str = "connection_creation_rate";
+pub const REQUEST_PERCENTAGE: &str = "request_percentage";
+/// Quota keys added in 0.6: a cluster takes them only from metadata level 8 (`Cmd::level`), so
+/// a quota is never set that a 0.5 node would ignore.
+pub const NEW_KEYS: &[&str] = &[REQUEST_PERCENTAGE];
 const USER: &str = "user";
 const CLIENT_ID: &str = "client-id";
 const IP: &str = "ip";
@@ -111,7 +124,8 @@ fn validate(e: &alter_client_quotas_request::EntryData) -> Result<Vec<Op>, (i16,
     {
         return bad(format!("{n} is not a valid IP or resolvable host."));
     }
-    let keys: &[&str] = if ip { &[CONNECTION_CREATION_RATE] } else { &[PRODUCER_BYTE_RATE, CONSUMER_BYTE_RATE] };
+    let keys: &[&str] =
+        if ip { &[CONNECTION_CREATION_RATE] } else { &[PRODUCER_BYTE_RATE, CONSUMER_BYTE_RATE, REQUEST_PERCENTAGE] };
     let mut ops = vec![];
     for op in &e.ops {
         let key = op.key.to_string();
@@ -129,14 +143,18 @@ fn validate(e: &alter_client_quotas_request::EntryData) -> Result<Vec<Op>, (i16,
         if v <= 0.0 {
             return bad(format!("Quota {key} must be greater than 0"));
         }
-        if ip && v > i32::MAX as f64 {
-            return bad(format!("Proposed value for {key} is too large for an INT."));
-        }
-        if v > i64::MAX as f64 {
-            return bad(format!("Proposed value for {key} is too large for a LONG."));
-        }
-        if (v % 1.0).abs() > 1e-6 {
-            return bad(format!("{key} cannot be a fractional value."));
+        // QuotaConfig: request_percentage is a DOUBLE (any finite value > 0); the byte rates are
+        // LONGs and connection_creation_rate an INT, whole numbers.
+        if key != REQUEST_PERCENTAGE {
+            if ip && v > i32::MAX as f64 {
+                return bad(format!("Proposed value for {key} is too large for an INT."));
+            }
+            if v > i64::MAX as f64 {
+                return bad(format!("Proposed value for {key} is too large for a LONG."));
+            }
+            if (v % 1.0).abs() > 1e-6 {
+                return bad(format!("{key} cannot be a fractional value."));
+            }
         }
         ops.push((entity.clone(), key, Some(v)));
     }
@@ -288,10 +306,37 @@ struct Limiter {
 
 static LIMITER: LazyLock<Mutex<Limiter>> = LazyLock::new(Mutex::default);
 
-/// Count `bytes` against the quota for (user, client) and return the throttle time: how long
-/// until the bucket is back to zero (Kafka: (rate - quota) / quota * window, the same excess bytes
-/// over the quota). Zero without a quota.
-pub fn record(quotas: &[Quota], key: &'static str, user: &str, client: &str, bytes: usize) -> Duration {
+/// Throttles by quota (produce, fetch, request): how many and their total milliseconds (Kafka's
+/// per-client throttle-time sensors, summed over clients).
+pub static THROTTLES: [(AtomicU64, AtomicU64); 3] = [const { (AtomicU64::new(0), AtomicU64::new(0)) }; 3];
+pub const THROTTLE_LABELS: [&str; 3] = ["produce", "fetch", "request"];
+/// Request handler time in nanoseconds: [counted against request quotas, exempt] (Kafka's
+/// request-time and exempt-request-time).
+pub static REQUEST_TIME_NS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+fn note_throttle(key: &str, t: Duration) {
+    let i = match key {
+        PRODUCER_BYTE_RATE => 0,
+        CONSUMER_BYTE_RATE => 1,
+        REQUEST_PERCENTAGE => 2,
+        _ => return,
+    };
+    if !t.is_zero() {
+        crate::metrics::add(&THROTTLES[i].0, 1);
+        crate::metrics::add(&THROTTLES[i].1, t.as_millis() as u64);
+    }
+}
+
+/// Count `amount` (bytes, or percent-seconds for request_percentage) against the quota for
+/// (user, client) and return the throttle time: how long until the bucket is back to zero
+/// (Kafka: (rate - quota) / quota * window, the same excess over the quota). Zero without a quota.
+pub fn record(quotas: &[Quota], key: &'static str, user: &str, client: &str, amount: f64) -> Duration {
+    let t = take(quotas, key, user, client, amount);
+    note_throttle(key, t);
+    t
+}
+
+fn take(quotas: &[Quota], key: &'static str, user: &str, client: &str, amount: f64) -> Duration {
     let Some((rate, (bu, bc))) = resolve(quotas, user, client, key) else { return Duration::ZERO };
     let now = Instant::now();
     let mut l = LIMITER.lock().unwrap();
@@ -307,16 +352,139 @@ pub fn record(quotas: &[Quota], key: &'static str, user: &str, client: &str, byt
     }
     b.1 = (b.1 + (now - b.2).as_secs_f64() * rate).min(rate);
     b.2 = now;
-    b.1 -= bytes as f64;
+    b.1 -= amount;
     if b.1 >= 0.0 { Duration::ZERO } else { Duration::from_secs_f64(-b.1 / rate) }
+}
+
+/// Time spent polling one request's futures ([`timed`]): VayuMQ's stand-in for Kafka's request
+/// handler thread time. (total, start of the poll running now).
+#[derive(Default)]
+pub struct Busy(Mutex<(Duration, Option<Instant>)>);
+
+impl Busy {
+    pub fn so_far(&self) -> Duration {
+        let g = self.0.lock().unwrap();
+        g.0 + g.1.map_or(Duration::ZERO, |s| s.elapsed())
+    }
+}
+
+/// Run `f`, adding the time spent inside its polls to `busy`.
+pub async fn timed<F: Future>(busy: &Busy, f: F) -> F::Output {
+    let mut f = std::pin::pin!(f);
+    std::future::poll_fn(|cx| {
+        busy.0.lock().unwrap().1 = Some(Instant::now());
+        let r = f.as_mut().poll(cx);
+        let mut g = busy.0.lock().unwrap();
+        if let Some(s) = g.1.take() {
+            g.0 += s.elapsed();
+        }
+        r
+    })
+    .await
+}
+
+/// ClientRequestQuotaManager.maybeRecordAndGetThrottleTimeMs: `used` handler time as a percentage
+/// of one second (NANOS_TO_PERCENTAGE_PER_SECOND) against request_percentage; the throttle is
+/// capped at the quota window, one second (boundedThrottleTime). `exempt` requests (produce with
+/// acks=0) are only counted (maybeRecordExempt).
+pub fn charge_request(quotas: &[Quota], user: &str, client: &str, used: Duration, exempt: bool) -> Duration {
+    crate::metrics::add(&REQUEST_TIME_NS[exempt as usize], used.as_nanos().min(u64::MAX as u128) as u64);
+    if exempt {
+        return Duration::ZERO;
+    }
+    let t = take(quotas, REQUEST_PERCENTAGE, user, client, used.as_secs_f64() * 100.0).min(Duration::from_secs(1));
+    note_throttle(REQUEST_PERCENTAGE, t);
+    t
+}
+
+/// Set a response's throttle_time_ms to at least `ms` (AbstractResponse.maybeSetThrottleTimeMs);
+/// responses without the field are left alone.
+pub fn set_throttle(resp: &mut ResponseKind, ms: i32) {
+    macro_rules! each {
+        ($($v:ident),*) => {
+            match resp {
+                $(ResponseKind::$v(r) => r.throttle_time_ms = r.throttle_time_ms.max(ms),)*
+                _ => {}
+            }
+        };
+    }
+    each!(
+        AddOffsetsToTxn,
+        AddPartitionsToTxn,
+        AddRaftVoter,
+        AlterClientQuotas,
+        AlterConfigs,
+        AlterPartitionReassignments,
+        AlterReplicaLogDirs,
+        AlterShareGroupOffsets,
+        AlterUserScramCredentials,
+        ApiVersions,
+        ConsumerGroupDescribe,
+        ConsumerGroupHeartbeat,
+        CreateAcls,
+        CreateDelegationToken,
+        CreatePartitions,
+        CreateTopics,
+        DeleteAcls,
+        DeleteGroups,
+        DeleteRecords,
+        DeleteShareGroupOffsets,
+        DeleteTopics,
+        DescribeAcls,
+        DescribeClientQuotas,
+        DescribeCluster,
+        DescribeConfigs,
+        DescribeDelegationToken,
+        DescribeGroups,
+        DescribeLogDirs,
+        DescribeProducers,
+        DescribeShareGroupOffsets,
+        DescribeTopicPartitions,
+        DescribeTransactions,
+        DescribeUserScramCredentials,
+        ElectLeaders,
+        EndTxn,
+        ExpireDelegationToken,
+        Fetch,
+        FindCoordinator,
+        Heartbeat,
+        IncrementalAlterConfigs,
+        InitProducerId,
+        JoinGroup,
+        LeaveGroup,
+        ListGroups,
+        ListOffsets,
+        ListPartitionReassignments,
+        ListTransactions,
+        Metadata,
+        OffsetCommit,
+        OffsetDelete,
+        OffsetFetch,
+        OffsetForLeaderEpoch,
+        Produce,
+        RemoveRaftVoter,
+        RenewDelegationToken,
+        ShareAcknowledge,
+        ShareFetch,
+        ShareGroupDescribe,
+        ShareGroupHeartbeat,
+        SyncGroup,
+        TxnOffsetCommit
+    );
 }
 
 /// Mute a connection for `d` (KIP-219: the throttled response goes out at once, the channel then
 /// reads nothing until the throttle time has passed).
 pub fn mute(conn: u64, d: Duration) {
     if !d.is_zero() {
-        let until = Instant::now() + d;
+        let now = Instant::now();
+        let until = now + d;
         let mut l = LIMITER.lock().unwrap();
+        if l.muted.len() >= 1024 {
+            // Connections that never read again (forwarded, in-process) leave entries: drop the
+            // ones already over.
+            l.muted.retain(|_, t| *t > now);
+        }
         let e = l.muted.entry(conn).or_insert(until);
         *e = (*e).max(until);
     }
@@ -544,7 +712,12 @@ mod tests {
         assert_eq!(code(entry(&[("ip", None)], &[(CONNECTION_CREATION_RATE, 2.5, false)])), INVALID_REQUEST);
         assert_eq!(code(entry(&[("ip", None)], &[(CONNECTION_CREATION_RATE, 3e9, false)])), INVALID_REQUEST);
         assert_eq!(code(entry(&[("ip", None)], &[(CONNECTION_CREATION_RATE, 0.0, false)])), INVALID_REQUEST);
-        assert_eq!(code(entry(&[("user", None)], &[("request_percentage", 50.0, false)])), INVALID_REQUEST);
+        // request_percentage (KIP-124) is a DOUBLE: fractions are fine, an IP may not have it.
+        assert_eq!(code(entry(&[("user", None)], &[(REQUEST_PERCENTAGE, 50.5, false)])), 0);
+        assert_eq!(code(entry(&[("user", None)], &[(REQUEST_PERCENTAGE, 1e300, false)])), 0);
+        assert_eq!(code(entry(&[("user", None)], &[(REQUEST_PERCENTAGE, 0.0, false)])), INVALID_REQUEST);
+        assert_eq!(code(entry(&[("ip", None)], &[(REQUEST_PERCENTAGE, 50.0, false)])), INVALID_REQUEST);
+        assert_eq!(code(entry(&[("user", None)], &[("controller_mutation_rate", 5.0, false)])), INVALID_REQUEST);
         assert_eq!(code(entry(&[("user", None)], &[(CONSUMER_BYTE_RATE, 0.0, false)])), INVALID_REQUEST);
         assert_eq!(code(entry(&[("user", None)], &[(CONSUMER_BYTE_RATE, 1.5, false)])), INVALID_REQUEST);
         assert_eq!(code(entry(&[("user", None)], &[(CONSUMER_BYTE_RATE, f64::INFINITY, false)])), INVALID_REQUEST);
@@ -630,10 +803,10 @@ mod tests {
     fn throttle_is_excess_bytes_over_quota() {
         let mut q = vec![];
         apply(&mut q, &[(ent(&[("client-id", Some("throttle-test"))]), PRODUCER_BYTE_RATE.into(), Some(1000.0))]);
-        assert_eq!(record(&q, PRODUCER_BYTE_RATE, "u", "throttle-test", 1000), Duration::ZERO); // one second of burst
-        let t = record(&q, PRODUCER_BYTE_RATE, "u", "throttle-test", 500);
+        assert_eq!(record(&q, PRODUCER_BYTE_RATE, "u", "throttle-test", 1000.0), Duration::ZERO); // one second of burst
+        let t = record(&q, PRODUCER_BYTE_RATE, "u", "throttle-test", 500.0);
         assert!(t > Duration::from_millis(450) && t <= Duration::from_millis(500), "{t:?}");
-        assert_eq!(record(&q, PRODUCER_BYTE_RATE, "u", "other", 1 << 30), Duration::ZERO, "no quota, no throttle");
+        assert_eq!(record(&q, PRODUCER_BYTE_RATE, "u", "other", 1e9), Duration::ZERO, "no quota, no throttle");
     }
 
     fn ip(s: &str) -> IpAddr {
@@ -760,9 +933,47 @@ mod tests {
         entity.insert(CLIENT_ID.into(), None);
         let quotas = vec![Quota { entity, values: [(PRODUCER_BYTE_RATE.to_string(), 1e9)].into_iter().collect() }];
         for i in 0..100_000 {
-            record(&quotas, PRODUCER_BYTE_RATE, "User:ANONYMOUS", &format!("rotating-{i}"), 1);
+            record(&quotas, PRODUCER_BYTE_RATE, "User:ANONYMOUS", &format!("rotating-{i}"), 1.0);
         }
         let n = LIMITER.lock().unwrap().buckets.len();
         assert!(n < 10_000, "{n} buckets retained");
+    }
+
+    /// ClientRequestQuotaManagerTest: request time is a percentage of one second, the throttle
+    /// is the excess over the quota and at most the one-second window; exempt time is not charged.
+    #[test]
+    fn request_percentage_throttles() {
+        let mut q = vec![];
+        apply(&mut q, &[(ent(&[("client-id", Some("busy"))]), REQUEST_PERCENTAGE.into(), Some(10.0))]);
+        let ms = |d: Duration| d.as_millis();
+        // 10% of a thread = 100 ms of handler time per second; the first 100 ms are the burst.
+        assert_eq!(charge_request(&q, "u", "busy", Duration::from_millis(100), false), Duration::ZERO);
+        let t = charge_request(&q, "u", "busy", Duration::from_millis(50), false);
+        assert!((490..=500).contains(&ms(t)), "{t:?}");
+        assert_eq!(charge_request(&q, "u", "busy", Duration::from_secs(10), false), Duration::from_secs(1), "capped");
+        assert_eq!(charge_request(&q, "u", "busy", Duration::from_secs(10), true), Duration::ZERO, "exempt");
+        assert_eq!(charge_request(&q, "u", "idle", Duration::from_secs(10), false), Duration::ZERO, "no quota");
+    }
+
+    /// Only polled time counts: a future that sleeps is not busy while it waits.
+    #[tokio::test]
+    async fn busy_counts_polls_not_waits() {
+        let busy = Busy::default();
+        timed(&busy, async {
+            std::thread::sleep(Duration::from_millis(30));
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            std::thread::sleep(Duration::from_millis(30));
+        })
+        .await;
+        let b = busy.so_far();
+        assert!(b >= Duration::from_millis(60) && b < Duration::from_millis(150), "{b:?}");
+    }
+
+    #[test]
+    fn throttle_is_set_on_responses() {
+        let mut r = ResponseKind::Metadata(MetadataResponse::default().with_throttle_time_ms(5));
+        set_throttle(&mut r, 300);
+        set_throttle(&mut r, 100);
+        assert!(matches!(r, ResponseKind::Metadata(m) if m.throttle_time_ms == 300));
     }
 }

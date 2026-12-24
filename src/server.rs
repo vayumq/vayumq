@@ -55,7 +55,7 @@ const SUPPORTED: &[(ApiKey, i16, i16)] = &[
     (ApiKey::DeleteAcls, 1, 3),
     (ApiKey::DescribeUserScramCredentials, 0, 0),
     (ApiKey::AlterUserScramCredentials, 0, 0),
-    // Answered with no quotas (none exist); kafka-configs.sh --describe --entity-type users needs it.
+    // Client quotas (quota.rs); kafka-configs.sh --describe --entity-type users needs Describe.
     (ApiKey::DescribeClientQuotas, 0, 1),
     (ApiKey::AlterClientQuotas, 0, 1),
 ];
@@ -462,8 +462,21 @@ async fn sasl(sess: &mut auth::Session, mut frame: Bytes) -> Result<(Frame, bool
 }
 
 /// Decode one request frame, do its ordered part now, and return the reply
-/// (the full response frame, length prefix included).
-pub(crate) async fn handle(b: &Arc<Broker>, sess: &auth::Session, conn: u64, mut frame: Bytes) -> Result<Reply> {
+/// (the full response frame, length prefix included). The time spent polling both counts
+/// against the client's request_percentage quota (`quota::Busy`).
+pub(crate) async fn handle(b: &Arc<Broker>, sess: &auth::Session, conn: u64, frame: Bytes) -> Result<Reply> {
+    let busy = Arc::new(quota::Busy::default());
+    let reply = quota::timed(&busy, request(b, sess, conn, frame, busy.clone())).await?;
+    Ok(Box::pin(async move { quota::timed(&busy, reply).await }))
+}
+
+async fn request(
+    b: &Arc<Broker>,
+    sess: &auth::Session,
+    conn: u64,
+    mut frame: Bytes,
+    busy: Arc<quota::Busy>,
+) -> Result<Reply> {
     if frame.len() < 8 {
         bail!("short frame");
     }
@@ -495,7 +508,25 @@ pub(crate) async fn handle(b: &Arc<Broker>, sess: &auth::Session, conn: u64, mut
         ApiKey::Produce | ApiKey::Fetch | ApiKey::ListOffsets => b.cluster.as_ref().map(|c| c.lease_generation()),
         _ => None,
     };
-    let done = move |resp| encode(cid, hv, resp, version, generation);
+    // RequestHandlerHelper.sendResponseMaybeThrottle: charge the request quota, mute the
+    // connection for the throttle and return it for the response's throttle_time_ms.
+    let charge = {
+        let sec = sess.az.sec.clone();
+        let user: Arc<str> = quota::user_of(&sess.az.principal).into();
+        let client: Arc<str> = header.client_id.as_deref().unwrap_or("").into();
+        move |exempt: bool| -> i32 {
+            let t = sec.with_quotas(|q| quota::charge_request(q, &user, &client, busy.so_far(), exempt));
+            quota::mute(conn, t);
+            t.as_millis() as i32
+        }
+    };
+    let done = {
+        let charge = charge.clone();
+        move |mut resp: ResponseKind| {
+            quota::set_throttle(&mut resp, charge(false));
+            encode(cid, hv, resp, version, generation)
+        }
+    };
     let b = b.clone();
     // Authorization (KafkaApis): filter the request, run the handler, merge the denials back.
     let az = sess.az.clone();
@@ -558,10 +589,15 @@ pub(crate) async fn handle(b: &Arc<Broker>, sess: &auth::Session, conn: u64, mut
                 metrics::PRODUCE_LATENCY.record(t0.elapsed());
                 // ClientQuotaManager: the request's bytes count against producer_byte_rate.
                 let user = quota::user_of(&az.principal);
-                let t = az.sec.with_quotas(|q| quota::record(q, quota::PRODUCER_BYTE_RATE, user, &client, size));
+                let t = az.sec.with_quotas(|q| quota::record(q, quota::PRODUCER_BYTE_RATE, user, &client, size as f64));
                 resp.throttle_time_ms = t.as_millis().min(i32::MAX as u128) as i32;
                 throttle(conn, t, version >= 6).await;
-                if acks0 { Ok(Frame::default()) } else { done(ResponseKind::Produce(resp)) }
+                if acks0 {
+                    charge(true); // KafkaApis: the request quota is not enforced for acks=0
+                    Ok(Frame::default())
+                } else {
+                    done(ResponseKind::Produce(resp))
+                }
             })
         }
         RequestKind::Fetch(mut r) => {
@@ -597,11 +633,14 @@ pub(crate) async fn handle(b: &Arc<Broker>, sess: &auth::Session, conn: u64, mut
                     .filter_map(|p| p.records.as_ref())
                     .map(|r| r.len())
                     .sum();
-                let t = az.sec.with_quotas(|q| quota::record(q, quota::CONSUMER_BYTE_RATE, &user, &client, bytes));
+                let t =
+                    az.sec.with_quotas(|q| quota::record(q, quota::CONSUMER_BYTE_RATE, &user, &client, bytes as f64));
                 resp.throttle_time_ms = t.as_millis().min(i32::MAX as u128) as i32;
                 b.store.count_fetch(&resp, &ranges);
                 throttle(conn, t, version >= 8).await;
-                encode_with(cid, hv, ResponseKind::Fetch(resp), version, generation, &ranges)
+                let mut resp = ResponseKind::Fetch(resp);
+                quota::set_throttle(&mut resp, charge(false));
+                encode_with(cid, hv, resp, version, generation, &ranges)
             })
         }
         RequestKind::ListOffsets(mut r) => {
