@@ -217,7 +217,9 @@ struct Live {
 
 #[derive(Default)]
 pub struct Shares {
-    slots: Mutex<HashMap<Key, Arc<tokio::sync::Mutex<Slot>>>>,
+    /// By topic id too (SharePartitionManager's TopicIdPartition): a topic deleted and created
+    /// again under the same name starts a new share partition.
+    slots: Mutex<HashMap<(Key, Uuid), Arc<tokio::sync::Mutex<Slot>>>>,
     sessions: Mutex<session::Sessions>,
     live: Mutex<Live>,
     /// Serializes the share coordinator's checks and writes (and heartbeats' group records).
@@ -235,7 +237,7 @@ impl Shares {
         self.slots
             .lock()
             .unwrap()
-            .entry(key.clone())
+            .entry((key.clone(), topic_id))
             .or_insert_with(|| {
                 Arc::new(tokio::sync::Mutex::new(Slot { sp: None, cfg: Cfg::default(), topic_id, retry: None }))
             })
@@ -266,10 +268,15 @@ pub fn spawn(b: Arc<Broker>) {
 async fn tick(b: &Arc<Broker>) {
     let now = Instant::now();
     // Limit: scans every share partition each tick; a timer wheel if there are 100k of them
-    let slots: Vec<(Key, Arc<tokio::sync::Mutex<Slot>>)> =
+    let slots: Vec<((Key, Uuid), Arc<tokio::sync::Mutex<Slot>>)> =
         shares(b).slots.lock().unwrap().iter().map(|(k, v)| (k.clone(), v.clone())).collect();
-    for (key, slot) in slots {
+    for ((key, id), slot) in slots {
         let Ok(mut s) = slot.clone().try_lock_owned() else { continue };
+        if b.store.topic(&key.1).is_none_or(|t| t.id != id) {
+            // The topic was deleted (SharePartitionListener.onDeleted).
+            shares(b).slots.lock().unwrap().remove(&(key, id));
+            continue;
+        }
         let Some(sp) = &s.sp else { continue };
         if b.store.share_leader(&key.1, key.2) != Ok(sp.leader_epoch) {
             s.sp = None; // no longer leader here: the new leader loads the persisted state
@@ -712,7 +719,7 @@ async fn release(b: &Broker, group: &str, member: &str, parts: Vec<session::Part
     for (tid, p) in parts {
         let Some(topic) = ids.get(&tid) else { continue };
         let key = (group.to_string(), topic.clone(), p);
-        let Some(slot) = shares(b).slots.lock().unwrap().get(&key).cloned() else { continue };
+        let Some(slot) = shares(b).slots.lock().unwrap().get(&(key.clone(), tid)).cloned() else { continue };
         let mut s = slot.lock().await;
         let lim = s.cfg.limits();
         if s.sp.as_mut().is_some_and(|sp| sp.release(member, &lim, Instant::now())) {
@@ -724,7 +731,7 @@ async fn release(b: &Broker, group: &str, member: &str, parts: Vec<session::Part
     }
     if !shares(b).sessions.lock().unwrap().group_active(group) {
         // Not one in use right now (two copies of one share partition must never both write).
-        shares(b).slots.lock().unwrap().retain(|k, v| k.0 != group || Arc::strong_count(v) > 1);
+        shares(b).slots.lock().unwrap().retain(|k, v| k.0.0 != group || Arc::strong_count(v) > 1);
     }
 }
 
@@ -1090,7 +1097,7 @@ async fn fetch(b: &Broker, r: ShareFetchRequest, az: &Authz, conn: u64) -> Share
                     .slots
                     .lock()
                     .unwrap()
-                    .get(&key)
+                    .get(&(key.clone(), t))
                     .and_then(|sl| sl.try_lock().ok().map(|x| x.cfg.ms("share.record.lock.duration.ms")));
             }
             bytes += g.records.len();
@@ -1368,7 +1375,7 @@ async fn alter_offsets(b: &Broker, r: AlterShareGroupOffsetsRequest, az: &Authz)
     with_live(b, |l| l.entry(group.clone()).or_default().epoch = g.epoch);
     // Limit: other partition leaders notice the new state epoch on their next write (FENCED_STATE_EPOCH);
     // until then a leader that still holds the partition in memory may hand out records from the old offsets
-    shares(b).slots.lock().unwrap().retain(|k, _| k.0 != group);
+    shares(b).slots.lock().unwrap().retain(|k, _| k.0.0 != group);
     AlterShareGroupOffsetsResponse::default().with_responses(out)
 }
 
@@ -1412,7 +1419,7 @@ async fn delete_offsets(b: &Broker, r: DeleteShareGroupOffsetsRequest, az: &Auth
     if let Err((code, msg)) = append(b, recs).await {
         return top(code, msg);
     }
-    shares(b).slots.lock().unwrap().retain(|k, _| k.0 != group);
+    shares(b).slots.lock().unwrap().retain(|k, _| k.0.0 != group);
     DeleteShareGroupOffsetsResponse::default().with_responses(out)
 }
 
@@ -1464,7 +1471,7 @@ pub async fn delete_group(b: &Broker, group: &str) -> Option<i16> {
         return Some(crate::group::NOT_COORDINATOR);
     }
     with_live(b, |l| l.remove(group));
-    shares(b).slots.lock().unwrap().retain(|k, _| k.0 != group);
+    shares(b).slots.lock().unwrap().retain(|k, _| k.0.0 != group);
     Some(0)
 }
 
@@ -1557,6 +1564,55 @@ pub async fn alter_configs(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// SharePartitionManager keys share partitions by TopicIdPartition (and drops them when the
+    /// topic is deleted): a topic deleted and created again starts a new share partition. Before,
+    /// the old topic's slot, keyed by name, served the new topic from the old fetch offset.
+    #[tokio::test]
+    async fn recreated_topic_starts_a_new_share_partition() {
+        let dir = std::env::temp_dir().join(format!("vayumq-share-recreate-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let b = Arc::new(Broker {
+            store: crate::data::Store::open(&dir).unwrap(),
+            groups: crate::group::Coordinator::open(&dir).unwrap(),
+            txn: crate::txn::Coordinator::open(&dir).unwrap(),
+            node_id: 0,
+            host: "localhost".into(),
+            port: 0,
+            default_partitions: 1,
+            cluster: None,
+        });
+        let put = |n: usize| {
+            let b = b.clone();
+            async move {
+                for _ in 0..n {
+                    let batch = crate::client::encode_batch([(None, Some(Bytes::from_static(b"x")))], 1).unwrap();
+                    let r =
+                        crate::data::produce(&b, crate::client::produce_request("t", vec![(0, batch)], -1), 9).await;
+                    assert_eq!(r.responses[0].partition_responses[0].error_code, 0);
+                }
+            }
+        };
+        let key = ("g".to_string(), "t".to_string(), 0);
+        let member: Arc<str> = "m".into();
+        let got = |id| {
+            let (b, key, member) = (b.clone(), key.clone(), member.clone());
+            async move {
+                let g = acquire(&b, &key, id, &member, 100, 1 << 20).await;
+                (g.error, g.acquired.first().map(|a| a.0), g.acquired.last().map(|a| a.1))
+            }
+        };
+        let old = b.store.create_topic("t", 1).unwrap().id;
+        assert_eq!(got(old).await, (0, None, None));
+        put(5).await;
+        assert_eq!(got(old).await, (0, Some(0), Some(4)));
+        b.store.delete_topic("t").unwrap();
+        let new = b.store.create_topic("t", 1).unwrap().id;
+        assert_eq!(got(new).await, (0, None, None), "a new share partition at the new log end");
+        put(3).await;
+        assert_eq!(got(new).await, (0, Some(0), Some(2)));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn auto_offset_reset() {

@@ -44,6 +44,8 @@ All notable changes to VayuMQ are listed here. The format follows
 - A few connections that sent only the length of a large request held the shared request memory
   for ever and stalled every client. Request memory is now reserved as bytes arrive, and a request
   that stops arriving for 30 seconds closes its connection.
+- Share groups: after a topic was deleted and created again, its share partitions kept the old
+  topic's position, so consumers got errors and skipped the new topic's first records.
 
 ## [0.4.0] - 2026-12-20
 
