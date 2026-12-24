@@ -1009,7 +1009,7 @@ mod tests {
             isr: vec![owner, peer],
         };
         assert!(coordinator(&b, &m).is_none());
-        b.groups.set_sink(std::sync::Arc::new(|_, _| Box::pin(async { Ok(()) })));
+        b.groups.set_sink(std::sync::Arc::new(|_, _, _| Box::pin(async { Ok(()) })));
         b.groups.load(0, &[], 0);
         assert!(coordinator(&b, &m).is_none());
         b.store.set_replica_state(OFFSETS_TOPIC, 0, owner, &state).unwrap();

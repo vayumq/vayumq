@@ -274,7 +274,7 @@ impl Coordinator {
     /// Cluster mode: this node became coordinator of partition `p` (its leader in `epoch`): load
     /// its groups and offsets from the partition's records.
     pub fn load(&self, p: i32, frames: &[u8], epoch: i32) {
-        self.offsets.reload(p, frames);
+        self.offsets.reload(p, frames, epoch);
         let loaded = restore(&self.offsets, p, self.cfg(), Instant::now());
         let n = loaded.classic.len() + loaded.consumer.len();
         {

@@ -881,26 +881,32 @@ impl Store {
         expect_next: Option<i64>,
         timeout: Duration,
     ) -> i16 {
-        match self.append_internal(topic, p, batch, expect_next, timeout).await {
+        match self.append_internal(topic, p, batch, expect_next, None, timeout).await {
             Ok(_) => 0,
             Err(code) => code,
         }
     }
 
     /// `append_replicated_at`, returning (base offset, log end after the batch, leader epoch).
+    /// With `leader_epoch`, refused with FENCED_LEADER_EPOCH unless this node leads in it.
     pub async fn append_internal(
         &self,
         topic: &str,
         p: i32,
         batch: &[u8],
         expect_next: Option<i64>,
+        leader_epoch: Option<i32>,
         timeout: Duration,
     ) -> Result<(i64, i64, Option<i32>), i16> {
         let part = self.partition(topic, p).ok_or(UNKNOWN_TOPIC_OR_PARTITION)?;
         if super::disk::full() {
             return Err(KAFKA_STORAGE_ERROR);
         }
-        let (base, target, epoch) = part.append_as_leader_at(batch, true, None, expect_next)?;
+        let fence = |e: Option<i32>| match leader_epoch {
+            Some(want) if e != Some(want) => Err(FENCED_LEADER_EPOCH),
+            _ => Ok(()),
+        };
+        let (base, target, epoch) = part.append_checked(batch, true, None, expect_next, false, fence)?;
         match self.finish_internal_append(part, target, epoch, timeout).await {
             0 => Ok((base, target, epoch)),
             code => Err(code),

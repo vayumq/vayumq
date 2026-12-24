@@ -59,7 +59,7 @@ pub(crate) fn open_file(dir: &Path, name: &str, valid: usize, rewrite: Option<Ve
             (file, valid)
         }
     };
-    Ok(Log { file: Some(Arc::new(file)), size: size as u64, written: 0, live: size as u64 })
+    Ok(Log { file: Some(Arc::new(file)), size: size as u64, written: 0, live: size as u64, epoch: -1 })
 }
 
 /// A coordinator partition's log. Writers hold it (in a tokio mutex) across write and apply, so
@@ -71,12 +71,15 @@ pub(crate) struct Log {
     /// Bytes written since the last snapshot, and that snapshot's size.
     written: u64,
     live: u64,
+    /// The leader epoch the replicated partition was loaded in: its writes are refused in any
+    /// other (CoordinatorRuntime's epoch fencing).
+    epoch: i32,
 }
 
 impl Log {
-    /// The replicated partition, loaded from `loaded` bytes of records.
-    pub(crate) fn replicated(loaded: usize) -> Log {
-        Log { file: None, size: 0, written: loaded as u64, live: 0 }
+    /// The replicated partition, loaded from `loaded` bytes of records in leader epoch `epoch`.
+    pub(crate) fn replicated(loaded: usize, epoch: i32) -> Log {
+        Log { file: None, size: 0, written: loaded as u64, live: 0, epoch }
     }
 
     /// Appends records durably: through `sink` to partition `p` in a cluster, else to the file
@@ -85,7 +88,7 @@ impl Log {
         self.written += buf.len() as u64;
         let Some(file) = &self.file else {
             let sink = sink.ok_or_else(|| io::Error::other(format!("{what}: not loaded")))?;
-            return sink(p, Records::Append(buf)).await;
+            return sink(p, self.epoch, Records::Append(buf)).await;
         };
         if let Err(e) = file.write_all_at(&buf, self.size) {
             if let Err(e) = file.set_len(self.size) {
@@ -121,7 +124,7 @@ impl Log {
         let buf = snapshot();
         let len = buf.len() as u64;
         let res = match (&self.file, sink) {
-            (None, Some(sink)) => sink(p, Records::Snapshot(buf)).await,
+            (None, Some(sink)) => sink(p, self.epoch, Records::Snapshot(buf)).await,
             (None, None) => Ok(()),
             (Some(_), _) => {
                 let dir = dir.to_path_buf();

@@ -2072,10 +2072,11 @@ pub enum Records {
     Snapshot(Vec<u8>),
 }
 
-/// Cluster mode: where a coordinator's records go instead of its local file. Resolves once they
-/// are durable on the in-sync replicas.
+/// Cluster mode: where a coordinator's records go instead of its local file: (partition, leader
+/// epoch it was loaded in, records). Resolves once they are durable on the in-sync replicas;
+/// refused if the partition's leader epoch is no longer that one.
 pub type Sink =
-    Arc<dyn Fn(i32, Records) -> std::pin::Pin<Box<dyn Future<Output = io::Result<()>> + Send>> + Send + Sync>;
+    Arc<dyn Fn(i32, i32, Records) -> std::pin::Pin<Box<dyn Future<Output = io::Result<()>> + Send>> + Send + Sync>;
 
 /// The coordinator partition of a group or transactional id among `n`: Kafka's
 /// `Utils.abs(key.hashCode()) % n` (GroupCoordinatorService.partitionFor,
@@ -2097,7 +2098,7 @@ const SNAPSHOT_BATCH: usize = 512 << 10;
 /// snapshot restates state already in the log, so it changes nothing.
 pub(crate) fn sink(b: &Arc<Broker>, topic: &'static str) -> Sink {
     let weak = Arc::downgrade(b);
-    Arc::new(move |p, records| {
+    Arc::new(move |p, epoch, records| {
         let weak = weak.clone();
         Box::pin(async move {
             let b = weak.upgrade().ok_or_else(|| io::Error::other("shutting down"))?;
@@ -2120,7 +2121,7 @@ pub(crate) fn sink(b: &Arc<Broker>, topic: &'static str) -> Sink {
                 )
                 .map_err(io::Error::other)?;
                 let (base, end, epoch) =
-                    b.store.append_internal(topic, p, &batch, next, timeout).await.map_err(failed)?;
+                    b.store.append_internal(topic, p, &batch, next, Some(epoch), timeout).await.map_err(failed)?;
                 first.get_or_insert((base, epoch));
                 next = Some(end);
             }
@@ -2595,7 +2596,7 @@ pub(crate) mod tests {
         let start = b.store.share_log_start(OFFSETS_TOPIC, 0).unwrap();
         assert!(start > 250, "log start {start}");
         b.groups.unload(0);
-        b.groups.load(0, &load_frames(&b, OFFSETS_TOPIC, 0).unwrap(), 4);
+        b.groups.load(0, &load_frames(&b, OFFSETS_TOPIC, 0).unwrap(), 3);
         let o = b.groups.offsets();
         assert_eq!(o.all("g"), [("t".into(), 0, c(299)), ("t".into(), 1, c(598))]);
         assert!(o.groups(0).iter().all(|(g, _)| g == "g"));
@@ -2606,7 +2607,7 @@ pub(crate) mod tests {
         o.delete_group("g").await.unwrap();
         assert!(b.store.share_log_start(OFFSETS_TOPIC, 0).unwrap() > before);
         b.groups.unload(0);
-        b.groups.load(0, &load_frames(&b, OFFSETS_TOPIC, 0).unwrap(), 5);
+        b.groups.load(0, &load_frames(&b, OFFSETS_TOPIC, 0).unwrap(), 3);
         assert!(b.groups.offsets().groups(0).is_empty());
         std::fs::remove_dir_all(dir).unwrap();
     }
@@ -2759,5 +2760,36 @@ pub(crate) mod tests {
         assert_eq!(topic_error("127.0.0.1").await, 0);
         assert_eq!(topic_error("10.1.2.3").await, 29, "TOPIC_AUTHORIZATION_FAILED from another host");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Kafka's CoordinatorRuntime fences a write by the epoch the coordinator was loaded in. A
+    /// commit that passed the check under the state loaded in epoch 3 must not be appended (and
+    /// acknowledged, and applied to that discarded state) once the leader is in epoch 4: the
+    /// state loaded in epoch 4 never sees it and its next snapshot drops it from the log.
+    #[tokio::test]
+    async fn coordinator_writes_are_fenced_by_the_loaded_epoch() {
+        use crate::group::offsets::Committed;
+        let dir = std::env::temp_dir().join(format!("vayu-coord-fence-{}", Uuid::new_v4()));
+        let b = Arc::new(broker(&dir));
+        b.store.create_topic(OFFSETS_TOPIC, 1).unwrap();
+        let mut state =
+            ReplicaState { role: Role::Leader, leader_epoch: 3, partition_epoch: 3, replicas: vec![2], isr: vec![2] };
+        b.store.set_replica_state(OFFSETS_TOPIC, 0, 2, &state).unwrap();
+        b.groups.set_sink(sink(&b, OFFSETS_TOPIC));
+        b.groups.load(0, &[], 3);
+        let c = |offset| Committed { offset, leader_epoch: -1, metadata: String::new(), topic_id: None };
+        b.groups.offsets().commit("g", vec![("t".into(), 0, c(1))]).await.unwrap();
+        // Leadership moved away and back: epoch 4, not loaded yet.
+        state.leader_epoch = 4;
+        state.partition_epoch = 4;
+        b.store.set_replica_state(OFFSETS_TOPIC, 0, 2, &state).unwrap();
+        let end = || b.store.follower_position(OFFSETS_TOPIC, 0).unwrap().0;
+        let before = end();
+        assert!(b.groups.offsets().commit("g", vec![("t".into(), 0, c(2))]).await.is_err(), "stale commit fenced");
+        assert_eq!(end(), before, "nothing appended");
+        b.groups.load(0, &load_frames(&b, OFFSETS_TOPIC, 0).unwrap(), 4);
+        b.groups.offsets().commit("g", vec![("t".into(), 0, c(3))]).await.unwrap();
+        assert_eq!(b.groups.offsets().get("g", "t", 0), Some(c(3)));
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }

@@ -57,6 +57,9 @@ All notable changes to VayuMQ are listed here. The format follows
   quota grew broker memory without limit. Idle quota buckets are now dropped.
 - HTTP Proxy: requests forwarded to another node were checked against ACLs as host 127.0.0.1,
   so host-based ACLs did not apply. The client's address now goes with them.
+- Group and transaction coordinators: a write that started before leadership of its partition
+  moved away and back could be acknowledged and then lost. Coordinator writes are now refused
+  outside the leader epoch the partition was loaded in.
 
 ## [0.4.0] - 2026-12-20
 

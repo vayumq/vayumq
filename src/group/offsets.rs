@@ -486,7 +486,7 @@ impl Offsets {
 
     /// Cluster mode: partition `p` as read back from the replicated log (a new coordinator
     /// loading, Kafka's GroupMetadataManager.loadGroupsAndOffsets); replaces what was loaded.
-    pub fn reload(&self, p: i32, frames: &[u8]) {
+    pub fn reload(&self, p: i32, frames: &[u8], epoch: i32) {
         let mut map = Mem::default();
         let mut at = 0;
         while let Some(hdr) = frames.get(at..at + 8) {
@@ -499,7 +499,7 @@ impl Offsets {
             }
             at += 8 + len;
         }
-        let part = Part { log: tokio::sync::Mutex::new(Log::replicated(frames.len())), mem: Mutex::new(map) };
+        let part = Part { log: tokio::sync::Mutex::new(Log::replicated(frames.len(), epoch)), mem: Mutex::new(map) };
         self.parts.lock().unwrap().insert(p, Arc::new(part));
     }
 
@@ -944,7 +944,7 @@ mod tests {
         let o = Offsets::open(&dir).unwrap();
         let written: Arc<M<Vec<(i32, bool)>>> = Default::default();
         let w = written.clone();
-        o.set_sink(Arc::new(move |p, r| {
+        o.set_sink(Arc::new(move |p, _, r| {
             w.lock().unwrap().push((p, matches!(r, crate::cluster::Records::Snapshot(_))));
             Box::pin(async { Ok(()) })
         }));
@@ -955,8 +955,8 @@ mod tests {
         );
         let (p1, p2) = (o.partition(g1), o.partition(&g2));
         assert!(o.commit(g1, vec![("t".into(), 0, c(1))]).await.is_err(), "partition not loaded");
-        o.reload(p1, &[]);
-        o.reload(p2, &[]);
+        o.reload(p1, &[], 0);
+        o.reload(p2, &[], 0);
         o.commit(g1, vec![("t".into(), 0, c(1))]).await.unwrap();
         o.commit(&g2, vec![("t".into(), 0, c(2))]).await.unwrap();
         o.txn_commit(5, 0, g1, vec![("t".into(), 1, c(10))]).await.unwrap();
@@ -986,14 +986,14 @@ mod tests {
         let o = Offsets::open(&dir).unwrap();
         let log: Arc<M<Vec<u8>>> = Default::default();
         let l = log.clone();
-        o.set_sink(Arc::new(move |_, r| {
+        o.set_sink(Arc::new(move |_, _, r| {
             if let crate::cluster::Records::Append(b) = r {
                 l.lock().unwrap().extend(b);
             }
             Box::pin(async { Ok(()) })
         }));
         o.set_partitions(1);
-        o.reload(0, &[]);
+        o.reload(0, &[], 0);
         let (old, new) = (Uuid::from_u128(1), Uuid::from_u128(2));
         let with = |n, id| Committed { topic_id: id, ..c(n) };
         o.commit("g", vec![("gone".into(), 0, with(1, Some(old)))]).await.unwrap();
@@ -1015,7 +1015,7 @@ mod tests {
         let before = log.lock().unwrap().len();
         o.drop_deleted(0, &live).await.unwrap();
         assert_eq!(log.lock().unwrap().len(), before, "nothing left to drop: nothing written");
-        o.reload(0, &log.lock().unwrap());
+        o.reload(0, &log.lock().unwrap(), 0);
         check(&o);
         fs::remove_dir_all(&dir).ok();
     }

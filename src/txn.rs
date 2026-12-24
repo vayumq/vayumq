@@ -216,7 +216,7 @@ impl Coordinator {
             txns.retain(|id, _| self.partition(id) != p);
             txns.extend(map.into_iter().filter(|(id, _)| self.partition(id) == p));
         }
-        let log = Arc::new(tokio::sync::Mutex::new(Log::replicated(frames.len())));
+        let log = Arc::new(tokio::sync::Mutex::new(Log::replicated(frames.len(), epoch)));
         self.logs.lock().unwrap().insert(p, log);
         self.loaded.lock().unwrap().insert(p, epoch);
     }
@@ -1115,6 +1115,43 @@ mod tests {
         let c = Coordinator::open(&dir).unwrap();
         assert_eq!(c.get("a").map(|m| m.epoch), Some(499));
         assert!(c.get("b").is_some() && c.get("gone").is_none());
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// TransactionStateManager.appendTransactionToLog fences a write by the coordinator epoch
+    /// (the leader epoch the partition was loaded in). A write prepared under the state loaded in
+    /// epoch 3 must not land in the log once the leader is in epoch 4.
+    #[tokio::test]
+    async fn transaction_log_writes_are_fenced_by_the_loaded_epoch() {
+        use crate::data::{ReplicaState, Role};
+        let dir = std::env::temp_dir().join(format!("vayumq-txn-fence-{}", uuid::Uuid::new_v4()));
+        let store = crate::data::Store::open(&dir).unwrap();
+        store.enter_cluster_mode(2).unwrap();
+        let b = Arc::new(Broker {
+            store,
+            groups: crate::group::Coordinator::open(&dir).unwrap(),
+            txn: Coordinator::open(&dir).unwrap(),
+            node_id: 2,
+            host: "h".into(),
+            port: 9002,
+            default_partitions: 1,
+            cluster: None,
+        });
+        b.store.create_topic(TXN_TOPIC, 1).unwrap();
+        let mut state =
+            ReplicaState { role: Role::Leader, leader_epoch: 3, partition_epoch: 3, replicas: vec![2], isr: vec![2] };
+        b.store.set_replica_state(TXN_TOPIC, 0, 2, &state).unwrap();
+        b.txn.set_sink(crate::cluster::sink(&b, TXN_TOPIC));
+        b.txn.load(0, &[], 3);
+        let m = TxnMeta::new(5, 1);
+        b.txn.persist("a", Some(&m), || ()).await.unwrap();
+        state.leader_epoch = 4;
+        state.partition_epoch = 4;
+        b.store.set_replica_state(TXN_TOPIC, 0, 2, &state).unwrap();
+        let end = || b.store.follower_position(TXN_TOPIC, 0).unwrap().0;
+        let before = end();
+        assert!(b.txn.persist("a", Some(&m), || ()).await.is_err(), "stale write fenced");
+        assert_eq!(end(), before, "nothing appended");
         fs::remove_dir_all(&dir).unwrap();
     }
 }
