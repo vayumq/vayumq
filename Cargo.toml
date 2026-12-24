@@ -13,6 +13,8 @@ path = "src/main.rs"
 # Decompressors for produce validation (Kafka LogValidator walks compressed records too); streaming readers keep memory bounded.
 flate2 = "1"
 lz4_flex = "0.14"
+# lz4 frame header checksum (already built for lz4_flex, same features).
+twox-hash = { version = "2", default-features = false, features = ["xxhash32"] }
 snap = "1"
 zstd = "0.14"
 anyhow = "1"

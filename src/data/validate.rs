@@ -114,7 +114,10 @@ pub(super) fn batch(b: &[u8], cfg: &LogConfig, now: i64) -> Result<i64, i16> {
         0 => records(src, b, false, cfg, now)?,
         1 => records(BufReader::new(flate2::read::MultiGzDecoder::new(src)), b, true, cfg, now)?,
         2 => records(Snappy::new(src), b, true, cfg, now)?,
-        3 => records(BufReader::new(lz4_flex::frame::FrameDecoder::new(src)), b, true, cfg, now)?,
+        3 => match Lz4::new(src) {
+            Some(lz4) => records(lz4, b, true, cfg, now)?,
+            None => records(BufReader::new(lz4_flex::frame::FrameDecoder::new(src)), b, true, cfg, now)?,
+        },
         _ => records(
             BufReader::new(zstd::stream::read::Decoder::with_buffer(src).map_err(|_| UNKNOWN_SERVER_ERROR)?),
             b,
@@ -322,6 +325,98 @@ impl BufRead for Snappy<'_> {
     }
 }
 
+/// The lz4 frames Kafka's Java client writes (Lz4BlockOutputStream): independent blocks, no
+/// block or content checksum, no content size or dictionary. Decodes one block at a time into a
+/// per-thread buffer zeroed once; lz4_flex's FrameDecoder zeroes a whole block buffer (64 KB or
+/// more) for every batch. Other frames go to the FrameDecoder. Only blocks up to `LZ4_KEPT` reuse
+/// the per-thread buffer (Java writes 64 KB), so no thread keeps more than that.
+struct Lz4<'a> {
+    /// Block size and data, up to the end mark.
+    blocks: &'a [u8],
+    max: usize,
+    /// At least `max` long; `buf[pos..len]` is what is left of the current block.
+    buf: Vec<u8>,
+    pos: usize,
+    len: usize,
+}
+
+const LZ4_KEPT: usize = 256 << 10;
+
+thread_local! {
+    static LZ4_BUF: std::cell::Cell<Vec<u8>> = const { std::cell::Cell::new(Vec::new()) };
+}
+
+impl Drop for Lz4<'_> {
+    fn drop(&mut self) {
+        if self.buf.len() <= LZ4_KEPT {
+            LZ4_BUF.set(std::mem::take(&mut self.buf));
+        }
+    }
+}
+
+impl<'a> Lz4<'a> {
+    fn new(src: &'a [u8]) -> Option<Lz4<'a>> {
+        let (head, mut blocks) = src.split_first_chunk::<7>()?;
+        let (flg, bd) = (head[4], head[5]);
+        let hc = (twox_hash::XxHash32::oneshot(0, &head[4..6]) >> 8) as u8;
+        if head[..4] != [0x04, 0x22, 0x4d, 0x18] || flg != 0x60 || bd & 0x8f != 0 || bd >> 4 < 4 || hc != head[6] {
+            return None;
+        }
+        let max = 1 << (8 + 2 * (bd >> 4));
+        // Every block whole and within the block size, then the end mark and nothing after it.
+        let mut rest = blocks;
+        loop {
+            let (size, after) = rest.split_first_chunk::<4>()?;
+            let len = (u32::from_le_bytes(*size) & 0x7fff_ffff) as usize; // high bit: stored uncompressed
+            if u32::from_le_bytes(*size) == 0 {
+                after.is_empty().then_some(())?;
+                break;
+            }
+            rest = after.get(len..).filter(|_| len <= max)?;
+        }
+        blocks = &blocks[..blocks.len() - 4];
+        let mut buf = if max <= LZ4_KEPT { LZ4_BUF.take() } else { vec![] };
+        if buf.len() < max {
+            buf.resize(max, 0);
+        }
+        Some(Lz4 { blocks, max, buf, pos: 0, len: 0 })
+    }
+}
+
+impl Read for Lz4<'_> {
+    fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+        let n = Read::read(&mut self.fill_buf()?, out)?;
+        self.consume(n);
+        Ok(n)
+    }
+}
+
+impl BufRead for Lz4<'_> {
+    fn fill_buf(&mut self) -> io::Result<&[u8]> {
+        while self.pos == self.len && !self.blocks.is_empty() {
+            let size = u32::from_le_bytes(self.blocks[..4].try_into().expect("invariant: checked in new"));
+            let len = size as usize & 0x7fff_ffff;
+            let block = &self.blocks[4..4 + len];
+            self.blocks = &self.blocks[4 + len..];
+            let out = &mut self.buf[..self.max];
+            self.len = match size >> 31 {
+                1 => {
+                    out[..len].copy_from_slice(block); // stored uncompressed
+                    len
+                }
+                _ => lz4_flex::block::decompress_into(block, out)
+                    .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?,
+            };
+            self.pos = 0;
+        }
+        Ok(&self.buf[self.pos..self.len])
+    }
+
+    fn consume(&mut self, n: usize) {
+        self.pos += n;
+    }
+}
+
 #[cfg(test)]
 pub(super) mod tests {
     use std::collections::BTreeMap;
@@ -456,6 +551,62 @@ pub(super) mod tests {
         assert!(Header::parse(&data).is_ok());
         assert_eq!((i16_at(&data, 21) & LOG_APPEND_TIME, i64_at(&data, 35)), (0, 1002));
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// The block reader decodes the frames Java writes exactly as lz4_flex's FrameDecoder does, and
+    /// leaves every other frame (and every malformed one) to it.
+    #[test]
+    fn lz4_blocks_match_the_frame_decoder() {
+        let all = |r: &mut dyn Read| {
+            let mut v = vec![];
+            r.read_to_end(&mut v).map(|_| v)
+        };
+        let text: Vec<u8> = (0..200_000u32).map(|i| b'A' + (i * 7919 % 26) as u8).collect();
+        // 64 KB blocks, as Java writes them: several here.
+        let info = lz4_flex::frame::FrameInfo::new().block_size(lz4_flex::frame::BlockSize::Max64KB);
+        let mut e = lz4_flex::frame::FrameEncoder::with_frame_info(info, vec![]);
+        std::io::Write::write_all(&mut e, &text).unwrap();
+        let frame = e.finish().unwrap();
+        let max = Lz4::new(&frame).expect("independent blocks, no checksums").max as u32;
+        assert_eq!(max, 64 << 10);
+        assert_eq!(all(&mut Lz4::new(&frame).unwrap()).unwrap(), text);
+        // A block stored uncompressed (high bit of its size), as Java writes incompressible data.
+        let mut stored = frame[..7].to_vec();
+        stored.extend((5u32 | 1 << 31).to_le_bytes());
+        stored.extend(b"hello");
+        stored.extend(0u32.to_le_bytes());
+        assert_eq!(all(&mut Lz4::new(&stored).unwrap()).unwrap(), b"hello");
+        assert_eq!(all(&mut lz4_flex::frame::FrameDecoder::new(&stored[..])).unwrap(), b"hello");
+        // Left to the FrameDecoder: content checksum flag, bad header checksum, bytes after the end
+        // mark, a truncated block, a block over the block size.
+        let mut checksum = frame.clone();
+        checksum[4] |= 0x04;
+        let mut bad_hc = frame.clone();
+        bad_hc[6] ^= 1;
+        let mut trailing = frame.clone();
+        trailing.push(0);
+        let truncated = &frame[..frame.len() - 10];
+        let mut big = stored.clone();
+        big[7..11].copy_from_slice(&(max + 1).to_le_bytes());
+        big.splice(11..16, vec![b'x'; max as usize + 1]);
+        for f in [&checksum[..], &bad_hc, &trailing, truncated, &big] {
+            assert!(Lz4::new(f).is_none());
+        }
+        // 4 MB blocks decode with a buffer of their own, not kept by the thread.
+        let info = lz4_flex::frame::FrameInfo::new().block_size(lz4_flex::frame::BlockSize::Max4MB);
+        let mut e = lz4_flex::frame::FrameEncoder::with_frame_info(info, vec![]);
+        std::io::Write::write_all(&mut e, &text).unwrap();
+        let big4 = e.finish().unwrap();
+        assert_eq!(
+            (Lz4::new(&big4).unwrap().max, all(&mut Lz4::new(&big4).unwrap()).unwrap()),
+            (4 << 20, text.clone())
+        );
+        assert!(LZ4_BUF.take().len() <= LZ4_KEPT);
+        // Corrupt block data: an error, as from the FrameDecoder.
+        let mut corrupt = frame.clone();
+        corrupt[20] ^= 0xff;
+        let fd = all(&mut lz4_flex::frame::FrameDecoder::new(&corrupt[..]));
+        assert_eq!(all(&mut Lz4::new(&corrupt).unwrap()).is_err(), fd.is_err());
     }
 
     #[test]

@@ -62,6 +62,10 @@ pub struct Bench {
     /// 0, 1, -1/all
     #[arg(long, default_value = "all", value_parser = crate::cli::parse_acks)]
     acks: i16,
+    /// Codec for the batches (Kafka compression.type): none, gzip, snappy, lz4 or zstd.
+    /// --batch-size still counts uncompressed bytes (Java fills to an estimated compressed size)
+    #[arg(long, default_value = "none", value_parser = parse_codec)]
+    compression: i16,
     /// Max bytes per partition batch (Kafka batch.size)
     #[arg(long, default_value_t = 16384)]
     batch_size: usize,
@@ -87,7 +91,7 @@ pub async fn run(bootstrap: &str, b: Bench) -> Result<()> {
     }
     let parts = ensure_topic(bootstrap, &b).await?;
     eprintln!(
-        "bench: {bootstrap} topic={} partitions={parts} producers={} consumers={} record-size={} acks={} batch-size={} linger-ms={} {}",
+        "bench: {bootstrap} topic={} partitions={parts} producers={} consumers={} record-size={} acks={} batch-size={} linger-ms={} compression={} {}",
         b.topic,
         b.producers,
         b.consumers,
@@ -95,6 +99,7 @@ pub async fn run(bootstrap: &str, b: Bench) -> Result<()> {
         b.acks,
         b.batch_size,
         b.linger_ms,
+        CODECS[b.compression as usize],
         match b.duration {
             Some(d) => format!("duration={d}s"),
             None => format!("num-records={}", b.num_records),
@@ -341,7 +346,7 @@ async fn producer(
                     (None, Some(value))
                 });
                 let ts = (wall0 + x.created[0].duration_since(start).as_micros() as i64) / 1000;
-                data.push((x.partition, client::encode_batch(recs, ts)?));
+                data.push((x.partition, compress_batch(client::encode_batch(recs, ts)?, b.compression)?));
             }
             let p = wr.send(client::produce_request(&b.topic, data, b.acks)).await?;
             inflight += 1;
@@ -470,6 +475,35 @@ async fn report(shared: Arc<Shared>, every_ms: u64) {
             );
         }
     }
+}
+
+/// By Kafka codec id.
+const CODECS: [&str; 5] = ["none", "gzip", "snappy", "lz4", "zstd"];
+
+fn parse_codec(s: &str) -> Result<i16, String> {
+    CODECS
+        .iter()
+        .position(|c| *c == s)
+        .map(|i| i as i16)
+        .ok_or_else(|| format!("compression must be one of {CODECS:?}"))
+}
+
+/// An uncompressed batch with its records compressed by `codec` (as the Java producer writes it):
+/// new records section, length, attributes and CRC.
+fn compress_batch(batch: Bytes, codec: i16) -> Result<Bytes> {
+    if codec == 0 {
+        return Ok(batch);
+    }
+    const HEADER: usize = 61;
+    let mut out = batch[..HEADER].to_vec();
+    out.extend(crate::data::compress(codec, &batch[HEADER..])?);
+    let len = (out.len() - 12) as i32;
+    out[8..12].copy_from_slice(&len.to_be_bytes());
+    let attrs = i16::from_be_bytes([out[21], out[22]]) & !7 | codec;
+    out[21..23].copy_from_slice(&attrs.to_be_bytes());
+    let crc = crc32c::crc32c(&out[21..]);
+    out[17..21].copy_from_slice(&crc.to_be_bytes());
+    Ok(out.into())
 }
 
 /// Uppercase letters, as kafka-producer-perf-test generates.
@@ -611,6 +645,19 @@ impl Hist {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn compressed_batches_decode_to_the_same_records() {
+        let values: Vec<Bytes> = (0..20).map(|i| random_payload(1024, i)).collect();
+        let plain = client::encode_batch(values.iter().map(|v| (None, Some(v.clone()))), 1_700_000_000_000).unwrap();
+        for codec in 1..5 {
+            let b = compress_batch(plain.clone(), codec).unwrap();
+            assert_eq!(i16::from_be_bytes([b[21], b[22]]) & 7, codec);
+            assert_eq!(crc32c::crc32c(&b[21..]), u32::from_be_bytes(b[17..21].try_into().unwrap()));
+            let got: Vec<_> = client::decode(b).unwrap().into_iter().map(|r| r.value.unwrap()).collect();
+            assert_eq!(got, values, "{}", CODECS[codec as usize]);
+        }
+    }
 
     #[test]
     fn requests_drain_every_partition_in_turn() {
