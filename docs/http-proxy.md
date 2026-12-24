@@ -24,7 +24,7 @@ Each request runs on the broker's own Kafka request handler as the logged-in use
 quotas and audit events apply exactly as they do for that user's Kafka clients: a user sees
 only the topics it may describe, writes only where it has Write, and its consumer instances
 need Read on their group. A topic the user may not describe answers 404, as in Karapace.
-A consumer instance belongs to the user that created it.
+A consumer instance belongs to the user that created it, and instance names are per user.
 
 ## Produce
 

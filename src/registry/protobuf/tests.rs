@@ -174,6 +174,16 @@ fn compatibility_changes() {
     assert!(proto3(broken).check(&proto3(old), "BACKWARD").is_err());
 }
 
+// PB2: map entries carry no label of their own (Karapace compare_map compares key and value
+// types only), so proto2 -> proto3 of an unchanged map is no FIELD_LABEL_ALTER.
+#[test]
+fn map_entries_ignore_the_syntax_label() {
+    let body = "message A { map<string, int32> m = 1; }";
+    let (two, three) = (parse(&format!("syntax=\"proto2\"; {body}")), proto3(body));
+    three.check(&two, "FULL").unwrap();
+    two.check(&three, "FULL").unwrap();
+}
+
 #[test]
 fn wire_kinds_labels_and_oneof_direction() {
     let scalar = |ty: &str| proto3(&format!("message A {{ {ty} x=1; A next=2; }}"));

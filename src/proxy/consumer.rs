@@ -30,7 +30,11 @@ const MAX_INSTANCES: usize = 10_000;
 type Tp = (String, i32);
 
 #[derive(Default)]
-pub(super) struct Consumers(Mutex<HashMap<(String, String), Arc<Consumer>>>);
+/// Instances by (principal, group, name): names are per user, so another user's instance
+/// neither blocks a name nor shows that it exists.
+pub(super) struct Consumers(Mutex<HashMap<Key, Arc<Consumer>>>);
+
+type Key = (String, String, String);
 
 pub(super) struct Consumer {
     group: String,
@@ -361,10 +365,19 @@ impl Consumer {
     async fn records(&self, timeout: Duration, max_bytes: usize, format: Format) -> Result<Value> {
         let deadline = Instant::now() + timeout.min(MAX_WAIT);
         let mut st = self.st.lock().await;
-        // A new member gets its partitions from the heartbeat task; wait for them.
+        // A new member gets its partitions from the heartbeat task; wait for them. A heartbeat
+        // error that keeps it from getting any (a bad topic_pattern) is reported, not [].
         while st.subscribed() && st.assigned.is_empty() && Instant::now() < deadline {
-            if st.error == Some(30) {
-                return Err(Error::forbidden());
+            match st.error {
+                Some(30) => return Err(Error::forbidden()),
+                Some(code) => {
+                    return Err(Error::new(
+                        500,
+                        50002,
+                        format!("Consumer group heartbeat failed with Kafka error {code}"),
+                    ));
+                }
+                None => {}
             }
             drop(st);
             tokio::time::sleep(Duration::from_millis(50)).await;
@@ -542,14 +555,13 @@ impl Proxy {
             [group, "instances", name, rest @ ..] => (*group, *name, rest),
             _ => return Err(Error::not_found(404, "HTTP 404 Not Found")),
         };
-        let key = (group.to_string(), name.to_string());
+        let key = (caller.kafka.principal.clone(), group.to_string(), name.to_string());
         let c = self
             .consumers
             .0
             .lock()
             .unwrap()
             .get(&key)
-            .filter(|c| c.kafka.principal == caller.kafka.principal)
             .cloned()
             .ok_or_else(|| Error::not_found(40403, format!("Consumer {name} not found in group {group}")))?;
         c.touch();
@@ -706,14 +718,10 @@ impl Proxy {
 
     /// Locks an instance. DELETE or expiry may have removed it while this request waited:
     /// then it is gone (as Karapace, which looks it up again under the instance lock).
-    async fn lock<'c>(
-        &self,
-        key: &(String, String),
-        c: &'c Arc<Consumer>,
-    ) -> Result<tokio::sync::MutexGuard<'c, State>> {
+    async fn lock<'c>(&self, key: &Key, c: &'c Arc<Consumer>) -> Result<tokio::sync::MutexGuard<'c, State>> {
         let st = c.st.lock().await;
         if !self.consumers.0.lock().unwrap().get(key).is_some_and(|x| Arc::ptr_eq(x, c)) {
-            return Err(Error::not_found(40403, format!("Consumer {} not found in group {}", key.1, key.0)));
+            return Err(Error::not_found(40403, format!("Consumer {} not found in group {}", key.2, key.1)));
         }
         Ok(st)
     }
@@ -741,7 +749,7 @@ impl Proxy {
             .and_then(|v| v.as_u64().or_else(|| v.as_str().and_then(|s| s.parse().ok())))
             .unwrap_or(1000);
         let name = body.get("name").and_then(Value::as_str).map_or_else(|| Uuid::new_v4().to_string(), str::to_owned);
-        let key = (group.to_string(), name.clone());
+        let key = (caller.kafka.principal.clone(), group.to_string(), name.clone());
         let mut m = self.consumers.0.lock().unwrap();
         if m.contains_key(&key) {
             return Err(Error::new(409, 40902, format!("Consumer {name} already exists")));
@@ -825,7 +833,7 @@ mod tests {
         let (p, caller, dir) = proxy("closed");
         let body = json!({"name": "c1", "format": "binary"});
         p.consumers(&caller, &hyper::Method::POST, &["g"], &body, None, &HashMap::new()).await.unwrap();
-        let key = ("g".to_string(), "c1".to_string());
+        let key = (caller.kafka.principal.clone(), "g".to_string(), "c1".to_string());
         let c = p.consumers.0.lock().unwrap()[&key].clone();
         let mut st = c.st.lock().await;
         let subscribe = {
@@ -896,6 +904,45 @@ mod tests {
             assert_eq!(status, 200, "{topic}: {:.300}", out["offsets"][0]);
             assert_eq!(out["offsets"][2999]["offset"], 2999);
         }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    // PC4: a persistent heartbeat error (a bad topic_pattern: INVALID_REGULAR_EXPRESSION) is
+    // reported by records instead of an empty answer after every timeout.
+    #[tokio::test]
+    async fn records_report_a_heartbeat_error() {
+        let (p, caller, dir) = proxy("hb-error");
+        p.create(&caller, "g", &json!({"name": "c1"})).unwrap();
+        let c = p.consumers.0.lock().unwrap().values().next().unwrap().clone();
+        {
+            let mut st = c.st.lock().await;
+            st.pattern = Some("(".into());
+            st.error = Some(128);
+        }
+        let r = c.records(Duration::from_millis(100), 1 << 20, Format::Binary).await;
+        assert_eq!(r.map_err(|e| (e.status, e.code)), Err((500, 50002)));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    // PC5: instance names are per user: another user's instance of the same name neither
+    // blocks a create (409) nor tells that it exists.
+    #[tokio::test]
+    async fn instance_names_are_per_user() {
+        let (p, caller, dir) = proxy("names");
+        let other = Caller {
+            kafka: Arc::new(Kafka {
+                b: caller.kafka.b.clone(),
+                sec: caller.kafka.sec.clone(),
+                principal: "User:b".into(),
+                ip: caller.kafka.ip,
+                slots: Default::default(),
+            }),
+            host: caller.host.clone(),
+        };
+        let create = |c: &Caller| p.create(c, "g", &json!({"name": "x"})).map(|r| r.0).map_err(|e| e.status);
+        assert_eq!(create(&other), Ok(200));
+        assert_eq!(create(&caller), Ok(200));
+        assert_eq!(create(&caller), Err(409));
         let _ = std::fs::remove_dir_all(dir);
     }
 

@@ -111,6 +111,53 @@ All notable changes to VayuMQ are listed here. The format follows
   and answers 429 past that.
 - Tests: the OAUTHBEARER failure log test sometimes missed its log lines when another test logged
   the same line first.
+- Replication: a follower whose append failed partway through a fetch reply reported the batches
+  it had written to the leader without fsyncing them first, so the leader could count them as
+  replicated. They are now fsynced, and a follower whose partition went offline stops fetching.
+- Compaction: on a compact-only topic the list of aborted transactions was never pruned, so it
+  grew with every abort and was rewritten into every checkpoint. Compaction now drops entries
+  whose data it removed.
+- InitProducerId wrote the producer id file with two fsyncs for every new producer, holding
+  the transaction coordinator's locks, so many producers starting at once stalled other
+  requests. Ids are now reserved 1000 at a time, as Kafka does.
+- Fetch sessions: when the 1,000 session slots were full, each new session evicted the least
+  recently used one, so a client opening sessions in a loop sent every consumer back to full
+  fetches. As in Kafka, a new session now only replaces one idle for over 2 minutes, or a
+  smaller one older than that; otherwise it is answered without a session.
+- Replication: a follower told its log diverged could truncate after it had just become the
+  leader, cutting the new leader's log and its new epoch, so other followers could not catch
+  up. Truncation now only runs while the node still follows in the epoch it fetched in.
+- Replication: a fenced broker (or one in controlled shutdown) that kept fetching could hold a
+  partition's high watermark back as a replica about to join the ISR. As in Kafka, fenced
+  brokers are no longer eligible to join.
+- Consumer groups: an offset commit checked just before a rebalance completed could still be
+  written after it, with the old generation, and move the new owner's offset back. The check now
+  runs again with the offsets log held, right before the write.
+- Share groups: a member that joined without changing the target assignment (for example the
+  first member, subscribed only to a topic that does not exist yet) got member epoch 0 back, so
+  its next heartbeat counted as a new join. The group epoch now goes up for every new member and
+  subscription change, as in Kafka.
+- Consumer groups: when writing a consumer group's state failed, the group was marked for a
+  retry only after the offsets log was released, so a heartbeat queued behind the write could
+  find nothing to write and answer with state that was not durable. It is now marked before.
+- HTTP Proxy: after about 2 billion keyless records, a produce request with more than one
+  keyless record could pick a negative partition and drop the request.
+- Schema Registry: `DELETE /mode/{subject}` answered 405, so a subject's mode could only be
+  overwritten. It now removes the subject's mode and answers the global one, as Karapace does.
+- HTTP Proxy: a consumer whose heartbeats kept failing (for example on an invalid
+  `topic_pattern`) got an empty answer to every records request, with no error. The error is
+  now reported (500, error code 50002).
+- HTTP Proxy: consumer instance names were shared by all users, so one user could take a name
+  in a group before another (who then got 409) and learn which names existed. Names are now
+  per user.
+- Schema Registry: Protobuf maps were checked for a label change, so moving an unchanged
+  `map<string, int32>` from proto2 to proto3 was refused with FIELD_LABEL_ALTER. Map keys and
+  values are now compared by type only, as Karapace does.
+- Schema Registry: a JSON Schema property that became required was refused when its default
+  was on the schema its `$ref` points to. That default now counts, as in Karapace.
+- Schema Registry: JSON Schema compatibility refused two safe loosenings: a draft-4 boolean
+  `exclusiveMaximum`/`exclusiveMinimum` going from true to false, and `multipleOf` changed to a
+  divisor that floating point does not divide exactly (0.3 to 0.1).
 
 ## [0.4.0] - 2026-12-20
 

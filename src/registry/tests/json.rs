@@ -563,3 +563,49 @@ fn enum_and_const_with_type() {
         assert_eq!(got.is_ok(), ok, "{writer} -> {reader}: {got:?}");
     }
 }
+
+/// Registers each writer, then its reader at BACKWARD; lists the pairs refused.
+fn refused(cases: &[(Value, Value)]) -> Vec<String> {
+    let mut failed = vec![];
+    for (writer, reader) in cases {
+        let db = &mut Store::default();
+        post(db, PATH, body(writer.clone()));
+        if let Err(e) = request(db, Method::POST, PATH, body(reader.clone())) {
+            failed.push(format!("{writer} -> {reader}: {}", e.message));
+        }
+    }
+    failed
+}
+
+// J6: draft-4 boolean exclusiveMaximum true -> false loosens; multipleOf 0.3 -> 0.1 loosens
+// though 0.3 % 0.1 is not 0 in floats.
+#[test]
+fn loosened_number_assertions() {
+    let draft4 = "http://json-schema.org/draft-04/schema#";
+    let failed = refused(&[
+        (
+            json!({"$schema":draft4,"type":"number","maximum":5,"exclusiveMaximum":true}),
+            json!({"$schema":draft4,"type":"number","maximum":5,"exclusiveMaximum":false}),
+        ),
+        (json!({"type":"number","multipleOf":0.3}), json!({"type":"number","multipleOf":0.1})),
+        (json!({"type":"number","multipleOf":0.3}), json!({"type":"number","multipleOf":0.2})),
+    ]);
+    assert_eq!(failed.len(), 1, "{failed:#?}");
+    assert!(failed[0].contains("0.2"), "0.3 is not a multiple of 0.2: {failed:#?}");
+}
+
+// J9: a newly required property whose default lives behind its $ref has a default (Karapace
+// inlines references first).
+#[test]
+fn required_property_default_behind_a_reference() {
+    let db = &mut Store::default();
+    post(db, PATH, body(json!({"type":"object","properties":{"a":{"type":"string"}}})));
+    let reader = json!({
+        "type":"object",
+        "properties":{"a":{"$ref":"#/$defs/A"}},
+        "required":["a"],
+        "$defs":{"A":{"type":"string","default":"x"}}
+    });
+    let got = request(db, Method::POST, PATH, body(reader));
+    assert!(got.is_ok(), "{got:?}");
+}

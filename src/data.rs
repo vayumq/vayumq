@@ -132,7 +132,8 @@ pub struct Store {
     pub audit_topic: bool,
     dir: PathBuf,
     topics: Arc<Topics>,
-    next_pid: Mutex<i64>,
+    /// (next producer id, end of the block reserved in the `producer_id` file).
+    next_pid: Mutex<(i64, i64)>,
     /// Woken after any append becomes readable, for waiters that watch every partition (audit,
     /// share groups). Fetches wait on their partitions' `Partition::readable` instead.
     appended: Notify,
@@ -141,6 +142,8 @@ pub struct Store {
     /// Cluster mode: this node's id. Partitions then start Offline (serve nothing) until the
     /// cluster metadata gives them a role.
     cluster_node: Mutex<Option<i32>>,
+    /// Fenced brokers, from the cluster metadata (`set_ineligible_replicas`).
+    ineligible: Mutex<Vec<i32>>,
 }
 
 impl Store {
@@ -188,10 +191,11 @@ impl Store {
             audit_topic: false,
             dir: dir.to_path_buf(),
             topics,
-            next_pid: Mutex::new(stored.max(max_pid + 1)),
+            next_pid: Mutex::new((stored.max(max_pid + 1), 0)),
             appended: Notify::new(),
             saved_hw: Mutex::new(load_hws(dir)),
             cluster_node: Mutex::new(None),
+            ineligible: Mutex::new(vec![]),
         })
     }
 
@@ -418,18 +422,26 @@ impl Store {
             Err(e) if e.kind() == io::ErrorKind::NotFound => 0,
             Err(e) => return Err(e.into()),
         };
-        *self.next_pid.lock().unwrap() = if stored >> 40 == node as i64 { stored } else { base };
+        *self.next_pid.lock().unwrap() = (if stored >> 40 == node as i64 { stored } else { base }, 0);
         Ok(())
     }
 
+    /// Hands out ids from blocks of 1000 reserved on disk first (Kafka's ProducerIdManager), so
+    /// only one InitProducerId in 1000 waits for the file's fsyncs. A restart skips the rest of
+    /// the block. The file still holds the next unused id, as before.
     pub fn alloc_producer_id(&self) -> io::Result<i64> {
-        let mut next = self.next_pid.lock().unwrap();
-        let id = *next;
-        write_atomic(&self.dir, "producer_id", (id + 1).to_string().as_bytes())?;
-        *next = id + 1;
+        let mut g = self.next_pid.lock().unwrap();
+        let (id, reserved) = *g;
+        if id >= reserved {
+            write_atomic(&self.dir, "producer_id", (id + PID_BLOCK).to_string().as_bytes())?;
+            g.1 = id + PID_BLOCK;
+        }
+        g.0 = id + 1;
         Ok(id)
     }
 }
+
+const PID_BLOCK: i64 = 1000;
 
 /// Background task: retention and recovery-point checkpoints, until the store is dropped.
 async fn maintenance(topics: std::sync::Weak<Topics>) {

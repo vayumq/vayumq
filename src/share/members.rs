@@ -66,7 +66,7 @@ impl Group {
     pub fn heartbeat(&mut self, b: Beat, partitions: &dyn Fn(&str) -> Option<i32>, now: Instant) -> Result<Reply, i16> {
         if b.epoch == -1 {
             self.members.remove(b.member).ok_or(UNKNOWN_MEMBER_ID)?;
-            self.reassign(partitions);
+            self.reassign(partitions, true);
             return Ok(Reply { epoch: -1, assignment: None });
         }
         let full = b.topics.is_some();
@@ -77,6 +77,9 @@ impl Group {
             }
             _ => {}
         }
+        // Kafka bumps the group epoch for a new member or a subscription change, even when the
+        // target stays the same (so a member never gets epoch 0 back).
+        let mut bump = !self.members.contains_key(b.member);
         let m = self.members.entry(b.member.to_string()).or_insert_with(|| Member {
             epoch: 0,
             prev_epoch: 0,
@@ -88,14 +91,16 @@ impl Group {
             expires: now,
         });
         if let Some(t) = b.topics {
-            m.topics = t.into_iter().collect();
+            let t: BTreeSet<String> = t.into_iter().collect();
+            bump |= t != m.topics;
+            m.topics = t;
         }
         if b.rack.is_some() {
             m.rack = b.rack;
         }
         (m.client_id, m.client_host) = (b.client_id.to_string(), b.client_host.to_string());
         m.expires = now + b.session;
-        self.reassign(partitions);
+        self.reassign(partitions, bump);
         // A member behind the group epoch has not seen its current assignment yet.
         let m = &self.members[b.member];
         let assignment = (b.epoch == 0 || full || b.epoch != m.epoch).then(|| m.assignment.clone());
@@ -110,19 +115,19 @@ impl Group {
             self.members.remove(id);
         }
         if !gone.is_empty() {
-            self.reassign(partitions);
+            self.reassign(partitions, true);
         }
         gone
     }
 
-    /// Recomputes the target assignment; when it changed, bumps the group epoch and moves every
-    /// member to it. A member that joined without a change just takes the current epoch.
-    pub fn reassign(&mut self, partitions: &dyn Fn(&str) -> Option<i32>) {
+    /// Recomputes the target assignment; when it changed or `bump` (members or subscriptions
+    /// changed), bumps the group epoch and moves every member to it.
+    pub fn reassign(&mut self, partitions: &dyn Fn(&str) -> Option<i32>, bump: bool) {
         let subs: Vec<(&str, &BTreeSet<String>)> =
             self.members.iter().map(|(id, m)| (id.as_str(), &m.topics)).collect();
         let target = assign(&subs, partitions);
         let changed = self.members.iter().any(|(id, m)| target.get(id).unwrap_or(&Assignment::new()) != &m.assignment);
-        if changed {
+        if changed || bump {
             self.epoch += 1;
         }
         for (id, m) in self.members.iter_mut() {
@@ -241,5 +246,19 @@ mod tests {
             g.heartbeat(beat("m3", 0, Some(&["a"])), &parts, t).unwrap().assignment,
             Some(a(&[("a", &[0, 1, 2])]))
         );
+    }
+
+    /// SH2: shareGroupHeartbeat bumps the group epoch for a new member or a subscription change
+    /// even when the target assignment stays the same, so a member never gets epoch 0 back
+    /// (its next heartbeat would read as a fresh join).
+    #[test]
+    fn new_member_without_partitions_gets_a_real_epoch() {
+        let t = Instant::now();
+        let mut g = Group::default();
+        let r = g.heartbeat(beat("m1", 0, Some(&["missing"])), &parts, t).unwrap();
+        assert_eq!(r, Reply { epoch: 1, assignment: Some(Assignment::new()) });
+        assert_eq!(g.heartbeat(beat("m1", 1, None), &parts, t).unwrap(), Reply { epoch: 1, assignment: None });
+        let r = g.heartbeat(beat("m1", 1, Some(&["missing", "other"])), &parts, t).unwrap();
+        assert_eq!(r.epoch, 2, "subscription changed");
     }
 }

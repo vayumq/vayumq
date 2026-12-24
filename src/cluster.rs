@@ -1867,6 +1867,7 @@ fn reconcile(
     let m = Arc::new(c.meta());
     *c.metrics_image.lock().unwrap() = Some((revision, m.clone()));
     c.update_throttle(&m);
+    b.store.set_ineligible_replicas(m.brokers.iter().filter(|(_, b)| b.fenced).map(|(id, _)| *id).collect());
     for (name, t) in &m.topics {
         // One topic failing (a disk error, a bad config) must not keep every topic after it
         // from being followed: report it and go on (retried on the next pass).
@@ -2014,9 +2015,9 @@ async fn follow(b: Arc<Broker>, c: Arc<Cluster>, topic: String, p: i32, id: Uuid
             c.throttled_bytes(false, &topic, p, drain, f.records.len());
         }
         let res = match f.error {
-            0 if f.diverging.is_some() => b.store.follower_truncate(&topic, p, &f).map(drop),
+            0 if f.diverging.is_some() => b.store.follower_truncate(&topic, p, leader_epoch, &f).map(drop),
             0 => b.store.follower_append(&topic, p, &f).await,
-            1 => match b.store.follower_truncate(&topic, p, &f) {
+            1 => match b.store.follower_truncate(&topic, p, leader_epoch, &f) {
                 Ok(Some(_)) => Ok(()),
                 other => {
                     pause().await;

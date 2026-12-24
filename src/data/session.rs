@@ -7,11 +7,12 @@
 //!
 //! `begin` turns any request into a plain one over the session's partitions (so authorization,
 //! quotas and the fetch itself are unchanged) and `finish` trims the response and updates the
-//! cache. Sessions are per broker, bounded (`MAX_SESSIONS`, least recently used evicted), and
+//! cache. Sessions are per broker, bounded (`MAX_SESSIONS`; see `Cache::make_room` for eviction), and
 //! belong to the principal that created them.
 
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
 use kafka_protocol::messages::fetch_request::{FetchPartition, FetchTopic};
 use kafka_protocol::messages::{FetchRequest, FetchResponse, TopicName};
@@ -19,6 +20,8 @@ use kafka_protocol::protocol::StrBytes;
 
 /// Kafka's max.incremental.fetch.session.cache.slots.
 const MAX_SESSIONS: usize = 1000;
+/// Kafka's min.incremental.fetch.session.eviction.ms.
+const EVICTION: Duration = Duration::from_secs(120);
 const FINAL_EPOCH: i32 = -1;
 const INITIAL_EPOCH: i32 = 0;
 pub const FETCH_SESSION_ID_NOT_FOUND: i16 = 70;
@@ -49,13 +52,37 @@ struct Session {
     /// The epoch the next request must carry.
     epoch: i32,
     parts: BTreeMap<(String, i32), Cached>,
-    used: u64,
+    created: Instant,
+    used: Instant,
 }
 
 #[derive(Default)]
 struct Cache {
     sessions: HashMap<i32, Session>,
-    clock: u64,
+}
+
+impl Cache {
+    /// FetchSessionCacheShard.tryEvict: when full, a new session of `size` partitions may evict
+    /// a stale one (idle over EVICTION) or, among sessions older than EVICTION, the smallest if
+    /// it is smaller. No follower sessions here (replication has its own RPC), so no privileged
+    /// class. Returns whether there is room.
+    fn make_room(&mut self, size: usize, now: Instant) -> bool {
+        if self.sessions.len() < MAX_SESSIONS {
+            return true;
+        }
+        let age = |t: Instant| now.saturating_duration_since(t);
+        let lru = self.sessions.iter().min_by_key(|(_, s)| s.used).filter(|(_, s)| age(s.used) > EVICTION);
+        let victim = lru.or_else(|| {
+            self.sessions
+                .iter()
+                .filter(|(_, s)| age(s.created) > EVICTION)
+                .min_by_key(|(id, s)| (s.parts.len(), **id))
+                .filter(|(_, s)| size > s.parts.len())
+        });
+        let Some(id) = victim.map(|(id, _)| *id) else { return false };
+        self.sessions.remove(&id);
+        true
+    }
 }
 
 static CACHE: Mutex<Option<Cache>> = Mutex::new(None);
@@ -71,9 +98,10 @@ fn key(t: &FetchTopic, p: &FetchPartition) -> (String, i32) {
 /// Rewrites `req` into a plain fetch over the session's partitions (see the module docs).
 pub fn begin(req: &mut FetchRequest, principal: &str) -> Ctx {
     let mut guard = CACHE.lock().unwrap();
-    let cache = guard.get_or_insert_with(Cache::default);
-    cache.clock += 1;
-    let now = cache.clock;
+    begin_in(guard.get_or_insert_with(Cache::default), Instant::now(), req, principal)
+}
+
+fn begin_in(cache: &mut Cache, now: Instant, req: &mut FetchRequest, principal: &str) -> Ctx {
     let (id, epoch) = (req.session_id, req.session_epoch);
     if epoch == FINAL_EPOCH || epoch == INITIAL_EPOCH {
         if id != 0 {
@@ -81,10 +109,6 @@ pub fn begin(req: &mut FetchRequest, principal: &str) -> Ctx {
         }
         if epoch == FINAL_EPOCH {
             return Ctx::Sessionless;
-        }
-        if cache.sessions.len() >= MAX_SESSIONS {
-            let oldest = cache.sessions.iter().min_by_key(|(_, s)| s.used).map(|(id, _)| *id);
-            cache.sessions.remove(&oldest.expect("invariant: cache is full"));
         }
         let new_id = loop {
             let id = uuid::Uuid::new_v4().as_u128() as i32;
@@ -98,7 +122,16 @@ pub fn begin(req: &mut FetchRequest, principal: &str) -> Ctx {
                 parts.insert(key(t, p), Cached { req: p.clone(), high_watermark: -1, log_start: -1 });
             }
         }
-        let s = Session { principal: principal.to_string(), epoch: next_epoch(INITIAL_EPOCH), parts, used: now };
+        if !cache.make_room(parts.len(), now) {
+            return Ctx::Sessionless; // answered in full, session id 0
+        }
+        let s = Session {
+            principal: principal.to_string(),
+            epoch: next_epoch(INITIAL_EPOCH),
+            parts,
+            created: now,
+            used: now,
+        };
         tracing::debug!("fetch session {new_id}: {} partitions for {principal}", s.parts.len());
         cache.sessions.insert(new_id, s);
         return Ctx::Full(new_id);
@@ -275,5 +308,39 @@ mod tests {
         let mut again = FetchRequest::default().with_session_id(id).with_session_epoch(5);
         assert_eq!(begin(&mut again, "alice"), Ctx::Error(FETCH_SESSION_ID_NOT_FOUND));
         assert_eq!(next_epoch(i32::MAX), 1);
+    }
+
+    /// D12, FetchSessionTest.testFetchSessionExpiration/testPrivilegedSessionHandling-style: a
+    /// full cache only gives way to a stale session (idle over 2 minutes) or, among sessions
+    /// older than that, a smaller one. A client opening sessions in a loop gets none, and the
+    /// consumers keep theirs.
+    #[test]
+    fn full_cache_evicts_only_stale_or_smaller_sessions() {
+        let t0 = Instant::now();
+        let mut cache = Cache::default();
+        let open = |cache: &mut Cache, now, n: i32| {
+            let parts = (0..n).map(|p| part(p, 0)).collect();
+            let mut req = FetchRequest::default().with_session_epoch(0).with_topics(vec![topic("t", parts)]);
+            begin_in(cache, now, &mut req, "u")
+        };
+        for _ in 0..MAX_SESSIONS {
+            assert!(matches!(open(&mut cache, t0, 2), Ctx::Full(_)));
+        }
+        let ids: Vec<i32> = cache.sessions.keys().copied().collect();
+        let soon = t0 + Duration::from_secs(1);
+        assert_eq!(open(&mut cache, soon, 2), Ctx::Sessionless, "nothing evictable yet");
+        assert_eq!(open(&mut cache, soon, 3), Ctx::Sessionless, "fresh sessions are not evictable");
+        assert!(ids.iter().all(|id| cache.sessions.contains_key(id)));
+        // Old but still used: only a bigger session may take a slot.
+        let later = t0 + EVICTION + Duration::from_secs(1);
+        for s in cache.sessions.values_mut() {
+            s.used = later;
+        }
+        assert_eq!(open(&mut cache, later, 2), Ctx::Sessionless, "same size does not evict");
+        assert!(matches!(open(&mut cache, later, 3), Ctx::Full(_)));
+        // Idle for longer than EVICTION: stale, evicted for anyone.
+        let much_later = later + EVICTION + Duration::from_secs(1);
+        assert!(matches!(open(&mut cache, much_later, 1), Ctx::Full(_)));
+        assert_eq!(cache.sessions.len(), MAX_SESSIONS);
     }
 }

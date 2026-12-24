@@ -110,6 +110,20 @@ fn encoded_subjects_and_deletion_errors() {
     assert_eq!(db.max_id, 31);
 }
 
+/// R1, Karapace mode.py `mode_delete_subject`: DELETE /mode/{subject} removes the subject's
+/// override and answers the global mode; 40401 when there is none.
+#[test]
+fn delete_subject_mode() {
+    let db = &mut Store::default();
+    fails(db, Method::DELETE, "/mode/a", Value::Null, 40401);
+    put(db, "/mode", json!({"mode":"READONLY"}));
+    put(db, "/mode/a", json!({"mode":"READWRITE"}));
+    assert_eq!(delete(db, "/mode/a"), json!({"mode":"READONLY"}));
+    fails(db, Method::GET, "/mode/a", Value::Null, 40401); // nothing left of subject a
+    assert_eq!(db.mode("a"), "READONLY");
+    fails(db, Method::DELETE, "/mode/a", Value::Null, 40401);
+}
+
 #[test]
 fn settings_and_readonly() {
     let db = &mut Store::default();

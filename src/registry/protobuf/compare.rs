@@ -191,7 +191,7 @@ impl Comparison {
                 if a.name() != b.name() {
                     self.add("FIELD_NAME_ALTER", &key);
                 }
-                self.field(&key, a, b);
+                self.field(&key, a, b, true);
             } else {
                 self.add(if group { "ONE_OF_FIELD_DROP" } else { "FIELD_DROP" }, &key);
             }
@@ -201,7 +201,9 @@ impl Comparison {
         }
     }
 
-    fn field(&mut self, path: &str, a: FieldDescriptor, b: FieldDescriptor) {
+    /// `labels`: false for map entry keys and values, which have no label of their own
+    /// (Karapace compare_map compares their types only).
+    fn field(&mut self, path: &str, a: FieldDescriptor, b: FieldDescriptor, labels: bool) {
         let (x, y) = (a.kind(), b.kind());
         if a.is_map() != b.is_map() {
             self.add("FIELD_KIND_ALTER", path);
@@ -209,7 +211,7 @@ impl Comparison {
             if a.is_map() {
                 for tag in [1, 2] {
                     if let (Some(k), Some(v)) = (m.get_field(tag), n.get_field(tag)) {
-                        self.field(path, k, v);
+                        self.field(path, k, v, false);
                     }
                 }
             } else if short(m) != short(n) {
@@ -227,7 +229,7 @@ impl Comparison {
                 self.pending.push((m.clone(), n.clone(), path.into()));
             }
         } else {
-            if label(&a) != label(&b) && !matches!(scalar(&x), "length-delimited" | "message") {
+            if labels && label(&a) != label(&b) && !matches!(scalar(&x), "length-delimited" | "message") {
                 self.add("FIELD_LABEL_ALTER", path);
             }
             if scalar(&x) != scalar(&y) {

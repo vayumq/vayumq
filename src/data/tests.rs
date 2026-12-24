@@ -249,7 +249,25 @@ async fn idempotent_producer() {
     let p = store.partition("t", 0).unwrap();
     assert_eq!(append(&p, &batch(7, 1, 0, 1, ts)).await, Ok(5));
     assert_eq!(append(&p, &batch(7, 1, 1, 1, ts)).await, Ok(6));
-    assert_eq!(store.alloc_producer_id().unwrap(), 8); // > max pid seen in log
+    assert_eq!(store.alloc_producer_id().unwrap(), 1000); // past the reserved block (and max pid 7 in the log)
+    fs::remove_dir_all(&dir).unwrap();
+}
+
+/// D11: producer ids come from blocks reserved on disk (Kafka's ProducerIdManager), not one
+/// write_atomic (two fsyncs) per InitProducerId; a restart never reuses one.
+#[test]
+fn producer_ids_are_reserved_in_blocks() {
+    let dir = tmpdir("pid-blocks");
+    let store = Store::open(&dir).unwrap();
+    let file = || fs::read_to_string(dir.join("producer_id")).unwrap();
+    let a = store.alloc_producer_id().unwrap();
+    let reserved = file();
+    let b = store.alloc_producer_id().unwrap();
+    assert_eq!((a, b), (0, 1));
+    assert_eq!(file(), reserved, "no write for an id inside the reserved block");
+    drop(store);
+    let store = Store::open(&dir).unwrap();
+    assert!(store.alloc_producer_id().unwrap() > b, "a restart never hands out an id again");
     fs::remove_dir_all(&dir).unwrap();
 }
 
@@ -579,7 +597,7 @@ async fn checkpoint_captured_before_a_truncation_is_not_written() {
         append(&p, &batch(-1, -1, -1, 1, 100)).await.unwrap();
     }
     let (key, stale, _) = p.capture_checkpoint().unwrap();
-    p.truncate_to(1).unwrap(); // a diverged tail; the new leader's batches are bigger
+    p.truncate_to(1, None).unwrap(); // a diverged tail; the new leader's batches are bigger
     for _ in 0..4 {
         append(&p, &batch(-1, -1, -1, 3, 100)).await.unwrap();
     }
@@ -2196,7 +2214,7 @@ mod replication {
         assert_eq!(reply.diverging, Some((0, 2)), "epoch 0 ended at 2 on the leader");
         let to = truncation_offset(&a.log.lock().unwrap(), reply.diverging.unwrap());
         assert_eq!(to, 2);
-        a.truncate_to(to).unwrap();
+        a.truncate_to(to, None).unwrap();
         assert_eq!(a.log.lock().unwrap().next, 2);
         assert_eq!(a.log.lock().unwrap().epochs, [(0, 0)]);
         // The retried seq 2 lives on at B's offset 2; A must not think it already has seq 2..3.
@@ -2230,7 +2248,7 @@ mod replication {
         let reply = l.note_fetch(&fetch(2, 2, 3, 1)).unwrap_err();
         assert_eq!(reply.diverging, Some((0, 3)));
         let to = truncation_offset(&f.log.lock().unwrap(), reply.diverging.unwrap());
-        f.truncate_to(to).unwrap();
+        f.truncate_to(to, None).unwrap();
         assert_eq!(f.log.lock().unwrap().epochs, [(0, 0)]);
         assert_eq!(load_epochs(&f.dir, 3).unwrap(), [(0, 0)]);
         assert_eq!(l.note_fetch(&fetch(2, 2, 3, 0)), Ok(false), "no divergence any more");
@@ -2246,13 +2264,68 @@ mod replication {
         src.set_state(1, &st(Role::Leader, 0, 0, &[1]), None).unwrap();
         lead(&src, 4).await;
         replicate(&src, &f, 0).await;
-        f.truncate_to(100).unwrap(); // leader's log now starts at 100
+        f.truncate_to(100, None).unwrap(); // leader's log now starts at 100
         let log = f.log.lock().unwrap();
         assert_eq!((log.segs.len(), log.segs[0].base, log.next, log.epochs.len()), (1, 100, 100, 0));
         assert!(log.producers.is_empty());
         drop(log);
         assert_eq!(f.read_upto(100, 1 << 20, true, Upto::End).unwrap().1.len(), 0);
         assert_eq!(f.read_upto(99, 1, true, Upto::End), Err(OFFSET_OUT_OF_RANGE));
+    }
+
+    /// D9: a fetch reply whose second batch is bad still wrote the first one. The next fetch
+    /// reports the log end to the leader, which counts it into the high watermark, so it must
+    /// be fsynced before follower_append returns the error.
+    #[tokio::test]
+    async fn follower_fsyncs_batches_written_before_a_failed_append() {
+        let store = Store::open(&tmpdir("repl-partial-append")).unwrap();
+        store.create_topic("t", 1).unwrap();
+        let st = ReplicaState {
+            role: Role::Follower(1),
+            leader_epoch: 0,
+            partition_epoch: 0,
+            replicas: vec![1, 2],
+            isr: vec![1, 2],
+        };
+        store.set_replica_state("t", 0, 2, &st).unwrap();
+        let good = batch(-1, -1, -1, 1, 100);
+        let mut bad = good.clone();
+        bad[0..8].copy_from_slice(&1i64.to_be_bytes());
+        *bad.last_mut().unwrap() ^= 1; // CRC mismatch
+        let records = Bytes::from([good, bad].concat());
+        let f = ReplicaFetched { hw: 0, leo: 2, records, ..Default::default() };
+        assert!(store.follower_append("t", 0, &f).await.is_err());
+        let (offset, _, _) = store.follower_position("t", 0).unwrap();
+        let synced = store.partition("t", 0).unwrap().log.lock().unwrap().synced;
+        assert_eq!((offset, synced), (1, 1), "reported log end must be fsynced");
+        // A write failure takes the partition offline without fsync: it stops fetching.
+        store.partition("t", 0).unwrap().log.lock().unwrap().offline = true;
+        assert_eq!(store.follower_position("t", 0), None);
+    }
+
+    /// C3: reconcile can make this node leader (new epoch at its log end) between the fetch
+    /// reply and the truncation. Truncating then would cut the leader's log and its new epoch.
+    #[tokio::test]
+    async fn truncation_is_refused_once_no_longer_follower_in_the_fetch_epoch() {
+        let store = Store::open(&tmpdir("repl-trunc-leader")).unwrap();
+        store.create_topic("t", 1).unwrap();
+        let state =
+            |role, e| ReplicaState { role, leader_epoch: e, partition_epoch: e, replicas: vec![1, 2], isr: vec![1, 2] };
+        store.set_replica_state("t", 0, 2, &state(Role::Follower(1), 0)).unwrap();
+        let p = store.partition("t", 0).unwrap();
+        let (_, bytes) = {
+            let src = part("repl-trunc-leader-src", "1");
+            src.set_state(1, &st(Role::Leader, 0, 0, &[1, 2]), None).unwrap();
+            lead(&src, 3).await;
+            src.read_upto(0, 1 << 20, true, Upto::End).unwrap()
+        };
+        let next = p.append_replica(&bytes).unwrap();
+        p.clone().make_durable(next).await;
+        store.set_replica_state("t", 0, 2, &state(Role::Leader, 1)).unwrap(); // now leads epoch 1 at 3
+        let reply = ReplicaFetched { diverging: Some((0, 1)), leo: 1, ..Default::default() };
+        assert_eq!(store.follower_truncate("t", 0, 0, &reply).unwrap(), None);
+        let log = p.log.lock().unwrap();
+        assert_eq!((log.next, log.epochs.clone()), (3, vec![(0, 0), (1, 3)]), "leader log untouched");
     }
 
     /// A cluster partition serves nothing until metadata gives it a role.
@@ -2303,6 +2376,23 @@ mod replication {
         l.note_fetch(&fetch(2, 0, 1, 0)).unwrap();
         lead(&l, 3).await;
         assert_eq!(hw(&l), 1);
+        assert_eq!(l.isr_proposal(Instant::now()), Some((0, 1, vec![1, 2])));
+    }
+
+    /// D8 follow-up, Partition.isReplicaIsrEligible: a fenced broker (also one in controlled
+    /// shutdown) that keeps fetching neither joins the ISR nor holds the high watermark.
+    #[tokio::test]
+    async fn fenced_replica_does_not_hold_the_high_watermark() {
+        let l = part("repl-fenced-joiner", "1");
+        l.set_state(1, &st(Role::Leader, 0, 1, &[1]), None).unwrap();
+        lead(&l, 1).await;
+        l.note_fetch(&fetch(2, 0, 1, 0)).unwrap();
+        l.set_ineligible(&[2]);
+        lead(&l, 3).await;
+        assert_eq!(hw(&l), 4, "fenced joiner ignored");
+        assert_eq!(l.isr_proposal(Instant::now()), None);
+        l.set_ineligible(&[]); // unfenced
+        l.note_fetch(&fetch(2, 0, 4, 0)).unwrap();
         assert_eq!(l.isr_proposal(Instant::now()), Some((0, 1, vec![1, 2])));
     }
 

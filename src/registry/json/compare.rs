@@ -86,6 +86,17 @@ fn display(v: &Value) -> String {
     }
 }
 
+/// A `default` on the property or on what its `$ref` points to (Karapace inlines refs first).
+fn has_default(n: Node) -> bool {
+    n.value.get("default").is_some() || n.resolve().is_ok_and(|n| n.value.get("default").is_some())
+}
+
+/// `y` is a whole multiple of `x`, allowing for float rounding (0.3 of 0.1).
+fn multiple_of(y: f64, x: f64) -> bool {
+    let q = y / x;
+    (q - q.round()).abs() <= 1e-9 * q.abs().max(1.0)
+}
+
 fn strings(v: &Value) -> BTreeSet<&str> {
     v.as_array().into_iter().flatten().filter_map(Value::as_str).collect()
 }
@@ -248,7 +259,10 @@ impl<'a> Comparison<'a> {
                 );
             } else if key != "pattern" {
                 let upper = key.starts_with("max") || key == "exclusiveMaximum";
-                let number = |v: &Value| v.as_f64().or_else(|| v.as_bool().map(u8::from).map(f64::from));
+                // Draft-4 boolean exclusiveMaximum/Minimum: Karapace compares them as numbers,
+                // which is backwards. Never flagged (flagging false -> true would reject what
+                // Karapace accepts).
+                let number = |v: &Value| v.as_f64();
                 if let (Some(x), Some(y)) = (number(new), number(old))
                     && (if upper { x < y } else { x > y })
                 {
@@ -287,7 +301,7 @@ impl<'a> Comparison<'a> {
                     Some(y) if x > y => {
                         self.issue(path, "multiple_expanded", format!("Multiple must not increase ({x} > {y})"))
                     }
-                    Some(y) if x != y && y % x != 0.0 => self.issue(
+                    Some(y) if x != y && !multiple_of(y, x) => self.issue(
                         path,
                         "multiple_changed",
                         format!("{x} must be an integer multiple of {y} ({y} % {x} = 0)"),
@@ -318,7 +332,7 @@ impl<'a> Comparison<'a> {
                 // Karapace's checks for closed readers and empty schemas.
                 if !r.open()
                     || value.as_object().is_some_and(|obj| obj.is_empty())
-                    || required.contains(name.as_str()) && value.get("default").is_none()
+                    || required.contains(name.as_str()) && !has_default(r.child(value))
                 {
                     restricted.push(name.as_str());
                 }
@@ -344,7 +358,7 @@ impl<'a> Comparison<'a> {
             self.issue(&properties, "property_added_to_open_content_model", message);
         }
         for name in required.difference(&was_required) {
-            if rp[*name].get("default").is_some() {
+            if has_default(r.child(&rp[*name])) {
                 continue;
             }
             if wp.get(*name).is_some() {

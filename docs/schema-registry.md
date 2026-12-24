@@ -212,7 +212,7 @@ For REST imports, set `{"mode":"IMPORT"}` with `PUT /mode` on an empty registry 
 `PUT /mode/{subject}` on an empty subject. Include the original positive `id` and
 `version` in each registration. Import dependencies first. Switch back to READWRITE
 when done. READONLY blocks data and configuration writes. Subject settings override
-global settings.
+global settings; `DELETE /config/{subject}` and `DELETE /mode/{subject}` remove them.
 
 ## Storage and limits
 

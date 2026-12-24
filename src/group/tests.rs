@@ -505,6 +505,31 @@ async fn offset_commit_validation() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// G2: validation and the write are one step (Kafka runs both in one coordinator event). A
+/// commit validated just before a rebalance completed, and queued behind another write, must
+/// not land afterwards with the old generation.
+#[tokio::test(start_paused = true)]
+async fn offset_commit_is_revalidated_when_written() {
+    let dir = tmpdir("commit-race");
+    let b = broker(&dir);
+    b.store.create_topic("t", 1).unwrap();
+    let (l, _f, g) = two_stable(&b).await;
+    let (b2, l2) = (b.clone(), l.clone());
+    let late = tokio::spawn(async move { commit_code(&b2, commit(&l2, g, "t", 0, None), 9).await });
+    b.groups
+        .offsets
+        .with_log_held(G, async {
+            for _ in 0..10 {
+                tokio::task::yield_now().await; // validated, now waiting for the log
+            }
+            b.groups.groups.lock().unwrap().classic.get_mut(G).unwrap().generation += 1; // rebalanced
+        })
+        .await;
+    let code = late.await.unwrap();
+    assert_eq!(code, ILLEGAL_GENERATION);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// testFetchOffsetsWithUnknownGroup / testFetchAllOffsetsWithUnknownGroup (offsets read as -1,
 /// no error), testDeleteGroupsWithUnknownGroup / NonEmptyGroup, LeaveGroup unknown group/member.
 #[tokio::test(start_paused = true)]

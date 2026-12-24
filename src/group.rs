@@ -152,36 +152,32 @@ pub struct Coordinator {
 /// writer holds the log, so records land in the order their snapshots were taken.
 async fn store(groups: &Groups, offsets: &Offsets, group: String) -> Result<(), i16> {
     let mut generation = None;
-    let res = offsets
-        .store_with(&group, || {
-            let mut gs = groups.lock().unwrap();
-            if let Some(g) = gs.classic.get_mut(&group) {
-                g.queued = false;
-                let (gen_id, meta) = g.take_store()?;
-                generation = Some(gen_id);
-                return Some(Meta::Classic(meta));
-            }
-            let snapshot = gs.consumer.get_mut(&group)?.take_snapshot()?;
-            Some(Meta::Consumer(snapshot))
-        })
-        .await;
+    let snapshot = || {
+        let mut gs = groups.lock().unwrap();
+        if let Some(g) = gs.classic.get_mut(&group) {
+            g.queued = false;
+            let (gen_id, meta) = g.take_store()?;
+            generation = Some(gen_id);
+            return Some(Meta::Classic(meta));
+        }
+        let snapshot = gs.consumer.get_mut(&group)?.take_snapshot()?;
+        Some(Meta::Consumer(snapshot))
+    };
+    // Not durable: dirty again before the log is released, so a heartbeat queued behind this
+    // write (whose change was in the snapshot) writes it again instead of answering at once.
+    let failed = || {
+        if let Some(g) = groups.lock().unwrap().consumer.get_mut(&group) {
+            g.dirty = true;
+        }
+    };
+    let res = offsets.store_with(&group, snapshot, failed).await;
     if let Err(e) = &res {
         tracing::warn!("group {group}: storing its metadata failed: {e}");
     }
-    let mut gs = groups.lock().unwrap();
-    match generation {
-        Some(gen_id) => {
-            if let Some(g) = gs.classic.get_mut(&group) {
-                g.stored(gen_id, res.is_ok(), Instant::now());
-            }
-        }
-        // Not durable: the next write of the group retries it.
-        None if res.is_err() => {
-            if let Some(g) = gs.consumer.get_mut(&group) {
-                g.dirty = true;
-            }
-        }
-        None => {}
+    if let Some(gen_id) = generation
+        && let Some(g) = groups.lock().unwrap().classic.get_mut(&group)
+    {
+        g.stored(gen_id, res.is_ok(), Instant::now());
     }
     // Kafka maps a failed append to NOT_COORDINATOR (appendGroupMetadataErrorToResponseError).
     res.map(|_| ()).map_err(|_| NOT_COORDINATOR)
@@ -794,12 +790,34 @@ pub async fn offset_commit(b: &Broker, r: OffsetCommitRequest, v: i16) -> Offset
             .collect();
         topics.push(OffsetCommitResponseTopic::default().with_name(t.name).with_partitions(parts));
     }
-    if !entries.is_empty()
-        && let Err(e) = b.groups.offsets.commit(&group, entries).await
-    {
-        tracing::error!("persist offsets for group {group}: {e}");
+    if !entries.is_empty() {
+        // Checked again with the offsets log held: a rebalance that completed while this
+        // commit waited for the log must refuse it (Kafka validates and writes in one event).
+        let recheck = |entries: &[(String, i32, Committed)]| {
+            let groups = b.groups.groups.lock().unwrap();
+            if let Some(g) = groups.consumer.get(&group) {
+                if let Some(m) = g.validate_commit(&r.member_id, epoch, v)? {
+                    for (_, p, c) in entries {
+                        ConsumerGroup::partition_ok(m, epoch, c.topic_id, *p)?;
+                    }
+                }
+                Ok(())
+            } else if let Some(g) = groups.classic.get(&group) {
+                g.validate_commit(&r.member_id, r.group_instance_id.as_deref(), epoch)
+            } else {
+                Ok(()) // deleted meanwhile: a commit recreates it, as before
+            }
+        };
+        let code = match b.groups.offsets.commit_if(&group, entries, recheck).await {
+            Ok(Ok(())) => 0,
+            Ok(Err(code)) => code,
+            Err(e) => {
+                tracing::error!("persist offsets for group {group}: {e}");
+                NOT_COORDINATOR // Kafka maps a storage error on commit to this
+            }
+        };
         for p in topics.iter_mut().flat_map(|t| t.partitions.iter_mut()).filter(|p| p.error_code == 0) {
-            p.error_code = NOT_COORDINATOR; // Kafka maps a storage error on commit to this
+            p.error_code = code;
         }
     }
     OffsetCommitResponse::default().with_topics(topics)
