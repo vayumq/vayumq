@@ -102,6 +102,8 @@ All notable changes to VayuMQ are listed here. The format follows
   process could commit offsets again. The change is now written before the JoinGroup is answered.
 - Scheduler: after the wall clock stepped back, a scheduled record that was read but not yet
   delivered could be deleted by log cleanup and lost on a crash. Cleanup now keeps it.
+- Schema Registry: JSON Schema compatibility ignored `enum` and `const` when `type` was also set,
+  so removing an enum value from a typed field passed BACKWARD. They are now compared for every type.
 
 ## [0.4.0] - 2026-12-20
 

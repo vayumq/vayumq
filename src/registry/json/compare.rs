@@ -183,9 +183,9 @@ impl<'a> Comparison<'a> {
         let (a, b) = (r.kind(), w.kind());
         match (a, b) {
             ("integer" | "number", "integer" | "number") => self.numeric(r, w, path),
-            ("anyOf" | "oneOf" | "allOf", _) | (_, "anyOf" | "oneOf" | "allOf") => self.combined(r, w, path),
+            ("anyOf" | "oneOf" | "allOf", _) | (_, "anyOf" | "oneOf" | "allOf") => return self.combined(r, w, path),
             _ if (a == "object" || r.value == true) && (b == "object" || w.value == true) => self.object(r, w, path),
-            _ if a != b => self.mismatch(path, a, b),
+            _ if a != b => return self.mismatch(path, a, b),
             ("not", _) => self.compare(r.child(r.get("not")), w.child(w.get("not")), &format!("{path}/not")),
             ("string", _) => self.assertions(
                 r,
@@ -194,25 +194,37 @@ impl<'a> Comparison<'a> {
                 &[("maxLength", "max_length"), ("minLength", "min_length"), ("pattern", "pattern")],
             ),
             ("array", _) => self.array(r, w, path),
-            ("enum", _) => {
-                let removed = w
-                    .get("enum")
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .filter(|v| !r.get("enum").as_array().is_some_and(|values| values.contains(v)))
-                    .map(display)
-                    .collect::<Vec<_>>();
-                if !removed.is_empty() {
-                    self.issue(
-                        &format!("{path}/enum"),
-                        "enum_array_narrowed",
-                        format!("some of enum options are no longer valid {}", removed.join(", ")),
-                    );
-                }
-            }
-            // Boolean schemas compare with each other, including true vs false.
+            // Boolean schemas compare with each other, including true vs false. Enums below.
             _ => {}
+        }
+        self.enumerated(r, w, path);
+    }
+
+    // enum and const restrict values whatever the type, so they are compared next to it (Karapace
+    // only compares enum without type). A const is a one-value enum.
+    fn enumerated(&mut self, r: Node, w: Node, path: &str) {
+        fn values(n: Node<'_>) -> Option<Vec<&Value>> {
+            match (n.value.get("const"), n.get("enum").as_array()) {
+                (Some(c), _) => Some(vec![c]),
+                (None, Some(e)) => Some(e.iter().collect()),
+                (None, None) => None,
+            }
+        }
+        // JSON Schema compares numbers by value: 1 and 1.0 are the same.
+        let same = |x: &Value, y: &Value| x == y || x.is_number() && y.is_number() && x.as_f64() == y.as_f64();
+        let Some(allowed) = values(r) else { return };
+        let path = &format!("{path}/enum");
+        let Some(produced) = values(w) else {
+            return self.issue(path, "enum_array_added", "Introduced incompatible assertion enum with value None");
+        };
+        let removed: Vec<String> =
+            produced.into_iter().filter(|v| !allowed.iter().any(|a| same(a, v))).map(display).collect();
+        if !removed.is_empty() {
+            self.issue(
+                path,
+                "enum_array_narrowed",
+                format!("some of enum options are no longer valid {}", removed.join(", ")),
+            );
         }
     }
 

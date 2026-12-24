@@ -534,3 +534,32 @@ fn pattern_scans_count_toward_the_limit() {
     let err = request(db, Method::POST, PATH, body(reader)).unwrap_err();
     assert!(err.message.contains("comparison limit exceeded"), "{err:?}");
 }
+
+// enum and const narrow a typed schema too: the reader must accept every value the writer can
+// produce, whatever the type keyword says.
+#[test]
+fn enum_and_const_with_type() {
+    for (writer, reader, ok) in [
+        (json!({"type":"string","enum":["A","B"]}), json!({"type":"string","enum":["A"]}), false),
+        (json!({"type":"string","enum":["A"]}), json!({"type":"string","enum":["A","B"]}), true),
+        (json!({"type":"string"}), json!({"type":"string","enum":["A"]}), false),
+        (json!({"type":"string","enum":["A"]}), json!({"type":"string"}), true),
+        (json!({"type":"string","const":"A"}), json!({"type":"string","const":"B"}), false),
+        (json!({"type":"string","const":"A"}), json!({"type":"string","enum":["A","B"]}), true),
+        (json!({"type":"string","enum":["A","B"]}), json!({"type":"string","const":"A"}), false),
+        (json!({"type":"integer","enum":[1,2]}), json!({"type":"number","enum":[1.0,2]}), true),
+        (json!({"type":"integer","enum":[1,2]}), json!({"type":"integer","enum":[2]}), false),
+        (json!({"type":"array","enum":[[1]]}), json!({"type":"array","enum":[[2]]}), false),
+        (json!({"const":"A"}), json!({"const":"B"}), false),
+        (
+            json!({"type":"object","properties":{"s":{"type":"string","enum":["NEW","PAID","VOID"]}}}),
+            json!({"type":"object","properties":{"s":{"type":"string","enum":["NEW","PAID"]}}}),
+            false,
+        ),
+    ] {
+        let db = &mut Store::default();
+        post(db, PATH, body(writer.clone()));
+        let got = request(db, Method::POST, PATH, body(reader.clone()));
+        assert_eq!(got.is_ok(), ok, "{writer} -> {reader}: {got:?}");
+    }
+}
