@@ -39,6 +39,9 @@ Measured on one 8-core laptop, median of 3 interleaved runs:
 
 ### Changed
 
+- Dependencies updated (apache-avro 0.23, rmcp 3.15, hyper-rustls 0.27.11, tracing, libc). Schema
+  Registry and HTTP Proxy now refuse an Avro decimal given as an empty string.
+
 - `vayu --tls` without `--ca` now trusts the public CAs (webpki-roots) instead of failing.
 - The web console no longer runs inside the broker (0.6). It is being rewritten as a separate
   program (vayumq/console). `vayu start --console`, `--console-allow-writes`,

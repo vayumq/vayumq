@@ -18,7 +18,7 @@ twox-hash = { version = "2", default-features = false, features = ["xxhash32"] }
 snap = "1"
 zstd = "0.14"
 anyhow = "1"
-apache-avro = { version = "0.22", default-features = false }
+apache-avro = { version = "0.23", default-features = false }
 percent-encoding = "2"
 bytes = "1"
 clap = { version = "4", features = ["derive", "env"] }

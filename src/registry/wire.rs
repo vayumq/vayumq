@@ -165,7 +165,9 @@ fn to_avro(s: &Schema, names: &NamesRef, v: &Value) -> Result<A, String> {
         Schema::String => A::String(v.as_str().ok_or_else(bad)?.to_owned()),
         Schema::Uuid(_) => A::Uuid(v.as_str().and_then(|s| s.parse().ok()).ok_or_else(bad)?),
         Schema::Bytes => A::Bytes(latin1(v.as_str().ok_or_else(bad)?)?),
-        Schema::Decimal(_) => A::Decimal(latin1(v.as_str().ok_or_else(bad)?)?.into()),
+        Schema::Decimal(_) => {
+            A::Decimal(apache_avro::Decimal::new(latin1(v.as_str().ok_or_else(bad)?)?).map_err(|e| e.to_string())?)
+        }
         Schema::Fixed(f) => {
             let b = latin1(v.as_str().ok_or_else(bad)?)?;
             if b.len() != f.size {
@@ -271,5 +273,16 @@ mod tests {
         assert!(super::indexes(&mut &[2u8][..]).is_err());
         assert_eq!(super::header(&[0, 0, 0, 0, 5, 1]), Some((5, &[1u8][..])));
         assert_eq!(super::header(&[1, 0, 0, 0, 5]), None);
+    }
+
+    #[test]
+    fn decimal_json_round_trip() {
+        let s = apache_avro::Schema::parse_str(r#"{"type":"bytes","logicalType":"decimal","precision":6,"scale":2}"#)
+            .unwrap();
+        let names = Default::default();
+        let v = serde_json::json!("\u{0}\u{ff}");
+        let a = super::to_avro(&s, &names, &v).unwrap();
+        assert_eq!(super::from_avro(a), v);
+        assert!(super::to_avro(&s, &names, &serde_json::json!("")).is_err());
     }
 }
