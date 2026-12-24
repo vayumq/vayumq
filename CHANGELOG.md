@@ -104,6 +104,9 @@ All notable changes to VayuMQ are listed here. The format follows
   delivered could be deleted by log cleanup and lost on a crash. Cleanup now keeps it.
 - Schema Registry: JSON Schema compatibility ignored `enum` and `const` when `type` was also set,
   so removing an enum value from a typed field passed BACKWARD. They are now compared for every type.
+- HTTP Proxy: nothing limited how many consumer instances a client could create, and each
+  subscribed one is a group member. A proxy now holds at most 10,000 instances, 1,000 per user,
+  and answers 429 past that.
 
 ## [0.4.0] - 2026-12-20
 

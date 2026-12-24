@@ -98,7 +98,8 @@ other. `topic_pattern` subscribes by regular expression instead of `topics`.
 Other instance endpoints: `GET .../subscription`, `DELETE .../subscription` (leave the group),
 `POST/GET .../assignments` (read fixed partitions without group membership), `POST .../positions`
 (seek), `POST .../positions/beginning` and `.../positions/end`, and `GET .../offsets` (committed
-offsets). An instance unused for 5 minutes leaves its group and is deleted.
+offsets). An instance unused for 5 minutes leaves its group and is deleted. A proxy holds at most 10,000
+instances, 1,000 per user; past that, creating one answers 429 (error code 42901).
 
 ## Metadata
 

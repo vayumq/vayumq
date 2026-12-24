@@ -22,6 +22,10 @@ use crate::client;
 
 const IDLE: Duration = Duration::from_secs(300);
 const MAX_WAIT: Duration = Duration::from_secs(30);
+/// Consumer instances per user and per proxy. Each subscribed one is a group member with its own
+/// heartbeat task, so without a cap one client could grow the broker and its groups without bound.
+const MAX_PER_PRINCIPAL: usize = 1_000;
+const MAX_INSTANCES: usize = 10_000;
 
 type Tp = (String, i32);
 
@@ -742,6 +746,21 @@ impl Proxy {
         if m.contains_key(&key) {
             return Err(Error::new(409, 40902, format!("Consumer {name} already exists")));
         }
+        let principal = &caller.kafka.principal;
+        let full = if m.len() >= MAX_INSTANCES {
+            Some(format!("this proxy has {MAX_INSTANCES} consumer instances"))
+        } else if m.values().filter(|c| &c.kafka.principal == principal).count() >= MAX_PER_PRINCIPAL {
+            Some(format!("{principal} has {MAX_PER_PRINCIPAL} consumer instances"))
+        } else {
+            None
+        };
+        if let Some(why) = full {
+            return Err(Error::new(
+                429,
+                42901,
+                format!("Too many consumer instances: {why}. Delete unused ones first"),
+            ));
+        }
         m.insert(
             key,
             Arc::new(Consumer {
@@ -877,6 +896,41 @@ mod tests {
             assert_eq!(status, 200, "{topic}: {:.300}", out["offsets"][0]);
             assert_eq!(out["offsets"][2999]["offset"], 2999);
         }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    // Instances are capped per user and per proxy; the next create gets 429 until one goes.
+    #[tokio::test]
+    async fn instance_limits() {
+        let (p, caller, dir) = proxy("limits");
+        let user = |i: usize| Caller {
+            kafka: Arc::new(Kafka {
+                b: caller.kafka.b.clone(),
+                sec: caller.kafka.sec.clone(),
+                principal: format!("User:u{i}"),
+                ip: caller.kafka.ip,
+                slots: Default::default(),
+            }),
+            host: caller.host.clone(),
+        };
+        let create = |c: &Caller| p.create(c, "g", &json!({})).map(|r| r.0).map_err(|e| e.status);
+        for _ in 0..MAX_PER_PRINCIPAL {
+            create(&caller).unwrap();
+        }
+        assert_eq!(create(&caller), Err(429));
+        for i in 1..MAX_INSTANCES / MAX_PER_PRINCIPAL {
+            let u = user(i);
+            for _ in 0..MAX_PER_PRINCIPAL {
+                create(&u).unwrap();
+            }
+        }
+        let late = user(0);
+        assert_eq!(create(&late), Err(429), "the proxy is full");
+        let mut m = p.consumers.0.lock().unwrap();
+        let key = m.iter().find(|(_, c)| c.kafka.principal == caller.kafka.principal).unwrap().0.clone();
+        m.remove(&key);
+        drop(m);
+        assert_eq!(create(&late), Ok(200));
         let _ = std::fs::remove_dir_all(dir);
     }
 }
