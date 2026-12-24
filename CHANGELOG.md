@@ -140,6 +140,8 @@ All notable changes to VayuMQ are listed here. The format follows
   find nothing to write and answer with state that was not durable. It is now marked before.
 - HTTP Proxy: after about 2 billion keyless records, a produce request with more than one
   keyless record could pick a negative partition and drop the request.
+- Schema Registry: `DELETE /mode/{subject}` answered 405, so a subject's mode could only be
+  overwritten. It now removes the subject's mode and answers the global one, as Karapace does.
 
 ## [0.4.0] - 2026-12-20
 

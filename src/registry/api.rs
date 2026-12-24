@@ -221,6 +221,13 @@ impl Request {
                     Change::put(db.mode.key("MODE", s), json!({"subject":subject,"mode":mode})),
                 ))
             }
+            // Karapace mode.py `mode_delete_subject`: 40401 when there is no override.
+            ("mode", &Method::DELETE) if !global => {
+                if db.mode.get(s).is_none() {
+                    return Err(Error::new(40401, format!("Subject '{s}' not found.")));
+                }
+                Ok(write(json!({"mode":db.mode("")}), Change::remove(db.mode.key("MODE", s))))
+            }
             _ => Err(Error::new(405, "Method not allowed")),
         }
     }
