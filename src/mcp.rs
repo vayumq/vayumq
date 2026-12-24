@@ -17,6 +17,9 @@
 
 mod audit;
 mod diagnose;
+mod ops;
+mod remote;
+mod settings;
 
 use std::collections::{BTreeMap, HashMap};
 use std::future::Future;
@@ -35,8 +38,8 @@ use serde_json::{Map, Value, json};
 
 use crate::audit::{Audit, ToolCall};
 use crate::client;
-use crate::console::remote::{Meta, PartMeta, Remote, TopicMeta};
-use crate::console::settings::{ClusterCfg, Masker};
+use remote::{Meta, PartMeta, Remote, TopicMeta};
+use settings::{ClusterCfg, Masker};
 
 const CALL_TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_RECORDS: usize = 500;
@@ -79,7 +82,7 @@ impl Opts {
     /// `config`: the console settings file (missing = no masking rules).
     fn new(allow_writes: bool, audit_log: Option<&Path>, config: &Path) -> Result<Opts> {
         let audit = audit_log.map(Audit::file).transpose()?.map(Arc::new);
-        let mask = Masker::new(&crate::console::settings::load(config)?.masks)?;
+        let mask = Masker::new(&settings::load(config)?.masks)?;
         if let Some(path) = audit_log {
             tracing::info!("MCP audit log: {}", path.display());
         }
@@ -90,7 +93,7 @@ impl Opts {
 /// stdio transport (default): the agent launches `vayu mcp` and talks JSON-RPC on stdin/stdout.
 /// Nothing else may be written to stdout. With `--http ADDR`, Streamable HTTP instead.
 pub async fn run(bootstrap: &str, a: Mcp) -> Result<()> {
-    let config = a.config.clone().unwrap_or_else(crate::console::default_config_path);
+    let config = a.config.clone().unwrap_or_else(settings::default_path);
     let opts = Opts::new(a.allow_writes, a.audit_log.as_deref(), &config)?;
     let sec = client::security();
     if let Some(addr) = &a.http {
@@ -281,7 +284,7 @@ fn error(status: u16, msg: &str) -> Response {
 pub struct Vayu {
     bootstrap: Arc<str>,
     allow_writes: bool,
-    /// The console's client for any Kafka-compatible cluster: one connection per broker, each
+    /// The client for any Kafka-compatible cluster: one connection per broker, each
     /// request sent to the partition leader or group coordinator it is for.
     remote: Arc<Remote>,
     mask: Masker,
@@ -486,7 +489,7 @@ pub struct ResetArgs {
     dry_run: Option<bool>,
 }
 
-/// Search arguments as the console's message query (ops::ScanOpts / ops::Filter).
+/// Search arguments as a message query (ops::ScanOpts / ops::Filter).
 fn search_query(a: &SearchArgs) -> Result<HashMap<String, String>, String> {
     if a.text.as_deref().is_none_or(str::is_empty)
         && a.json_path.as_deref().is_none_or(str::is_empty)
@@ -519,7 +522,7 @@ fn search_query(a: &SearchArgs) -> Result<HashMap<String, String>, String> {
     Ok(q)
 }
 
-/// Reset arguments as the console's reset body (ops::ResetTo / ops::reset_scope).
+/// Reset arguments as a reset body (ops::ResetTo / ops::reset_scope).
 fn reset_body(a: &ResetArgs) -> Value {
     json!({"to": a.to, "offset": a.offset, "by": a.by, "at": a.at_ms, "topic": a.topic, "partitions": a.partitions})
 }

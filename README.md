@@ -103,7 +103,7 @@ Its README covers TLS, SASL, metrics and upgrades.
 - **Kafka Connect and MirrorMaker 2** run against a 3-node cluster in the test suite, with a
   broker killed and the worker restarted mid-run, and every record checked at the other end.
 - **Console.** Topics, a message browser, consumer lag, offset resets and ACLs, for VayuMQ,
-  Apache Kafka and Redpanda. It runs as its own program, not inside the broker. [Guide](https://vayumq.github.io/guides/console/)
+  Apache Kafka and Redpanda. It runs as its own program, `vayu-console`: [vayumq/console](https://github.com/vayumq/console).
 - **Clustering.** A Raft metadata quorum with Kafka-style replication, mutual TLS between nodes,
   and adding or removing nodes online. Leaders serve clients only while they hold a
   [heartbeat lease](docs/replication.md#client-read-and-write-leases), so a paused or cut-off

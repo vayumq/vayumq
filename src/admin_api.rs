@@ -30,9 +30,9 @@ use hyper_util::rt::{TokioExecutor, TokioIo};
 use hyper_util::server::conn::auto::Builder;
 use serde_json::{Value, json};
 
-use crate::auth::{Security, acl};
+use crate::auth::{Security, acl, http};
 use crate::server::Broker;
-use crate::{client, console, metrics, schedule};
+use crate::{client, metrics, schedule};
 
 /// Samples kept for charts (1/s).
 const HISTORY: usize = 300;
@@ -131,11 +131,11 @@ impl Admin {
         let error = |s: StatusCode, m: &str| json(s, json!({"error": m}));
         let host = headers.get(header::HOST).and_then(|v| v.to_str().ok()).unwrap_or("");
         let origin = headers.get(header::ORIGIN).map(|v| v.to_str().unwrap_or("invalid"));
-        if (!self.public && !console::host_ok(host)) || !console::origin_ok(origin, host, self.public) {
+        if (!self.public && !http::host_ok(host)) || !http::origin_ok(origin, host, self.public) {
             return error(StatusCode::FORBIDDEN, "Host or Origin not allowed");
         }
         let principal = if !self.insecure_no_auth && (self.public || self.sec.has_users()) {
-            match console::basic_login(headers, ip, &self.sec).await {
+            match http::basic_login(headers, ip, &self.sec).await {
                 Some(u) => format!("User:{u}"),
                 None => return error(StatusCode::UNAUTHORIZED, "HTTP Basic login required"),
             }

@@ -40,6 +40,8 @@ All notable changes to VayuMQ are listed here. The format follows
   decoded schema records went with the in-broker console.
   Helm: `admin.enabled` and `admin.insecureNoAuth`
   replace `console.*`, and the ServiceMonitor scrapes the `admin` port.
+- `vayu console` is gone: the console is now `vayu-console` ([vayumq/console](https://github.com/vayumq/console)).
+  `vayu console` prints where it went and exits 1.
 - The Helm chart moved to its own repo, vayumq/helm-charts (0.6), with its history.
 - MCP no longer runs inside the broker (0.6). `vayu start --mcp`, `--mcp-allow-writes`,
   `--mcp-audit-log` and `VAYUMQ_MCP_AUDIT_LOG` are gone and `vayu start` refuses them. Run

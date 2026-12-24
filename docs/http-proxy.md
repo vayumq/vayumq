@@ -121,7 +121,7 @@ Prometheus `/metrics` on the admin API (`vayu start --admin`) has `vayu_http_pro
 
 ## Limits
 
-- No v3 API (cluster administration over HTTP); use the Kafka admin API or the console.
+- No v3 API (cluster administration over HTTP); use the Kafka admin API or [VayuMQ Console](https://github.com/vayumq/console).
 - Requests from one user to one broker share one internal connection and run in order.
 - Consumer instances live in the broker's memory. After a broker restart, create them again;
   committed offsets are kept in the group.

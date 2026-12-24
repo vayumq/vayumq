@@ -39,7 +39,7 @@ body:
     id: env
     attributes:
       label: How VayuMQ runs
-      description: OS / Docker image, listeners (PLAINTEXT, SASL_SSL, ...), console or MCP enabled
+      description: OS / Docker image, listeners (PLAINTEXT, SASL_SSL, ...), admin API or MCP enabled
   - type: textarea
     id: logs
     attributes:

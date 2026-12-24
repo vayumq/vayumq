@@ -53,7 +53,7 @@ const CAPS: &[(ApiKey, i16)] = &[
     (ApiKey::DescribeUserScramCredentials, 0),
     (ApiKey::AlterUserScramCredentials, 0),
     (ApiKey::DescribeClientQuotas, 1),
-    // Standalone console (`vayu console`): admin views and edits of any Kafka-compatible cluster.
+    // VayuMQ Console (`vayu-console`): admin views and edits of any Kafka-compatible cluster.
     (ApiKey::FindCoordinator, 4),
     (ApiKey::OffsetCommit, 9), // 9: commits by KIP-848 members (HTTP Proxy)
     (ApiKey::DeleteGroups, 2),

@@ -15,7 +15,6 @@ mod banner_art;
 mod bench;
 mod cli;
 mod cluster;
-mod console;
 mod coord_log;
 mod data;
 mod group;
@@ -33,7 +32,7 @@ mod txn;
 use std::sync::Arc;
 
 use clap::{Parser, Subcommand};
-/// The Kafka client (crates/vayumq-client), as `crate::client` for the CLI, console, MCP and tests.
+/// The Kafka client (crates/vayumq-client), as `crate::client` for the CLI, MCP and tests.
 use vayumq_client as client;
 
 /// VayuMQ - Kafka-compatible streaming. One binary: broker, CLI and benchmark.
@@ -45,8 +44,7 @@ use vayumq_client as client;
     after_help = "© 2026 Cubiconix Technologies Private Limited · AGPL-3.0 · https://vayumq.com"
 )]
 struct Cli {
-    /// Broker to connect to (client commands; default localhost:9092). `vayu console` takes it
-    /// several times, one cluster each: [NAME=]host:port[,host:port...]
+    /// Broker to connect to (client commands; default localhost:9092)
     #[arg(short, long, global = true, visible_alias = "bootstrap-server", env = "VAYU_BOOTSTRAP", action = clap::ArgAction::Append)]
     bootstrap: Vec<String>,
     #[command(flatten)]
@@ -70,8 +68,6 @@ enum Cmd {
     Mcp(mcp::Mcp),
     /// Load-test any Kafka-compatible broker: throughput and latency percentiles
     Bench(bench::Bench),
-    /// Web console for any Kafka-compatible cluster (Apache Kafka, Redpanda, VayuMQ)
-    Console(ConsoleCmd),
     /// Add, list and delete SASL/SCRAM users
     #[command(subcommand)]
     User(auth::cli::User),
@@ -84,6 +80,12 @@ enum Cmd {
     /// Removed in 0.6 (CDC runs as vayu-connect); kept only to refuse it with that hint
     #[command(hide = true)]
     Cdc {
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<String>,
+    },
+    /// Removed in 0.6 (the console runs as vayu-console); kept only to refuse it with that hint
+    #[command(hide = true)]
+    Console {
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         args: Vec<String>,
     },
@@ -322,33 +324,6 @@ fn cluster_tls(s: &Start, sec: &Arc<auth::Security>) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// `vayu console`: the web console on its own, for clusters it reaches over the Kafka protocol.
-/// Clusters come from --bootstrap (with the global --tls/--ca/--sasl-mechanism/--username flags
-/// and VAYU_PASSWORD) and from the settings file, where the Settings page saves them.
-#[derive(clap::Args)]
-struct ConsoleCmd {
-    /// Address to serve the console on
-    #[arg(long, env = "VAYU_CONSOLE_LISTEN", default_value = "127.0.0.1:9080")]
-    listen: String,
-    /// Settings file: clusters and masking rules, saved with mode 600
-    /// (default ~/.config/vayu/console.toml). Login users live next to it (users.json, see
-    /// `vayu user add NAME --data-dir DIR`); once one exists the console asks for a login
-    #[arg(long, value_name = "PATH", env = "VAYU_CONSOLE_CONFIG")]
-    config: Option<std::path::PathBuf>,
-    /// Let the console change the --bootstrap clusters (create topics, produce, reset offsets, ...)
-    #[arg(long)]
-    allow_writes: bool,
-    /// TLS certificate (PEM) to serve the console over HTTPS (needed on a non-loopback --listen)
-    #[arg(long, requires = "ssl_key")]
-    ssl_cert: Option<String>,
-    /// TLS private key (PEM)
-    #[arg(long, requires = "ssl_cert")]
-    ssl_key: Option<String>,
-    /// Serve without login or TLS on any address (trusted networks only)
-    #[arg(long)]
-    insecure_no_auth: bool,
-}
-
 /// Startup banner: the logo when stderr is a terminal (without colours under NO_COLOR), where
 /// the broker listens and where to find the community. Plain text when piped or logged.
 /// `leader`, or `rack-aware` (also given as Kafka's class name).
@@ -436,7 +411,7 @@ async fn announce_ready(addrs: Vec<String>, kafka_port: i32) {
 async fn main() -> anyhow::Result<()> {
     let cli = Cli::parse();
     let b = cli.bootstrap.first().map_or("localhost:9092", String::as_str);
-    if !matches!(cli.cmd, Cmd::Start(_) | Cmd::Console(_)) {
+    if !matches!(cli.cmd, Cmd::Start(_)) {
         client::set_security(&cli.security)?;
     }
     match cli.cmd {
@@ -446,11 +421,11 @@ async fn main() -> anyhow::Result<()> {
         Cmd::Consume(c) => cli::consume(b, c).await,
         Cmd::Mcp(m) => mcp::run(b, m).await,
         Cmd::Bench(x) => bench::run(b, x).await,
-        Cmd::Console(c) => console_cmd(c, &cli.bootstrap, &cli.security).await,
         Cmd::User(u) => auth::cli::user(b, u).await,
         Cmd::Acl(a) => auth::cli::acl(b, a).await,
         Cmd::Cluster(c) => cluster::cli::run(b, c).await,
         Cmd::Cdc { .. } => anyhow::bail!(CDC_MOVED),
+        Cmd::Console { .. } => anyhow::bail!(CONSOLE_MOVED),
         Cmd::Version => {
             println!("vayu {}", env!("CARGO_PKG_VERSION"));
             Ok(())
@@ -687,47 +662,8 @@ async fn stop(broker: &server::Broker) -> anyhow::Result<()> {
     std::process::exit(0)
 }
 
-async fn console_cmd(c: ConsoleCmd, bootstrap: &[String], security: &client::SecurityArgs) -> anyhow::Result<()> {
-    tracing_subscriber::fmt()
-        .with_env_filter(tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()))
-        .with_ansi(std::io::IsTerminal::is_terminal(&std::io::stdout()))
-        .init();
-    let config = c.config.unwrap_or_else(console::default_config_path);
-    let mut extra: Vec<console::ClusterCfg> = vec![];
-    for (i, b) in bootstrap.iter().enumerate() {
-        let (name, servers) = match b.split_once('=') {
-            Some((n, s)) => (n.trim().to_string(), s.trim().to_string()),
-            None => (b.trim().to_string(), b.trim().to_string()),
-        };
-        let mut id: String =
-            name.to_lowercase().chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '-' }).collect();
-        id = format!("cli-{}", id.trim_matches('-'));
-        if extra.iter().any(|x| x.id == id) {
-            id = format!("{id}-{i}");
-        }
-        extra.push(console::ClusterCfg {
-            id,
-            name,
-            bootstrap: servers,
-            tls: security.tls || security.ca.is_some(),
-            ca: security.ca.clone(),
-            sasl_mechanism: security.sasl_mechanism.as_ref().map(|m| m.to_ascii_uppercase()),
-            username: security.username.clone(),
-            password: security.password.clone(),
-            password_env: None,
-            writes: c.allow_writes,
-        });
-    }
-    let users_dir = config.parent().map(|p| p.to_path_buf()).unwrap_or_default();
-    let sec = Arc::new(auth::Security::open(&users_dir, auth::Config::default())?);
-    let tls = match (&c.ssl_cert, &c.ssl_key) {
-        (Some(cert), Some(key)) => Some(auth::tls::server_config(cert, key, None, auth::tls::ClientAuth::None)?),
-        _ => None,
-    };
-    let opts =
-        console::Opts { addr: c.listen, insecure_no_auth: c.insecure_no_auth, sec, tls, config, extra, ext: None };
-    console::serve(opts).await
-}
+/// `vayu console` was removed when the console moved out of the broker.
+const CONSOLE_MOVED: &str = "the console now runs separately: vayu-console (vayumq/console)";
 
 /// `vayu cdc` was removed when CDC moved out of the broker.
 const CDC_MOVED: &str = "CDC now runs separately: vayu-connect (vayumq/connect), see docs/cdc.md";
@@ -821,6 +757,13 @@ mod tests {
     fn cdc_refused() {
         for args in [&["vayu", "cdc"][..], &["vayu", "cdc", "add", "shop", "postgres://db/app", "--tables", "t"]] {
             assert!(matches!(Cli::try_parse_from(args).unwrap().cmd, Cmd::Cdc { .. }), "{args:?}");
+        }
+    }
+
+    #[test]
+    fn console_refused() {
+        for args in [&["vayu", "console"][..], &["vayu", "console", "-b", "local=localhost:9092", "--allow-writes"]] {
+            assert!(matches!(Cli::try_parse_from(args).unwrap().cmd, Cmd::Console { .. }), "{args:?}");
         }
     }
 

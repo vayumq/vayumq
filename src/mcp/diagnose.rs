@@ -107,7 +107,7 @@ fn finding(severity: &str, message: String) -> Value {
     json!({"severity": severity, "message": message})
 }
 
-/// One partition of a group snapshot (the console's group view).
+/// One partition of a group snapshot (`remote.group`).
 #[derive(Clone, Debug, PartialEq)]
 struct Row {
     committed: i64,
@@ -135,7 +135,7 @@ fn rows(g: &Value) -> BTreeMap<(String, i64), Row> {
 }
 
 /// Diagnose a consumer group from one snapshot, or two taken `secs` apart (then with rates and
-/// a trend). Snapshots are the console's group view: state, members[].assigned, offsets[].
+/// a trend). Snapshots are `remote.group` results: state, members[].assigned, offsets[].
 pub fn group(first: &Value, second: Option<(&Value, f64)>) -> Value {
     let now = second.map_or(first, |s| s.0);
     let state = now["state"].as_str().unwrap_or("");

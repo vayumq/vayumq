@@ -52,7 +52,3 @@ lint:
 # Build the Docker image
 docker:
     docker build -t vayumq .
-
-# Standalone web console for any Kafka-compatible cluster
-console bootstrap=("localhost:" + port):
-    cargo run --release --locked -- console -b local={{bootstrap}}

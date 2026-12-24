@@ -4,8 +4,6 @@ WORKDIR /src
 COPY Cargo.toml Cargo.lock ./
 COPY crates crates
 COPY src src
-COPY ui ui
-COPY assets assets
 RUN cargo build --release --locked && mkdir /data
 
 # glibc + libgcc only, runs as uid 65532, no shell.
