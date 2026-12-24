@@ -488,6 +488,8 @@ pub struct Session {
     pub port: i32,
     /// The listener is SASL_PLAINTEXT or SASL_SSL.
     pub sasl: bool,
+    /// Fetches may send records straight from segment files (sendfile): a plaintext listener.
+    pub zero_copy: bool,
     state: State,
     authenticated: bool,
     mechanism: Option<String>,
@@ -504,6 +506,7 @@ impl Session {
             ip,
             port,
             sasl,
+            zero_copy: false,
             state: State::Start,
             authenticated: !sasl,
             mechanism: None,

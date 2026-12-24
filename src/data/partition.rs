@@ -56,6 +56,11 @@ pub(super) struct Log {
     /// A log write failed (disk full, I/O error): refuse appends until restart, as Kafka takes
     /// the log dir offline (LogDirFailureChannel) instead of retrying on a disk in an unknown state.
     pub(super) offline: bool,
+    /// Zero-copy fetches may still be sending bytes below this offset from segment files they
+    /// hold open. A truncation below it gives the cut segment a new file (`truncate_to`).
+    pub(super) zero_copy_to: i64,
+    /// Bumped by every truncation: a zero-copy read checks that none happened while it walked.
+    pub(super) truncations: u64,
 }
 
 /// How far a read may go.
@@ -160,6 +165,19 @@ impl Log {
     }
 }
 
+/// Where a read starts (`Partition::locate`).
+struct ReadStart {
+    hw: i64,
+    /// The offset the read must stay below.
+    upto: i64,
+    seg: Segment,
+    /// Position and header of the batch holding the offset read.
+    pos: u64,
+    first: BatchInfo,
+    /// `Log::truncations` when the segment was picked.
+    truncations: u64,
+}
+
 pub(super) struct Partition {
     pub(super) dir: PathBuf,
     pub(super) log: Mutex<Log>,
@@ -204,6 +222,8 @@ impl Partition {
             match (stem.parse::<i64>(), ext.to_str()) {
                 (Ok(b), Some("log")) => bases.push(b),
                 (Ok(b), Some("index" | "timeindex")) => others.push((b, path)),
+                // A truncation that crashed before its rename: the original log is intact.
+                (_, Some("cut")) => fs::remove_file(path)?,
                 _ => {}
             }
         }
@@ -241,6 +261,8 @@ impl Partition {
             verifying: HashMap::new(),
             deleted: false,
             offline: false,
+            zero_copy_to: 0,
+            truncations: 0,
         };
         let from = ckpt.as_ref().map_or(0, |c| {
             bases.iter().position(|b| *b == c.base).expect("invariant: the checkpoint filter kept only known segments")
@@ -737,22 +759,68 @@ impl Partition {
         Ok((hw, log.lso(), bytes, aborted))
     }
 
-    /// Whole batches starting at the one containing `offset`, up to `limit` bytes (at least one
-    /// batch if `at_least_one`), from one segment, below `upto`: the high watermark or the last
-    /// stable offset (consumers) or the log end (a follower replicating). Returns (high watermark, bytes).
-    pub(super) fn read_upto(
+    /// `fetch` for a connection that sends from the segment file (sendfile) instead of copying:
+    /// the same batches and aborted transactions, the batches as a file range (None when there is
+    /// nothing to send). read_committed filters nothing out of the bytes, so it can too.
+    ///
+    /// The range ends at or below the high watermark and is checked under the log lock against
+    /// truncations that happened while it was found. Retention, compaction and topic deletion
+    /// unlink files and the range's open fd keeps the old bytes; a truncation below what was sent
+    /// this way writes a new file instead of cutting in place (`truncate_to`).
+    pub(super) fn fetch_range(
         &self,
-        mut offset: i64,
+        offset: i64,
         limit: usize,
         at_least_one: bool,
-        upto: Upto,
-    ) -> Result<(i64, Bytes), i16> {
+        committed: bool,
+    ) -> Result<(i64, i64, Option<FileRange>, Vec<(i64, i64)>), i16> {
+        let upto = if committed { Upto::Lso } else { Upto::Hw };
         let io_err = |e: io::Error| {
             tracing::error!("read failed: {e}");
             KAFKA_STORAGE_ERROR
         };
-        let (hw, upto, seg, pos, first) = loop {
-            let (hw, upto, seg, next_base) = {
+        loop {
+            let Some(at) = self.locate(offset, upto)? else {
+                let log = self.log.lock().unwrap();
+                return Ok((log.hw, log.lso(), None, vec![]));
+            };
+            // The batches read_upto keeps, found from their headers alone.
+            let want = if at_least_one { limit.max(at.first.len as usize) } else { limit };
+            let stop = at.pos + (want as u64).min(at.seg.size - at.pos);
+            let (mut end, mut next, mut records) = (at.pos, offset, 0u64);
+            let mut batch = Some(at.first.clone());
+            // ponytail: one header pread per batch; small batches make long walks, jump close to
+            // `stop` with the index (it holds positions too) if that shows in a profile.
+            while let Some(b) = batch {
+                if b.base >= at.upto || end + b.len > stop {
+                    break;
+                }
+                (end, next, records) = (end + b.len, b.last + 1, records + b.records.max(0) as u64);
+                batch = at.seg.batch_at(end).map_err(io_err)?;
+            }
+            let mut log = self.log.lock().unwrap();
+            if log.truncations != at.truncations {
+                continue; // the walk may have read a cut file: start over on the new log
+            }
+            if end == at.pos {
+                return Ok((at.hw, log.lso(), None, vec![]));
+            }
+            log.zero_copy_to = log.zero_copy_to.max(next);
+            let aborted = if committed { log.aborted_between(offset, next) } else { vec![] };
+            let range = FileRange { file: at.seg.log.clone(), pos: at.pos, len: (end - at.pos) as usize, records };
+            return Ok((at.hw, log.lso(), Some(range), aborted));
+        }
+    }
+
+    /// Where a read of `offset` starts: the segment, the position and header of the batch
+    /// holding it, and the bound `upto` resolves to. None when there is nothing to read yet.
+    fn locate(&self, mut offset: i64, upto: Upto) -> Result<Option<ReadStart>, i16> {
+        let io_err = |e: io::Error| {
+            tracing::error!("read failed: {e}");
+            KAFKA_STORAGE_ERROR
+        };
+        loop {
+            let (hw, upto, seg, next_base, truncations) = {
                 let log = self.log.lock().unwrap();
                 // Past the high watermark but within the log is not an error, just nothing yet
                 // (UnifiedLog.read): a new leader's high watermark can trail what consumers saw.
@@ -765,19 +833,38 @@ impl Partition {
                     Upto::End => log.next,
                 };
                 if offset >= upto {
-                    return Ok((log.hw, Bytes::new()));
+                    return Ok(None);
                 }
                 let i = log.segs.partition_point(|s| s.base <= offset) - 1;
-                (log.hw, upto, log.segs[i].clone(), log.segs.get(i + 1).map(|s| s.base))
+                (log.hw, upto, log.segs[i].clone(), log.segs.get(i + 1).map(|s| s.base), log.truncations)
             };
             match seg.find(offset).map_err(io_err)? {
-                Some((pos, first)) => break (hw, upto, seg, pos, first),
+                Some((pos, first)) => return Ok(Some(ReadStart { hw, upto, seg, pos, first, truncations })),
                 // Compaction emptied the rest of this segment: go on in the next (LocalLog.read).
                 None => match next_base {
                     Some(b) if b < upto => offset = b,
-                    _ => return Ok((hw, Bytes::new())),
+                    _ => return Ok(None),
                 },
             }
+        }
+    }
+
+    /// Whole batches starting at the one containing `offset`, up to `limit` bytes (at least one
+    /// batch if `at_least_one`), from one segment, below `upto`: the high watermark or the last
+    /// stable offset (consumers) or the log end (a follower replicating). Returns (high watermark, bytes).
+    pub(super) fn read_upto(
+        &self,
+        offset: i64,
+        limit: usize,
+        at_least_one: bool,
+        upto: Upto,
+    ) -> Result<(i64, Bytes), i16> {
+        let io_err = |e: io::Error| {
+            tracing::error!("read failed: {e}");
+            KAFKA_STORAGE_ERROR
+        };
+        let Some(ReadStart { hw, upto, seg, pos, first, .. }) = self.locate(offset, upto)? else {
+            return Ok((self.log.lock().unwrap().hw, Bytes::new()));
         };
         let want = if at_least_one { limit.max(first.len as usize) } else { limit };
         // Limit: copies through userspace; sendfile/splice straight from the segment if fetch CPU dominates
@@ -832,8 +919,6 @@ impl Log {
     }
 }
 
-/// An fsync/truncate failure leaves the page cache in an unknown state; retrying can
-/// silently lose data (fsyncgate), so stop like Kafka does and recover from disk on restart.
 /// `len` bytes of `file` at `pos`, read into fresh memory that is not zeroed first: zeroing the
 /// buffer took about 15% of the broker's busy time in a fetch-heavy profile.
 fn read_at(file: &File, len: usize, pos: u64) -> io::Result<Vec<u8>> {
@@ -861,6 +946,8 @@ fn read_at(file: &File, len: usize, pos: u64) -> io::Result<Vec<u8>> {
     Ok(buf)
 }
 
+/// An fsync/truncate failure leaves the page cache in an unknown state; retrying can
+/// silently lose data (fsyncgate), so stop like Kafka does and recover from disk on restart.
 pub(super) fn fatal(what: &str, e: io::Error) -> ! {
     crate::syscheck::record(&format!("{what} failed: {e}"));
     tracing::error!("{what} failed: {e}; exiting to avoid data loss");

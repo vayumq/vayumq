@@ -278,8 +278,11 @@ const MAX_IN_FLIGHT: usize = 64;
 async fn serve<R, W>(broker: Arc<Broker>, rd: R, wr: W, mut sess: auth::Session) -> Result<()>
 where
     R: AsyncRead + Unpin,
-    W: AsyncWrite + Unpin + Send + 'static,
+    W: Sink,
 {
+    // Plaintext only, as Kafka (TLS must encrypt the bytes in userspace). SASL listeners keep the
+    // copy too.
+    sess.zero_copy = wr.tcp().is_some() && !sess.sasl;
     let mut rd = BufReader::new(rd);
     let conn = share::next_conn_id();
     type Queued = (Reply, Option<metrics::RequestTimer>, tokio::sync::OwnedSemaphorePermit);
@@ -580,8 +583,9 @@ pub(crate) async fn handle(b: &Arc<Broker>, sess: &auth::Session, conn: u64, mut
                 r.max_bytes = r.max_bytes.min(rate.min(i32::MAX as f64) as i32);
                 r.min_bytes = r.min_bytes.min(r.max_bytes);
             }
+            let zero_copy = sess.zero_copy;
             Box::pin(async move {
-                let mut resp = data::fetch(&b, r, version).await;
+                let (mut resp, ranges) = data::fetch_with(&b, r, zero_copy).await;
                 resp.responses.extend(denied);
                 data::session::finish(&session, &mut resp);
                 // ClientQuotaManager: the response's bytes count against consumer_byte_rate.
@@ -594,9 +598,9 @@ pub(crate) async fn handle(b: &Arc<Broker>, sess: &auth::Session, conn: u64, mut
                     .sum();
                 let t = az.sec.with_quotas(|q| quota::record(q, quota::CONSUMER_BYTE_RATE, &user, &client, bytes));
                 resp.throttle_time_ms = t.as_millis().min(i32::MAX as u128) as i32;
-                b.store.count_fetch(&resp);
+                b.store.count_fetch(&resp, &ranges);
                 throttle(conn, t, version >= 8).await;
-                done(ResponseKind::Fetch(resp))
+                encode_with(cid, hv, ResponseKind::Fetch(resp), version, generation, &ranges)
             })
         }
         RequestKind::ListOffsets(mut r) => {
@@ -932,7 +936,104 @@ pub(crate) async fn handle(b: &Arc<Broker>, sess: &auth::Session, conn: u64, mut
 #[derive(Default)]
 pub(crate) struct Frame {
     bytes: BytesMut,
+    /// File ranges sent with sendfile, each after the first `.0` bytes of `bytes`.
+    files: Vec<(usize, data::FileRange)>,
     guarded: Option<Box<GuardedReply>>,
+}
+
+/// A connection's write half. Plaintext TCP can also send file ranges with sendfile.
+pub(crate) trait Sink: AsyncWrite + Unpin + Send + 'static {
+    fn tcp(&self) -> Option<&tokio::net::TcpStream> {
+        None
+    }
+}
+
+impl Sink for tokio::net::tcp::OwnedWriteHalf {
+    fn tcp(&self) -> Option<&tokio::net::TcpStream> {
+        Some(self.as_ref())
+    }
+}
+
+impl<T: AsyncWrite + Send + 'static> Sink for tokio::io::WriteHalf<T> {}
+impl Sink for tokio::io::Sink {}
+#[cfg(test)]
+impl Sink for tokio::io::DuplexStream {}
+
+/// Sends `range` from its file with sendfile (Kafka's PlaintextTransportLayer.transferFrom).
+async fn send_file(sock: &tokio::net::TcpStream, range: &data::FileRange) -> Result<()> {
+    use std::os::fd::AsRawFd;
+    let (mut off, end) = (range.pos as libc::off_t, (range.pos + range.len as u64) as libc::off_t);
+    while off < end {
+        sock.writable().await?;
+        let sent = sock.try_io(tokio::io::Interest::WRITABLE, || {
+            // SAFETY: both fds are open for the call (`sock` and `range.file` are borrowed), and
+            // sendfile only reads the file and advances `off`.
+            let n = unsafe { libc::sendfile(sock.as_raw_fd(), range.file.as_raw_fd(), &mut off, (end - off) as usize) };
+            if n < 0 { Err(std::io::Error::last_os_error()) } else { Ok(n) }
+        });
+        match sent {
+            // The file ends before the range: it was cut while this frame was going out. Its length
+            // is on the wire already, so drop the connection (as Kafka's FileRecords.writeTo throws).
+            Ok(0) => bail!("segment file truncated during a zero-copy fetch"),
+            Ok(_) => {}
+            Err(e) if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::Interrupted) => {}
+            Err(e) => return Err(e.into()),
+        }
+    }
+    Ok(())
+}
+
+/// Encode buffer that turns the stand-ins for file ranges (`data::zero_copy_slot`) into file
+/// parts of the frame instead of copying them.
+struct Spliced<'a> {
+    out: BytesMut,
+    ranges: &'a [data::FileRange],
+    files: Vec<(usize, data::FileRange)>,
+    /// Bytes of the frame in `files`.
+    spliced: usize,
+}
+
+// SAFETY: every method but put_slice delegates to the BytesMut; put_slice either delegates or
+// writes nothing to it.
+unsafe impl BufMut for Spliced<'_> {
+    fn remaining_mut(&self) -> usize {
+        self.out.remaining_mut()
+    }
+
+    unsafe fn advance_mut(&mut self, n: usize) {
+        // SAFETY: the caller's guarantee for `n` is passed on unchanged.
+        unsafe { self.out.advance_mut(n) }
+    }
+
+    fn chunk_mut(&mut self) -> &mut bytes::buf::UninitSlice {
+        self.out.chunk_mut()
+    }
+
+    fn put_slice(&mut self, src: &[u8]) {
+        match data::zero_copy_slot(src) {
+            Some(slot) => {
+                self.files.push((self.out.len(), self.ranges[slot].clone()));
+                self.spliced += src.len();
+            }
+            None => self.out.put_slice(src),
+        }
+    }
+}
+
+// Messages never seek back across records (only compression codecs use gaps), so offsets map to
+// `out` by taking off what went to `files`.
+impl kafka_protocol::protocol::buf::ByteBufMut for Spliced<'_> {
+    fn offset(&self) -> usize {
+        self.spliced + self.out.len()
+    }
+
+    fn seek(&mut self, offset: usize) {
+        self.out.resize(offset - self.spliced, 0);
+    }
+
+    fn range(&mut self, r: std::ops::Range<usize>) -> &mut [u8] {
+        &mut self.out[r.start - self.spliced..r.end - self.spliced]
+    }
 }
 
 struct GuardedReply {
@@ -962,26 +1063,61 @@ impl Frame {
 
     pub(crate) fn forwarded(mut self, b: &Broker) -> Result<Vec<u8>> {
         self.recheck(b, 0)?;
-        Ok(self.bytes.to_vec())
+        let mut out = Vec::with_capacity(self.bytes.len());
+        let mut at = 0;
+        for (upto, range) in &self.files {
+            out.extend_from_slice(&self.bytes[at..*upto]);
+            out.extend(range.read()?);
+            at = *upto;
+        }
+        out.extend_from_slice(&self.bytes[at..]);
+        Ok(out)
     }
 
-    async fn write(mut self, b: &Broker, wr: &mut (impl AsyncWrite + Unpin)) -> Result<()> {
-        if self.guarded.is_none() {
+    async fn write(mut self, b: &Broker, wr: &mut impl Sink) -> Result<()> {
+        if self.guarded.is_none() && self.files.is_empty() {
             wr.write_all(&self.bytes).await?;
             return Ok(());
         }
-        let mut written = 0;
+        self.recheck(b, 0)?; // an expired lease replaces the whole frame, file ranges too
+        let files = std::mem::take(&mut self.files);
+        // From here a recheck can only fail: the bytes must stay in step with `files`.
+        let (mut at, mut written) = (0, usize::from(!files.is_empty()));
+        for (upto, range) in &files {
+            self.write_bytes(b, wr, at, Some(*upto), &mut written).await?;
+            self.recheck(b, written)?;
+            match wr.tcp() {
+                Some(sock) => send_file(sock, range).await?,
+                None => wr.write_all(&range.read()?).await?,
+            }
+            (at, written) = (*upto, written + range.len);
+        }
+        self.write_bytes(b, wr, at, None, &mut written).await
+    }
+
+    /// Writes `bytes[at..end]` (to the end of the frame, which a recheck may replace, if None);
+    /// `written` is 0 until anything of the frame went out.
+    async fn write_bytes(
+        &mut self,
+        b: &Broker,
+        wr: &mut impl Sink,
+        mut at: usize,
+        end: Option<usize>,
+        written: &mut usize,
+    ) -> Result<()> {
         // Recheck after encoding, quota waits and every wake from socket backpressure.
         // Limit: userspace cannot atomically check time and enter the kernel. A pause
         // after this check can delay an already linearized reply, as can TCP itself.
         std::future::poll_fn(|cx| {
-            while written < self.bytes.len() {
-                self.recheck(b, written)?;
-                let n = std::task::ready!(Pin::new(&mut *wr).poll_write(cx, &self.bytes[written..]))?;
+            while at < end.unwrap_or(self.bytes.len()) {
+                self.recheck(b, *written)?;
+                let end = end.unwrap_or(self.bytes.len());
+                let n = std::task::ready!(Pin::new(&mut *wr).poll_write(cx, &self.bytes[at..end]))?;
                 if n == 0 {
                     return std::task::Poll::Ready(Err(anyhow::anyhow!("short Kafka response write")));
                 }
-                written += n;
+                at += n;
+                *written += n;
             }
             std::task::Poll::Ready(Ok(()))
         })
@@ -1041,17 +1177,35 @@ fn encode(
     version: i16,
     generation: Option<u64>,
 ) -> Result<Frame> {
+    encode_with(correlation_id, header_version, resp, version, generation, &[])
+}
+
+/// `encode` of a response whose records may stand for file `ranges` (`data::fetch_with`).
+fn encode_with(
+    correlation_id: i32,
+    header_version: i16,
+    resp: ResponseKind,
+    version: i16,
+    generation: Option<u64>,
+    ranges: &[data::FileRange],
+) -> Result<Frame> {
     // A fetch response is mostly record bytes: size the buffer once, not by doubling (each
     // doubling copied everything so far; that was most of encode's memcpy in a fetch profile).
     let body = match &resp {
         ResponseKind::Fetch(r) => r.compute_size(version).unwrap_or(0),
         _ => 0,
     };
-    let mut out = BytesMut::with_capacity(64 + body);
+    let in_files: usize = ranges.iter().map(|r| r.len).sum();
+    let out = BytesMut::with_capacity(64 + body.saturating_sub(in_files));
+    let mut out = Spliced { out, ranges, files: vec![], spliced: 0 };
     out.put_i32(0); // length placeholder
     ResponseHeader::default().with_correlation_id(correlation_id).encode(&mut out, header_version)?;
-    resp.encode(&mut out, version)?;
-    let len = (out.len() - 4) as i32;
+    match &resp {
+        ResponseKind::Fetch(r) => r.encode(&mut out, version)?, // the only one with file ranges
+        _ => resp.encode(&mut out.out, version)?,
+    }
+    let Spliced { mut out, files, spliced, .. } = out;
+    let len = (out.len() + spliced - 4) as i32;
     out[..4].copy_from_slice(&len.to_be_bytes());
     let guarded = generation.map(|generation| {
         // Keep only what we need to build the error response. Don't pin a second
@@ -1065,7 +1219,7 @@ fn encode(
         }
         Box::new(GuardedReply { generation, correlation_id, header_version, version, response: resp })
     });
-    Ok(Frame { bytes: out, guarded })
+    Ok(Frame { bytes: out, files, guarded })
 }
 
 fn api_versions() -> Vec<ApiVersion> {
@@ -2431,6 +2585,57 @@ mod tests {
             }
         });
         addr
+    }
+
+    /// A plaintext fetch sends records with sendfile: the frame must be byte for byte the one the
+    /// copy path builds, for old and new versions and when max_bytes stops partway.
+    #[tokio::test]
+    async fn zero_copy_fetch_matches_the_copy_path() {
+        let (b, dir) = test_broker("zero-copy");
+        b.store.create_topic("t", 2).unwrap();
+        for i in 0..6 {
+            let value = Bytes::from(vec![b'a' + i as u8; 300]);
+            let batch = client::encode_batch([(None, Some(value))], client::now_ms()).unwrap();
+            client_reply(&b, frame(client::produce_request("t", vec![(i % 2, batch)], -1), 3, 30)).await;
+        }
+        let addr = listen(b.clone(), &dir).await;
+        let mut sock = tokio::net::TcpStream::connect(&addr).await.unwrap();
+        for (version, max_bytes, isolation) in [(4, 1 << 20, 0), (12, 1 << 20, 0), (12, 700, 0), (11, 1 << 20, 1)] {
+            let parts = (0..2)
+                .map(|i| fetch_request::FetchPartition::default().with_partition(i).with_partition_max_bytes(1 << 20));
+            let t = fetch_request::FetchTopic::default()
+                .with_topic(client::topic_name("t"))
+                .with_partitions(parts.collect());
+            let req = FetchRequest::default().with_topics(vec![t]).with_max_bytes(max_bytes);
+            let req = frame(req.with_isolation_level(isolation), version, 40);
+            sock.write_all(&req).await.unwrap();
+            let (_, wire) = response(&mut sock).await.unwrap();
+            let copied = client_reply(&b, req).await.bytes;
+            assert_eq!(&wire[..], &copied[4..], "v{version} max_bytes {max_bytes}");
+            let r = FetchResponse::decode(&mut &wire[4 + (version >= 12) as usize..], version).unwrap();
+            assert!(r.responses[0].partitions[0].records.as_ref().is_some_and(|r| r.len() > 300));
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// A range past the end of its (truncated) file: sendfile hits EOF and the send fails instead
+    /// of padding or hanging, so the connection drops (Kafka's FileRecords.writeTo).
+    #[tokio::test]
+    async fn sendfile_past_a_truncated_end_fails() {
+        let path = std::env::temp_dir().join(format!("vayu-sendfile-{}", std::process::id()));
+        std::fs::write(&path, [7u8; 100]).unwrap();
+        let file = Arc::new(std::fs::File::open(&path).unwrap());
+        std::fs::remove_file(&path).unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut peer = tokio::net::TcpStream::connect(listener.local_addr().unwrap()).await.unwrap();
+        let (sock, _) = listener.accept().await.unwrap();
+        let ok = data::FileRange { file: file.clone(), pos: 10, len: 90, records: 1 };
+        send_file(&sock, &ok).await.unwrap();
+        let mut got = [0u8; 90];
+        peer.read_exact(&mut got).await.unwrap();
+        assert_eq!(got, [7u8; 90]);
+        let past = data::FileRange { file, pos: 50, len: 80, records: 1 };
+        assert!(send_file(&sock, &past).await.unwrap_err().to_string().contains("truncated"));
     }
 
     /// Kafka's MemoryPool is drawn from as a request's bytes are read, and idle connections close

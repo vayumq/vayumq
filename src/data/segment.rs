@@ -181,11 +181,13 @@ pub(super) fn floor_entry<const N: usize>(
 }
 
 /// Batch header fields needed to walk a segment.
+#[derive(Clone)]
 pub(super) struct BatchInfo {
     pub(super) base: i64,
     pub(super) last: i64,
     pub(super) len: u64,
     pub(super) max_ts: i64,
+    pub(super) records: i32,
 }
 
 /// One segment: its log and index files. Cheap to clone (files are shared), so readers
@@ -373,7 +375,7 @@ impl Segment {
         if pos + HEADER as u64 > self.size {
             return Ok(None);
         }
-        let mut b = [0u8; 43];
+        let mut b = [0u8; HEADER];
         self.log.read_exact_at(&mut b, pos)?;
         let base = i64_at(&b, 0);
         Ok(Some(BatchInfo {
@@ -381,6 +383,7 @@ impl Segment {
             last: base + i32_at(&b, 23) as i64,
             len: 12 + i32_at(&b, 8) as u64,
             max_ts: i64_at(&b, 35),
+            records: i32_at(&b, 57),
         }))
     }
 

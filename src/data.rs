@@ -633,6 +633,44 @@ pub fn produce_txn(
 /// Fetch: whole batches from each partition up to the high watermark; long-polls up to
 /// max_wait_ms until min_bytes are there (Kafka's DelayedFetch).
 pub async fn fetch(b: &Broker, req: FetchRequest, _version: i16) -> FetchResponse {
+    fetch_with(b, req, false).await.0
+}
+
+/// Batches a response sends straight from a segment file with sendfile (Kafka's FileRecords),
+/// instead of copying them into the response.
+#[derive(Clone)]
+pub struct FileRange {
+    pub(crate) file: Arc<File>,
+    pub(crate) pos: u64,
+    pub(crate) len: usize,
+    /// Records in the batches (for the traffic counters).
+    pub(crate) records: u64,
+}
+
+impl FileRange {
+    /// The bytes, copied: for a connection that cannot use sendfile.
+    pub(crate) fn read(&self) -> io::Result<Vec<u8>> {
+        let mut buf = vec![0u8; self.len];
+        self.file.read_exact_at(&mut buf, self.pos)?;
+        Ok(buf)
+    }
+}
+
+/// Stand-in record bytes for file ranges: range i of a response is `ZERO_COPY[i..i + len]`, so
+/// the encoder can tell it from real records by address and write the range there instead
+/// (server.rs). Never read or written, so its pages are never touched (a zero static would sit in
+/// the binary's read-only data instead).
+static ZERO_COPY: std::sync::LazyLock<&[u8]> = std::sync::LazyLock::new(|| vec![0; 64 << 20].leak());
+
+/// The file range a records field stands for, by its index in the response's ranges.
+pub fn zero_copy_slot(records: &[u8]) -> Option<usize> {
+    let at = (records.as_ptr() as usize).wrapping_sub(ZERO_COPY.as_ptr() as usize);
+    (!records.is_empty() && at < ZERO_COPY.len()).then_some(at)
+}
+
+/// `fetch`; with `zero_copy`, records are stand-ins for file ranges (`ZERO_COPY`), returned
+/// alongside, that the connection sends with sendfile.
+pub async fn fetch_with(b: &Broker, req: FetchRequest, zero_copy: bool) -> (FetchResponse, Vec<FileRange>) {
     let deadline = tokio::time::Instant::now() + Duration::from_millis(req.max_wait_ms.max(0) as u64);
     loop {
         // Wait only on the partitions read here. Register before reading so an append in between
@@ -646,9 +684,9 @@ pub async fn fetch(b: &Broker, req: FetchRequest, _version: i16) -> FetchRespons
         for n in &mut woken {
             n.as_mut().enable();
         }
-        let (resp, bytes, error) = fetch_once(b, &req);
+        let (resp, ranges, bytes, error) = fetch_once(b, &req, zero_copy);
         if error || bytes >= req.min_bytes.max(0) as usize || tokio::time::Instant::now() >= deadline {
-            return resp;
+            return (resp, ranges);
         }
         let any = std::future::poll_fn(|cx| match woken.iter_mut().any(|n| n.as_mut().poll(cx).is_ready()) {
             true => std::task::Poll::Ready(()),
@@ -672,7 +710,38 @@ fn follower_partition(b: &Broker, name: &str, index: i32) -> Result<Arc<Partitio
     topic.parts.get(index as usize).cloned().ok_or(UNKNOWN_TOPIC_OR_PARTITION)
 }
 
-fn fetch_once(b: &Broker, req: &FetchRequest) -> (FetchResponse, usize, bool) {
+/// One partition's records for a fetch: with `zero_copy`, a stand-in for a file range (pushed to
+/// `ranges`), else the bytes.
+#[allow(clippy::type_complexity)]
+fn fetch_part(
+    part: &Partition,
+    offset: i64,
+    (limit, at_least_one, committed): (usize, bool, bool),
+    zero_copy: bool,
+    ranges: &mut Vec<FileRange>,
+) -> Result<(i64, i64, Bytes, Vec<(i64, i64)>), i16> {
+    if !zero_copy {
+        return part.fetch(offset, limit, at_least_one, committed);
+    }
+    let (hw, lso, range, aborted) = part.fetch_range(offset, limit, at_least_one, committed)?;
+    let Some(range) = range else { return Ok((hw, lso, Bytes::new(), aborted)) };
+    let slot = ranges.len();
+    let records = match ZERO_COPY.get(slot..slot + range.len) {
+        Some(stand_in) => {
+            ranges.push(range);
+            Bytes::from_static(stand_in)
+        }
+        // Too large (or too many) for a stand-in: copy.
+        None => Bytes::from(range.read().map_err(|e| {
+            tracing::error!("read failed: {e}");
+            KAFKA_STORAGE_ERROR
+        })?),
+    };
+    Ok((hw, lso, records, aborted))
+}
+
+fn fetch_once(b: &Broker, req: &FetchRequest, zero_copy: bool) -> (FetchResponse, Vec<FileRange>, usize, bool) {
+    let mut ranges = vec![];
     let mut total = 0usize;
     // An error or a redirect to another replica: answer at once, don't long-poll.
     let mut error = false;
@@ -695,7 +764,10 @@ fn fetch_once(b: &Broker, req: &FetchRequest) -> (FetchResponse, usize, bool) {
                 Err(NOT_LEADER_OR_FOLLOWER) if !racks.is_empty() => follower_partition(b, &t.topic, p.partition)
                     .and_then(|part| {
                         part.check_follower(p.current_leader_epoch)
-                            .and_then(|_| part.fetch(p.fetch_offset, limit, total == 0, committed))
+                            .and_then(|_| {
+                                let how = (limit, total == 0, committed);
+                                fetch_part(&part, p.fetch_offset, how, zero_copy, &mut ranges)
+                            })
                             .map(|r| (r, part.log_start()))
                     }),
                 Err(code) => Err(code),
@@ -703,8 +775,8 @@ fn fetch_once(b: &Broker, req: &FetchRequest) -> (FetchResponse, usize, bool) {
                     // A replica in the consumer's rack: send it there, with no records.
                     preferred = (!racks.is_empty()).then(|| part.preferred_replica(p.fetch_offset, in_rack)).flatten();
                     let limit = if preferred.is_some() { 0 } else { limit };
-                    part.fetch(p.fetch_offset, limit, total == 0 && preferred.is_none(), committed)
-                        .map(|r| (r, part.log_start()))
+                    let how = (limit, total == 0 && preferred.is_none(), committed);
+                    fetch_part(&part, p.fetch_offset, how, zero_copy, &mut ranges).map(|r| (r, part.log_start()))
                 }),
             };
             if preferred.is_some() {
@@ -737,7 +809,7 @@ fn fetch_once(b: &Broker, req: &FetchRequest) -> (FetchResponse, usize, bool) {
         }
         responses.push(FetchableTopicResponse::default().with_topic(t.topic.clone()).with_partitions(parts));
     }
-    (FetchResponse::default().with_responses(responses), total, error)
+    (FetchResponse::default().with_responses(responses), ranges, total, error)
 }
 
 /// ListOffsets: by timestamp, or the special values -1 latest, -2 earliest, -3 max timestamp,
@@ -937,11 +1009,15 @@ impl Store {
     /// Counts a fetch response sent to a client (called by server.rs, so the scheduler's and
     /// console's own reads don't show up as consumer traffic).
     // Limit: counts whole batches, including records before the fetch offset in the first one
-    pub fn count_fetch(&self, resp: &FetchResponse) {
+    pub fn count_fetch(&self, resp: &FetchResponse, ranges: &[FileRange]) {
         for t in &resp.responses {
             for p in &t.partitions {
                 let Some(r) = p.records.as_deref().filter(|r| !r.is_empty()) else { continue };
                 let (mut at, mut n) = (0, 0u64);
+                if let Some(slot) = zero_copy_slot(r) {
+                    n = ranges[slot].records;
+                    at = r.len();
+                }
                 while at + HEADER <= r.len() {
                     n += i32_at(r, at + 57).max(0) as u64;
                     at += 12 + i32_at(r, at + 8).max(0) as usize;

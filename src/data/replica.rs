@@ -638,8 +638,22 @@ impl Partition {
         } else if let Some(s) = log.segs.iter().rev().find(|s| s.base < offset)
             && let Some((pos, _)) = s.find(offset)?
         {
-            s.log.set_len(pos)?;
-            s.log.sync_data()?;
+            if offset < log.zero_copy_to {
+                // A zero-copy fetch may still be sending this file's bytes from its open fd (only
+                // possible when committed records are cut, e.g. after a forced unclean leader):
+                // the kept part goes to a new file, so that fd keeps the bytes it was promised.
+                // ponytail: copies up to a segment under the log lock; rare (unclean only), copy
+                // outside the lock if it ever shows.
+                let (path, cut) = (seg_path(&self.dir, s.base, "log"), seg_path(&self.dir, s.base, "log.cut"));
+                let mut to = File::create(&cut)?;
+                io::copy(&mut File::open(&path)?.take(pos), &mut to)?;
+                to.sync_all()?;
+                fs::rename(&cut, &path)?;
+                File::open(&self.dir)?.sync_all()?;
+            } else {
+                s.log.set_len(pos)?;
+                s.log.sync_data()?;
+            }
         }
         log.epochs.retain(|e| e.1 < offset);
         save_epochs(&self.dir, &log.epochs)?;
@@ -655,6 +669,8 @@ impl Partition {
         let mut new = fresh.log.into_inner().unwrap();
         new.repl = log.repl.take();
         new.hw = log.hw.min(new.next);
+        // Ranges already handed out keep their own fds; the cut files hold nothing above `offset`.
+        (new.zero_copy_to, new.truncations) = (log.zero_copy_to.min(offset), log.truncations + 1);
         *log = new;
         let (_, next, base) = fresh.ckpt.into_inner().unwrap();
         (ckpt.1, ckpt.2) = (next, base);
