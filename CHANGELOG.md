@@ -127,6 +127,9 @@ All notable changes to VayuMQ are listed here. The format follows
 - One connection could hold the whole request memory pool by pipelining big requests behind a
   reply that never came (a fetch waiting for ever), and every client stalled. Like Kafka, a
   connection now reads its next request only once the previous one's memory is freed.
+- Thousands of connections that each started a request and sent a byte every few seconds held
+  64 KiB of request memory each, for ever, and could stall every client. A request now holds
+  memory only for bytes that arrived, and must arrive whole within 30 seconds.
 
 ## [0.5.0] - 2026-12-24
 

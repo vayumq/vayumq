@@ -16,7 +16,7 @@ use kafka_protocol::messages::metadata_response::{
 };
 use kafka_protocol::messages::*;
 use kafka_protocol::protocol::{Decodable, Encodable, StrBytes};
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::net::TcpListener;
 
 use crate::auth::{self, acl, apis};
@@ -102,8 +102,8 @@ fn request_bytes() -> Arc<tokio::sync::Semaphore> {
 /// and a connection gets this long to authenticate.
 const MAX_PRE_AUTH_FRAME: usize = 512 << 10;
 const PRE_AUTH_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
-/// A started request whose next bytes do not arrive within this closes the connection (Kafka
-/// closes connections idle for connections.max.idle.ms; clients give up after request.timeout.ms, 30 s).
+/// A started request that has not fully arrived within this closes the connection (clients give up
+/// on a request after request.timeout.ms, 30 s, and Kafka closes idle connections).
 const BODY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 /// Kafka's connections.max.idle.ms default (10 min).
 pub const DEFAULT_CONNECTIONS_MAX_IDLE_MS: i64 = 600_000;
@@ -362,16 +362,16 @@ where
                 }
                 bail!("frame of {len} bytes exceeds limit");
             }
-            // The frame's bytes stay reserved until its reply is written.
-            // Before login the SASL deadline bounds the whole frame instead.
-            let body = read_body(&mut rd, len, &pool, (!bounded).then_some(BODY_TIMEOUT));
+            // The frame's bytes stay reserved until freed (`Release`). The whole frame must arrive
+            // within BODY_TIMEOUT, or before login within the SASL deadline.
+            let body = read_body(&mut rd, len, &pool);
             let (frame, permit) = if bounded {
                 tokio::time::timeout_at(deadline, body).await.with_context(|| {
                     sess.log_failure("SASL exchange timed out");
                     format!("SASL exchange timed out for {:?}", sess.az.principal)
                 })??
             } else {
-                body.await?
+                tokio::time::timeout(BODY_TIMEOUT, body).await.context("request body timed out")??
             };
             let key = if len >= 2 { i16::from_be_bytes([frame[0], frame[1]]) } else { -1 };
             let held = Arc::new(std::sync::Mutex::new(Some((permit, slot))));
@@ -464,30 +464,29 @@ impl AsRef<[u8]> for Request {
     }
 }
 
-/// Reads a request body of `len` bytes. Request memory is reserved as the buffer grows (doubling,
-/// so at most twice what has arrived), as Kafka's NetworkReceive draws from its MemoryPool while
-/// reading: a client that announces a big frame and sends nothing holds nothing, and one that
-/// sends nothing for `idle` is dropped, which releases what it held.
-async fn read_body<R: AsyncRead + Unpin>(
+/// Reads a request body of `len` bytes. Request memory is reserved once bytes have arrived, as
+/// the buffer grows (doubling, so at most twice what has arrived), as Kafka's NetworkReceive draws
+/// from its MemoryPool while reading: a client that announces a big frame and sends a byte holds a
+/// byte. The caller bounds the whole frame's time.
+async fn read_body<R: AsyncBufRead + Unpin>(
     rd: &mut R,
     len: usize,
     pool: &Arc<tokio::sync::Semaphore>,
-    idle: Option<std::time::Duration>,
 ) -> Result<(Vec<u8>, tokio::sync::OwnedSemaphorePermit)> {
     let mut frame = Vec::new();
     let mut permit = pool.clone().acquire_many_owned(0).await.expect("invariant: never closed");
     while frame.len() < len {
         if frame.len() == frame.capacity() {
-            let more = (frame.capacity() * 2).max(64 << 10).min(len) - frame.capacity();
+            let arrived = rd.fill_buf().await?.len();
+            if arrived == 0 {
+                bail!("connection closed inside a request");
+            }
+            let more = (frame.capacity() * 2).max(arrived).min(len) - frame.capacity();
             permit.merge(pool.clone().acquire_many_owned(more as u32).await.expect("invariant: never closed"));
             frame.reserve_exact(more);
         }
         let room = (frame.capacity().min(len) - frame.len()) as u64;
-        let mut part = (&mut *rd).take(room);
-        let n = match idle {
-            Some(t) => tokio::time::timeout(t, part.read_buf(&mut frame)).await.context("request body timed out")??,
-            None => part.read_buf(&mut frame).await?,
-        };
+        let n = (&mut *rd).take(room).read_buf(&mut frame).await?;
         if n == 0 {
             bail!("connection closed inside a request");
         }
@@ -2921,6 +2920,44 @@ mod tests {
             assert_eq!(answered(&mut a).await, Some(cid));
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A request body draws request memory as its bytes arrive (Kafka's MemoryPool is drawn from
+    /// while reading). Before, each started frame reserved 64 KiB up front, so many connections
+    /// that sent a length and one byte drained the pool and every other client stalled.
+    #[tokio::test(start_paused = true)]
+    async fn slow_request_bodies_hold_only_what_arrived() {
+        let (b, dir) = test_broker("a4-slow-bodies");
+        let size = 1 << 20;
+        let pool = Arc::new(tokio::sync::Semaphore::new(size));
+        let mut slow = vec![];
+        for _ in 0..32 {
+            let (mut s, task) = duplex_conn(b.clone(), pool.clone());
+            s.write_all(&(100i32 << 20).to_be_bytes()).await.unwrap();
+            s.write_all(&[0]).await.unwrap();
+            slow.push((s, task));
+        }
+        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+        let held = size - pool.available_permits();
+        assert!(held <= 32 * 2, "32 one-byte bodies hold {held} bytes");
+        let (mut c, _tc) = duplex_conn(b, pool);
+        c.write_all(&frame(ApiVersionsRequest::default(), 0, 7)).await.unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(answered(&mut c).await, Some(7), "another client is answered");
+    }
+
+    /// BODY_TIMEOUT bounds the whole frame: a body trickling in a byte at a time is dropped.
+    #[tokio::test(start_paused = true)]
+    async fn trickling_request_body_closes_after_body_timeout() {
+        let (b, dir) = test_broker("a4-trickle");
+        let (mut s, task) = duplex_conn(b, request_bytes());
+        s.write_all(&1000i32.to_be_bytes()).await.unwrap();
+        for _ in 0..3 {
+            let _ = s.write_all(&[0]).await; // fails once the broker closed the connection
+            tokio::time::sleep(BODY_TIMEOUT / 2 + std::time::Duration::from_secs(1)).await;
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(task.is_finished(), "a frame open for {:?}", BODY_TIMEOUT * 3 / 2);
     }
 
     /// A request whose body stops arriving is dropped after BODY_TIMEOUT, releasing what it held.
