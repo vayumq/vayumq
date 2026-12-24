@@ -153,7 +153,7 @@ below is a script you can run yourself.
 | [`tests/transactions.sh`](tests/transactions.sh) | `kill -9` the transaction coordinator and leaders | 6,000 of 6,000 read exactly once |
 | [`compat/run.sh`](compat/) | 25 scenarios across 5 Kafka clients, plus a perf test | 26 of 26 pass |
 | [`compat/admin-scripts.sh`](compat/README.md#admin-scripts) | Apache Kafka 4.3.1 admin tools against a 3-node cluster, output checked | 18 of 18 scenarios pass |
-| [`tests/upgrade.sh`](tests/upgrade.sh) | Rolling upgrade 0.2.0 → 0.3.1 → 0.4.0 under load, with a rollback mid-way | 226,858 acked, 0 lost, 0 duplicated |
+| [`tests/upgrade.sh`](tests/upgrade.sh) | Rolling upgrade 0.4.0 → 0.5.0 under load, with rollbacks before and after finalizing | 220,552 acked, 0 lost, 0 duplicated |
 | [`tests/controlled-shutdown.sh`](tests/controlled-shutdown.sh) | SIGTERM each node of a 3-node cluster in turn under load | longest pause 1.9 s; 54,050 acked, 0 lost, 0 duplicated |
 | [`tests/auto-repair.sh`](tests/auto-repair.sh) | `kill -9` a node and leave it down | full replicas again 20 s after the kill (10 s timeout); 30,306 acked, 0 lost |
 | [`tests/rack.sh`](tests/rack.sh) | Two zones; a consumer in zone 2, then its replica killed | 12.2 MB read in-zone, under 1 KB from other zones; every record read once after the kill |
@@ -182,7 +182,7 @@ machine. This is not an independent Jepsen analysis.
 
 ## Status
 
-**0.4.0 is ready for production pilots.** Use it for development, CI, internal tools and
+**0.5.0 is ready for production pilots.** Use it for development, CI, internal tools and
 workloads you can pilot first. For business-critical production, start with a pilot and talk
 to us: [vayumq.com/enterprise](https://vayumq.com/enterprise/).
 

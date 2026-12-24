@@ -10,22 +10,6 @@ All notable changes to VayuMQ are listed here. The format follows
 
 - Topic config `compression.type`, as in Kafka: batches in another codec are stored recompressed
   in the topic's codec. `compression.gzip.level` and `compression.zstd.level` set the level.
-- [SSL principal mapping](docs/security.md#ssl-principal-mapping) for client certificates
-  and internal mutual TLS with `--ssl-principal-mapping-rules`.
-- [Maintenance mode](docs/replication.md#maintenance-mode) with `vayu cluster maintenance on|off`,
-  status, console and Prometheus reporting at metadata level 6.
-- [Recovering from losing nodes](docs/replication.md#recovering-from-losing-nodes):
-  `vayu cluster recover --dead IDS` gives partitions on lost brokers live replicas (metadata level 7),
-  and `vayu cluster force-quorum` restores a quorum after a majority of the voters is lost.
-- [Cancel a decommission](docs/replication.md#cancelling-a-decommission) with
-  `vayu cluster cancel-remove` at level 6, including cleanup after Ctrl-C.
-- Optional [Schema Registry](docs/schema-registry.md) for Avro, Protobuf and JSON Schema with the Confluent REST API,
-  schema references, compatibility checks and a compacted `_schemas` topic. Enable it with
-  `vayu start --schema-registry` on one or more brokers.
-- Optional [HTTP Proxy](docs/http-proxy.md) with the REST Proxy v2 API: produce in binary, JSON,
-  Avro, Protobuf and JSON Schema, consumer instances in real consumer groups (KIP-848), topic
-  metadata. Requests run as the HTTP Basic user, so ACLs apply. Enable it with
-  `vayu start --http-proxy`.
 - Read-only HTTP admin API with `vayu start --admin [ADDR]` (default `127.0.0.1:9644`):
   Prometheus `/metrics` and JSON `/v1/overview`, `/v1/schedule` and `/v1/live` (1 s traffic and
   produce latency samples). [Security](docs/security.md#http-admin-api)
@@ -61,34 +45,6 @@ All notable changes to VayuMQ are listed here. The format follows
 
 ### Fixed
 
-- Replication: while a replica was joining the ISR, the leader's high watermark did not wait
-  for it, so acknowledged records could be lost if the leader then failed.
-- Storage: a recovery checkpoint taken just before a follower truncated its log could still be
-  written after it, so a crash then could lose records or leave a corrupt log.
-- Transactions: a late abort marker from an earlier transaction could drop the consumer offsets
-  that the next transaction of the same producer had committed.
-- Compaction: a compressed batch with a wrong record length, which produce accepts, made the
-  cleaner panic and stop compacting every partition after it. Such a partition is now logged and
-  skipped, and the others are still compacted.
-- A few connections that sent only the length of a large request held the shared request memory
-  for ever and stalled every client. Request memory is now reserved as bytes arrive, and a request
-  that stops arriving for 30 seconds closes its connection.
-- Share groups: after a topic was deleted and created again, its share partitions kept the old
-  topic's position, so consumers got errors and skipped the new topic's first records.
-- Transactions: a transactional produce whose batches carried more than one producer id or epoch
-  was checked against the last one only, which could leave a transaction open for ever and stop
-  read_committed consumers. Such a request is now refused, as Kafka does.
-- Scheduled delivery: a scheduled record that its target topic refused (no key on a compacted
-  topic, too large) stopped its schedule partition for good. Such records are now refused when
-  scheduled, and one the target refuses later is skipped, logged, audited and counted in
-  `vayu_schedule_undeliverable_total`.
-- Quotas: a client that changed its client id on every connection under a default client-id
-  quota grew broker memory without limit. Idle quota buckets are now dropped.
-- HTTP Proxy: requests forwarded to another node were checked against ACLs as host 127.0.0.1,
-  so host-based ACLs did not apply. The client's address now goes with them.
-- Group and transaction coordinators: a write that started before leadership of its partition
-  moved away and back could be acknowledged and then lost. Coordinator writes are now refused
-  outside the leader epoch the partition was loaded in.
 - Schema Registry: a JSON Schema with many patternProperties compiled every pattern again for each
   property it checked, without counting the work, which could hold up every registry request for
   minutes. Patterns are now compiled once and each one tried counts toward the comparison limit.
@@ -160,6 +116,71 @@ All notable changes to VayuMQ are listed here. The format follows
 - Schema Registry: JSON Schema compatibility refused two safe loosenings: a draft-4 boolean
   `exclusiveMaximum`/`exclusiveMinimum` going from true to false, and `multipleOf` changed to a
   divisor that floating point does not divide exactly (0.3 to 0.1).
+
+## [0.5.0] - 2026-12-24
+
+Fix and operations release: maintenance mode, recovering partitions from lost brokers,
+cancelling a decommission, SSL principal mapping, and an optional Schema Registry and HTTP
+Proxy. A full audit of the broker against Apache Kafka's code fixed two data-loss bugs in
+replication and storage and nine more (listed under Fixed). The new features turn on
+(metadata levels 6 and 7) once every node runs 0.5; until then a node can go back to 0.4.
+0.4.0 -> 0.5.0 with rollbacks is tested under load. In 0.6 the console, MCP server and
+Postgres CDC move out of the broker into their own programs.
+
+### Added
+
+- [SSL principal mapping](docs/security.md#ssl-principal-mapping) for client certificates
+  and internal mutual TLS with `--ssl-principal-mapping-rules`.
+- [Maintenance mode](docs/replication.md#maintenance-mode) with `vayu cluster maintenance on|off`,
+  status, console and Prometheus reporting at metadata level 6.
+- [Recovering from losing nodes](docs/replication.md#recovering-from-losing-nodes):
+  `vayu cluster recover --dead IDS` gives partitions on lost brokers live replicas (metadata level 7),
+  and `vayu cluster force-quorum` restores a quorum after a majority of the voters is lost.
+- [Cancel a decommission](docs/replication.md#cancelling-a-decommission) with
+  `vayu cluster cancel-remove` at level 6, including cleanup after Ctrl-C.
+- Optional [Schema Registry](docs/schema-registry.md) for Avro, Protobuf and JSON Schema with the Confluent REST API,
+  schema references, compatibility checks and a compacted `_schemas` topic. Enable it with
+  `vayu start --schema-registry` on one or more brokers.
+- Optional [HTTP Proxy](docs/http-proxy.md) with the REST Proxy v2 API: produce in binary, JSON,
+  Avro, Protobuf and JSON Schema, consumer instances in real consumer groups (KIP-848), topic
+  metadata. Requests run as the HTTP Basic user, so ACLs apply. Enable it with
+  `vayu start --http-proxy`.
+- [Schemas in the console](docs/schema-registry.md#in-the-console): subjects, versions, a
+  diff between versions, references, registration after a compatibility check,
+  compatibility levels and deletes. The message browser decodes Avro, Protobuf and JSON
+  Schema records and names the schema that decoded them. Masking rules apply to decoded
+  values.
+
+### Fixed
+
+- Replication: while a replica was joining the ISR, the leader's high watermark did not wait
+  for it, so acknowledged records could be lost if the leader then failed.
+- Storage: a recovery checkpoint taken just before a follower truncated its log could still be
+  written after it, so a crash then could lose records or leave a corrupt log.
+- Transactions: a late abort marker from an earlier transaction could drop the consumer offsets
+  that the next transaction of the same producer had committed.
+- Compaction: a compressed batch with a wrong record length, which produce accepts, made the
+  cleaner panic and stop compacting every partition after it. Such a partition is now logged and
+  skipped, and the others are still compacted.
+- A few connections that sent only the length of a large request held the shared request memory
+  for ever and stalled every client. Request memory is now reserved as bytes arrive, and a request
+  that stops arriving for 30 seconds closes its connection.
+- Share groups: after a topic was deleted and created again, its share partitions kept the old
+  topic's position, so consumers got errors and skipped the new topic's first records.
+- Transactions: a transactional produce whose batches carried more than one producer id or epoch
+  was checked against the last one only, which could leave a transaction open for ever and stop
+  read_committed consumers. Such a request is now refused, as Kafka does.
+- Scheduled delivery: a scheduled record that its target topic refused (no key on a compacted
+  topic, too large) stopped its schedule partition for good. Such records are now refused when
+  scheduled, and one the target refuses later is skipped, logged, audited and counted in
+  `vayu_schedule_undeliverable_total`.
+- Quotas: a client that changed its client id on every connection under a default client-id
+  quota grew broker memory without limit. Idle quota buckets are now dropped.
+- HTTP Proxy: requests forwarded to another node were checked against ACLs as host 127.0.0.1,
+  so host-based ACLs did not apply. The client's address now goes with them.
+- Group and transaction coordinators: a write that started before leadership of its partition
+  moved away and back could be acknowledged and then lost. Coordinator writes are now refused
+  outside the leader epoch the partition was loaded in.
 
 ## [0.4.0] - 2026-12-20
 
@@ -540,7 +561,8 @@ First public release.
   directory per broker; rebalancing counts partitions, not load. Do not run critical production workloads on it yet.
 - Share groups have no scheduled (delayed) delivery yet.
 
-[Unreleased]: https://github.com/vayumq/vayumq/compare/v0.4.0...HEAD
+[Unreleased]: https://github.com/vayumq/vayumq/compare/v0.5.0...HEAD
+[0.5.0]: https://github.com/vayumq/vayumq/compare/v0.4.0...v0.5.0
 [0.4.0]: https://github.com/vayumq/vayumq/compare/v0.3.1...v0.4.0
 [0.3.1]: https://github.com/vayumq/vayumq/compare/v0.3.0...v0.3.1
 [0.3.0]: https://github.com/vayumq/vayumq/compare/v0.2.0...v0.3.0

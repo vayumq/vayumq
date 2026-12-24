@@ -1,6 +1,6 @@
 [package]
 name = "vayumq"
-version = "0.4.0"
+version = "0.5.0"
 edition = "2024"
 authors = ["Cubiconix Technologies Private Limited"]
 license = "AGPL-3.0-only"
