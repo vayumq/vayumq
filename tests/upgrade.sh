@@ -10,7 +10,8 @@
 # Env: OLD_VERSION (default 0.2.0; a list starts on the first and rolls through each in turn),
 # ROLLBACK=1 (on the last hop: upgrade two nodes, roll them back to the last release, then upgrade
 # all; once the new level is finalized, the old binary must refuse to start on a node's data and
-# the node must come back on the new one), RATE msgs/s (default 2000), VAYU_BIN (prebuilt binary).
+# the node must come back on the new one; if the last release already has this tree's level, it
+# must instead run on the node's data and rejoin), RATE msgs/s (default 2000), VAYU_BIN (prebuilt binary).
 set -uo pipefail
 source "$(dirname "$0")/lib-cluster.sh"
 OLD_VERSION=${OLD_VERSION:-0.2.0} RATE=${RATE:-2000} ROLLBACK=${ROLLBACK:-0}
@@ -67,6 +68,12 @@ VAYU=$(bin "${VERSIONS[0]}")
 for i in $NODES; do node_start "$i"; done
 for i in $NODES; do wait_port "localhost:$(client_port "$i")" 100 || fail "node $i did not start"; done
 echo "Upgrade test: released $OLD_VERSION -> this tree, topic $TOPIC, work dir $WORK, ports from $PB"
+
+# The level the first release finalized (0 before levels, or not yet logged): a hop to the same
+# level has nothing to finalize.
+for _ in $(seq 20); do grep -q 'cluster: metadata level' "$WORK/n1.log" && break; sleep 0.5; done
+START_LEVEL=$(grep -oP 'cluster: metadata level [0-9]+ -> \K[0-9]+' "$WORK/n1.log" | tail -1)
+START_LEVEL=${START_LEVEL:-0}
 
 py_setup || exit 1
 for _ in $(seq 100); do RF=3 py "$PY_IMAGE" python /t/crash.py create "$BOOTSTRAP" "$TOPIC" /work >/dev/null 2>&1 && break; sleep 0.5; done
@@ -129,6 +136,7 @@ for v in "${VERSIONS[@]:1}"; do
     grep -q 'leader leases enabled at metadata level' "$WORK/n$i.log" || fail "node $i: $v never finalized its level"
   done
   from=$v
+  START_LEVEL=$(grep -ohP 'cluster: metadata level [0-9]+ -> \K[0-9]+' "$WORK"/n*.log | sort -n | tail -1)
 done
 PRE_LEASE=$(pre_lease "$from")
 mapfile -t nodes < <(order)
@@ -136,7 +144,7 @@ if [ "$ROLLBACK" = 1 ]; then
   # Mid-upgrade rollback: the level can't move while a node runs the old release, so the two
   # upgraded nodes can go back to it.
   roll "$NEW" "this tree" "${nodes[0]}" "${nodes[1]}"
-  grep -q "$FINALIZED" "$WORK"/n*.log && fail "level finalized while node ${nodes[2]} runs $LAST"
+  [ "$START_LEVEL" -lt "$LEVEL" ] && grep -q "$FINALIZED" "$WORK"/n*.log && fail "level finalized while node ${nodes[2]} runs $LAST"
   roll "$(bin "$LAST")" "$LAST (rollback)" "${nodes[0]}" "${nodes[1]}"
   echo "rolled nodes ${nodes[0]} and ${nodes[1]} back to $LAST"
   mapfile -t nodes < <(order)
@@ -148,7 +156,13 @@ for i in $NODES; do
   for _ in $(seq 60); do grep -q 'leader leases enabled at metadata level' "$WORK/n$i.log" && break; sleep 0.5; done
   grep -q 'leader leases enabled at metadata level' "$WORK/n$i.log" || fail "node $i never enabled leases"
 done
-if [ "$ROLLBACK" = 1 ]; then
+if [ "$ROLLBACK" = 1 ] && [ "$START_LEVEL" -ge "$LEVEL" ]; then
+  # Same level as the last release: nothing was finalized, so a node can still go back to it and
+  # must rejoin on the data this tree wrote.
+  i=${nodes[0]}
+  roll "$(bin "$LAST")" "$LAST (rollback at the same level $LEVEL)" "$i"
+  roll "$NEW" "this tree (after the rollback)" "$i"
+elif [ "$ROLLBACK" = 1 ]; then
   # After finalization: the old release must refuse the node's data (it exits, Kafka refuses to
   # start below the finalized metadata.version) and the node comes back on the new binary.
   for i in $NODES; do
@@ -183,4 +197,4 @@ wait $CONSUMER_JOB || { cat "$WORK/consumer.log"; fail "the consumer missed acke
 tail -1 "$WORK/consumer.log"
 nodes_kill_all
 replicas_identical "$TOPIC" || fail "replicas differ"
-echo "PASS: rolling upgrade ${OLD_VERSION// / -> } -> this tree$([ "$ROLLBACK" = 1 ] && echo ", rollbacks before and after finalization"), leases enabled on all nodes, every send acked, 0 lost or duplicated, consumer read every ack, replicas byte-identical"
+echo "PASS: rolling upgrade ${OLD_VERSION// / -> } -> this tree$([ "$ROLLBACK" = 1 ] && { [ "$START_LEVEL" -ge "$LEVEL" ] && echo ", rollbacks mid-roll and after (same level $LEVEL)" || echo ", rollbacks before and after finalization"; }), leases enabled on all nodes, every send acked, 0 lost or duplicated, consumer read every ack, replicas byte-identical"
