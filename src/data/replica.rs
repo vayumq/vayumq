@@ -723,10 +723,14 @@ impl Store {
         }
     }
 
-    /// Follower: (log end, epoch of the last batch, log start) to fetch from.
+    /// Follower: (log end, epoch of the last batch, log start) to fetch from. None when offline
+    /// after a write failure: its log end may not be fsynced, so it stops fetching.
     pub fn follower_position(&self, topic: &str, p: i32) -> Option<(i64, i32, i64)> {
         let part = self.partition(topic, p)?;
         let log = part.log.lock().unwrap();
+        if log.offline {
+            return None;
+        }
         Some((log.next, log.latest_epoch(), log.start))
     }
 
@@ -734,8 +738,12 @@ impl Store {
     pub async fn follower_append(&self, topic: &str, p: i32, f: &ReplicaFetched) -> io::Result<()> {
         let Some(part) = self.partition(topic, p) else { return Ok(()) };
         if !f.records.is_empty() {
-            let next = part.append_replica(&f.records)?;
+            let res = part.append_replica(&f.records);
+            // Batches before a failing one were written; the next fetch reports them to the
+            // leader, so fsync them first.
+            let next = part.log.lock().unwrap().next;
             part.clone().make_durable(next).await;
+            res?;
         }
         if part.follow_hw(f.hw) {
             self.wake(&part); // consumers fetching from this follower (KIP-392)

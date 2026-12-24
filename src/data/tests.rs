@@ -2200,6 +2200,36 @@ mod replication {
         assert_eq!(f.read_upto(99, 1, true, Upto::End), Err(OFFSET_OUT_OF_RANGE));
     }
 
+    /// D9: a fetch reply whose second batch is bad still wrote the first one. The next fetch
+    /// reports the log end to the leader, which counts it into the high watermark, so it must
+    /// be fsynced before follower_append returns the error.
+    #[tokio::test]
+    async fn follower_fsyncs_batches_written_before_a_failed_append() {
+        let store = Store::open(&tmpdir("repl-partial-append")).unwrap();
+        store.create_topic("t", 1).unwrap();
+        let st = ReplicaState {
+            role: Role::Follower(1),
+            leader_epoch: 0,
+            partition_epoch: 0,
+            replicas: vec![1, 2],
+            isr: vec![1, 2],
+        };
+        store.set_replica_state("t", 0, 2, &st).unwrap();
+        let good = batch(-1, -1, -1, 1, 100);
+        let mut bad = good.clone();
+        bad[0..8].copy_from_slice(&1i64.to_be_bytes());
+        *bad.last_mut().unwrap() ^= 1; // CRC mismatch
+        let records = Bytes::from([good, bad].concat());
+        let f = ReplicaFetched { hw: 0, leo: 2, records, ..Default::default() };
+        assert!(store.follower_append("t", 0, &f).await.is_err());
+        let (offset, _, _) = store.follower_position("t", 0).unwrap();
+        let synced = store.partition("t", 0).unwrap().log.lock().unwrap().synced;
+        assert_eq!((offset, synced), (1, 1), "reported log end must be fsynced");
+        // A write failure takes the partition offline without fsync: it stops fetching.
+        store.partition("t", 0).unwrap().log.lock().unwrap().offline = true;
+        assert_eq!(store.follower_position("t", 0), None);
+    }
+
     /// A cluster partition serves nothing until metadata gives it a role.
     #[tokio::test]
     async fn cluster_partitions_start_offline() {

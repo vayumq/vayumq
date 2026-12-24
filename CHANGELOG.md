@@ -109,6 +109,9 @@ All notable changes to VayuMQ are listed here. The format follows
   and answers 429 past that.
 - Tests: the OAUTHBEARER failure log test sometimes missed its log lines when another test logged
   the same line first.
+- Replication: a follower whose append failed partway through a fetch reply reported the batches
+  it had written to the leader without fsyncing them first, so the leader could count them as
+  replicated. They are now fsynced, and a follower whose partition went offline stops fetching.
 
 ## [0.4.0] - 2026-12-20
 
