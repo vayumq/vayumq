@@ -122,6 +122,9 @@ All notable changes to VayuMQ are listed here. The format follows
   recently used one, so a client opening sessions in a loop sent every consumer back to full
   fetches. As in Kafka, a new session now only replaces one idle for over 2 minutes, or a
   smaller one older than that; otherwise it is answered without a session.
+- Replication: a follower told its log diverged could truncate after it had just become the
+  leader, cutting the new leader's log and its new epoch, so other followers could not catch
+  up. Truncation now only runs while the node still follows in the epoch it fetched in.
 
 ## [0.4.0] - 2026-12-20
 

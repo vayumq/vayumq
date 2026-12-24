@@ -2014,9 +2014,9 @@ async fn follow(b: Arc<Broker>, c: Arc<Cluster>, topic: String, p: i32, id: Uuid
             c.throttled_bytes(false, &topic, p, drain, f.records.len());
         }
         let res = match f.error {
-            0 if f.diverging.is_some() => b.store.follower_truncate(&topic, p, &f).map(drop),
+            0 if f.diverging.is_some() => b.store.follower_truncate(&topic, p, leader_epoch, &f).map(drop),
             0 => b.store.follower_append(&topic, p, &f).await,
-            1 => match b.store.follower_truncate(&topic, p, &f) {
+            1 => match b.store.follower_truncate(&topic, p, leader_epoch, &f) {
                 Ok(Some(_)) => Ok(()),
                 other => {
                     pause().await;

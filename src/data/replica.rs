@@ -262,6 +262,13 @@ fn save_epochs(dir: &Path, epochs: &[(i32, i64)]) -> io::Result<()> {
     write_atomic(dir, EPOCHS, s.as_bytes())
 }
 
+impl Log {
+    /// This node follows the partition in `leader_epoch`.
+    fn follows_in(&self, leader_epoch: i32) -> bool {
+        self.repl.as_ref().is_some_and(|r| matches!(r.role, Role::Follower(_)) && r.leader_epoch == leader_epoch)
+    }
+}
+
 /// AbstractFetcherThread.truncationOffset: where a follower with log end `leo` truncates when
 /// the leader says its log diverges at (`epoch`, `end`).
 pub(super) fn truncation_offset(follower: &Log, (epoch, end): (i32, i64)) -> i64 {
@@ -605,10 +612,13 @@ impl Partition {
     /// then reloaded from disk, which rebuilds indexes and producer state.
     // Limit: the reload re-scans the whole log; truncation only happens after an unclean
     // leader change, scan from a checkpoint before `offset` if logs get large
-    pub(super) fn truncate_to(&self, offset: i64) -> io::Result<()> {
+    ///
+    /// `follower_in`: refuse (false) unless this node still follows in that leader epoch, checked
+    /// under the same lock as the truncation (Partition.truncateTo under leaderIsrUpdateLock).
+    pub(super) fn truncate_to(&self, offset: i64, follower_in: Option<i32>) -> io::Result<bool> {
         let mut log = self.log.lock().unwrap();
-        if log.deleted {
-            return Ok(());
+        if log.deleted || follower_in.is_some_and(|e| !log.follows_in(e)) {
+            return Ok(false);
         }
         if offset == log.next {
             // No data to cut, but an epoch this node started as a short-lived leader without
@@ -618,7 +628,7 @@ impl Partition {
                 log.epochs.retain(|e| e.1 < offset);
                 save_epochs(&self.dir, &log.epochs)?;
             }
-            return Ok(());
+            return Ok(true);
         }
         let wipe = offset <= log.segs[0].base || offset > log.next;
         tracing::warn!(
@@ -658,7 +668,7 @@ impl Partition {
         *log = new;
         let (_, next, base) = fresh.ckpt.into_inner().unwrap();
         (ckpt.1, ckpt.2) = (next, base);
-        Ok(())
+        Ok(true)
     }
 }
 
@@ -833,12 +843,22 @@ impl Store {
         }
     }
 
-    /// Follower: handle the leader's reply that the logs diverge (or that our offset is out of
-    /// its range), by truncating. Returns the offset truncated to.
-    pub fn follower_truncate(&self, topic: &str, p: i32, f: &ReplicaFetched) -> io::Result<Option<i64>> {
+    /// Follower: handle the leader's reply to a fetch sent in `leader_epoch` that the logs
+    /// diverge (or that our offset is out of its range), by truncating. Returns the offset
+    /// truncated to; None if nothing to do or this node no longer follows in that epoch.
+    pub fn follower_truncate(
+        &self,
+        topic: &str,
+        p: i32,
+        leader_epoch: i32,
+        f: &ReplicaFetched,
+    ) -> io::Result<Option<i64>> {
         let Some(part) = self.partition(topic, p) else { return Ok(None) };
         let target = {
             let log = part.log.lock().unwrap();
+            if !log.follows_in(leader_epoch) {
+                return Ok(None);
+            }
             match f.diverging {
                 Some(d) => truncation_offset(&log, d),
                 // AbstractFetcherThread.fetchOffsetAndTruncate: ahead of the leader -> its end;
@@ -848,8 +868,7 @@ impl Store {
                 None => return Ok(None),
             }
         };
-        part.truncate_to(target)?;
-        Ok(Some(target))
+        Ok(part.truncate_to(target, Some(leader_epoch))?.then_some(target))
     }
 
     /// Leader: the controller refused an ISR change from `isr_proposals`.
@@ -997,7 +1016,7 @@ impl Store {
             }
             log.segs[0].base
         };
-        part.truncate_to(start)?;
+        part.truncate_to(start, None)?;
         Ok(true)
     }
 
