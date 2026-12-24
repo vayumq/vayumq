@@ -105,6 +105,16 @@ const PRE_AUTH_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30)
 /// A started request whose next bytes do not arrive within this closes the connection (Kafka
 /// closes connections idle for connections.max.idle.ms; clients give up after request.timeout.ms, 30 s).
 const BODY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+/// Kafka's connections.max.idle.ms default (10 min).
+pub const DEFAULT_CONNECTIONS_MAX_IDLE_MS: i64 = 600_000;
+static CONNECTIONS_MAX_IDLE_MS: std::sync::atomic::AtomicI64 =
+    std::sync::atomic::AtomicI64::new(DEFAULT_CONNECTIONS_MAX_IDLE_MS);
+
+/// `--connections-max-idle-ms`: a client connection with no request read and no reply written for
+/// this long is closed (Kafka's Selector idle expiry); negative never closes. Set once at startup.
+pub fn set_connections_max_idle_ms(ms: i64) {
+    CONNECTIONS_MAX_IDLE_MS.store(ms, Relaxed);
+}
 const TLS_HANDSHAKE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
 /// Kafka listener security protocols (security.protocol).
@@ -275,7 +285,22 @@ const MAX_IN_FLIGHT: usize = 64;
 /// On SASL listeners nothing but ApiVersions, SaslHandshake and SaslAuthenticate is served
 /// until authentication completes; those are answered by the reader itself, in order, so a
 /// pipelining client can never get a request in ahead of its login.
-async fn serve<R, W>(broker: Arc<Broker>, rd: R, wr: W, mut sess: auth::Session) -> Result<()>
+async fn serve<R, W>(broker: Arc<Broker>, rd: R, wr: W, sess: auth::Session) -> Result<()>
+where
+    R: AsyncRead + Unpin,
+    W: Sink,
+{
+    serve_in(broker, rd, wr, sess, request_bytes()).await
+}
+
+/// `serve`, drawing request memory from `pool`.
+async fn serve_in<R, W>(
+    broker: Arc<Broker>,
+    rd: R,
+    wr: W,
+    mut sess: auth::Session,
+    pool: Arc<tokio::sync::Semaphore>,
+) -> Result<()>
 where
     R: AsyncRead + Unpin,
     W: Sink,
@@ -286,16 +311,21 @@ where
     sess.zero_copy = cfg!(target_os = "linux") && wr.tcp().is_some() && !sess.sasl;
     let mut rd = BufReader::new(rd);
     let conn = share::next_conn_id();
+    // When the connection last read a request or wrote a reply, in ms since it opened.
+    let opened = tokio::time::Instant::now();
+    let last_io = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let touch = move |at: &std::sync::atomic::AtomicU64| at.store(opened.elapsed().as_millis() as u64, Relaxed);
     type Queued = (Reply, Option<metrics::RequestTimer>, tokio::sync::OwnedSemaphorePermit);
     let (tx, mut rx) = tokio::sync::mpsc::channel::<Queued>(MAX_IN_FLIGHT);
-    let pool = request_bytes();
     let writer_broker = broker.clone();
+    let written = last_io.clone();
     let mut writer = tokio::spawn(async move {
         let mut wr = wr;
         // Each reply goes out as soon as it's ready (like Kafka's one send per response);
         // buffering until the queue drained held finished acks behind slower replies.
         while let Some((reply, _timer, _bytes)) = rx.recv().await {
             reply.await?.write(&writer_broker, &mut wr).await?;
+            touch(&written);
         }
         anyhow::Ok(())
     });
@@ -318,6 +348,7 @@ where
                 Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(()),
                 Err(e) => return Err(e.into()),
             };
+            touch(&last_io);
             if len > if bounded { MAX_PRE_AUTH_FRAME } else { MAX_FRAME } {
                 if bounded {
                     sess.log_failure("SASL frame exceeds limit");
@@ -368,11 +399,29 @@ where
             }
         }
     };
+    // connections.max.idle.ms: Kafka's Selector closes a channel with no read or write for that
+    // long, whatever its listener, a reply still pending included.
+    let idle = async {
+        let Ok(max) = u64::try_from(CONNECTIONS_MAX_IDLE_MS.load(Relaxed)) else {
+            return std::future::pending().await;
+        };
+        loop {
+            let at = opened + std::time::Duration::from_millis(last_io.load(Relaxed) + max);
+            if tokio::time::Instant::now() >= at {
+                return;
+            }
+            tokio::time::sleep_until(at).await;
+        }
+    };
     // A failed partial send must also drop the TLS read half: its peer may be
     // waiting for the rest of the frame before sending another request.
     let (res, writer_done) = tokio::select! {
         r = read => (r, false),
         r = &mut writer => (r.map_err(anyhow::Error::from).and_then(|result| result), true),
+        () = idle => {
+            writer.abort(); // its reply may never come
+            (Err(anyhow::anyhow!("closed after connections.max.idle.ms without a request or reply")), true)
+        }
     };
     share::disconnected(&broker, conn); // its share sessions end, their records are released
     quota::disconnected(conn);
@@ -2701,6 +2750,47 @@ mod tests {
         let answered = tokio::time::timeout(std::time::Duration::from_secs(5), response(&mut s)).await;
         let _ = std::fs::remove_dir_all(&dir);
         assert_eq!(answered.ok().flatten().map(|r| r.0), Some(7), "ApiVersions answered");
+    }
+
+    /// One connection served over an in-memory stream, drawing request memory from `pool`.
+    fn duplex_conn(
+        b: Arc<Broker>,
+        pool: Arc<tokio::sync::Semaphore>,
+    ) -> (tokio::io::DuplexStream, tokio::task::JoinHandle<Result<()>>) {
+        let (client, server) = tokio::io::duplex(64 << 10);
+        let (rd, wr) = tokio::io::split(server);
+        let sess = auth::Session::new(
+            Arc::new(Security::disabled()),
+            "User:ANONYMOUS".into(),
+            std::net::Ipv4Addr::LOCALHOST.into(),
+            9092,
+            false,
+        );
+        (client, tokio::spawn(serve_in(b, rd, wr, sess, pool)))
+    }
+
+    async fn answered(s: &mut tokio::io::DuplexStream) -> Option<i32> {
+        tokio::time::timeout(std::time::Duration::from_secs(5), response(s)).await.ok().flatten().map(|r| r.0)
+    }
+
+    /// connections.max.idle.ms (Kafka: 10 min): a connection with no request or reply for that long
+    /// is closed, whatever its listener's protocol. Before, it stayed open (and held its fd) for ever.
+    #[tokio::test(start_paused = true)]
+    async fn idle_connection_closes_after_connections_max_idle_ms() {
+        let (b, dir) = test_broker("a4-idle");
+        let (mut c, task) = duplex_conn(b, request_bytes());
+        let idle = std::time::Duration::from_millis(DEFAULT_CONNECTIONS_MAX_IDLE_MS as u64);
+        c.write_all(&frame(ApiVersionsRequest::default(), 0, 7)).await.unwrap();
+        assert_eq!(answered(&mut c).await, Some(7));
+        tokio::time::sleep(idle - std::time::Duration::from_secs(1)).await;
+        c.write_all(&frame(ApiVersionsRequest::default(), 0, 8)).await.unwrap();
+        assert_eq!(answered(&mut c).await, Some(8), "a request restarts the idle time");
+        tokio::time::sleep(idle - std::time::Duration::from_secs(1)).await;
+        assert!(!task.is_finished(), "open before connections.max.idle.ms");
+        tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+        let r = tokio::time::timeout(std::time::Duration::from_secs(1), c.read(&mut [0u8; 1])).await;
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(matches!(r, Ok(Ok(0))), "idle connection still open: {r:?}");
     }
 
     /// A request whose body stops arriving is dropped after BODY_TIMEOUT, releasing what it held.

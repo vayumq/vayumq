@@ -119,6 +119,12 @@ All notable changes to VayuMQ are listed here. The format follows
   `exclusiveMaximum`/`exclusiveMinimum` going from true to false, and `multipleOf` changed to a
   divisor that floating point does not divide exactly (0.3 to 0.1).
 
+### Security
+
+- Client connections with no request or reply for 10 minutes are now closed, as Kafka's
+  `connections.max.idle.ms` (`--connections-max-idle-ms`). Before, idle connections were kept
+  for ever, and enough of them ran the broker out of file descriptors.
+
 ## [0.5.0] - 2026-12-24
 
 Fix and operations release: maintenance mode, recovering partitions from lost brokers,
