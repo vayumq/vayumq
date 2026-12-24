@@ -282,7 +282,8 @@ where
 {
     // Plaintext only, as Kafka (TLS must encrypt the bytes in userspace). SASL listeners keep the
     // copy too.
-    sess.zero_copy = wr.tcp().is_some() && !sess.sasl;
+    // Linux only: macOS's sendfile has another signature; there fetches take the copy path.
+    sess.zero_copy = cfg!(target_os = "linux") && wr.tcp().is_some() && !sess.sasl;
     let mut rd = BufReader::new(rd);
     let conn = share::next_conn_id();
     type Queued = (Reply, Option<metrics::RequestTimer>, tokio::sync::OwnedSemaphorePermit);
@@ -960,6 +961,7 @@ impl Sink for tokio::io::Sink {}
 impl Sink for tokio::io::DuplexStream {}
 
 /// Sends `range` from its file with sendfile (Kafka's PlaintextTransportLayer.transferFrom).
+#[cfg(target_os = "linux")]
 async fn send_file(sock: &tokio::net::TcpStream, range: &data::FileRange) -> Result<()> {
     use std::os::fd::AsRawFd;
     let (mut off, end) = (range.pos as libc::off_t, (range.pos + range.len as u64) as libc::off_t);
@@ -981,6 +983,12 @@ async fn send_file(sock: &tokio::net::TcpStream, range: &data::FileRange) -> Res
         }
     }
     Ok(())
+}
+
+/// Never called: `zero_copy` is off outside Linux.
+#[cfg(not(target_os = "linux"))]
+async fn send_file(_: &tokio::net::TcpStream, _: &data::FileRange) -> Result<()> {
+    anyhow::bail!("zero-copy fetch needs Linux")
 }
 
 /// Encode buffer that turns the stand-ins for file ranges (`data::zero_copy_slot`) into file
@@ -2593,6 +2601,7 @@ mod tests {
 
     /// A plaintext fetch sends records with sendfile: the frame must be byte for byte the one the
     /// copy path builds, for old and new versions and when max_bytes stops partway.
+    #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn zero_copy_fetch_matches_the_copy_path() {
         let (b, dir) = test_broker("zero-copy");
@@ -2654,6 +2663,7 @@ mod tests {
 
     /// A range past the end of its (truncated) file: sendfile hits EOF and the send fails instead
     /// of padding or hanging, so the connection drops (Kafka's FileRecords.writeTo).
+    #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn sendfile_past_a_truncated_end_fails() {
         let path = std::env::temp_dir().join(format!("vayu-sendfile-{}", std::process::id()));
