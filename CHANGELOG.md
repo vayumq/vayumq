@@ -18,10 +18,13 @@ All notable changes to VayuMQ are listed here. The format follows
   [Security](docs/security.md#delegation-tokens)
 - `vayu start --durability-log journal` (default `partition`, unchanged): batches acked with
   fsync before ack also go to one journal per node, and only that file is fsynced before the
-  ack, once for all partitions in a round. Segments are fsynced in the background; the journal
-  is replayed on start. On one laptop disk: +44% at in-flight 1 and +70% at in-flight 5, but
-  40% slower with 20 producers (one fsync stream instead of one per partition). Opt-in for
-  that reason. [Design](docs/design/journal.md)
+  ack, once for all partitions in a round. While more than 8 produce requests wait for their
+  ack, new batches skip the journal and are acked by their partition's own fsync, as in
+  `partition` mode: under load the journal would only make the disk write every byte twice.
+  Segments are fsynced in the background; the journal is replayed on start. On one laptop disk
+  (8 partitions, 1 KB records, acks=all, median of 3): +38% at in-flight 1, +44% at in-flight 5,
+  and the same as `partition` with 20 producers (673 vs 690 MB/s, within noise; 360 vs 604
+  before the skip). [Design](docs/design/journal.md)
 
 ## [0.6.0] - 2026-12-25
 

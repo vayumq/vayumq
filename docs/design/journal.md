@@ -26,9 +26,37 @@ the format and code are our own.
    request's partitions share one fdatasync. Without this, in-flight 1 gained nothing (two
    fdatasyncs per request); a fixed 50 µs quiet window helped only in some runs.
 4. `make_durable` waits for the durable LSN to pass the partition's last LSN, then moves
-   `durable` and the high watermark as today. acks=1 and acks=all keep their meaning: the
+   `durable` and the high watermark as today. If the partition has a batch that skipped the
+   journal (below) and is not fsynced yet, it fsyncs the segment instead, as `partition` does. acks=1 and acks=all keep their meaning: the
    leader's ack waits for its journal fsync; acks=all also waits for the ISR, whose followers
    journal their own appends the same way.
+
+## Many producers: skip the journal
+
+The journal wins when the disk waits on fsync round trips: one fdatasync instead of one per
+partition. With many requests in flight the disk is busy with bytes instead, and the journal
+writes every batch twice (journal now, segment in the background), so the same disk acks about
+half as much. Per-partition group commit then batches well on its own: each partition's fsync
+covers every request waiting on it. So when more than 8 produce requests wait for their ack, new
+batches skip the journal and are acked by their segment's fsync, exactly as in `partition` mode.
+
+A batch that skipped the journal is not in it, so a later journal record of the same partition
+could be replayed after a power loss onto a log that lost the skipped batch, leaving a gap. To
+rule that out, a partition keeps skipping until a segment fsync has covered its last skipped
+batch (`Log::skipped` below `Log::synced`). Every journal record therefore follows a log that is
+durable without it, and replay appends contiguously as before.
+
+The threshold sits between the workloads measured: one producer with 5 requests in flight is
+faster with the journal; 4 producers with 5 in flight each (20 requests) are faster without it.
+
+More journals (one per partition group, each with its own writer and fsync stream) were tried
+first and dropped: they do not reduce the bytes written twice, and they split one request across
+several fdatasyncs again, which loses the in-flight 1 gain. Iggy
+(core/partitions/src/persistence.rs, `append_batch`) and Redpanda (`consensus::flush_log`,
+src/v/raft/consensus.cc) spread fsyncs the same way `partition` does: one log and one group
+commit per partition.
+
+## Ack before fsync
 
 Topics with `flush.messages` above 1 (ack before fsync) skip the journal. Switching a topic back
 to fsync before ack fsyncs its active segment first, so the journal never has to cover writes
@@ -91,6 +119,7 @@ is already there.
 | torn journal write | a prefix of a round | CRC stops replay at the tear; nothing torn was acked |
 | during replay | journal, partly replayed segments | replay again; done batches are skipped |
 | after a truncation | generation file, cut segment | old records skipped |
+| a batch skipped the journal (busy) | the segment up to its fsync, which came before its ack | later records of the partition start at or after that point, no gap |
 | journal write or fsync fails (disk full, I/O error) | | the broker exits before acking, as an fsync failure does today |
 
 A `kill -9` keeps the page cache, so `tests/crash.sh` only checks that the journal path acks and
@@ -109,7 +138,22 @@ from segment files in the page cache as today.
 - The journal holds up to one checkpoint interval (10 s) of writes, plus the open file.
 - A build without the journal ignores it. After a crash, start a build with the journal once
   (with or without the flag: replay runs on every start) before going back to an older one.
-- One fsync stream for the node. With many concurrent producers, partition mode (one fsync
-  stream per partition, each with its own group commit) is faster: 20 producers on 8 partitions
-  measured 604 MB/s with `partition` and 360 MB/s with `journal`. One journal per core or disk
-  is the fix to try. Until then the journal suits a few producers that wait for each ack.
+- Under load the journal is `partition` mode (see Many producers), so it is no faster there.
+  The threshold of 8 requests is fixed; it was measured on one disk only.
+
+## Measured
+
+One 8-core laptop, QLC NVMe, ext4. `vayu bench`, 8 partitions, 1 KB records, acks=all, 10 s
+after 2 s warmup, a fresh broker per run, 3 interleaved runs, MB/s:
+
+| | `partition` | `journal` | median |
+|---|---|---|---|
+| 1 producer, in-flight 1 | 35.5, 35.1, 15.4* | 48.6, 47.5, 48.9 | +38% |
+| 1 producer, in-flight 5 | 126.7, 127.7, 126.7 | 112.8*, 183.9, 182.8 | +44% |
+| 20 producers | 690, 701, 29* | 673, 195*, 709 | -3% |
+
+\* The disk stalled for seconds (all fsyncs ~1 s) after earlier runs had written ~10 GB; it hit
+both modes. Three more 20-producer pairs: `partition` 70*, 36*, 709; `journal` 68*, 710, 41*.
+Without the stalled runs, 20 producers average 700 MB/s with `partition` and 697 with `journal`:
+the same within noise, as expected from the same code path. Before the skip, `journal` measured
+360 MB/s against 604 there, because the disk wrote every byte twice.

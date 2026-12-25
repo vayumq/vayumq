@@ -4,7 +4,8 @@
 //! The node journal (`--durability-log journal`, docs/design/journal.md): every batch appended
 //! with fsync before ack is also queued here, and one writer thread writes the queue and
 //! fdatasyncs once per round for all partitions. Segments are fsynced in the background, and
-//! `replay` puts back what only the journal held after a crash. Kafka has no journal.
+//! `replay` puts back what only the journal held after a crash. Under load (`Journal::busy`)
+//! batches skip it and are acked by their segment's fsync. Kafka has no journal.
 //!
 //! Record: len u32 (the bytes after the CRC), crc32c u32 (of those bytes), kind u8, topic id
 //! 16 bytes, partition i32, generation u32, then the batch. Big-endian.
