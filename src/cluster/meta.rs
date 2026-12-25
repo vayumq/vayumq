@@ -51,12 +51,16 @@ pub const NO_LEADER: i32 = -1;
 /// in `LEVEL_8_CONFIGS` (0.5 refuses them, so it would not create such a topic). Level 9 (0.7): the
 /// quota keys in `quota::NEW_KEYS` (0.6 would keep them but not enforce them), delegation tokens,
 /// replicas offline on a failed data dir (`ReplicaDirs`) and eligible leader replicas (Kafka's
-/// eligible.leader.replicas.version=1: `Part::elr`).
-pub const LEVEL: u32 = 9;
+/// eligible.leader.replicas.version=1: `Part::elr`). Level 10: streams groups (KIP-1071). No
+/// command needs it (their records live in `__consumer_offsets`), but a 0.7 coordinator skips those
+/// records, so brokers offer the streams APIs only once every node serves them (Kafka gates them on
+/// the `streams.version` feature the same way).
+pub const LEVEL: u32 = 10;
 const OPERATIONS_LEVEL: u32 = 6;
 const RECOVER_LEVEL: u32 = 7;
 const LEVEL_8: u32 = 8;
 pub(super) const LEVEL_9: u32 = 9;
+const STREAMS_LEVEL: u32 = 10;
 /// Topic configs from level 8: a 0.5 node's `validate_config` refuses them.
 const LEVEL_8_CONFIGS: &[&str] =
     &["compression.type", "compression.gzip.level", "compression.zstd.level", "flush.messages", "flush.ms"];
@@ -1017,6 +1021,11 @@ impl Meta {
                 self.isr_changes.record(&before, p);
             }
         }
+    }
+
+    /// Streams groups are served (Kafka: streams.version >= 1).
+    pub fn streams_groups(&self) -> bool {
+        self.version >= STREAMS_LEVEL
     }
 
     /// Eligible leader replicas are on (Kafka: eligible.leader.replicas.version >= 1).

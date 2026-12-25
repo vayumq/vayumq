@@ -7,6 +7,8 @@ VayuMQ coordinates consumer groups with both of Apache Kafka®'s protocols:
 - **consumer** (`group.protocol=consumer`, KIP-848, Kafka 4.x clients and librdkafka 2.12+):
   ConsumerGroupHeartbeat / ConsumerGroupDescribe, server-side assignors, incremental rebalances
   (`src/group/consumer.rs`, `src/group/assignor.rs`).
+- **streams** (`group.protocol=streams` in Kafka Streams 4.x, KIP-1071): server-side task
+  assignment for Kafka Streams apps, see [below](#streams-groups-kip-1071).
 
 Both share committed offsets (OffsetCommit / OffsetFetch), ListGroups, DeleteGroups and the
 durable group log. `kafka-consumer-groups.sh --list/--describe/--reset-offsets/--delete` works on
@@ -84,12 +86,43 @@ name). ApiVersions advertises both APIs and the finalized feature `group.version
 DescribeGroups answers only classic groups and ConsumerGroupDescribe only consumer groups
 (`GROUP_ID_NOT_FOUND` otherwise), as in Kafka; admin clients try both.
 
+## Streams groups (KIP-1071)
+
+Kafka Streams 4.x apps with `group.protocol=streams` use StreamsGroupHeartbeat /
+StreamsGroupDescribe (`src/group/streams.rs`, `src/group/task_assignor.rs`, following Kafka's
+`streams/` package of the group coordinator). The broker assigns the app's tasks instead of the
+client:
+
+- the first member sends the app's topology; the broker checks it against the topics (missing
+  source topics, wrong partition counts) and creates the missing repartition and changelog topics
+  itself (CREATE on the topic or the cluster, else the heartbeat says so in its status);
+- tasks are assigned with Kafka's `sticky` task assignor: stateful tasks first, sticky to their
+  previous owner, balanced over processes (instances) and their threads;
+- reconciliation as in the consumer protocol: a task is revoked before it moves, and an active
+  task runs in at most one member at a time;
+- standby replicas with `--group-streams-num-standby-replicas` (0 to 2, default 0); warm-up tasks
+  are not used (Kafka assigns none by default either);
+- offsets go through OffsetCommit / TxnOffsetCommit (exactly-once) with the member epoch checked
+  per task, as for consumer groups.
+
+ListGroups shows them with type `streams`; `kafka-streams-groups.sh --list/--describe/--delete`
+works. An empty classic group (offsets only) becomes a streams group when a streams member joins,
+and an empty streams group becomes classic again when a classic member joins.
+
+In a cluster the streams APIs are offered once every node runs a version that serves them
+(metadata level 10, see [replication.md](replication.md)); before that a client gets
+`UNSUPPORTED_VERSION`, as from a Kafka cluster without `streams.version`.
+
+Not supported: topology updates of a running group (as in Kafka 4.3), regex source topics, the
+topology description (KIP-1331, StreamsGroupHeartbeat/Describe v1), rack-aware standby placement
+and per-group configs.
+
 ## Durability and failover
 
-Both group types are stored in the same append-only group log as committed offsets
+All group types are stored in the same append-only group log as committed offsets
 (`src/group/offsets.rs`): `consumer_offsets.log` on a single node, `__consumer_offsets` partition 0
 in a cluster (whose leader coordinates every group, see [replication.md](replication.md)). A
-consumer group is written as one snapshot record (epochs, members, target and current
+consumer or streams group is written as one snapshot record (epochs, members, target and current
 assignments) whenever it changes; a heartbeat is answered only once its change is durable, so a
 new coordinator (after a restart or a failover) carries on with the same epochs and assignments
 and members keep their partitions. Session timeouts restart on load.
@@ -102,10 +135,13 @@ and members keep their partitions. Session timeouts restart on load.
 | `--group-consumer-migration-policy` (`VAYUMQ_GROUP_CONSUMER_MIGRATION_POLICY`) | `group.consumer.migration.policy` | `bidirectional` |
 | `--group-consumer-session-timeout-ms` (`VAYUMQ_GROUP_CONSUMER_SESSION_TIMEOUT_MS`) | `group.consumer.session.timeout.ms` | 45000 |
 | `--group-consumer-heartbeat-interval-ms` (`VAYUMQ_GROUP_CONSUMER_HEARTBEAT_INTERVAL_MS`) | `group.consumer.heartbeat.interval.ms` | 5000 |
+| `--group-streams-session-timeout-ms` (`VAYUMQ_GROUP_STREAMS_SESSION_TIMEOUT_MS`) | `group.streams.session.timeout.ms` | 45000 |
+| `--group-streams-heartbeat-interval-ms` (`VAYUMQ_GROUP_STREAMS_HEARTBEAT_INTERVAL_MS`) | `group.streams.heartbeat.interval.ms` | 5000 |
+| `--group-streams-num-standby-replicas` (`VAYUMQ_GROUP_STREAMS_NUM_STANDBY_REPLICAS`) | `group.streams.num.standby.replicas` | 0 |
 
 ## Limits
 
-- A consumer group is persisted as a whole snapshot on every change (Kafka writes per-member
+- A consumer or streams group is persisted as a whole snapshot on every change (Kafka writes per-member
   delta records): fine for groups of hundreds of members, heavy for very large groups.
 - The target assignment is computed on the heartbeat that needs it (Kafka batches with
   `group.consumer.assignment.interval.ms` and can offload it).

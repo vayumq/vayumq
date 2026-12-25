@@ -1,12 +1,14 @@
 // Kafka Streams exactly_once_v2 driver for tests/streams-eos.sh (kafka-streams 4.x).
 // Usage: java -cp '/libs/*' Streams.java seed <bootstrap> <topic> <n> <rate/s>
-//        java -cp '/libs/*' Streams.java run <bootstrap> <in> <out> <application-id> <replication-factor>
+//        java -cp '/libs/*' Streams.java run <bootstrap> <in> <out> <application-id> <replication-factor> [classic|streams]
 //        java -cp '/libs/*' Streams.java verify <bootstrap> <out> <n> <timeout-s>
 // seed writes values 0..n-1 (idempotent, acks=all) under 7 source keys. run re-keys every value v
 // to "k<v % 50>" (a repartition topic) and keeps a count and sum per key (a state store with a
 // changelog topic), with the record cache off so every input emits one update. verify reads the
 // output with read_committed: under exactly-once each key's counts are 1, 2, 3, ... with no repeat
 // and no gap, and the last count and sum are those of its inputs. It prints one PASS/FAIL line.
+// run's last argument picks the rebalance protocol (group.protocol, default classic; streams is
+// KIP-1071, tests/streams-groups.sh).
 import java.nio.file.*;
 import java.time.Duration;
 import java.util.*;
@@ -23,7 +25,7 @@ public class Streams {
     public static void main(String[] a) throws Exception {
         switch (a[0]) {
             case "seed" -> seed(a[1], a[2], Integer.parseInt(a[3]), Integer.parseInt(a[4]));
-            case "run" -> run(a[1], a[2], a[3], a[4], a[5]);
+            case "run" -> run(a[1], a[2], a[3], a[4], a[5], a.length > 6 ? a[6] : "classic");
             case "verify" -> System.exit(verify(a[1], a[2], Integer.parseInt(a[3]), Integer.parseInt(a[4])) ? 0 : 1);
             default -> throw new IllegalArgumentException(a[0]);
         }
@@ -52,8 +54,9 @@ public class Streams {
         System.out.println("seeded " + n);
     }
 
-    static void run(String boot, String in, String out, String app, String rf) throws Exception {
+    static void run(String boot, String in, String out, String app, String rf, String protocol) throws Exception {
         Properties p = new Properties();
+        p.put("group.protocol", protocol);
         p.put(StreamsConfig.APPLICATION_ID_CONFIG, app);
         p.put(StreamsConfig.BOOTSTRAP_SERVERS_CONFIG, boot);
         p.put(StreamsConfig.PROCESSING_GUARANTEE_CONFIG, StreamsConfig.EXACTLY_ONCE_V2);

@@ -14,13 +14,17 @@ fn main() -> Result<(), Error> {
 
     // Download messages from head of Kafka repo
     let kafka_repo = Path::new("kafka_repo");
+    let release_commit = "13f70256db3c994c590e5d262a7cc50b9e973204";
     let repo = if kafka_repo.exists() {
-        println!("Fetching latest kafka repo");
         let repo = Repository::open(kafka_repo)?;
-        repo.find_remote("origin")
-            .unwrap()
-            .fetch(&["trunk"], None, None)
-            .unwrap();
+        // VayuMQ: no fetch when the pinned commit is already there (works offline).
+        if repo.find_commit(Oid::from_str(release_commit)?).is_err() {
+            println!("Fetching latest kafka repo");
+            repo.find_remote("origin")
+                .unwrap()
+                .fetch(&["trunk"], None, None)
+                .unwrap();
+        }
         repo
     } else {
         println!("Cloning kafka repo");
@@ -33,7 +37,6 @@ fn main() -> Result<(), Error> {
     // Checkout the release commit
     // https://github.com/apache/kafka/releases/tag/4.1.0
     // checking out a tag with git2 is annoying -- we pin to the tag's commit sha instead
-    let release_commit = "13f70256db3c994c590e5d262a7cc50b9e973204";
     println!("Checking out release {}", release_commit);
     let oid = Oid::from_str(release_commit).unwrap();
     let commit = repo
@@ -63,6 +66,19 @@ fn main() -> Result<(), Error> {
             if path.extension() == Some("json".as_ref()) {
                 input_file_paths.push(path);
             }
+        }
+    }
+
+    // VayuMQ: specs in `specs/` replace (or add to) the release's, for APIs whose 4.1.0 spec is
+    // still unstable (StreamsGroupHeartbeat/StreamsGroupDescribe, taken from apache/kafka trunk
+    // at c4cddf0, 4.5.0-SNAPSHOT).
+    let mut overlay = std::fs::canonicalize(std::file!().rsplit_once('/').unwrap().0)?;
+    overlay.push("../specs");
+    for file in fs::read_dir(overlay)? {
+        let path = file?.path();
+        if path.extension() == Some("json".as_ref()) {
+            input_file_paths.retain(|p| p.file_name() != path.file_name());
+            input_file_paths.push(path);
         }
     }
 

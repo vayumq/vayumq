@@ -389,7 +389,7 @@ check to `FeatureControlManager.reasonNotSupported`, which checks the ranges in
 `ClusterControlManager.processRegistrationFeature` refuses incompatible registrations.
 VayuMQ uses one range per broker, from zero to its advertised maximum.
 
-- `meta::LEVEL` is the newest metadata level a binary reads and writes (9: level 1 brought
+- `meta::LEVEL` is the newest metadata level a binary reads and writes (10: level 1 brought
   reassignment fields, the commands above and dynamic broker configs; level 2 client quotas;
   level 3 client-chosen replicas in `CreateTopic` and `AddPartitions`; level 4 enables leader
   leases; level 5 creates the coordinator topics with 16 partitions and places replicas by rack.
@@ -400,7 +400,9 @@ VayuMQ uses one range per broker, from zero to its advertised maximum.
   the upgrade first"). Level 9: 0.7, the `request_percentage` and `controller_mutation_rate` client quotas; below it
   AlterClientQuotas refuses it with `INVALID_REQUEST`: "needs every node on 0.7; finalize the
   upgrade first". Level 9 also stores delegation tokens; below it token requests get
-  `UNSUPPORTED_VERSION`, as Kafka's do before its metadata version supports them. `Meta::version` is the
+  `UNSUPPORTED_VERSION`, as Kafka's do before its metadata version supports them. Level 10 adds no
+  command: brokers offer the streams group APIs (KIP-1071) only from it, since a 0.7 coordinator
+  would skip a streams group's records, as Kafka offers them once `streams.version` is finalized. `Meta::version` is the
   cluster's finalized level, 0 for clusters made before levels existed.
 - A command above the finalized level is refused before it reaches the log (`Cluster::propose`
   and the controller both check, `UNSUPPORTED_VERSION`), so a node still on the old binary never
@@ -434,7 +436,7 @@ VayuMQ uses one range per broker, from zero to its advertised maximum.
   (every node logs `cluster: metadata level N -> M`) there is no way back: the old binary stops at
   startup with "run a newer VayuMQ" and the node is fine again on the new one. `OLD_VERSION="0.2.0
   0.3.1" ROLLBACK=1 tests/upgrade.sh` runs the whole chain under load with both rollbacks.
-  After level 8 a node can no longer go back to 0.5, after level 9 not to 0.6. A single node (no cluster) has no
+  After level 8 a node can no longer go back to 0.5, after level 9 not to 0.6, after level 10 not to 0.7. A single node (no cluster) has no
   finalization step, so the configs work there at once.
 
 Leader leases are gated by level 4. While any node still runs 0.2 the cluster stays below it

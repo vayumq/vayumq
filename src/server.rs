@@ -592,7 +592,7 @@ async fn request(
     let supported = supported().find(|(k, ..)| *k == api);
     if api == ApiKey::ApiVersions && supported.is_some_and(|(_, _, max)| version > *max) {
         let correlation_id = i32::from_be_bytes([frame[4], frame[5], frame[6], frame[7]]);
-        let resp = api_versions_response().with_error_code(UNSUPPORTED_VERSION);
+        let resp = api_versions_response(b).with_error_code(UNSUPPORTED_VERSION);
         return Ok(ready(encode(correlation_id, 0, ResponseKind::ApiVersions(resp), 0, None)));
     }
     match supported {
@@ -659,7 +659,7 @@ async fn request(
         };
     }
     Ok(match req {
-        RequestKind::ApiVersions(_) => ready(done(ResponseKind::ApiVersions(api_versions_response()))),
+        RequestKind::ApiVersions(_) => ready(done(ResponseKind::ApiVersions(api_versions_response(&b)))),
         RequestKind::Metadata(r) => {
             Box::pin(async move { done(ResponseKind::Metadata(metadata(&b, r, &az, port).await)) })
         }
@@ -826,6 +826,42 @@ async fn request(
                 apis::consumer_group_describe_topics(&az, with_ops, &mut resp);
                 resp.groups.extend(denied);
                 done(ResponseKind::ConsumerGroupDescribe(resp))
+            })
+        }
+        RequestKind::StreamsGroupHeartbeat(_) if !streams_groups(&b) => {
+            ready(done(ResponseKind::StreamsGroupHeartbeat(
+                StreamsGroupHeartbeatResponse::default().with_error_code(UNSUPPORTED_VERSION),
+            )))
+        }
+        RequestKind::StreamsGroupHeartbeat(r) if apis::group_read_denied(&az, &r.group_id) => {
+            group_denied!(StreamsGroupHeartbeat, StreamsGroupHeartbeatResponse)
+        }
+        RequestKind::StreamsGroupHeartbeat(r) => {
+            match apis::streams_group_heartbeat(&az, &r, |t| internal_topic(&b, t)) {
+                Some(denied) => ready(done(ResponseKind::StreamsGroupHeartbeat(denied))),
+                None => {
+                    let client_id = header.client_id.as_deref().unwrap_or("").to_string();
+                    let client = (client_id, format!("/{}", az.host));
+                    Box::pin(async move {
+                        let may_create = |t: &str| apis::may_create_topic(&az, t);
+                        let resp = group::streams_group_heartbeat(&b, r, client, &may_create).await;
+                        done(ResponseKind::StreamsGroupHeartbeat(resp))
+                    })
+                }
+            }
+        }
+        RequestKind::StreamsGroupDescribe(mut r) => {
+            let denied = apis::streams_group_describe(&az, &mut r);
+            let with_ops = r.include_authorized_operations;
+            Box::pin(async move {
+                let mut resp = group::streams_group_describe(&b, r, version).await;
+                if with_ops {
+                    for g in resp.groups.iter_mut().filter(|g| g.error_code == 0) {
+                        g.authorized_operations = az.operations(acl::GROUP, &g.group_id);
+                    }
+                }
+                resp.groups.extend(denied);
+                done(ResponseKind::StreamsGroupDescribe(resp))
             })
         }
         RequestKind::JoinGroup(r) => {
@@ -1408,8 +1444,15 @@ fn encode_with(
     Ok(Frame { bytes: out, files, guarded })
 }
 
-fn api_versions() -> Vec<ApiVersion> {
+/// Streams groups (KIP-1071) are offered once every node of a cluster serves them (metadata
+/// level 10), as Kafka offers them once `streams.version` is finalized.
+pub(crate) fn streams_groups(b: &Broker) -> bool {
+    b.cluster.as_ref().is_none_or(|c| c.streams_groups())
+}
+
+fn api_versions(streams: bool) -> Vec<ApiVersion> {
     supported()
+        .filter(|(k, ..)| streams || !group::STREAMS_APIS.contains(k))
         .map(|(k, min, max)| {
             ApiVersion::default().with_api_key(*k as i16).with_min_version(*min).with_max_version(*max)
         })
@@ -1419,26 +1462,49 @@ fn api_versions() -> Vec<ApiVersion> {
 /// ApiVersions with the feature levels (v3+ tagged fields, KIP-584): `transaction.version`
 /// (KIP-890: supported 0-2, finalized at `txn::TRANSACTION_VERSION`; clients use transactions V2
 /// when it is 2), `group.version` 1, which says the consumer group protocol (KIP-848) is on,
-/// as a Kafka 4.x cluster with it enabled reports.
-fn api_versions_response() -> ApiVersionsResponse {
+/// as a Kafka 4.x cluster with it enabled reports. `streams.version` 1 (streams groups) is
+/// finalized once `streams_groups`.
+fn api_versions_response(b: &Broker) -> ApiVersionsResponse {
+    let streams = streams_groups(b);
     let (tv, gv) = (txn::TRANSACTION_VERSION.load(Relaxed), group::GROUP_VERSION);
     let (txn_name, group_name) =
         (StrBytes::from_static_str("transaction.version"), StrBytes::from_static_str("group.version"));
     let (share_name, sv) = (StrBytes::from_static_str(share::FEATURE.0), share::FEATURE.1);
+    let (streams_name, stv) = (StrBytes::from_static_str(group::STREAMS_FEATURE.0), group::STREAMS_FEATURE.1);
+    let mut finalized = vec![
+        FinalizedFeatureKey::default()
+            .with_name(txn_name.clone())
+            .with_min_version_level(tv)
+            .with_max_version_level(tv),
+        FinalizedFeatureKey::default()
+            .with_name(group_name.clone())
+            .with_min_version_level(gv)
+            .with_max_version_level(gv),
+        FinalizedFeatureKey::default()
+            .with_name(share_name.clone())
+            .with_min_version_level(sv)
+            .with_max_version_level(sv),
+    ];
+    if streams {
+        finalized.push(
+            FinalizedFeatureKey::default()
+                .with_name(streams_name.clone())
+                .with_min_version_level(stv)
+                .with_max_version_level(stv),
+        );
+    }
     ApiVersionsResponse::default()
-        .with_api_keys(api_versions())
+        .with_api_keys(api_versions(streams))
         .with_supported_features(vec![
-            SupportedFeatureKey::default().with_name(txn_name.clone()).with_min_version(0).with_max_version(2),
-            SupportedFeatureKey::default().with_name(group_name.clone()).with_min_version(0).with_max_version(gv),
-            SupportedFeatureKey::default().with_name(share_name.clone()).with_min_version(0).with_max_version(sv),
+            SupportedFeatureKey::default().with_name(txn_name).with_min_version(0).with_max_version(2),
+            SupportedFeatureKey::default().with_name(group_name).with_min_version(0).with_max_version(gv),
+            SupportedFeatureKey::default().with_name(share_name).with_min_version(0).with_max_version(sv),
+            SupportedFeatureKey::default().with_name(streams_name).with_min_version(0).with_max_version(stv),
         ])
-        // Limit: features never change at runtime, so their epoch is fixed (Kafka: the metadata offset)
-        .with_finalized_features_epoch(1)
-        .with_finalized_features(vec![
-            FinalizedFeatureKey::default().with_name(txn_name).with_min_version_level(tv).with_max_version_level(tv),
-            FinalizedFeatureKey::default().with_name(group_name).with_min_version_level(gv).with_max_version_level(gv),
-            FinalizedFeatureKey::default().with_name(share_name).with_min_version_level(sv).with_max_version_level(sv),
-        ])
+        // Kafka: the metadata offset; here 1, and 2 once streams.version is finalized, the only
+        // feature that changes at runtime
+        .with_finalized_features_epoch(1 + streams as i64)
+        .with_finalized_features(finalized)
 }
 
 fn topic_metadata(b: &Broker, t: &data::TopicInfo, cm: Option<&cluster::Meta>) -> MetadataResponseTopic {
@@ -1679,7 +1745,11 @@ async fn metadata(b: &Broker, req: MetadataRequest, az: &auth::Authz, port: i32)
         .with_topics(topics)
 }
 
-async fn create_topics(b: &Broker, req: CreateTopicsRequest, q: &mut quota::Mutations) -> CreateTopicsResponse {
+pub(crate) async fn create_topics(
+    b: &Broker,
+    req: CreateTopicsRequest,
+    q: &mut quota::Mutations,
+) -> CreateTopicsResponse {
     const INVALID_CONFIG: i16 = 40;
     const POLICY_VIOLATION: i16 = 44;
     // Whole request is rejected when its total partition count is too high (Kafka

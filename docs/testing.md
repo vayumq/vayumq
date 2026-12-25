@@ -62,8 +62,7 @@ to us: [vayumq.com/enterprise](https://vayumq.com/enterprise/).
   51,840,315 records acknowledged, every one read back once and in order, 0 lost, no leak.
 - **Not proven yet:** there is no independent Jepsen analysis (our own Jepsen runs pass on
   current code), and no multi-day soak of 0.7 itself.
-- **Not supported yet:** Kafka Streams groups (KIP-1071),
-  tiered storage. A cluster upgraded from 0.3 keeps one partition each in
+- **Not supported yet:** tiered storage. A cluster upgraded from 0.3 keeps one partition each in
   `__consumer_offsets` and `__transaction_state`.
   [Full list](replication.md#not-done-yet-honest-list)
 

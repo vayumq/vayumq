@@ -441,6 +441,10 @@ impl Cluster {
         self.meta.lock().unwrap().tokens_allowed()
     }
 
+    pub fn streams_groups(&self) -> bool {
+        self.meta.lock().unwrap().streams_groups()
+    }
+
     /// Each broker's recorded rack, without copying the metadata.
     pub fn racks(&self) -> HashMap<i32, String> {
         let m = self.meta.lock().unwrap();

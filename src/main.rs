@@ -306,6 +306,16 @@ struct Start {
     /// Consumer protocol heartbeat interval (Kafka's group.consumer.heartbeat.interval.ms)
     #[arg(long, env = "VAYUMQ_GROUP_CONSUMER_HEARTBEAT_INTERVAL_MS", default_value_t = 5_000)]
     group_consumer_heartbeat_interval_ms: i32,
+    /// Kafka Streams groups (KIP-1071) session timeout (Kafka's group.streams.session.timeout.ms)
+    #[arg(long, env = "VAYUMQ_GROUP_STREAMS_SESSION_TIMEOUT_MS", default_value_t = 45_000)]
+    group_streams_session_timeout_ms: i32,
+    /// Streams groups heartbeat interval (Kafka's group.streams.heartbeat.interval.ms)
+    #[arg(long, env = "VAYUMQ_GROUP_STREAMS_HEARTBEAT_INTERVAL_MS", default_value_t = 5_000)]
+    group_streams_heartbeat_interval_ms: i32,
+    /// Standby replicas of each stateful task in streams groups, 0-2 (Kafka's
+    /// group.streams.num.standby.replicas)
+    #[arg(long, env = "VAYUMQ_GROUP_STREAMS_NUM_STANDBY_REPLICAS", default_value_t = 0)]
+    group_streams_num_standby_replicas: i32,
     /// Append broker audit events as JSON lines (off by default)
     #[arg(long, value_name = "FILE", env = "VAYUMQ_AUDIT_LOG", conflicts_with = "audit_topic")]
     audit_log: Option<std::path::PathBuf>,
@@ -679,6 +689,14 @@ async fn start(mut s: Start) -> anyhow::Result<()> {
     consumer_cfg.validate().map_err(anyhow::Error::msg)?;
     let groups = group::Coordinator::open(s.data_dir.as_ref())?;
     groups.configure(consumer_cfg);
+    let streams_cfg = group::StreamsConfig {
+        session_ms: s.group_streams_session_timeout_ms,
+        heartbeat_ms: s.group_streams_heartbeat_interval_ms,
+        num_standby: s.group_streams_num_standby_replicas,
+        ..Default::default()
+    };
+    streams_cfg.validate().map_err(anyhow::Error::msg)?;
+    groups.configure_streams(streams_cfg);
     let broker = Arc::new(server::Broker {
         store,
         groups,

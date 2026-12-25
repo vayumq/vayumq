@@ -28,6 +28,10 @@ pub struct Spec {
     pub common_structs: Vec<StructSpec>,
     #[serde(default)]
     pub latest_version_unstable: bool,
+    /// Newer specs spell out the header versions; `header_version` derives the same ones from
+    /// `flexible_versions` (request 2 / response 1 when flexible), so this is only kept as read.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub header_versions: Option<serde_json::Value>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

@@ -421,6 +421,66 @@ pub fn consumer_group_heartbeat(
         .then(|| ConsumerGroupHeartbeatResponse::default().with_error_code(TOPIC_AUTHORIZATION_FAILED))
 }
 
+/// StreamsGroupHeartbeat (KafkaApis.handleStreamsGroupHeartbeat), after READ on the group: the
+/// topology may not use internal topics (`internal`, Kafka's Topic.isInternal) or invalid topic
+/// names, and needs DESCRIBE on every topic it names, else the whole heartbeat fails.
+pub fn streams_group_heartbeat(
+    az: &Authz,
+    r: &StreamsGroupHeartbeatRequest,
+    internal: impl Fn(&str) -> bool,
+) -> Option<StreamsGroupHeartbeatResponse> {
+    const STREAMS_INVALID_TOPOLOGY: i16 = 130;
+    let mut topics: Vec<&str> = vec![];
+    for st in &r.topology.as_ref()?.subtopologies {
+        topics.extend(st.source_topics.iter().map(|t| t.as_str()));
+        topics.extend(st.repartition_sink_topics.iter().map(|t| t.as_str()));
+        topics.extend(st.repartition_source_topics.iter().map(|t| t.name.as_str()));
+        topics.extend(st.state_changelog_topics.iter().map(|t| t.name.as_str()));
+    }
+    let mut seen = std::collections::HashSet::new();
+    topics.retain(|t| seen.insert(*t));
+    let fail = |code: i16, msg: Option<String>| {
+        Some(StreamsGroupHeartbeatResponse::default().with_error_code(code).with_error_message(msg.map(s)))
+    };
+    let prohibited: Vec<&str> = topics.iter().copied().filter(|t| internal(t)).collect();
+    if !prohibited.is_empty() {
+        let msg =
+            format!("Use of Kafka internal topics {} in a Kafka Streams topology is prohibited.", prohibited.join(","));
+        return fail(STREAMS_INVALID_TOPOLOGY, Some(msg));
+    }
+    let invalid: Vec<&str> = topics.iter().copied().filter(|t| crate::data::validate_topic_name(t).is_err()).collect();
+    if !invalid.is_empty() {
+        let msg = format!("Topic names {} are not valid topic names.", invalid.join(","));
+        return fail(STREAMS_INVALID_TOPOLOGY, Some(msg));
+    }
+    if topics.iter().any(|t| !az.topic(acl::DESCRIBE, t)) {
+        return fail(TOPIC_AUTHORIZATION_FAILED, None);
+    }
+    None
+}
+
+/// StreamsGroupHeartbeat: CREATE on the cluster or on the topic, for internal topics.
+pub fn may_create_topic(az: &Authz, topic: &str) -> bool {
+    az.cluster(acl::CREATE) || az.topic(acl::CREATE, topic)
+}
+
+/// StreamsGroupDescribe: DESCRIBE per group; the others are answered GROUP_AUTHORIZATION_FAILED.
+pub fn streams_group_describe(
+    az: &Authz,
+    r: &mut StreamsGroupDescribeRequest,
+) -> Vec<kafka_protocol::messages::streams_group_describe_response::DescribedGroup> {
+    use kafka_protocol::messages::streams_group_describe_response::DescribedGroup as Described;
+    let mut out = vec![];
+    r.group_ids.retain(|g| {
+        let ok = az.group(acl::DESCRIBE, g);
+        if !ok {
+            out.push(Described::default().with_group_id(g.clone()).with_error_code(GROUP_AUTHORIZATION_FAILED));
+        }
+        ok
+    });
+    out
+}
+
 /// ConsumerGroupDescribe: DESCRIBE per group; the others are answered GROUP_AUTHORIZATION_FAILED.
 pub fn consumer_group_describe(az: &Authz, r: &mut ConsumerGroupDescribeRequest) -> Vec<ConsumerDescribedGroup> {
     let mut out = vec![];

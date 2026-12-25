@@ -19,7 +19,10 @@
 //!      OffsetMetadataManager.replayEndTransactionMarker)
 //!   `10 | share record`      share groups and share-partition state (`share/state.rs`)
 //!   `6 | group | snapshot`  a consumer-protocol (KIP-848) group, whole: epochs, members, target and
-//!      current assignments (`consumer.rs`, JSON; Kafka's ConsumerGroup*Value records in one)
+//!      current assignments (`consumer.rs`, JSON; Kafka's ConsumerGroup*Value records in one), or a
+//!      streams group (KIP-1071) as `{"streams": ...}` (`streams.rs`; Kafka's StreamsGroup*Value
+//!      records). Not a new type: a 0.7 node reading one logs "unreadable consumer group record"
+//!      and skips it, where an unknown type would end the replay of a single node's log.
 //! The optional trailing topic UUID (16 bytes) ties lag to the committed topic incarnation.
 //! Older readers stop after metadata. Older commits still serve OffsetFetch unchanged.
 //! A group is classic or consumer: a record of one type replaces a stored group of the other type
@@ -67,7 +70,7 @@ pub enum Stored {
     /// Only committed offsets.
     None,
     Classic(GroupMeta),
-    /// A consumer-protocol group snapshot (`consumer::Group`, JSON).
+    /// A consumer-protocol or streams group snapshot (`consumer.rs` / `streams.rs`, JSON).
     Consumer(bytes::Bytes),
 }
 

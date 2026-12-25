@@ -16,12 +16,13 @@
 //! Committed offsets and each group's membership as of its last rebalance are durable
 //! (`offsets.rs`), so after a restart members keep their ids and generation, as in Kafka.
 //!
-//! Consumer-protocol groups (`consumer.rs`) live beside classic ones; a group id is one or the
-//! other (`Registry`), and a classic group becomes a consumer group when the first
-//! consumer-protocol member joins (online upgrade).
+//! Consumer-protocol groups (`consumer.rs`) and streams groups (`streams.rs`, KIP-1071) live
+//! beside classic ones; a group id is one of them (`Registry`), and a classic group becomes a
+//! consumer group when the first consumer-protocol member joins (online upgrade). An empty classic
+//! group becomes a streams group when a streams member joins, and the reverse, as in Kafka.
 //!
-//! Layout: `state.rs` (classic) and `consumer.rs` (consumer protocol, with `assignor.rs`) are the
-//! state machines (pure, no I/O); this file has the `Coordinator` (groups + timer task) and the
+//! Layout: `state.rs` (classic), `consumer.rs` (consumer protocol, with `assignor.rs`) and
+//! `streams.rs` (with `task_assignor.rs`) are the state machines (pure, no I/O); this file has the `Coordinator` (groups + timer task) and the
 //! request handlers, which validate a request, take the groups lock, call into a state machine,
 //! write the group's record if it changed (`store`) and await any parked reply.
 
@@ -29,8 +30,11 @@ mod assignor;
 mod consumer;
 pub(crate) mod offsets;
 mod state;
+mod streams;
+mod task_assignor;
 
 pub use consumer::{Config as ConsumerConfig, Migration};
+pub use streams::Config as StreamsConfig;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
@@ -66,6 +70,7 @@ use crate::server::Broker;
 use consumer::{ConsumerGroup, Topics};
 use offsets::{Committed, GroupMeta, MemberMeta, Meta, Offsets, Stored};
 use state::*;
+use streams::StreamsGroup;
 
 /// APIs this module answers, with advertised version ranges (what kafka-protocol 0.18 decodes;
 /// exercised by compat/run.sh with kafka-clients 4.3, librdkafka 2.16, franz-go and kafkajs).
@@ -84,7 +89,16 @@ pub const SUPPORTED: &[(ApiKey, i16, i16)] = &[
     (ApiKey::TxnOffsetCommit, 0, 5),
     (ApiKey::ConsumerGroupHeartbeat, 0, 1),
     (ApiKey::ConsumerGroupDescribe, 0, 1),
+    // v1 (KIP-1331, Kafka 4.5) is not offered yet.
+    (ApiKey::StreamsGroupHeartbeat, 0, 0),
+    (ApiKey::StreamsGroupDescribe, 0, 0),
 ];
+
+/// The streams group APIs, offered only once every node serves them (`server::streams_groups`).
+pub const STREAMS_APIS: &[ApiKey] = &[ApiKey::StreamsGroupHeartbeat, ApiKey::StreamsGroupDescribe];
+
+/// The `streams.version` feature level: 1 = streams groups are enabled (Kafka's StreamsVersion).
+pub const STREAMS_FEATURE: (&str, i16) = ("streams.version", 1);
 
 /// The `group.version` feature level: 1 = the consumer protocol is enabled (Kafka's GroupVersion).
 pub const GROUP_VERSION: i16 = 1;
@@ -107,6 +121,7 @@ const GROUP_SUBSCRIBED_TO_TOPIC: i16 = 86;
 const MEMBER_ID_REQUIRED: i16 = 79;
 const FENCED_INSTANCE_ID: i16 = 82;
 const UNSTABLE_OFFSET_COMMIT: i16 = 88;
+const UNSUPPORTED_VERSION: i16 = 35;
 const NOT_LEADER_OR_FOLLOWER: i16 = 6;
 
 // Kafka's defaults (GroupCoordinatorConfig.java).
@@ -132,6 +147,7 @@ fn ms(v: i32) -> Duration {
 struct Registry {
     classic: HashMap<String, Group>,
     consumer: HashMap<String, ConsumerGroup>,
+    streams: HashMap<String, StreamsGroup>,
 }
 
 type Groups = Mutex<Registry>;
@@ -145,6 +161,7 @@ pub struct Coordinator {
     /// Share groups (KIP-932), see share.rs.
     pub shares: crate::share::Shares,
     cfg: std::sync::OnceLock<ConsumerConfig>,
+    streams_cfg: std::sync::OnceLock<StreamsConfig>,
 }
 
 /// Writes the group's metadata record if its state machine asked for one (`Group::take_store`,
@@ -160,13 +177,20 @@ async fn store(groups: &Groups, offsets: &Offsets, group: String) -> Result<(), 
             generation = Some(gen_id);
             return Some(Meta::Classic(meta));
         }
+        if let Some(g) = gs.streams.get_mut(&group) {
+            return Some(Meta::Consumer(g.take_snapshot()?));
+        }
         let snapshot = gs.consumer.get_mut(&group)?.take_snapshot()?;
         Some(Meta::Consumer(snapshot))
     };
     // Not durable: dirty again before the log is released, so a heartbeat queued behind this
     // write (whose change was in the snapshot) writes it again instead of answering at once.
     let failed = || {
-        if let Some(g) = groups.lock().unwrap().consumer.get_mut(&group) {
+        let mut gs = groups.lock().unwrap();
+        if let Some(g) = gs.consumer.get_mut(&group) {
+            g.dirty = true;
+        }
+        if let Some(g) = gs.streams.get_mut(&group) {
             g.dirty = true;
         }
     };
@@ -185,15 +209,19 @@ async fn store(groups: &Groups, offsets: &Offsets, group: String) -> Result<(), 
 
 /// The groups of coordinator partition `p` as loaded from their records; those that only hold
 /// offsets come back Empty classic groups.
-fn restore(offsets: &Offsets, p: i32, cfg: &ConsumerConfig, now: Instant) -> Registry {
+fn restore(offsets: &Offsets, p: i32, cfg: &ConsumerConfig, scfg: &StreamsConfig, now: Instant) -> Registry {
     let mut r = Registry::default();
     for (id, stored) in offsets.groups(p) {
         match stored {
             Stored::None => drop(r.classic.insert(id, Group::new())),
             Stored::Classic(m) => drop(r.classic.insert(id, Group::restore(m, now))),
-            Stored::Consumer(snapshot) => match ConsumerGroup::restore(&snapshot, cfg, now) {
-                Some(g) => drop(r.consumer.insert(id, g)),
-                None => tracing::error!("group {id}: unreadable consumer group record, skipped"),
+            // A streams group's record is a consumer group record with a `streams` wrapper.
+            Stored::Consumer(snapshot) => match StreamsGroup::restore(&snapshot, scfg, now) {
+                Some(g) => drop(r.streams.insert(id, g)),
+                None => match ConsumerGroup::restore(&snapshot, cfg, now) {
+                    Some(g) => drop(r.consumer.insert(id, g)),
+                    None => tracing::error!("group {id}: unreadable consumer group record, skipped"),
+                },
             },
         }
     }
@@ -205,7 +233,13 @@ impl Coordinator {
     pub fn open(dir: &Path) -> anyhow::Result<Coordinator> {
         let offsets = Arc::new(Offsets::open(dir)?);
         // Session timeouts restart from now; `configure` comes right after, before any request.
-        let groups = Arc::new(Mutex::new(restore(&offsets, 0, &ConsumerConfig::default(), Instant::now())));
+        let groups = Arc::new(Mutex::new(restore(
+            &offsets,
+            0,
+            &ConsumerConfig::default(),
+            &StreamsConfig::default(),
+            Instant::now(),
+        )));
         let weak = Arc::downgrade(&groups);
         let weak_offsets = Arc::downgrade(&offsets);
         // Limit: fixed 100 ms tick scans every group; a timer wheel if groups number in the 100ks
@@ -231,6 +265,12 @@ impl Coordinator {
                             stores.push(id.clone());
                         }
                     }
+                    for (id, g) in gs.streams.iter_mut() {
+                        g.tick(now);
+                        if g.dirty && !std::mem::replace(&mut g.queued, true) {
+                            stores.push(id.clone());
+                        }
+                    }
                 }
                 for id in stores {
                     let (groups, offsets) = (groups.clone(), offsets.clone());
@@ -243,6 +283,7 @@ impl Coordinator {
             offsets,
             loaded: Mutex::new(HashMap::new()),
             cfg: std::sync::OnceLock::new(),
+            streams_cfg: std::sync::OnceLock::new(),
             shares: Default::default(),
         })
     }
@@ -254,6 +295,15 @@ impl Coordinator {
 
     fn cfg(&self) -> &ConsumerConfig {
         self.cfg.get_or_init(ConsumerConfig::default)
+    }
+
+    /// Sets the streams group settings (`group.streams.*`); once, before serving.
+    pub fn configure_streams(&self, cfg: StreamsConfig) {
+        let _ = self.streams_cfg.set(cfg);
+    }
+
+    fn streams_cfg(&self) -> &StreamsConfig {
+        self.streams_cfg.get_or_init(StreamsConfig::default)
     }
 
     /// Cluster mode: route records to the replicated partitions; nothing is served until loaded.
@@ -271,13 +321,14 @@ impl Coordinator {
     /// its groups and offsets from the partition's records.
     pub fn load(&self, p: i32, frames: &[u8], epoch: i32) {
         self.offsets.reload(p, frames, epoch);
-        let loaded = restore(&self.offsets, p, self.cfg(), Instant::now());
-        let n = loaded.classic.len() + loaded.consumer.len();
+        let loaded = restore(&self.offsets, p, self.cfg(), self.streams_cfg(), Instant::now());
+        let n = loaded.classic.len() + loaded.consumer.len() + loaded.streams.len();
         {
             let mut groups = self.groups.lock().unwrap();
             groups.retain(|id| self.offsets.partition(id) != p);
             groups.classic.extend(loaded.classic);
             groups.consumer.extend(loaded.consumer);
+            groups.streams.extend(loaded.streams);
         }
         tracing::info!(
             "group coordinator: loaded {n} groups from {}-{p} (leader epoch {epoch})",
@@ -335,10 +386,11 @@ impl Coordinator {
         &self.offsets
     }
 
-    /// A classic or consumer-protocol group of this id exists (a share group can't take its id).
+    /// A classic, consumer-protocol or streams group of this id exists (a share group can't take
+    /// its id).
     pub(crate) fn has_group(&self, group: &str) -> bool {
         let g = self.groups.lock().unwrap();
-        g.classic.contains_key(group) || g.consumer.contains_key(group)
+        g.classic.contains_key(group) || g.consumer.contains_key(group) || g.streams.contains_key(group)
     }
 }
 
@@ -421,6 +473,15 @@ impl Coordinator {
         let cfg = self.cfg();
         let mut guard = self.groups.lock().unwrap();
         let groups = &mut *guard;
+        // GroupMetadataManager.getOrMaybeCreateClassicGroup: an empty streams group becomes a
+        // classic group, a non-empty one refuses.
+        if let Some(sg) = groups.streams.get(&group_id) {
+            if !sg.members.is_empty() {
+                return Joined::Answered(join_err(INCONSISTENT_GROUP_PROTOCOL, &j.member_id));
+            }
+            groups.streams.remove(&group_id);
+            tracing::info!("group {group_id}: empty streams group converted to a classic group");
+        }
         if let Some(cg) = groups.consumer.get_mut(&group_id) {
             if cg.can_downgrade(cfg) {
                 // An empty consumer group becomes a classic one (maybeDeleteEmptyConsumerGroup).
@@ -460,6 +521,9 @@ impl Registry {
         now: Instant,
     ) -> Result<consumer::HeartbeatOk, consumer::Error> {
         let not_found = || (GROUP_ID_NOT_FOUND, format!("group {group} is not a consumer group"));
+        if self.streams.contains_key(group) {
+            return Err((GROUP_ID_NOT_FOUND, format!("Group {group} is not a consumer group.")));
+        }
         if r.epoch == consumer::LEAVE_EPOCH || r.epoch == consumer::STATIC_LEAVE_EPOCH {
             let g = self.consumer.get_mut(group).ok_or_else(not_found)?;
             return g.leave(&r.member_id, r.instance_id.as_deref(), r.epoch);
@@ -492,6 +556,51 @@ impl Registry {
         }
         g.dirty = true;
         self.consumer.insert(group.to_string(), g);
+        Ok(ok)
+    }
+
+    /// GroupMetadataManager.streamsGroupHeartbeat: a leave (`leave`: epoch -1/-2 with the
+    /// shutdown flag), or a heartbeat creating the group when a member joins. An empty classic
+    /// group (offsets only) becomes a streams group, as getOrCreateStreamsGroup.
+    fn streams_heartbeat(
+        &mut self,
+        group: &str,
+        r: streams::Heartbeat,
+        topics: &Topics,
+        cfg: &StreamsConfig,
+        now: Instant,
+    ) -> Result<streams::HeartbeatOk, streams::Error> {
+        let not_streams = || (GROUP_ID_NOT_FOUND, format!("Group {group} is not a streams group."));
+        let not_found = || (GROUP_ID_NOT_FOUND, format!("Streams group {group} not found."));
+        if self.consumer.contains_key(group) || self.classic.get(group).is_some_and(|c| c.state != State::Empty) {
+            return Err(not_streams());
+        }
+        if r.epoch == streams::LEAVE_EPOCH || r.epoch == streams::STATIC_LEAVE_EPOCH {
+            let g = self.streams.get_mut(group).ok_or_else(not_found)?;
+            let epoch = g.leave(&r.member_id, r.instance_id.as_deref(), r.epoch, r.shutdown_application)?;
+            return Ok(streams::HeartbeatOk {
+                member_id: r.member_id,
+                epoch,
+                assignment: None,
+                status: vec![],
+                endpoint_epoch: 0,
+                endpoints: None,
+                to_create: vec![],
+            });
+        }
+        // Applied to a copy, kept only if the heartbeat succeeds (Kafka drops the records of a
+        // failed one).
+        // Limit: copies the group per heartbeat; apply in place with an undo log if groups get large
+        let mut g = match self.streams.get(group) {
+            Some(g) => g.clone(),
+            None if r.epoch == 0 => StreamsGroup::new(),
+            None => return Err(not_found()),
+        };
+        let ok = g.heartbeat(r, topics, cfg, now)?;
+        if self.classic.remove(group).is_some() {
+            tracing::info!("group {group}: empty classic group converted to a streams group");
+        }
+        self.streams.insert(group.to_string(), g);
         Ok(ok)
     }
 }
@@ -710,12 +819,26 @@ pub async fn leave_group(b: &Broker, r: LeaveGroupRequest, v: i16) -> LeaveGroup
     LeaveGroupResponse::default().with_members(out)
 }
 
+/// A commit by a member with an older epoch than its current one: each partition is checked.
+enum Older {
+    Consumer(Box<consumer::Member>),
+    Streams(streams::CommitCheck),
+}
+
+impl Older {
+    fn partition_ok(&self, epoch: i32, topic: &str, topic_id: Option<Uuid>, p: i32) -> Result<(), i16> {
+        match self {
+            Older::Consumer(m) => ConsumerGroup::partition_ok(m, epoch, topic_id, p),
+            Older::Streams(c) => c.partition_ok(epoch, topic, p),
+        }
+    }
+}
+
 pub async fn offset_commit(b: &Broker, r: OffsetCommitRequest, v: i16) -> OffsetCommitResponse {
     let group = r.group_id.0.to_string();
     // Group checks (OffsetMetadataManager.validateOffsetCommit); one error fails every partition.
     // The empty group id is allowed for old clients, as in Kafka; offsets.rs can't store longer ids.
-    // A consumer-group member committing with an older epoch: each partition is checked.
-    let mut older: Option<consumer::Member> = None;
+    let mut older: Option<Older> = None;
     let epoch = r.generation_id_or_member_epoch;
     let group_err = if let Some(code) = not_serving(b, &group) {
         Some(code)
@@ -727,7 +850,15 @@ pub async fn offset_commit(b: &Broker, r: OffsetCommitRequest, v: i16) -> Offset
         if let Some(g) = groups.consumer.get(&group) {
             match g.validate_commit(&r.member_id, epoch, v) {
                 Ok(m) => {
-                    older = m.cloned();
+                    older = m.cloned().map(|m| Older::Consumer(Box::new(m)));
+                    None
+                }
+                Err(code) => Some(code),
+            }
+        } else if let Some(g) = groups.streams.get(&group) {
+            match g.validate_commit(&r.member_id, instance, epoch, false, v) {
+                Ok(c) => {
+                    older = c.map(Older::Streams);
                     None
                 }
                 Err(code) => Some(code),
@@ -769,7 +900,7 @@ pub async fn offset_commit(b: &Broker, r: OffsetCommitRequest, v: i16) -> Offset
                 } else if let Some(e) = group_err {
                     e
                 } else if let Some(Err(e)) =
-                    older.as_ref().map(|m| ConsumerGroup::partition_ok(m, epoch, topic_id, p.partition_index))
+                    older.as_ref().map(|o| o.partition_ok(epoch, t.name.as_str(), topic_id, p.partition_index))
                 {
                     e
                 } else if p.committed_metadata.as_ref().is_some_and(|m| m.len() > OFFSET_METADATA_MAX) {
@@ -802,6 +933,13 @@ pub async fn offset_commit(b: &Broker, r: OffsetCommitRequest, v: i16) -> Offset
                     }
                 }
                 Ok(())
+            } else if let Some(g) = groups.streams.get(&group) {
+                if let Some(c) = g.validate_commit(&r.member_id, r.group_instance_id.as_deref(), epoch, false, v)? {
+                    for (t, p, _) in entries {
+                        c.partition_ok(epoch, t, *p)?;
+                    }
+                }
+                Ok(())
             } else if let Some(g) = groups.classic.get(&group) {
                 g.validate_commit(&r.member_id, r.group_instance_id.as_deref(), epoch)
             } else {
@@ -829,8 +967,7 @@ pub async fn offset_commit(b: &Broker, r: OffsetCommitRequest, v: i16) -> Offset
 /// transactions V2, where the client skips AddOffsetsToTxn).
 pub async fn txn_offset_commit(b: &Arc<Broker>, r: TxnOffsetCommitRequest, v: i16) -> TxnOffsetCommitResponse {
     let group = r.group_id.0.to_string();
-    // A consumer-group member committing with an older epoch: each partition is checked.
-    let mut older: Option<consumer::Member> = None;
+    let mut older: Option<Older> = None;
     let group_err = if let Some(code) = not_serving(b, &group) {
         Some(code)
     } else if group.is_empty() || group.len() > i16::MAX as usize {
@@ -845,7 +982,16 @@ pub async fn txn_offset_commit(b: &Arc<Broker>, r: TxnOffsetCommitRequest, v: i1
             match g.validate_commit(&r.member_id, r.generation_id, i16::MAX) {
                 _ if anonymous => None,
                 Ok(m) => {
-                    older = m.cloned();
+                    older = m.cloned().map(|m| Older::Consumer(Box::new(m)));
+                    None
+                }
+                Err(code) => Some(code),
+            }
+        } else if let Some(g) = groups.streams.get(&group) {
+            let instance = r.group_instance_id.as_deref();
+            match g.validate_commit(&r.member_id, instance, r.generation_id, true, v) {
+                Ok(c) => {
+                    older = c.map(Older::Streams);
                     None
                 }
                 Err(code) => Some(code),
@@ -885,8 +1031,8 @@ pub async fn txn_offset_commit(b: &Arc<Broker>, r: TxnOffsetCommitRequest, v: i1
                     UNKNOWN_TOPIC_OR_PARTITION
                 } else if let Some(e) = group_err {
                     e
-                } else if let Some(Err(e)) = older.as_ref().map(|m| {
-                    ConsumerGroup::partition_ok(m, r.generation_id, info.as_ref().map(|i| i.id), p.partition_index)
+                } else if let Some(Err(e)) = older.as_ref().map(|o| {
+                    o.partition_ok(r.generation_id, t.name.as_str(), info.as_ref().map(|i| i.id), p.partition_index)
                 }) {
                     e
                 } else if p.committed_metadata.as_ref().is_some_and(|m| m.len() > OFFSET_METADATA_MAX) {
@@ -990,6 +1136,9 @@ pub async fn offset_fetch(b: &Broker, r: OffsetFetchRequest, v: i16) -> OffsetFe
             // ConsumerGroup.validateOffsetFetch: a consumer-protocol member must send its epoch.
             let invalid = not_serving(b, &g.group_id).or_else(|| {
                 let groups = b.groups.groups.lock().unwrap();
+                if let Some(sg) = groups.streams.get(g.group_id.as_str()) {
+                    return sg.validate_fetch(g.member_id.as_deref(), g.member_epoch).err();
+                }
                 let group = groups.consumer.get(g.group_id.as_str())?;
                 group.validate_fetch(g.member_id.as_deref(), g.member_epoch).err()
             });
@@ -1046,7 +1195,7 @@ pub async fn list_groups(b: &Broker, r: ListGroupsRequest, _v: i16) -> ListGroup
 /// A group as ListGroups shows it (Group.asListedGroup).
 struct Listed<'a> {
     id: &'a str,
-    /// "classic" or "consumer" (Kafka's Group.GroupType).
+    /// "classic", "consumer" or "streams" (Kafka's Group.GroupType).
     group_type: &'static str,
     protocol_type: &'a str,
     state: &'static str,
@@ -1056,6 +1205,7 @@ impl Registry {
     fn retain(&mut self, mut keep: impl FnMut(&str) -> bool) {
         self.classic.retain(|id, _| keep(id));
         self.consumer.retain(|id, _| keep(id));
+        self.streams.retain(|id, _| keep(id));
     }
 
     /// Every group, of every type; another group type adds its own here.
@@ -1072,7 +1222,13 @@ impl Registry {
             protocol_type: "consumer",
             state: g.state(),
         });
-        classic.chain(consumer)
+        let streams = self.streams.iter().map(|(id, g)| Listed {
+            id,
+            group_type: "streams",
+            protocol_type: "streams",
+            state: g.state(),
+        });
+        classic.chain(consumer).chain(streams)
     }
 }
 
@@ -1089,7 +1245,8 @@ pub async fn describe_groups(b: &Broker, r: DescribeGroupsRequest, v: i16) -> De
             // Other group types are described by their own API (ConsumerGroupDescribe), as in Kafka.
             // GroupMetadataManager.classicGroup's messages.
             None => {
-                let msg = match groups.consumer.contains_key(id.as_str()) {
+                let other = groups.consumer.contains_key(id.as_str()) || groups.streams.contains_key(id.as_str());
+                let msg = match other {
                     true => format!("Group {} is not a classic group.", id.as_str()),
                     false => format!("Group {} not found.", id.as_str()),
                 };
@@ -1113,13 +1270,15 @@ pub async fn delete_groups(b: &Broker, r: DeleteGroupsRequest, _v: i16) -> Delet
             let empty = match (groups.classic.get(id.as_str()), groups.consumer.get(id.as_str())) {
                 (Some(g), _) => Some(g.state == State::Empty),
                 (_, Some(g)) => Some(g.members.is_empty()),
-                _ => None,
+                // StreamsGroup.validateDeleteGroup.
+                _ => groups.streams.get(id.as_str()).map(|g| g.members.is_empty()),
             };
             match empty {
                 None => -2, // maybe a share group
                 Some(true) => {
                     groups.classic.remove(id.as_str());
                     groups.consumer.remove(id.as_str());
+                    groups.streams.remove(id.as_str());
                     0
                 }
                 Some(false) => NON_EMPTY_GROUP,
@@ -1159,6 +1318,8 @@ pub async fn offset_delete(b: &Broker, r: OffsetDeleteRequest, _v: i16) -> Offse
             let topics = g.subscribed_topics();
             Box::new(move |t| topics.as_ref().map_or(consumer, |s| s.contains(t)))
         } else if let Some(g) = groups.consumer.get(&group) {
+            Box::new(|t| g.subscribed_to(t))
+        } else if let Some(g) = groups.streams.get(&group) {
             Box::new(|t| g.subscribed_to(t))
         } else {
             return fail(GROUP_ID_NOT_FOUND);
@@ -1303,7 +1464,8 @@ pub async fn consumer_group_describe(
             Some(g) => g.describe(id, &topics, b.groups.cfg(), v),
             // GroupMetadataManager.consumerGroup's messages.
             None => {
-                let msg = match groups.classic.contains_key(id.as_str()) {
+                let other = groups.classic.contains_key(id.as_str()) || groups.streams.contains_key(id.as_str());
+                let msg = match other {
                     true => format!("Group {} is not a consumer group.", id.as_str()),
                     false => format!("Group {} not found.", id.as_str()),
                 };
@@ -1315,6 +1477,310 @@ pub async fn consumer_group_describe(
         })
         .collect();
     ConsumerGroupDescribeResponse::default().with_groups(described)
+}
+
+/// Streams internal topics being created, and recent creation failures (topic -> (error, until)),
+/// which heartbeats report for two heartbeat intervals (Kafka's AutoTopicCreationManager).
+static CREATING: Mutex<Option<HashMap<String, Option<(String, Instant)>>>> = Mutex::new(None);
+
+/// AutoTopicCreationManager.createStreamsInternalTopics: creates missing internal topics in the
+/// background, once at a time per topic; a heartbeat sees them on a later heartbeat.
+fn create_internal_topics(b: &Arc<Broker>, topics: Vec<(String, streams::Internal)>, keep_error: Duration) {
+    use kafka_protocol::messages::create_topics_request::{CreatableTopic, CreatableTopicConfig};
+    let now = Instant::now();
+    let todo: Vec<_> = {
+        let mut guard = CREATING.lock().unwrap();
+        let creating = guard.get_or_insert_with(HashMap::new);
+        creating.retain(|_, e| e.as_ref().is_none_or(|(_, until)| *until > now));
+        let todo: Vec<_> = topics.into_iter().filter(|(n, _)| !creating.contains_key(n)).collect();
+        for (n, _) in &todo {
+            creating.insert(n.clone(), None);
+        }
+        todo
+    };
+    if todo.is_empty() {
+        return;
+    }
+    let names: Vec<String> = todo.iter().map(|(n, _)| n.clone()).collect();
+    tracing::info!("creating streams internal topics {}", names.join(", "));
+    let req = CreateTopicsRequest::default().with_topics(
+        todo.into_iter()
+            .map(|(n, i)| {
+                let configs = i
+                    .configs
+                    .iter()
+                    .map(|(k, v)| CreatableTopicConfig::default().with_name(s(k)).with_value(Some(s(v))))
+                    .collect();
+                let rf = if i.replication_factor == 0 { -1 } else { i.replication_factor };
+                CreatableTopic::default()
+                    .with_name(TopicName(s(&n)))
+                    .with_num_partitions(i.partitions)
+                    .with_replication_factor(rf)
+                    .with_configs(configs)
+            })
+            .collect(),
+    );
+    let b = b.clone();
+    tokio::spawn(async move {
+        let mut q = crate::quota::Mutations::new(&[], "", "", false);
+        let resp = crate::server::create_topics(&b, req, &mut q).await;
+        let mut guard = CREATING.lock().unwrap();
+        let creating = guard.get_or_insert_with(HashMap::new);
+        for t in resp.topics {
+            let name = t.name.to_string();
+            const TOPIC_ALREADY_EXISTS: i16 = 36;
+            if t.error_code == 0 || t.error_code == TOPIC_ALREADY_EXISTS {
+                creating.remove(&name);
+                continue;
+            }
+            let msg = t.error_message.map_or_else(|| format!("error {}", t.error_code), |m| m.to_string());
+            tracing::warn!("creating streams internal topic {name} failed: {msg}");
+            creating.insert(name, Some((msg, Instant::now() + keep_error)));
+        }
+    });
+}
+
+/// "; Creation failed: ..." for recent creation failures among `topics` (KafkaApis).
+fn creation_errors(topics: &[(String, streams::Internal)]) -> Option<String> {
+    let guard = CREATING.lock().unwrap();
+    let creating = guard.as_ref()?;
+    let now = Instant::now();
+    let errs: Vec<String> = topics
+        .iter()
+        .filter_map(|(n, _)| match creating.get(n)? {
+            Some((e, until)) if *until > now => Some(format!("{n} ({e})")),
+            _ => None,
+        })
+        .collect();
+    if errs.is_empty() {
+        return None;
+    }
+    let more = errs.len().saturating_sub(3);
+    let shown = errs.into_iter().take(3).collect::<Vec<_>>().join(", ");
+    Some(if more > 0 { format!("{shown} and {more} more") } else { shown })
+}
+
+/// StreamsGroupHeartbeat (KIP-1071), after READ on the group and DESCRIBE on the topology's
+/// topics (KafkaApis.handleStreamsGroupHeartbeat). `may_create`: CREATE on a topic (or the
+/// cluster), for the internal topics the heartbeat finds missing.
+pub async fn streams_group_heartbeat(
+    b: &Arc<Broker>,
+    r: StreamsGroupHeartbeatRequest,
+    client: (String, String),
+    may_create: &(dyn Fn(&str) -> bool + Sync),
+) -> StreamsGroupHeartbeatResponse {
+    let fail = |code: i16, msg: &str| {
+        StreamsGroupHeartbeatResponse::default().with_error_code(code).with_error_message(Some(s(msg)))
+    };
+    if !crate::server::streams_groups(b) {
+        return StreamsGroupHeartbeatResponse::default().with_error_code(UNSUPPORTED_VERSION);
+    }
+    if let Some(code) = not_serving(b, &r.group_id) {
+        return StreamsGroupHeartbeatResponse::default().with_error_code(code);
+    }
+    // GroupCoordinatorService.throwIfStreamsGroupHeartbeatRequestIsUsingUnsupportedFeatures and
+    // throwIfStreamsGroupHeartbeatRequestIsInvalid.
+    let empty = |x: &Option<StrBytes>| x.as_ref().is_some_and(|x| x.is_empty());
+    let epoch = r.member_epoch;
+    let tasks = [&r.active_tasks, &r.standby_tasks, &r.warmup_tasks];
+    let regex = r.topology.iter().flat_map(|t| &t.subtopologies).any(|st| !st.source_topic_regex.is_empty());
+    let changelog = r
+        .topology
+        .iter()
+        .flat_map(|t| &t.subtopologies)
+        .flat_map(|st| &st.state_changelog_topics)
+        .find(|t| t.partitions != 0);
+    let invalid = if regex {
+        Some("Regular expressions for source topics are not supported yet.".to_string())
+    } else if r.member_id.is_empty() {
+        Some("MemberId can't be empty.".into())
+    } else if r.group_id.is_empty() {
+        Some("GroupId can't be empty.".into())
+    } else if empty(&r.instance_id) {
+        Some("InstanceId can't be empty.".into())
+    } else if empty(&r.rack_id) {
+        Some("RackId can't be empty.".into())
+    } else if epoch == 0 && r.rebalance_timeout_ms == -1 {
+        Some("RebalanceTimeoutMs must be provided in first request.".into())
+    } else if epoch == 0
+        && let Some(i) = tasks.iter().position(|t| t.as_ref().is_some_and(|t| !t.is_empty()))
+    {
+        Some(format!("{}Tasks must be empty when (re-)joining.", ["Active", "Standby", "Warmup"][i]))
+    } else if epoch == 0 && r.topology.is_none() {
+        Some("Topology must be non-null when (re-)joining.".into())
+    } else if epoch == streams::STATIC_LEAVE_EPOCH && r.instance_id.is_none() {
+        Some("InstanceId can't be null.".into())
+    } else if epoch < streams::STATIC_LEAVE_EPOCH {
+        Some(format!("MemberEpoch is {epoch}, but must be greater than or equal to -2."))
+    } else if tasks.iter().any(|t| t.is_some()) && tasks.iter().any(|t| t.is_none()) {
+        Some("If one task-type is non-null, all must be non-null.".into())
+    } else if epoch != 0 && r.topology.is_some() {
+        Some("Topology can only be provided when (re-)joining.".into())
+    } else {
+        None
+    };
+    if let Some(msg) = invalid {
+        return fail(INVALID_REQUEST, &msg);
+    }
+    if epoch == 0
+        && let Some(t) = changelog
+    {
+        let msg = format!(
+            "Changelog topic {} must have an undefined partition count, but it is set to {}.",
+            t.name.as_str(),
+            t.partitions
+        );
+        return fail(streams::STREAMS_INVALID_TOPOLOGY, &msg);
+    }
+    let group = r.group_id.to_string();
+    if crate::share::is_share_group(b, &group) {
+        return fail(GROUP_ID_NOT_FOUND, &format!("Group {group} is not a streams group."));
+    }
+    let topology = match r.topology.as_ref().map(streams::Topology::from_request).transpose() {
+        Ok(t) => t,
+        Err((code, msg)) => return fail(code, &msg),
+    };
+    let owned = match (&r.active_tasks, &r.standby_tasks, &r.warmup_tasks) {
+        (Some(a), Some(sb), Some(w)) => Some(streams::TasksTuple {
+            active: streams::tasks_of(a),
+            standby: streams::tasks_of(sb),
+            warmup: streams::tasks_of(w),
+        }),
+        _ => None,
+    };
+    let hb = streams::Heartbeat {
+        member_id: r.member_id.to_string(),
+        epoch,
+        endpoint_epoch: r.endpoint_information_epoch,
+        instance_id: r.instance_id.map(|i| i.to_string()),
+        rack_id: r.rack_id.map(|i| i.to_string()),
+        rebalance_timeout_ms: r.rebalance_timeout_ms,
+        topology,
+        owned,
+        process_id: r.process_id.map(|p| p.to_string()),
+        user_endpoint: r.user_endpoint.map(|e| (e.host.to_string(), e.port)),
+        client_tags: r
+            .client_tags
+            .map(|ts| ts.into_iter().map(|kv| (kv.key.to_string(), kv.value.to_string())).collect()),
+        task_offsets: r.task_offsets.as_deref().map(streams::offsets_of),
+        task_end_offsets: r.task_end_offsets.as_deref().map(streams::offsets_of),
+        shutdown_application: r.shutdown_application,
+        client_id: client.0,
+        client_host: client.1,
+    };
+    let cfg = b.groups.streams_cfg();
+    let topics = Topics::new(b.topic_infos());
+    let res = {
+        let mut groups = b.groups.groups.lock().unwrap();
+        groups.streams_heartbeat(&group, hb, &topics, cfg, Instant::now())
+    };
+    let ok = match res {
+        Ok(ok) => ok,
+        Err((code, msg)) => return fail(code, &msg),
+    };
+    if let Err(code) = b.groups.persist(&group).await {
+        return StreamsGroupHeartbeatResponse::default().with_error_code(code);
+    }
+    use kafka_protocol::messages::streams_group_heartbeat_response as sgr;
+    let task_ids = |t: streams::Tasks| {
+        t.into_iter()
+            .map(|(sid, ps)| {
+                sgr::TaskIds::default().with_subtopology_id(s(&sid)).with_partitions(ps.into_iter().collect())
+            })
+            .collect::<Vec<_>>()
+    };
+    let mut status: Vec<(i8, String)> = ok.status;
+    if !ok.to_create.is_empty() {
+        let denied: Vec<&str> = ok.to_create.iter().map(|(n, _)| n.as_str()).filter(|n| !may_create(n)).collect();
+        let extra = if !denied.is_empty() {
+            Some(format!("Unauthorized to CREATE on topics {}.", denied.join(", ")))
+        } else {
+            create_internal_topics(b, ok.to_create.clone(), ms(cfg.heartbeat_ms * 2));
+            creation_errors(&ok.to_create).map(|e| format!("Creation failed: {e}."))
+        };
+        if let Some(extra) = extra {
+            match status.iter_mut().find(|(c, _)| *c == streams::MISSING_INTERNAL_TOPICS) {
+                Some((_, detail)) => *detail = format!("{detail}; {extra}"),
+                None => status.push((streams::MISSING_INTERNAL_TOPICS, extra)),
+            }
+        }
+    }
+    let mut resp = StreamsGroupHeartbeatResponse::default()
+        .with_member_id(s(&ok.member_id))
+        .with_member_epoch(ok.epoch)
+        .with_heartbeat_interval_ms(cfg.heartbeat_ms)
+        .with_acceptable_recovery_lag_legacy(streams::ACCEPTABLE_RECOVERY_LAG as i32)
+        .with_acceptable_recovery_lag(streams::ACCEPTABLE_RECOVERY_LAG)
+        .with_task_offset_interval_ms(streams::TASK_OFFSET_INTERVAL_MS)
+        .with_endpoint_information_epoch(ok.endpoint_epoch);
+    if epoch == streams::LEAVE_EPOCH || epoch == streams::STATIC_LEAVE_EPOCH {
+        return resp;
+    }
+    resp.status = Some(
+        status.into_iter().map(|(c, d)| sgr::Status::default().with_status_code(c).with_status_detail(s(&d))).collect(),
+    );
+    if let Some(a) = ok.assignment {
+        resp.active_tasks = Some(task_ids(a.active));
+        resp.standby_tasks = Some(task_ids(a.standby));
+        resp.warmup_tasks = Some(task_ids(a.warmup));
+    }
+    resp.partitions_by_user_endpoint = ok.endpoints.map(|es| {
+        let parts = |ps: Vec<(String, Vec<i32>)>| {
+            ps.into_iter()
+                .map(|(t, ps)| sgr::TopicPartition::default().with_topic(TopicName(s(&t))).with_partitions(ps))
+                .collect::<Vec<_>>()
+        };
+        es.into_iter()
+            .map(|e| {
+                sgr::EndpointToPartitions::default()
+                    .with_user_endpoint(sgr::Endpoint::default().with_host(s(&e.endpoint.0)).with_port(e.endpoint.1))
+                    .with_active_partitions(parts(e.active))
+                    .with_standby_partitions(parts(e.standby))
+            })
+            .collect()
+    });
+    resp
+}
+
+/// StreamsGroupDescribe: streams groups; any other group is GROUP_ID_NOT_FOUND.
+pub async fn streams_group_describe(
+    b: &Broker,
+    r: StreamsGroupDescribeRequest,
+    v: i16,
+) -> StreamsGroupDescribeResponse {
+    use kafka_protocol::messages::streams_group_describe_response::DescribedGroup as StreamsDescribed;
+    if !crate::server::streams_groups(b) {
+        let groups = r
+            .group_ids
+            .into_iter()
+            .map(|id| StreamsDescribed::default().with_group_id(id).with_error_code(UNSUPPORTED_VERSION))
+            .collect();
+        return StreamsGroupDescribeResponse::default().with_groups(groups);
+    }
+    let groups = b.groups.groups.lock().unwrap();
+    let described = r
+        .group_ids
+        .into_iter()
+        .map(|id| match groups.streams.get(id.as_str()) {
+            _ if let Some(code) = not_serving(b, &id) => {
+                StreamsDescribed::default().with_group_id(id).with_error_code(code)
+            }
+            Some(g) => g.describe(id, v),
+            // GroupMetadataManager.streamsGroup's messages.
+            None => {
+                let other = groups.classic.contains_key(id.as_str()) || groups.consumer.contains_key(id.as_str());
+                let msg = match other {
+                    true => format!("Group {} is not a streams group.", id.as_str()),
+                    false => format!("Group {} not found.", id.as_str()),
+                };
+                StreamsDescribed::default()
+                    .with_group_id(id)
+                    .with_error_code(GROUP_ID_NOT_FOUND)
+                    .with_error_message(Some(s(&msg)))
+            }
+        })
+        .collect();
+    StreamsGroupDescribeResponse::default().with_groups(described)
 }
 
 #[cfg(test)]

@@ -17,3 +17,6 @@ authors.
 - Package renamed to `vayumq-protocol` (library name stays `kafka_protocol`).
 - Default features are `client` + `broker`; compression features stay optional.
 - Integration tests that need Docker (testcontainers) are not included.
+- `protocol_codegen` reads newer specs from `protocol_codegen/specs/` over the 4.1.0 ones:
+  StreamsGroupHeartbeat and StreamsGroupDescribe (unstable in 4.1.0), from apache/kafka trunk.
+  The spec parser accepts their `headerVersions` key.

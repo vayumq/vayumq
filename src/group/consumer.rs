@@ -124,6 +124,9 @@ impl Topics {
     pub(super) fn name(&self, id: &Uuid) -> Option<&str> {
         self.by_id.get(id).map(|t| t.0.as_str())
     }
+    pub(super) fn partitions(&self, name: &str) -> Option<i32> {
+        self.by_name.get(name).map(|t| t.1)
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default, Serialize, Deserialize)]

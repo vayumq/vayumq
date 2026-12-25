@@ -6,6 +6,15 @@ All notable changes to VayuMQ are listed here. The format follows
 
 ## [Unreleased]
 
+### Added
+
+- Kafka Streams groups (KIP-1071, `group.protocol=streams` in Kafka Streams 4.x): the broker
+  assigns tasks with Kafka's sticky task assignor and creates the app's internal topics;
+  StreamsGroupHeartbeat, StreamsGroupDescribe and `kafka-streams-groups.sh` work. New optional
+  flags `--group-streams-session-timeout-ms`, `--group-streams-heartbeat-interval-ms` and
+  `--group-streams-num-standby-replicas`. A cluster offers it once every node runs this version
+  (metadata level 10). [Consumer groups](docs/consumer-groups.md#streams-groups-kip-1071)
+
 ## [0.7.0] - 2026-12-26
 
 ### Added
