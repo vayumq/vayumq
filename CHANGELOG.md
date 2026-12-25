@@ -21,7 +21,8 @@ All notable changes to VayuMQ are listed here. The format follows
   serving the rest. One dir works and is stored as before. [Replication](docs/replication.md#several-data-dirs-jbod)
 - SASL GSSAPI (Kerberos) for Kafka clients, with `--sasl-kerberos-keytab`,
   `--sasl-kerberos-principal` and `--sasl-kerberos-principal-to-local-rules` (Kafka's
-  `DEFAULT` and `RULE:` forms). Built with `--features gssapi` (MIT krb5).
+  `DEFAULT` and `RULE:` forms). In the Kerberos builds: `vayu-<target>-kerberos.tar.gz` for
+  Linux and the `<version>-kerberos` image (MIT krb5), or `--features gssapi`.
   [Security](docs/security.md#kerberos-gssapi)
 - `request_percentage` client quota (KIP-124): request handling time per user or client id,
   throttled with `throttle_time_ms`. A cluster takes it once every node runs 0.7 (metadata
