@@ -49,6 +49,9 @@ All notable changes to VayuMQ are listed here. The format follows
   about 1.5 s, refusing level-gated changes such as the replication throttle with
   `UNSUPPORTED_VERSION`. A founding node on an older binary holds the starting level down.
   [Replication](docs/replication.md#rolling-upgrades-metadata-level)
+- `vayu mcp` reads of a partition (consume, search, describe, group offsets) retry for up to
+  2 s when its leader answers NOT_LEADER_OR_FOLLOWER, as Kafka clients do. A node that had just
+  joined could lead a partition for a moment before it may serve it, and the tool failed.
 - librdkafka clients (checked with kcat) can log in with SASL: SaslHandshake v0 is listed
   and served (bare tokens after it, as Kafka). librdkafka skipped the handshake on brokers
   without v0 and failed.

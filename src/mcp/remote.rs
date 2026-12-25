@@ -231,7 +231,32 @@ impl Remote {
     /// Offsets of many partitions at once, one ListOffsets per leader. ts: -2 earliest, -1 latest.
     /// ListOffsets(`ts`: -2 earliest, -1 latest, else a timestamp) from each partition's leader;
     /// partitions without a leader or with an error are missing from the result.
+    /// A leader that answers LEADER_NOT_AVAILABLE (5) or NOT_LEADER_OR_FOLLOWER (6) is asked again
+    /// for up to 2 s, as Kafka clients retry: a broker that has just registered leads before its
+    /// first lease grant. A broker that doesn't answer is not retried.
     pub(crate) async fn offsets(&self, m: &Meta, tps: &[(String, i32)], ts: i64) -> HashMap<(String, i32), i64> {
+        let mut out = HashMap::new();
+        let mut todo = tps.to_vec();
+        for attempt in 0..10 {
+            if attempt > 0 {
+                tokio::time::sleep(Duration::from_millis(200)).await;
+            }
+            todo = self.offsets_once(m, &todo, ts, &mut out).await;
+            if todo.is_empty() {
+                break;
+            }
+        }
+        out
+    }
+
+    /// One round of `offsets`; returns the partitions whose leader asked for a retry.
+    async fn offsets_once(
+        &self,
+        m: &Meta,
+        tps: &[(String, i32)],
+        ts: i64,
+        out: &mut HashMap<(String, i32), i64>,
+    ) -> Vec<(String, i32)> {
         use list_offsets_request::{ListOffsetsPartition, ListOffsetsTopic};
         let mut by: HashMap<i32, BTreeMap<&str, Vec<i32>>> = HashMap::new();
         for (t, p) in tps {
@@ -240,7 +265,7 @@ impl Remote {
                 by.entry(leader).or_default().entry(t.as_str()).or_default().push(*p);
             }
         }
-        let mut out = HashMap::new();
+        let mut retry = vec![];
         // Limit: one leader at a time; join the requests if clusters with many brokers feel slow.
         for (leader, topics) in by {
             let req = ListOffsetsRequest::default().with_replica_id(BrokerId(-1)).with_topics(
@@ -257,12 +282,19 @@ impl Remote {
             );
             let Ok(r) = self.call(leader, req).await else { continue };
             for t in r.topics {
-                for p in t.partitions.into_iter().filter(|p| p.error_code == 0) {
-                    out.insert((t.name.0.to_string(), p.partition_index), p.offset);
+                for p in t.partitions {
+                    let key = (t.name.0.to_string(), p.partition_index);
+                    match p.error_code {
+                        0 => {
+                            out.insert(key, p.offset);
+                        }
+                        5 | 6 => retry.push(key),
+                        _ => {}
+                    }
                 }
             }
         }
-        out
+        retry
     }
 
     // -----------------------------------------------------------------------

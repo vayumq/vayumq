@@ -1,6 +1,6 @@
 #!/bin/bash
 # VayuMQ client-compatibility suite. See compat/README.md.
-#   compat/run.sh                        build + start VayuMQ on :19092, run every client
+#   compat/run.sh                        build + start VayuMQ on :19092 (PORT=...), run every client
 #   BOOTSTRAP=host:port compat/run.sh    run against an already-running broker
 #   compat/run.sh --kafka                start real Apache Kafka on :29092 as a baseline, run, clean up
 #   CLIENTS="python go" compat/run.sh    run a subset
@@ -52,13 +52,16 @@ if [ "${1:-}" = --kafka ]; then
 elif [ -n "${BOOTSTRAP:-}" ]; then
   TARGET="external broker"
 else
-  BOOTSTRAP=localhost:19092
+  PORT=${PORT:-19092} # PORT=... to run beside another broker
+  BOOTSTRAP=localhost:$PORT
   (cd "$ROOT" && ~/.cargo/bin/cargo build -q) || { echo "cargo build failed" >&2; exit 1; }
   DATA=$(mktemp -d "${TMPDIR:-/tmp}/vayumq-data.XXXXXX")
-  VAYUMQ_LISTEN=0.0.0.0:19092 VAYUMQ_DATA_DIR=$DATA "$ROOT/target/debug/vayu" start > "$OUT/broker.log" 2>&1 &
+  VAYUMQ_LISTEN=0.0.0.0:$PORT VAYUMQ_DATA_DIR=$DATA "$ROOT/target/debug/vayu" start > "$OUT/broker.log" 2>&1 &
   PID=$!
   CLEANUP+=("kill $PID 2>/dev/null; wait $PID 2>/dev/null; rm -rf $DATA")
   wait_port "$BOOTSTRAP" 30 || exit 1
+  # The port answering is not enough: another process may hold it and ours exited.
+  kill -0 "$PID" 2>/dev/null || { echo "VayuMQ did not start:" >&2; cat "$OUT/broker.log" >&2; exit 1; }
   TARGET="VayuMQ (pid $PID)"
 fi
 echo "Target: $TARGET at $BOOTSTRAP   logs: $OUT"
