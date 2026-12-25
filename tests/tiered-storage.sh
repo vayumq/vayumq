@@ -178,7 +178,7 @@ until [ "$(objects)" = 0 ] && [ "$(offsets earliest | awk '$2 > 0' | wc -l)" = 3
   sleep 1
 done
 echo "remote retention: $before segments deleted from MinIO after $((SECONDS - t0)) s"
-echo "segments copied: $(cat "$WORK"/n*.log | grep -c 'to remote storage'), tiering errors logged: $(cat "$WORK"/n*.log | grep -c ': tiered storage: ')"
-cat "$WORK"/n*.log | grep ': tiered storage: ' | sed 's/.*tiered storage: //; s/[0-9a-f-]\{36\}/<id>/g' | sort | uniq -c | head -5
+echo "segments copied: $(cat "$WORK"/n*.log | grep -c 'to remote storage'), tiering errors logged: $(cat "$WORK"/n*.log | grep -c 'WARN.*: tiered storage: ')"
+cat "$WORK"/n*.log | grep 'WARN.*: tiered storage: ' | sed 's/.*tiered storage: //; s/[0-9a-f-]\{36\}/<id>/g' | sort | uniq -c | head -5
 echo "PASS: tiered storage: $N records read back from MinIO unchanged across 2 leader kills and a restart; local and remote retention"
 rm -rf "$WORK" "$DATA"
