@@ -66,6 +66,12 @@ jsonschema = { version = "0.66.1", default-features = false }
 libgssapi = { version = "0.11", default-features = false, optional = true }
 libgssapi-sys = { version = "0.3.4", optional = true }
 
+# Tiered storage (remote.storage.enable): the object store client SlateDB uses (S3-compatible
+# stores, and the local file system for tests); Apache-2.0/MIT. Signing on ring, not aws-lc.
+object_store = { version = "0.14", default-features = false, features = ["fs", "aws-base", "ring", "reqwest"] }
+# object_store's HTTP client, on our rustls (ring provider).
+reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider", "http2"] }
+
 [features]
 # Off by default: building needs the krb5 headers (libkrb5-dev) and libclang, running needs
 # libgssapi_krb5.so.2.

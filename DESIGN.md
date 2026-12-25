@@ -86,6 +86,7 @@ governance and compliance, cross-region and migration, a commercial licence, sup
 | HTTP admin API (`vayu start --admin`): Prometheus `/metrics`, node overview, scheduler state and 1 s live samples, read-only | `src/admin_api.rs`, `src/metrics.rs` | Redpanda Admin API |
 | Kafka message encode/decode | `crates/vayumq-protocol` (our copy of kafka-protocol-rs, MIT/Apache) | vendored, see its README |
 | Replication: Raft metadata quorum (openraft), Kafka-style ISR / high watermark / leader epochs, failover, replicated consumer groups (docs/replication.md) | `src/cluster.rs`, `src/cluster/` (`apis.rs` reassignment and elections, `cli.rs` `vayu cluster`), `src/data/replica.rs`, `src/data/disk.rs` | KRaft `ReplicationControlManager`, `Partition.scala`, `ReplicaFetcherThread`, `LeaderEpochFileCache`, `ReassignPartitionsCommand`, `ReplicationQuotaManager` |
+| Tiered storage: copy closed segments to S3, remote reads and retention, metadata in Raft (docs/tiered-storage.md) | `src/data/remote.rs`, `Cmd::RemoteLog` in `src/cluster/meta.rs` | `RemoteLogManager`, `TopicBasedRemoteLogMetadataManager`, `RemoteLogSegmentState`, `UnifiedLog` local retention, `LogConfig` remote validation |
 
 Compatibility target: Kafka 4.x clients (KRaft era).
 

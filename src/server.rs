@@ -45,7 +45,9 @@ const SUPPORTED: &[(ApiKey, i16, i16)] = &[
     // v12: transactions V2 (KIP-890), the partition joins the transaction on produce.
     (ApiKey::Produce, 3, 12),
     (ApiKey::Fetch, 4, 12),
-    (ApiKey::ListOffsets, 1, 8),
+    // v9: latest-tiered (-5, KIP-1005); v10: TimeoutMs, for remote lookups (remote ones are awaited
+    // here, so it is not needed). earliest-pending-upload (-6) is v11, past kafka-protocol 0.18.
+    (ApiKey::ListOffsets, 1, 10),
     (ApiKey::InitProducerId, 0, 5),
     // v0: bare tokens follow (pre-KIP-152 clients); librdkafka sends a handshake only to brokers
     // listing v0, then uses v1 and SaslAuthenticate.
@@ -1801,7 +1803,11 @@ pub(crate) async fn create_topics(
             // A null value means "use the default", as in Kafka.
             let configs: Vec<(String, String)> =
                 t.configs.iter().filter_map(|c| Some((c.name.to_string(), c.value.as_ref()?.to_string()))).collect();
-            let bad_config = configs.iter().find_map(|(k, v)| data::validate_config(k, v).err());
+            let bad_config = configs
+                .iter()
+                .find_map(|(k, v)| data::validate_config(k, v).err())
+                .or_else(|| data::check_new_topic_configs(&configs).err())
+                .or_else(|| b.store.remote_refused(configs.iter().map(|(k, v)| (k.as_str(), v.as_str()))));
             // Same checks and order as ReplicationControlManager.createTopic, so validate_only
             // answers exactly what a real create would.
             let (code, message) = if seen[&name] > 1 {

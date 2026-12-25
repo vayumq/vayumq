@@ -40,6 +40,7 @@ use uuid::Uuid;
 use crate::auth::Users;
 use crate::auth::acl::{Acl, Filter};
 use crate::auth::scram::{Credential, Mechanism};
+use crate::data::remote::{RemoteLog, RemoteOp};
 
 pub const NO_LEADER: i32 = -1;
 /// The newest metadata level this binary reads and writes. Level 1: partition reassignment,
@@ -54,13 +55,17 @@ pub const NO_LEADER: i32 = -1;
 /// eligible.leader.replicas.version=1: `Part::elr`). Level 10: streams groups (KIP-1071). No
 /// command needs it (their records live in `__consumer_offsets`), but a 0.7 coordinator skips those
 /// records, so brokers offer the streams APIs only once every node serves them (Kafka gates them on
-/// the `streams.version` feature the same way).
-pub const LEVEL: u32 = 10;
+/// the `streams.version` feature the same way). Level 11: tiered storage, the topic configs in
+/// `LEVEL_11_CONFIGS` and remote segment lists (`Cmd::RemoteLog`).
+pub const LEVEL: u32 = 11;
 const OPERATIONS_LEVEL: u32 = 6;
 const RECOVER_LEVEL: u32 = 7;
 const LEVEL_8: u32 = 8;
 pub(super) const LEVEL_9: u32 = 9;
 const STREAMS_LEVEL: u32 = 10;
+const LEVEL_11: u32 = 11;
+/// Topic configs from level 11 (tiered storage): a 0.7 node's `validate_config` refuses them.
+const LEVEL_11_CONFIGS: &[&str] = &["remote.storage.enable", "local.retention.ms", "local.retention.bytes"];
 /// Topic configs from level 8: a 0.5 node's `validate_config` refuses them.
 const LEVEL_8_CONFIGS: &[&str] =
     &["compression.type", "compression.gzip.level", "compression.zstd.level", "flush.messages", "flush.ms"];
@@ -227,6 +232,10 @@ pub struct Part {
     /// is back and ISR and ELR are empty.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub last_known_elr: Vec<i32>,
+    /// Level 11: segments in remote storage (tiered storage; Kafka keeps them in the replicated
+    /// `__remote_log_metadata` topic). Only the leader changes them (`Cmd::RemoteLog`).
+    #[serde(default, skip_serializing_if = "RemoteLog::is_empty")]
+    pub remote: RemoteLog,
 }
 
 impl Part {
@@ -397,6 +406,17 @@ pub enum Cmd {
     UncleanShutdown {
         node: i32,
     },
+    /// Level 11: the leader changes a partition's remote segments (RemoteLogMetadataManager
+    /// add/updateRemoteLogSegmentMetadata); refused unless `leader` leads in `leader_epoch`, and
+    /// unless the segment is in the state `op` expects.
+    RemoteLog {
+        topic: String,
+        id: Uuid,
+        partition: i32,
+        leader: i32,
+        leader_epoch: i32,
+        op: RemoteOp,
+    },
 }
 
 impl Cmd {
@@ -405,6 +425,12 @@ impl Cmd {
     pub fn level(&self) -> u32 {
         match self {
             Cmd::Recover { .. } => RECOVER_LEVEL,
+            Cmd::RemoteLog { .. } => LEVEL_11,
+            Cmd::CreateTopic { configs, .. } | Cmd::SetConfigs { configs, .. }
+                if configs.keys().any(|k| LEVEL_11_CONFIGS.contains(&k.as_str())) =>
+            {
+                LEVEL_11
+            }
             Cmd::CreateTopic { configs, .. } | Cmd::SetConfigs { configs, .. }
                 if configs.keys().any(|k| LEVEL_8_CONFIGS.contains(&k.as_str())) =>
             {
@@ -701,6 +727,23 @@ impl Meta {
                 }
                 None => err(UNKNOWN_TOPIC_OR_PARTITION, format!("unknown topic {name}")),
             },
+            Cmd::RemoteLog { topic, id, partition, leader, leader_epoch, op } => {
+                let Some(p) = self
+                    .topics
+                    .get_mut(topic)
+                    .filter(|t| t.id == *id)
+                    .and_then(|t| t.parts.get_mut(usize::try_from(*partition).ok()?))
+                else {
+                    return err(UNKNOWN_TOPIC_OR_PARTITION, format!("unknown partition {topic}-{partition}"));
+                };
+                if p.leader != *leader {
+                    return err(NOT_LEADER_OR_FOLLOWER, format!("{leader} is not the leader of {topic}-{partition}"));
+                }
+                if p.leader_epoch != *leader_epoch {
+                    return err(FENCED_LEADER_EPOCH, format!("leader epoch {leader_epoch} is not {}", p.leader_epoch));
+                }
+                p.remote.apply(op).map_err(|e| (INVALID_REQUEST, e))
+            }
             Cmd::AlterIsr { topic, partition, leader, leader_epoch, epoch, isr } => {
                 let min_isr = self.min_isr(topic);
                 let fenced: BTreeSet<i32> = self.brokers.iter().filter(|(_, b)| b.fenced).map(|(id, _)| *id).collect();
@@ -1086,6 +1129,18 @@ impl Meta {
     /// Topic configs the finalized level allows (INVALID_CONFIG otherwise), checked before
     /// validate_only answers as well as on propose.
     pub fn check_topic_configs<'a>(&self, names: impl IntoIterator<Item = &'a String>) -> Reply {
+        let names: Vec<&String> = names.into_iter().collect();
+        if let Some(k) = names.iter().find(|k| LEVEL_11_CONFIGS.contains(&k.as_str()))
+            && self.version < LEVEL_11
+        {
+            return err(
+                INVALID_CONFIG,
+                format!(
+                    "{k} needs every node on a release with tiered storage; finalize the upgrade first (metadata level {LEVEL_11}, the cluster is at {})",
+                    self.version
+                ),
+            );
+        }
         match names.into_iter().find(|k| LEVEL_8_CONFIGS.contains(&k.as_str())) {
             Some(k) if self.version < LEVEL_8 => err(
                 INVALID_CONFIG,
@@ -1945,6 +2000,59 @@ mod tests {
         let before = m.clone();
         m.apply(&Cmd::Fence { node: 99 }).unwrap();
         assert_eq!(m, before);
+    }
+
+    /// Tiered storage: remote segment changes need level 11 and the current leader and epoch;
+    /// a leader change keeps the list; the configs need level 11 too.
+    #[test]
+    fn remote_log_is_fenced_and_survives_leader_change() {
+        use crate::data::remote::{RemoteSeg, SegState};
+        let mut m = cluster(3);
+        create(&mut m, "t", 1, 3).unwrap();
+        let (id, p) = (m.topics["t"].id, part(&m, "t", 0));
+        let seg =
+            RemoteSeg { id: Uuid::new_v4(), base: 0, end: 9, size: 1, max_ts: 0, epoch: 0, state: SegState::Copying };
+        let op =
+            |leader, leader_epoch, op| Cmd::RemoteLog { topic: "t".into(), id, partition: 0, leader, leader_epoch, op };
+        let copy = op(p.leader, p.leader_epoch, RemoteOp::Copy(seg.clone()));
+        m.version = LEVEL_9;
+        assert_eq!(m.apply(&copy).unwrap_err().0, UNSUPPORTED_VERSION);
+        let tiered = BTreeMap::from([("remote.storage.enable".to_string(), "true".to_string())]);
+        assert!(m.check_topic_configs(tiered.keys()).is_err());
+        assert_eq!(Cmd::SetConfigs { name: "t".into(), configs: tiered.clone() }.level(), LEVEL_11);
+        m.version = LEVEL;
+        assert!(m.check_topic_configs(tiered.keys()).is_ok());
+        m.apply(&copy).unwrap();
+        let other = p.replicas.iter().copied().find(|r| *r != p.leader).unwrap();
+        assert_eq!(m.apply(&op(other, p.leader_epoch, RemoteOp::Ready(seg.id))).unwrap_err().0, NOT_LEADER_OR_FOLLOWER);
+        assert_eq!(
+            m.apply(&op(p.leader, p.leader_epoch + 1, RemoteOp::Ready(seg.id))).unwrap_err().0,
+            FENCED_LEADER_EPOCH
+        );
+        let wrong_id = Cmd::RemoteLog {
+            topic: "t".into(),
+            id: Uuid::new_v4(),
+            partition: 0,
+            leader: p.leader,
+            leader_epoch: p.leader_epoch,
+            op: RemoteOp::Ready(seg.id),
+        };
+        assert_eq!(m.apply(&wrong_id).unwrap_err().0, UNKNOWN_TOPIC_OR_PARTITION);
+        assert_eq!(m.apply(&op(p.leader, p.leader_epoch, RemoteOp::Expire(seg.id))).unwrap_err().0, INVALID_REQUEST);
+        m.apply(&op(p.leader, p.leader_epoch, RemoteOp::Ready(seg.id))).unwrap();
+        // The leader goes: the list stays, and only the new leader in its epoch may change it.
+        m.apply(&Cmd::Fence { node: p.leader }).unwrap();
+        let q = part(&m, "t", 0);
+        assert_ne!(q.leader, p.leader);
+        assert_eq!(q.remote.segs.len(), 1);
+        assert_eq!(q.remote.segs[0].state, SegState::Ready);
+        assert_eq!(
+            m.apply(&op(p.leader, p.leader_epoch, RemoteOp::Expire(seg.id))).unwrap_err().0,
+            NOT_LEADER_OR_FOLLOWER
+        );
+        m.apply(&op(q.leader, q.leader_epoch, RemoteOp::Expire(seg.id))).unwrap();
+        let json = serde_json::to_value(&m).unwrap();
+        assert_eq!(serde_json::from_value::<Meta>(json).unwrap(), m, "the list round-trips through snapshots");
     }
 
     /// ReplicationControlManagerTest.testAlterPartitionHandleUnknownTopic / InvalidUpdateVersion /

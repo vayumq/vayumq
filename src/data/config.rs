@@ -25,6 +25,10 @@ pub const TOPIC_CONFIGS: &[(&str, &str)] = &[
     // Replication throttle (cluster): which replicas the broker throttle rates apply to.
     ("follower.replication.throttled.replicas", ""),
     ("leader.replication.throttled.replicas", ""),
+    // Tiered storage (remote.rs): how much stays on local disk once a segment is in the remote
+    // store; -2 means the same as retention.ms / retention.bytes (Kafka's defaults).
+    ("local.retention.bytes", "-2"),
+    ("local.retention.ms", "-2"),
     ("max.compaction.lag.ms", "9223372036854775807"),
     ("max.message.bytes", "1048588"),
     ("message.timestamp.after.max.ms", "3600000"),
@@ -34,6 +38,8 @@ pub const TOPIC_CONFIGS: &[(&str, &str)] = &[
     ("min.compaction.lag.ms", "0"),
     // acks=all needs this many in-sync replicas (a cluster creates replicated topics with 2).
     ("min.insync.replicas", "1"),
+    // Copy closed segments to the remote store (`--remote-storage-bucket`), KIP-405.
+    ("remote.storage.enable", "false"),
     ("retention.bytes", "-1"),
     ("retention.ms", "604800000"),
     ("segment.bytes", "1073741824"),
@@ -79,6 +85,13 @@ pub fn validate_config(name: &str, value: &str) -> Result<(), String> {
                 Err(_) => invalid("Not a number of type INT"),
             };
         }
+        // Kafka: BOOLEAN, case-insensitive.
+        "remote.storage.enable" => {
+            return match value.trim().to_ascii_lowercase().as_str() {
+                "true" | "false" => Ok(()),
+                _ => invalid("Expected value to be either true or false"),
+            };
+        }
         "message.timestamp.type" => {
             return match value.trim() {
                 "CreateTime" | "LogAppendTime" => Ok(()),
@@ -111,6 +124,7 @@ pub fn validate_config(name: &str, value: &str) -> Result<(), String> {
         "segment.bytes" => (1 << 20, i32::MAX as i64),
         "min.insync.replicas" | "max.compaction.lag.ms" | "segment.ms" | "flush.messages" => (1, i64::MAX),
         "retention.ms" => (-1, i64::MAX),
+        "local.retention.ms" | "local.retention.bytes" => (-2, i64::MAX),
         "compression.zstd.level" => (-131072, 22), // ZSTD.levelValidator
         "retention.bytes" => (i64::MIN, i64::MAX),
         _ => (0, i64::MAX), // the remaining *.ms configs
@@ -191,7 +205,37 @@ pub(super) fn validate_configs(c: &BTreeMap<String, String>) -> anyhow::Result<(
             cfg.max_compaction_lag_ms
         );
     }
+    // LogConfig.validateTopicLogConfigValues for remote.storage.enable=true.
+    if cfg.remote {
+        let policy = c.get("cleanup.policy").map_or("delete", String::as_str).trim();
+        if !matches!(policy, "delete" | "") {
+            anyhow::bail!(
+                "Remote log storage only supports topics with cleanup.policy=delete or cleanup.policy being an empty list."
+            );
+        }
+        for (local, total, value, limit) in [
+            ("local.retention.bytes", "retention.bytes", cfg.local_retention_bytes, cfg.retention_bytes),
+            ("local.retention.ms", "retention.ms", cfg.local_retention_ms, cfg.retention_ms),
+        ] {
+            if limit > -1 && value == -1 {
+                anyhow::bail!(
+                    "Invalid value -1 for configuration {local}: Value must not be -1 as {total} value is set as {limit}."
+                );
+            }
+            if limit > -1 && value > limit {
+                anyhow::bail!(
+                    "Invalid value {value} for configuration {local}: Value must not be more than {total} property value: {limit}"
+                );
+            }
+        }
+    }
     Ok(())
+}
+
+/// The cross-config rules for a new topic's overrides (CreateTopics, before a cluster proposes it).
+pub fn check_new_topic_configs(configs: &[(String, String)]) -> Result<(), String> {
+    let c: BTreeMap<String, String> = configs.iter().map(|(k, v)| (k.clone(), v.trim().to_string())).collect();
+    validate_configs(&c).map_err(|e| e.to_string())
 }
 
 /// `current` overrides with `changes` applied (None = back to the default), validated one by one
@@ -209,6 +253,10 @@ pub(super) fn merge_configs(
         };
     }
     validate_configs(&configs).map_err(|e| e.to_string())?;
+    // Kafka before remote.log.delete.on.disable: once on, a topic keeps its remote data.
+    if LogConfig::new(current).remote && !LogConfig::new(&configs).remote {
+        return Err("Disabling remote storage feature on the topic level is not supported.".into());
+    }
     Ok(configs)
 }
 
@@ -250,6 +298,12 @@ pub(super) struct LogConfig {
     /// producer.id.expiration.ms, a broker setting (`PRODUCER_ID_EXPIRATION_MS`) read when the
     /// config is built.
     pub(super) producer_expiration_ms: i64,
+    /// remote.storage.enable: closed segments are copied to the remote store, and local ones go
+    /// after local.retention.* once copied (remote.rs).
+    pub(super) remote: bool,
+    /// local.retention.ms / local.retention.bytes as set (-2: the same as retention.*).
+    pub(super) local_retention_ms: i64,
+    pub(super) local_retention_bytes: i64,
 }
 
 impl LogConfig {
@@ -293,7 +347,19 @@ impl LogConfig {
             flush_messages: num("flush.messages").max(1),
             flush_ms: num("flush.ms"),
             producer_expiration_ms: PRODUCER_ID_EXPIRATION_MS.load(std::sync::atomic::Ordering::Relaxed),
+            remote: get("remote.storage.enable").trim().eq_ignore_ascii_case("true"),
+            local_retention_ms: num("local.retention.ms"),
+            local_retention_bytes: num("local.retention.bytes"),
         }
+    }
+
+    /// The retention local segments get (LogConfig.localRetentionMs/Bytes with remote storage on).
+    pub(super) fn local_retention(&self) -> (i64, i64) {
+        if !self.remote {
+            return (self.retention_ms, self.retention_bytes);
+        }
+        let or = |v: i64, total: i64| if v == -2 { total } else { v };
+        (or(self.local_retention_ms, self.retention_ms), or(self.local_retention_bytes, self.retention_bytes))
     }
 
     /// Acks wait for replication but not for fsync (flush.messages above 1).

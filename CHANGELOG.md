@@ -14,6 +14,12 @@ All notable changes to VayuMQ are listed here. The format follows
   flags `--group-streams-session-timeout-ms`, `--group-streams-heartbeat-interval-ms` and
   `--group-streams-num-standby-replicas`. A cluster offers it once every node runs this version
   (metadata level 10). [Consumer groups](docs/consumer-groups.md#streams-groups-kip-1071)
+- Tiered storage (KIP-405): with `vayu start --remote-storage-bucket ...` (S3 or an
+  S3-compatible store), topics with `remote.storage.enable=true` copy closed segments to the
+  bucket and keep only `local.retention.ms` / `local.retention.bytes` on disk. Fetch and
+  ListOffsets below the local log read from the bucket; the `earliest-local` and `latest-tiered`
+  offsets work. Remote segment metadata is in the Raft metadata,
+  fenced by leader epoch (metadata level 11). [Tiered storage](docs/tiered-storage.md)
 
 ## [0.7.0] - 2026-12-26
 

@@ -2177,6 +2177,9 @@ fn reconcile_topic(
                 replicas: p.replicas.clone(),
                 isr: p.isr.clone(),
             };
+            // Remote segments before the role: a new leader's tiering pass then sees every
+            // segment committed before its election (remote.rs).
+            b.store.set_remote_log(name, i as i32, &p.remote);
             b.store.set_replica_state(name, i as i32, c.me, &st)?;
             // A reassignment moved this replica away: its data goes (Kafka's StopReplica with
             // delete), so a later reassignment back starts clean.

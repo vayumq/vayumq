@@ -442,17 +442,34 @@ impl Segment {
         Ok(Some(found.unwrap_or((self.max_ts, b.base))))
     }
 
-    /// The first record of the batch at `pos` that `want(timestamp, offset)` accepts. Records of a
-    /// LogAppendTime batch all carry its max timestamp (DefaultRecordBatch.iterator).
+    /// The first record of the batch at `pos` that `want(timestamp, offset)` accepts.
     fn record_in(&self, pos: u64, b: &BatchInfo, want: impl Fn(i64, i64) -> bool) -> io::Result<Option<(i64, i64)>> {
         let mut buf = vec![0u8; b.len as usize];
         self.log.read_exact_at(&mut buf, pos)?;
-        let (_, recs) = compact::decode(&buf)?;
-        let append_time = i16_at(&buf, 21) & validate::LOG_APPEND_TIME != 0;
-        let first_ts = i64_at(&buf, 27);
-        Ok(recs
-            .iter()
-            .map(|r| (if append_time { b.max_ts } else { first_ts + r.ts_delta }, b.base + r.offset_delta as i64))
-            .find(|&(t, o)| want(t, o)))
+        record_in(&buf, want)
+    }
+}
+
+/// The first record of the whole batch `buf` that `want(timestamp, offset)` accepts. Records of a
+/// LogAppendTime batch all carry its max timestamp (DefaultRecordBatch.iterator).
+pub(super) fn record_in(buf: &[u8], want: impl Fn(i64, i64) -> bool) -> io::Result<Option<(i64, i64)>> {
+    let (_, recs) = compact::decode(buf)?;
+    let append_time = i16_at(buf, 21) & validate::LOG_APPEND_TIME != 0;
+    let (base, first_ts, max_ts) = (i64_at(buf, 0), i64_at(buf, 27), i64_at(buf, 35));
+    Ok(recs
+        .iter()
+        .map(|r| (if append_time { max_ts } else { first_ts + r.ts_delta }, base + r.offset_delta as i64))
+        .find(|&(t, o)| want(t, o)))
+}
+
+/// Deletes a segment's files: the log first (a crash after it leaves only orphans that `open`
+/// removes), then its indexes and producer snapshot (tiered topics only, so it may be missing).
+pub(super) fn remove_segment(dir: &Path, base: i64) -> io::Result<()> {
+    for ext in ["log", "index", "timeindex"] {
+        fs::remove_file(seg_path(dir, base, ext))?;
+    }
+    match fs::remove_file(seg_path(dir, base, "snapshot")) {
+        Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
+        _ => Ok(()),
     }
 }

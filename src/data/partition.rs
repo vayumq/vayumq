@@ -22,9 +22,11 @@ pub(super) struct Log {
     /// Oldest first; the last one is active (appended to). Never empty.
     pub(super) segs: Vec<Segment>,
     pub(super) next: i64,
-    /// The log start offset: offsets below it are gone for readers (UnifiedLog.logStartOffset).
-    /// Retention moves it to the first segment; DeleteRecords may move it inside one. Always
-    /// within segs[0].base..=next; persisted in `LOG_START` when it is inside a segment.
+    /// The local log start offset: offsets below it are gone from this log (UnifiedLog
+    /// .localLogStartOffset; the log start clients see is `log_start`, lower when remote segments
+    /// hold what is below). Retention moves it to the first segment; DeleteRecords may move it
+    /// inside one. Always within segs[0].base..=next; persisted in `LOG_START` when it is inside
+    /// a segment.
     pub(super) start: i64,
     /// Offsets below this may be acknowledged: fsynced on this node by default, only written with
     /// flush.messages above 1 (`LogConfig::ack_before_fsync`).
@@ -72,6 +74,9 @@ pub(super) struct Log {
     /// End of the last batch that skipped the journal (`Journal::busy`): until the segment is
     /// fsynced past it, acks need a segment fsync and later batches skip the journal too.
     pub(super) skipped: i64,
+    /// Remote segments (tiered storage, remote.rs): from the cluster metadata, or `REMOTE_FILE`
+    /// on a single node.
+    pub(super) remote: RemoteLog,
 }
 
 /// How far a read may go.
@@ -135,12 +140,17 @@ impl Log {
     /// retention.ms and retention.bytes predicates). Never past the high watermark, never an empty active segment.
     pub(super) fn deletable(&self, now: i64) -> usize {
         let n = self.segs.len();
+        // Tiered: local retention, and only for segments already in remote storage
+        // (UnifiedLog.isSegmentEligibleForDeletion with highestOffsetInRemoteStorage).
+        let (retention_ms, retention_bytes) = self.cfg.local_retention();
         let eligible = |i: usize| {
             let upper = self.segs.get(i + 1).map_or(self.next, |s| s.base);
-            upper <= self.hw && !(i == n - 1 && self.segs[i].size == 0)
+            upper <= self.hw
+                && !(i == n - 1 && self.segs[i].size == 0)
+                && (!self.cfg.remote || self.remote_covers(self.segs[i].base, upper - 1))
         };
         let mut by_time = 0;
-        if self.cfg.retention_ms >= 0 {
+        if retention_ms >= 0 {
             while by_time < n && eligible(by_time) {
                 let s = &self.segs[by_time];
                 // No timestamps: fall back to the file's mtime, as Kafka does.
@@ -155,15 +165,15 @@ impl Log {
                         .map_or(now, |d| d.as_millis() as i64)
                 };
                 // A segment with future timestamps is not eligible.
-                if anchor > now || now - anchor <= self.cfg.retention_ms {
+                if anchor > now || now - anchor <= retention_ms {
                     break;
                 }
                 by_time += 1;
             }
         }
         let mut by_size = 0;
-        if self.cfg.retention_bytes >= 0 {
-            let mut excess = self.segs.iter().map(|s| s.size as i64).sum::<i64>() - self.cfg.retention_bytes;
+        if retention_bytes >= 0 {
+            let mut excess = self.segs.iter().map(|s| s.size as i64).sum::<i64>() - retention_bytes;
             while by_size < n && eligible(by_size) && excess - self.segs[by_size].size as i64 >= 0 {
                 excess -= self.segs[by_size].size as i64;
                 by_size += 1;
@@ -265,6 +275,7 @@ impl Partition {
             generation: 0,
             journaled: 0,
             skipped: 0,
+            remote: RemoteLog::default(),
         };
         Ok(Partition {
             dir: dir.to_path_buf(),
@@ -322,7 +333,7 @@ impl Partition {
             };
             match (stem.parse::<i64>(), ext.to_str()) {
                 (Ok(b), Some("log")) => bases.push(b),
-                (Ok(b), Some("index" | "timeindex")) => others.push((b, path)),
+                (Ok(b), Some("index" | "timeindex" | "snapshot")) => others.push((b, path)),
                 // A truncation that crashed before its rename: the original log is intact.
                 (_, Some("cut")) => fs::remove_file(path)?,
                 _ => {}
@@ -368,6 +379,7 @@ impl Partition {
             generation: journal::load_generation(dir),
             journaled: 0,
             skipped: 0,
+            remote: load_remote(dir)?,
         };
         let from = ckpt.as_ref().map_or(0, |c| {
             bases.iter().position(|b| *b == c.base).expect("invariant: the checkpoint filter kept only known segments")
@@ -400,9 +412,7 @@ impl Partition {
                     );
                 }
                 torn = true;
-                for ext in ["log", "index", "timeindex"] {
-                    fs::remove_file(seg_path(dir, b, ext))?;
-                }
+                remove_segment(dir, b)?;
                 continue;
             }
             if fresh {
@@ -471,6 +481,12 @@ impl Partition {
         (log.hw, log.durable, log.synced) = (log.next, log.next, log.next);
         log.start = load_start(dir).clamp(log.segs[0].base, log.next);
         log.epochs = load_epochs(dir, log.next)?;
+        // A producer snapshot is of a sealed segment's end; the active one (cut back by a
+        // truncation, say) may be appended to again.
+        match fs::remove_file(seg_path(dir, log.active().base, "snapshot")) {
+            Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
+            _ => {}
+        }
         // ProducerStateManager.loadFromSnapshot skips producers that expired meanwhile.
         log.remove_expired(now_ms(), log.cfg.producer_expiration_ms);
         let p = Partition {
@@ -501,7 +517,13 @@ impl Partition {
         self.readable.notify_waiters();
     }
 
+    /// The log start offset clients see (below the local log when remote segments hold it).
     pub(super) fn log_start(&self) -> i64 {
+        self.log.lock().unwrap().log_start()
+    }
+
+    /// The first offset of the local log.
+    pub(super) fn local_start(&self) -> i64 {
         self.log.lock().unwrap().start
     }
 
@@ -576,6 +598,11 @@ impl Partition {
     /// (Kafka also snapshots producer state on every roll).
     pub(super) fn roll(&self, log: &mut Log) -> io::Result<()> {
         log.active_mut().seal()?;
+        if log.cfg.remote {
+            // The producer state at the sealed segment's end, copied with it (Kafka's
+            // `<offset>.snapshot`, ProducerStateManager.takeSnapshot on roll).
+            write_atomic(&self.dir, &format!("{:020}.snapshot", log.active().base), &encode_checkpoint(log))?;
+        }
         let s = Segment::open(&self.dir, log.next)?;
         if s.size > 0 {
             return Err(io::Error::other(format!("segment {} already exists", log.next)));
@@ -592,7 +619,8 @@ impl Partition {
     pub(super) fn retain(&self, now: i64, keep_latest: bool) -> io::Result<usize> {
         let doomed: Vec<Segment> = {
             let mut log = self.log.lock().unwrap();
-            if log.deleted || !log.cfg.delete {
+            // Tiered: local segments go once copied, whatever cleanup.policy keeps remotely.
+            if log.deleted || !log.cfg.delete && !log.cfg.remote {
                 return Ok(0);
             }
             let mut n = log.deletable(now);
@@ -620,10 +648,7 @@ impl Partition {
         };
         for s in &doomed {
             tracing::info!("{}: retention deleted segment {} ({} bytes)", self.dir.display(), s.base, s.size);
-            // Log first: a crash in between leaves only orphan indexes, removed on open.
-            for ext in ["log", "index", "timeindex"] {
-                fs::remove_file(seg_path(&self.dir, s.base, ext))?;
-            }
+            remove_segment(&self.dir, s.base)?;
         }
         Ok(doomed.len())
     }
@@ -1038,7 +1063,8 @@ impl Partition {
                 }
                 // Past the high watermark but within the log is not an error, just nothing yet
                 // (UnifiedLog.read): a new leader's high watermark can trail what consumers saw.
-                if offset < log.start || offset > log.next {
+                // DeleteRecords on a tiered topic records its start before the local log moves.
+                if offset < log.start.max(log.remote.start) || offset > log.next {
                     return Err(OFFSET_OUT_OF_RANGE);
                 }
                 let upto = match upto {
@@ -1108,9 +1134,12 @@ impl Log {
     pub(super) fn offset_for_isolation(&self, ts: i64, committed: bool) -> (i64, i64) {
         let bound = if committed { self.lso() } else { self.hw };
         let found = match ts {
-            -2 | -4 => return (-1, self.start), // earliest / earliest-local
+            -2 => return (-1, self.log_start()),
+            -4 => return (-1, self.start), // earliest local
             -1 => return (-1, bound),
-            // LATEST_TIERED / EARLIEST_PENDING_UPLOAD without remote storage (UnifiedLog.fetchOffsetByTimestamp).
+            // LATEST_TIERED / EARLIEST_PENDING_UPLOAD (UnifiedLog.fetchOffsetByTimestamp).
+            -5 if self.cfg.remote => return (-1, self.remote_end()),
+            -6 if self.cfg.remote => return (-1, self.earliest_pending_upload()),
             -5 | -6 => return (-1, -1),
             -3 => self
                 .segs
