@@ -17,6 +17,10 @@ All notable changes to VayuMQ are listed here. The format follows
   `kafka-reassign-partitions.sh` with `log_dirs` show and move replicas between them online, and
   a failing disk takes only its partitions offline: they are led elsewhere while the broker keeps
   serving the rest. One dir works and is stored as before. [Replication](docs/replication.md#several-data-dirs-jbod)
+- SASL GSSAPI (Kerberos) for Kafka clients, with `--sasl-kerberos-keytab`,
+  `--sasl-kerberos-principal` and `--sasl-kerberos-principal-to-local-rules` (Kafka's
+  `DEFAULT` and `RULE:` forms). Built with `--features gssapi` (MIT krb5).
+  [Security](docs/security.md#kerberos-gssapi)
 - `request_percentage` client quota (KIP-124): request handling time per user or client id,
   throttled with `throttle_time_ms`. A cluster takes it once every node runs 0.7 (metadata
   level 9). [Security](docs/security.md#client-quotas)
@@ -38,6 +42,12 @@ All notable changes to VayuMQ are listed here. The format follows
   min.insync.replicas stay electable, so a partition whose ISR empties gets a leader from them
   without data loss; a crashed node leaves them on restart. Metadata level 9.
   [Replication](docs/replication.md#eligible-leader-replicas-kip-966)
+
+### Fixed
+
+- librdkafka clients (checked with kcat) can log in with SASL: SaslHandshake v0 is listed
+  and served (bare tokens after it, as Kafka). librdkafka skipped the handshake on brokers
+  without v0 and failed.
 
 ## [0.6.0] - 2026-12-25
 

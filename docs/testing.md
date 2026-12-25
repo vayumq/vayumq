@@ -61,7 +61,7 @@ to us: [vayumq.com/enterprise](https://vayumq.com/enterprise/).
 - **Not proven yet:** there is no independent Jepsen analysis (our own Jepsen runs pass on
   current code); the longest finished soak is 16 hours, on an early 0.4 build (a 3-day soak is
   running on AWS).
-- **Not supported yet:** Kerberos (GSSAPI), Kafka Streams groups (KIP-1071),
+- **Not supported yet:** Kafka Streams groups (KIP-1071),
   tiered storage. A cluster upgraded from 0.3 keeps one partition each in
   `__consumer_offsets` and `__transaction_state`.
   [Full list](replication.md#not-done-yet-honest-list)
