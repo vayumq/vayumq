@@ -541,7 +541,7 @@ mod tests {
         let t = create(&alice, CreateDelegationTokenRequest::default(), true).await;
         let id = t.token_id.to_string();
         let mut ss =
-            crate::auth::Session::new(sec.clone(), "User:ANONYMOUS".into(), "127.0.0.1".parse().unwrap(), 9092, true);
+            crate::auth::Session::new(sec.clone(), "User:ANONYMOUS".into(), "127.0.0.1".parse().unwrap(), 0, true);
         ss.handshake(SaslHandshakeRequest::default().with_mechanism(s("SCRAM-SHA-256")));
         let (mut c, first) = vayumq_client::scram::ScramClient::new_token(Mechanism::Sha256, &id, &B64.encode(&t.hmac));
         let (r, ok) = ss.authenticate(SaslAuthenticateRequest::default().with_auth_bytes(first.into()), 2).await;

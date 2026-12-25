@@ -208,13 +208,7 @@ pub async fn describe_configs(b: &Broker, mut r: DescribeConfigsRequest, _v: i16
                     let mut cs = vec![
                         entry("broker.id", &b.node_id.to_string(), STATIC_BROKER_CONFIG, true, docs),
                         entry("num.partitions", &b.default_partitions.to_string(), STATIC_BROKER_CONFIG, true, docs),
-                        entry(
-                            "advertised.listeners",
-                            &format!("PLAINTEXT://{}:{}", b.host, b.port),
-                            STATIC_BROKER_CONFIG,
-                            true,
-                            docs,
-                        ),
+                        entry("advertised.listeners", &b.advertised_listeners(), STATIC_BROKER_CONFIG, true, docs),
                         entry("log.index.interval.bytes", "4096", DEFAULT_CONFIG, true, docs),
                         entry(
                             "producer.id.expiration.ms",
@@ -831,12 +825,13 @@ fn check_partitions(
     Ok((assignment, add))
 }
 
-pub async fn describe_cluster(b: &Broker, r: DescribeClusterRequest, _v: i16) -> DescribeClusterResponse {
+/// `listener`: the connection's (its brokers' endpoints are those it gets).
+pub async fn describe_cluster(b: &Broker, r: DescribeClusterRequest, listener: usize) -> DescribeClusterResponse {
     // Single node: it is both the only broker and the controller, whichever endpoint type is asked
     // for. A cluster: its live brokers, and the Raft leader as controller.
     let racks = b.racks();
     let brokers = b
-        .brokers(b.port)
+        .brokers(listener)
         .into_iter()
         .map(|(id, host, port)| {
             DescribeClusterBroker::default()
@@ -878,6 +873,7 @@ mod tests {
             node_id: 0,
             host: "h".into(),
             port: 9092,
+            listeners: vec![],
             default_partitions: 1,
             cluster: None,
         });

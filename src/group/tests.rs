@@ -21,6 +21,7 @@ fn broker(dir: &Path) -> Arc<Broker> {
         node_id: 0,
         host: "localhost".into(),
         port: 9092,
+        listeners: vec![],
         default_partitions: 1,
         cluster: None,
     })

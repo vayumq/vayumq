@@ -202,7 +202,7 @@ impl Kafka {
         let (ours, theirs) = tokio::io::duplex(1 << 16);
         let (mut rd, mut wr) = tokio::io::split(ours);
         let b = self.b.clone();
-        let sess = crate::auth::Session::new(self.sec.clone(), self.principal.clone(), self.ip, b.port, false);
+        let sess = crate::auth::Session::new(self.sec.clone(), self.principal.clone(), self.ip, 0, false);
         let id = crate::share::next_conn_id();
         tokio::spawn(async move {
             loop {

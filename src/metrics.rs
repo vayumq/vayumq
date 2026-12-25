@@ -968,6 +968,7 @@ mod tests {
             node_id: owner,
             host: "h".into(),
             port: 0,
+            listeners: vec![],
             default_partitions: 1,
             cluster: None,
         };

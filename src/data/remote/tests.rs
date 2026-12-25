@@ -29,6 +29,7 @@ fn broker(dir: &Path, segment_bytes: u64) -> (Arc<Broker>, Arc<Partition>) {
         node_id: 0,
         host: "localhost".into(),
         port: 0,
+        listeners: vec![],
         default_partitions: 1,
         cluster: None,
     };

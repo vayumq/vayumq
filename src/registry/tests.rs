@@ -388,6 +388,7 @@ fn broker(dir: &std::path::Path) -> crate::server::Broker {
         node_id: 0,
         host: "localhost".into(),
         port: 0,
+        listeners: vec![],
         default_partitions: 1,
         cluster: None,
     }

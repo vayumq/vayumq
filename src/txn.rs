@@ -1134,6 +1134,7 @@ mod tests {
             node_id: 2,
             host: "h".into(),
             port: 9002,
+            listeners: vec![],
             default_partitions: 1,
             cluster: None,
         });
