@@ -13,6 +13,7 @@ below is a script you can run yourself.
 | [`compat/run.sh`](../compat/) | 25 scenarios across 5 Kafka clients, plus a perf test | 26 of 26 pass |
 | [`compat/admin-scripts.sh`](../compat/README.md#admin-scripts) | Apache Kafka 4.3.1 admin tools against a 3-node cluster, output checked | 18 of 18 scenarios pass |
 | [`tests/upgrade.sh`](../tests/upgrade.sh) | Rolling upgrade 0.4.0 → 0.5.0 under load, with rollbacks before and after finalizing | 220,552 acked, 0 lost, 0 duplicated |
+| [`tests/elr.sh`](../tests/elr.sh) | 3 nodes, min.insync.replicas=2: stop both followers (one while the ISR is still at 2), `kill -9` the leader, restart the crashed leader and the stale follower | no leader until the eligible replica is back, then it leads; 19,208 acked, 0 lost, 0 duplicated |
 | [`tests/controlled-shutdown.sh`](../tests/controlled-shutdown.sh) | SIGTERM each node of a 3-node cluster in turn under load | longest pause 1.9 s; 54,050 acked, 0 lost, 0 duplicated |
 | [`tests/auto-repair.sh`](../tests/auto-repair.sh) | `kill -9` a node and leave it down | full replicas again 20 s after the kill (10 s timeout); 30,306 acked, 0 lost |
 | [`tests/rack.sh`](../tests/rack.sh) | Two zones; a consumer in zone 2, then its replica killed | 12.2 MB read in-zone, under 1 KB from other zones; every record read once after the kill |
@@ -61,7 +62,7 @@ to us: [vayumq.com/enterprise](https://vayumq.com/enterprise/).
   current code); the longest finished soak is 16 hours, on an early 0.4 build (a 3-day soak is
   running on AWS).
 - **Not supported yet:** Kerberos (GSSAPI), Kafka Streams groups (KIP-1071),
-  tiered storage, eligible leader replicas (KIP-966). A cluster upgraded from 0.3 keeps one partition each in
+  tiered storage. A cluster upgraded from 0.3 keeps one partition each in
   `__consumer_offsets` and `__transaction_state`.
   [Full list](replication.md#not-done-yet-honest-list)
 

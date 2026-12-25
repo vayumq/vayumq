@@ -454,6 +454,8 @@ pub fn describe_topic_partitions(
                             .with_replica_nodes(ids(&cp.replicas))
                             .with_isr_nodes(ids(&cp.isr))
                             .with_offline_replicas(ids(&offline))
+                            .with_eligible_leader_replicas(Some(ids(&cp.elr)))
+                            .with_last_known_elr(Some(ids(&cp.last_known_elr)))
                     }
                     None => {
                         let me = [b.node_id];

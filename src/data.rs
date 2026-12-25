@@ -113,6 +113,18 @@ const SEGMENT: &str = "00000000000000000000.log";
 // Limit: fixed 10s (Kafka: retention 5 min, checkpoint 60s); make it a broker setting if it matters
 const MAINTENANCE_EVERY: Duration = Duration::from_secs(10);
 const CHECKPOINT: &str = "checkpoint";
+/// Written by a clean shutdown, taken at start (Kafka's CleanShutdownFileHandler).
+const CLEAN_SHUTDOWN: &str = ".vayu_cleanshutdown";
+
+/// Removes the clean shutdown marker: true if the last run left it (it stopped cleanly). A run
+/// that crashes leaves none, so its logs may have lost what was acknowledged before fsync.
+pub fn take_clean_shutdown(dir: &Path) -> io::Result<bool> {
+    match fs::remove_file(dir.join(CLEAN_SHUTDOWN)) {
+        Ok(()) => File::open(dir)?.sync_all().map(|()| true),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e),
+    }
+}
 
 /// A topic's identity as other modules see it.
 #[derive(Clone)]
@@ -236,6 +248,23 @@ impl Store {
             ineligible: Mutex::new(vec![]),
             journal,
         })
+    }
+
+    /// The last step of stopping (Kafka LogManager.shutdown): no more appends, every partition's
+    /// active segment fsynced (older ones were on roll), then the clean shutdown marker. A
+    /// partition already offline after a write error leaves the shutdown unclean.
+    pub fn shutdown_cleanly(&self) -> io::Result<()> {
+        let parts: Vec<_> = self.topics.read().unwrap().values().flat_map(|t| t.parts.clone()).collect();
+        let mut clean = true;
+        for p in parts {
+            let mut log = p.log.lock().unwrap();
+            clean &= !log.offline;
+            if !log.deleted && !log.offline {
+                log.offline = true;
+                log.active().log.sync_data()?;
+            }
+        }
+        if clean { write_atomic(&self.dir, CLEAN_SHUTDOWN, b"") } else { Ok(()) }
     }
 
     pub fn is_audit_topic(&self, name: &str) -> bool {

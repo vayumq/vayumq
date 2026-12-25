@@ -606,6 +606,8 @@ async fn start(mut s: Start) -> anyhow::Result<()> {
         data::PRODUCER_ID_EXPIRATION_CHECK_MS.store(s.producer_id_expiration_check_interval_ms, Relaxed);
         txn::TRANSACTION_VERSION.store(s.transaction_version, Relaxed);
     }
+    // The marker is in the first dir, with the metadata (Store::shutdown_cleanly).
+    let clean = data::take_clean_shutdown(&data_dirs[0])?;
     let mut store = data::Store::open_with(&data_dirs, s.durability_log == "journal")?;
     store.audit_topic = s.audit_topic;
     data::disk::spawn(store.dirs(), s.min_free_disk_bytes);
@@ -667,7 +669,7 @@ async fn start(mut s: Start) -> anyhow::Result<()> {
     share::spawn(broker.clone());
     match internal {
         Some(l) => {
-            cluster::run(broker.clone(), l, sec.clone());
+            cluster::run(broker.clone(), l, sec.clone(), clean);
             schedule::spawn_cluster(broker.clone());
         }
         None => schedule::spawn(broker.clone())?,
@@ -708,11 +710,15 @@ async fn start(mut s: Start) -> anyhow::Result<()> {
 }
 
 /// SIGTERM or Ctrl-C: in a cluster, a controlled shutdown first, so clients move to the other
-/// replicas at once instead of after the session timeout. Every write is already fsynced.
+/// replicas at once instead of after the session timeout. Then the logs are fsynced and marked
+/// clean, so a restart keeps this node's eligible leader replicas (KIP-966).
 async fn stop(broker: &server::Broker) -> anyhow::Result<()> {
     tracing::info!("stopping");
     if let Some(c) = &broker.cluster {
         c.controlled_shutdown().await;
+    }
+    if let Err(e) = broker.store.shutdown_cleanly() {
+        tracing::error!("clean shutdown: {e}; the next start counts as unclean");
     }
     std::process::exit(0)
 }

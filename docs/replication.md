@@ -376,8 +376,9 @@ current epoch), after the same current-leader-epoch checks as Fetch. Consumers u
 leader change to detect that their position was truncated (KIP-320). A single node has no epoch
 cache and answers `-1, -1`, as its batches carry no leader epoch for a consumer to ask about.
 DescribeTopicPartitions (KIP-966) pages through topics in name order with a cursor, at most
-`response_partition_limit` (<= 2000) partitions per answer; eligible leader replicas are always
-empty (no ELR).
+`response_partition_limit` (<= 2000) partitions per answer, with each partition's eligible leader
+replicas and last known leader (`kafka-topics.sh --describe` prints them as `Elr` and
+`LastKnownElr`).
 
 ## Rolling upgrades (metadata level)
 
@@ -503,14 +504,32 @@ that it still leads a partition.
 
 Each node heartbeats the controller every 500 ms over the internal port. The controller keeps the
 last heartbeat time in memory (not in Raft, as Kafka). A broker silent for `SESSION_TIMEOUT` =
-5 s is fenced (`Cmd::Fence`), which in one step removes it from every ISR it is in (unless it is
+5 s is fenced (`Cmd::Fence`), which in one step removes it from every ISR it is in (before level 9 unless it is
 the last member) and, for partitions it led, elects a new leader: the first replica in replica
 order that is in the ISR and not fenced (`PartitionChangeBuilder.electLeader`). The leader epoch
 is bumped. A new controller gives every broker a full session before judging it.
 
-Automatic elections are clean. If the last ISR member is fenced the partition has no leader (`-1`,
-clients get `LEADER_NOT_AVAILABLE`) and the member stays in the ISR, so when it comes back
-(`BrokerUp`) it leads again (KIP-966's "last known leader").
+Automatic elections are clean. Before metadata level 9, if the last ISR member is fenced the
+partition has no leader (`-1`, clients get `LEADER_NOT_AVAILABLE`) and the member stays in the ISR,
+so when it comes back (`BrokerUp`) it leads again.
+
+### Eligible leader replicas (KIP-966)
+
+From metadata level 9 (Kafka's `eligible.leader.replicas.version=1`), as in Kafka 4.1:
+
+- While the ISR is below min.insync.replicas the high watermark does not move, so a replica that
+  leaves the ISR then (fenced, controlled shutdown, or shrunk for lag) still has every committed
+  record. It goes into the partition's ELR. Once the ISR is back at min.insync.replicas the ELR
+  is cleared. Changing a topic's min.insync.replicas clears its ELR too.
+- The ISR may now become empty. A partition with an empty ISR elects the first live ELR member in
+  replica order; it becomes the ISR. A replica in neither (it left while the ISR was still at
+  min.insync.replicas, so it may lack committed records) is never elected by an automatic election.
+- When a partition loses its leader the last leader is kept in `LastKnownElr`. If ISR and ELR
+  are both empty, that replica leads again when it is back (Kafka's interim unclean recovery).
+- A node that stops with SIGTERM fsyncs its logs and writes `.vayu_cleanshutdown` in its data
+  dir. A node that starts without it crashed: before its first heartbeat it leaves every ISR and
+  ELR (`Cmd::UncleanShutdown`, Kafka's `handleBrokerShutdown` with `isCleanShutdown=false`), as
+  records acknowledged before fsync (flush.messages above 1) may be gone.
 
 Placement: replicas striped round-robin over unfenced brokers, starting at an offset derived from
 the topic name, so leaders spread evenly (`StripedReplicaPlacer`). A replication factor above the
@@ -822,7 +841,9 @@ OffsetFetch and start reporting lag on the next commit.
 - Broker-only nodes are only added with `add-node`: a new cluster's `--peers` are all voters, and
   there is no controller-only role (every voter also stores partitions). An even voter count
   tolerates no more failures than one less.
-- No ELR (KIP-966 eligible leader replicas); unclean election only on request.
+- Unclean election only on request. KIP-966 part 2 (the unclean recovery manager that asks
+  replicas for their log ends) is not in Kafka either. A replica on an offline data dir leaves
+  the ELR (Kafka may keep it), because a replaced disk's replica comes back empty.
 - A move between data dirs that a restart interrupts is dropped (Kafka resumes it); run it again.
 - The rebalancer's imbalance percentage counts partitions, not load. It cannot move
   completed replica assignments back after a cancelled drain.

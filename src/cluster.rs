@@ -1078,6 +1078,38 @@ impl Cluster {
         self.hand_over_controller().await;
     }
 
+    /// Kafka registers a broker back from an unclean shutdown with
+    /// ReplicationControlManager.handleBrokerShutdown(isCleanShutdown=false): before its first
+    /// heartbeat (so before it is unfenced and can lead) this node leaves every ISR and ELR, as
+    /// its logs may have lost records acknowledged before fsync. Only with eligible leader
+    /// replicas on (level 9, else the ISR keeps its last member as before); retried until done.
+    async fn report_unclean_shutdown(&self) {
+        loop {
+            if self.stopping.load(std::sync::atomic::Ordering::SeqCst) {
+                return;
+            }
+            if self.controller().is_some() && self.caught_up() {
+                let me = self.me;
+                let listed = {
+                    let m = self.meta.lock().unwrap();
+                    m.elr_enabled()
+                        && m.topics.values().flat_map(|t| &t.parts).any(|p| p.isr.contains(&me) || p.elr.contains(&me))
+                };
+                if !listed {
+                    return;
+                }
+                match self.propose(Cmd::UncleanShutdown { node: me }).await {
+                    Ok(()) => {
+                        tracing::warn!("cluster: last run did not shut down cleanly; left every ISR and ELR");
+                        return;
+                    }
+                    Err((code, msg)) => tracing::warn!("cluster: reporting the unclean shutdown failed: {code} {msg}"),
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        }
+    }
+
     /// A stopping controller hands Raft leadership to the most caught-up other voter, which takes
     /// over at once instead of after an election (Kafka: a resigning KRaft leader). Leases need
     /// a controller to renew them, so this keeps them from lapsing on the other brokers.
@@ -1545,7 +1577,8 @@ impl Cluster {
 
 /// Starts the internal listener and the background tasks: heartbeats, the controller's session
 /// checks, metadata reconciliation (with one fetcher per followed partition) and ISR updates.
-pub fn run(b: Arc<Broker>, listener: tokio::net::TcpListener, sec: Arc<crate::auth::Security>) {
+/// `clean`: the last run of this node shut down cleanly (`data::take_clean_shutdown`).
+pub fn run(b: Arc<Broker>, listener: tokio::net::TcpListener, sec: Arc<crate::auth::Security>, clean: bool) {
     let c = b.cluster.clone().expect("invariant: run is only called in cluster mode");
 
     // This node's rack (or none) into the metadata, as Kafka's broker registration carries it.
@@ -1618,12 +1651,18 @@ pub fn run(b: Arc<Broker>, listener: tokio::net::TcpListener, sec: Arc<crate::au
         }
     });
 
-    // Heartbeats to the controller.
-    let (host, port, c2) = (b.host.clone(), b.port, c.clone());
+    // Heartbeats to the controller. After an unclean shutdown, only once it is reported; until
+    // then this node proposes no ISR change either (Kafka: no AlterPartition before registering).
+    let reported = Arc::new(std::sync::atomic::AtomicBool::new(clean));
+    let (host, port, c2, reported2) = (b.host.clone(), b.port, c.clone(), reported.clone());
     tokio::spawn(async move {
         let mut conns: HashMap<i32, rpc::Conn> = HashMap::new();
         let body = serde_json::to_vec(&(c2.me, &host, port, LEVEL)).expect("invariant: serializes");
         let legacy = serde_json::to_vec(&(c2.me, &host, port)).expect("invariant: serializes");
+        if !clean {
+            c2.report_unclean_shutdown().await;
+            reported2.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
         loop {
             if c2.stopping.load(std::sync::atomic::Ordering::SeqCst) {
                 return;
@@ -1763,7 +1802,9 @@ pub fn run(b: Arc<Broker>, listener: tokio::net::TcpListener, sec: Arc<crate::au
     tokio::spawn(async move {
         let mut last_save = Instant::now();
         loop {
-            for (topic, partition, leader_epoch, epoch, isr) in b2.store.isr_proposals() {
+            let proposals =
+                if reported.load(std::sync::atomic::Ordering::SeqCst) { b2.store.isr_proposals() } else { vec![] };
+            for (topic, partition, leader_epoch, epoch, isr) in proposals {
                 let (b, c) = (b2.clone(), c2.clone());
                 let cmd = Cmd::AlterIsr {
                     topic: topic.clone(),
@@ -2141,7 +2182,9 @@ fn reconcile_topic(
 /// another replica holds the data: this node is out of the ISR and the partition has a leader.
 /// As the last ISR member it stays offline: its data may come back with the disk.
 async fn report_replica_dirs(b: &Arc<Broker>, c: &Arc<Cluster>, warned: &mut HashSet<(String, i32)>) {
-    if !c.caught_up() {
+    // A stopping node takes its logs offline itself (Store::shutdown_cleanly): that is no
+    // failed dir to report.
+    if !c.caught_up() || c.stopping.load(std::sync::atomic::Ordering::SeqCst) {
         return;
     }
     let m = c.meta();

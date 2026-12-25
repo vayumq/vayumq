@@ -22,9 +22,15 @@
 //! every node ends with the same state; it must stay deterministic (no clocks, no randomness:
 //! topic ids are chosen by the proposer and travel in the command).
 //!
-//! Invariants: a partition's leader is in its ISR or is NO_LEADER; the ISR is never empty (the
-//! last member stays, leaderless, until it comes back: KIP-966's "last known leader"); the leader
-//! epoch grows on every leader change, the partition epoch on every change.
+//! Eligible leader replicas (KIP-966, level 9): replicas that left the ISR while it was below
+//! min.insync.replicas keep every committed record (the high watermark stops there, replica.rs),
+//! so once the ISR is empty one of them may lead (`settle`). A crashed replica leaves them
+//! (`Cmd::UncleanShutdown`).
+//!
+//! Invariants: a partition's leader is in its ISR or is NO_LEADER; ISR and ELR are disjoint
+//! replicas; below level 9 the ISR is never empty (the last member stays, leaderless, until it
+//! comes back), from level 9 it may be, and then the last leader is kept in `last_known_elr`; the
+//! leader epoch grows on every leader change, the partition epoch on every change.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -43,8 +49,9 @@ pub const NO_LEADER: i32 = -1;
 /// and rack-aware replica placement (`RACK`). Level 6: maintenance and cancellable drains.
 /// Level 7: recovering from permanently lost brokers (`Recover`). Level 8 (0.6): the topic configs
 /// in `LEVEL_8_CONFIGS` (0.5 refuses them, so it would not create such a topic). Level 9 (0.7): the
-/// quota keys in `quota::NEW_KEYS` (0.6 would keep them but not enforce them), delegation tokens
-/// and replicas offline on a failed data dir (`ReplicaDirs`).
+/// quota keys in `quota::NEW_KEYS` (0.6 would keep them but not enforce them), delegation tokens,
+/// replicas offline on a failed data dir (`ReplicaDirs`) and eligible leader replicas (Kafka's
+/// eligible.leader.replicas.version=1: `Part::elr`).
 pub const LEVEL: u32 = 9;
 const OPERATIONS_LEVEL: u32 = 6;
 const RECOVER_LEVEL: u32 = 7;
@@ -54,6 +61,7 @@ pub(super) const LEVEL_9: u32 = 9;
 const LEVEL_8_CONFIGS: &[&str] =
     &["compression.type", "compression.gzip.level", "compression.zstd.level", "flush.messages", "flush.ms"];
 pub const DRAIN: &str = "vayu.drain";
+const MIN_ISR: &str = "min.insync.replicas";
 pub const MAINTENANCE: &str = "vayu.maintenance";
 pub(super) const LEASE_LEVEL: u32 = 4;
 pub(super) const PARTITIONED_LEVEL: u32 = 5;
@@ -187,7 +195,7 @@ pub struct Topic {
     pub parts: Vec<Part>,
 }
 
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Part {
     pub replicas: Vec<i32>,
     pub leader: i32,
@@ -206,6 +214,15 @@ pub struct Part {
     /// nor joining the ISR until the broker reports the log back (`Cmd::ReplicaDirs`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub offline: Vec<i32>,
+    /// Level 9: eligible leader replicas (PartitionRegistration.elr): out of the ISR while it was
+    /// below min.insync.replicas, so they hold every committed record; one leads if the ISR empties.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub elr: Vec<i32>,
+    /// Level 9: the last leader, while there is none (PartitionRegistration.lastKnownElr; Kafka
+    /// only keeps the last leader there, useLastKnownLeaderInBalancedRecovery). Elected when it
+    /// is back and ISR and ELR are empty.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub last_known_elr: Vec<i32>,
 }
 
 impl Part {
@@ -370,6 +387,12 @@ pub enum Cmd {
         offline: Vec<(String, i32)>,
         online: Vec<(String, i32)>,
     },
+    /// Level 9: the node restarted without a clean shutdown (ReplicationControlManager
+    /// handleBrokerShutdown with isCleanShutdown=false): out of every ISR and ELR, as logs
+    /// acknowledged before fsync may have lost their tail.
+    UncleanShutdown {
+        node: i32,
+    },
 }
 
 impl Cmd {
@@ -384,7 +407,7 @@ impl Cmd {
                 LEVEL_8
             }
             Cmd::AlterQuotas { ops } if new_quota_key(ops).is_some() => LEVEL_9,
-            Cmd::AlterTokens { .. } | Cmd::ReplicaDirs { .. } => LEVEL_9,
+            Cmd::AlterTokens { .. } | Cmd::ReplicaDirs { .. } | Cmd::UncleanShutdown { .. } => LEVEL_9,
             Cmd::Reassign { drain: Some(_), .. } | Cmd::SetDrain { .. } | Cmd::Maintenance { .. } => OPERATIONS_LEVEL,
             Cmd::Reassign { .. }
             | Cmd::Elect { .. }
@@ -495,6 +518,12 @@ impl Meta {
                     BTreeSet::new()
                 };
             }
+            Cmd::UncleanShutdown { node } => {
+                return match self.topics.values().any(|t| t.parts.iter().any(|p| p.leader == *node)) {
+                    true => BTreeSet::from([*node]),
+                    false => BTreeSet::new(),
+                };
+            }
             Cmd::DeleteTopic { name } => {
                 return self
                     .topics
@@ -552,7 +581,7 @@ impl Meta {
                     self.maintenance = None;
                 }
                 // As in PartitionChangeBuilder, keep valid leaders and the full ISR.
-                self.settle_all(|_| {});
+                self.settle_all(|_| {}, None);
                 Ok(())
             }
             Cmd::BrokerUp { node, host, port } => {
@@ -561,12 +590,13 @@ impl Meta {
                 }
                 self.brokers.insert(*node, Broker { host: host.clone(), port: *port, fenced: false });
                 // Leaderless partitions whose last ISR member is back get it as leader.
-                self.settle_all(|_| {});
+                self.settle_all(|_| {}, None);
                 Ok(())
             }
             Cmd::ReplicaDirs { node, offline, online } => {
                 let live: BTreeSet<i32> = self.eligible().into_iter().collect();
                 for ((topic, i), down) in offline.iter().map(|x| (x, true)).chain(online.iter().map(|x| (x, false))) {
+                    let min_isr = self.min_isr(topic);
                     let Ok(p) = Self::part_mut(&mut self.topics, topic, *i) else { continue };
                     if !p.replicas.contains(node) || p.offline.contains(node) == down {
                         continue;
@@ -580,7 +610,7 @@ impl Meta {
                     } else {
                         p.offline.retain(|r| r != node);
                     }
-                    settle(p, &before, &live, Election::Online);
+                    settle(p, &before, &live, Election::Online, min_isr, None);
                     self.isr_changes.record(&before, p);
                 }
                 Ok(())
@@ -588,12 +618,20 @@ impl Meta {
             Cmd::Fence { node } => {
                 let Some(b) = self.brokers.get_mut(node) else { return Ok(()) };
                 b.fenced = true;
-                // Out of every ISR (unless the last member), and leaderships move.
-                self.settle_all(|p| {
-                    if p.isr.len() > 1 {
-                        p.isr.retain(|r| r != node);
-                    }
-                });
+                // Out of every ISR (below level 9 unless the last member), and leaderships move.
+                let elr = self.elr_enabled();
+                self.settle_all(
+                    |p| {
+                        if p.isr.len() > 1 || elr {
+                            p.isr.retain(|r| r != node);
+                        }
+                    },
+                    None,
+                );
+                Ok(())
+            }
+            Cmd::UncleanShutdown { node } => {
+                self.settle_all(|p| p.isr.retain(|r| r != node), Some(*node));
                 Ok(())
             }
             Cmd::CreateTopic { name, id, partitions, replication_factor, configs, assignment } => {
@@ -645,12 +683,22 @@ impl Meta {
             Cmd::SetConfigs { name, configs } => match self.topics.get_mut(name) {
                 Some(t) => {
                     check_schedule_configs(name, configs)?;
+                    // ConfigurationControlManager.createClearElrRecordsAsNeeded: a new
+                    // min.insync.replicas clears the topic's ELRs (removeTopicElrs).
+                    if self.version >= LEVEL_9 && t.configs.get(MIN_ISR) != configs.get(MIN_ISR) {
+                        for p in t.parts.iter_mut().filter(|p| !p.elr.is_empty() || !p.last_known_elr.is_empty()) {
+                            p.elr.clear();
+                            p.last_known_elr.clear();
+                            p.epoch += 1;
+                        }
+                    }
                     t.configs = configs.clone();
                     Ok(())
                 }
                 None => err(UNKNOWN_TOPIC_OR_PARTITION, format!("unknown topic {name}")),
             },
             Cmd::AlterIsr { topic, partition, leader, leader_epoch, epoch, isr } => {
+                let min_isr = self.min_isr(topic);
                 let fenced: BTreeSet<i32> = self.brokers.iter().filter(|(_, b)| b.fenced).map(|(id, _)| *id).collect();
                 let live: BTreeSet<i32> = self.eligible().into_iter().collect();
                 let Some(p) = self.topics.get_mut(topic).and_then(|t| t.parts.get_mut(*partition as usize)) else {
@@ -677,7 +725,7 @@ impl Meta {
                 let before = p.clone();
                 p.isr = isr.clone();
                 // A reassignment completes once its new replicas joined the ISR.
-                settle(p, &before, &live, Election::Online);
+                settle(p, &before, &live, Election::Online, min_isr, None);
                 self.isr_changes.record(&before, p);
                 Ok(())
             }
@@ -719,6 +767,7 @@ impl Meta {
                 Ok(())
             }
             Cmd::Reassign { topic, partition, target, allow_rf_change, drain } => {
+                let min_isr = self.min_isr(topic);
                 let registered: BTreeSet<i32> = self.brokers.keys().copied().collect();
                 let live: BTreeSet<i32> = self.eligible().into_iter().collect();
                 let p = Self::part_mut(&mut self.topics, topic, *partition)?;
@@ -752,12 +801,13 @@ impl Meta {
                     None => revert(&mut n)?,
                     Some(t) => reassign(&mut n, t, *allow_rf_change, &registered)?,
                 }
-                settle(&mut n, p, &live, Election::Online);
+                settle(&mut n, p, &live, Election::Online, min_isr, None);
                 self.isr_changes.record(p, &n);
                 *p = n;
                 Ok(())
             }
             Cmd::Elect { topic, partition, election } => {
+                let min_isr = self.min_isr(topic);
                 let live: BTreeSet<i32> = self.eligible().into_iter().collect();
                 let p = Self::part_mut(&mut self.topics, topic, *partition)?;
                 // ReplicationControlManager.electLeader
@@ -769,7 +819,7 @@ impl Meta {
                     return err(ELECTION_NOT_NEEDED, "Leader election not needed for topic partition.");
                 }
                 let mut n = p.clone();
-                settle(&mut n, p, &live, *election);
+                settle(&mut n, p, &live, *election, min_isr, None);
                 if n.leader == p.leader {
                     return match election {
                         Election::Preferred => err(
@@ -882,46 +932,53 @@ impl Meta {
                 }
             }
         }
-        for p in self.topics.values_mut().flat_map(|t| &mut t.parts) {
-            if !p.replicas.iter().any(|r| dead.contains(r)) {
-                continue;
+        let elr = self.elr_enabled();
+        for t in self.topics.values_mut() {
+            let min_isr = min_isr(t, elr);
+            for p in &mut t.parts {
+                if !p.replicas.iter().any(|r| dead.contains(r)) {
+                    continue;
+                }
+                let before = p.clone();
+                // A move in progress ends here: keep the target's replication factor, preferring
+                // replicas that are in sync over ones still being added.
+                let rf = p.target().len();
+                let mut keep: Vec<i32> = p.replicas.iter().copied().filter(|r| !dead.contains(r)).collect();
+                while keep.len() > rf {
+                    let drop = keep.iter().rposition(|r| !p.isr.contains(r)).unwrap_or(keep.len() - 1);
+                    keep.remove(drop);
+                }
+                let survivors = keep.clone();
+                while keep.len() < rf {
+                    let Some((&to, _)) = load.iter().filter(|(b, _)| !keep.contains(b)).min_by_key(|(b, n)| (**n, **b))
+                    else {
+                        break; // fewer live brokers than the replication factor: run under-replicated
+                    };
+                    *load.get_mut(&to).expect("invariant: picked from load") += 1;
+                    keep.push(to);
+                }
+                if keep.is_empty() {
+                    return err(INVALID_REQUEST, "no live broker left to hold replicas");
+                }
+                p.adding.clear();
+                p.removing.clear();
+                p.isr.retain(|r| keep.contains(r));
+                p.elr.retain(|r| keep.contains(r));
+                p.last_known_elr.retain(|r| keep.contains(r));
+                // With an eligible leader replica left, it leads (once back) instead.
+                if p.isr.is_empty() && p.elr.is_empty() {
+                    // Unclean: a surviving replica that is alive, else one that is only down (it leads
+                    // once it returns), else (none survived) a new, empty one.
+                    let r = survivors.iter().find(|r| live.contains(r)).or(survivors.first()).unwrap_or(&keep[0]);
+                    p.isr = vec![*r];
+                }
+                p.replicas = keep;
+                if !p.replicas.contains(&p.leader) {
+                    p.leader = NO_LEADER;
+                }
+                settle(p, &before, &live, Election::Online, min_isr, None);
+                self.isr_changes.record(&before, p);
             }
-            let before = p.clone();
-            // A move in progress ends here: keep the target's replication factor, preferring
-            // replicas that are in sync over ones still being added.
-            let rf = p.target().len();
-            let mut keep: Vec<i32> = p.replicas.iter().copied().filter(|r| !dead.contains(r)).collect();
-            while keep.len() > rf {
-                let drop = keep.iter().rposition(|r| !p.isr.contains(r)).unwrap_or(keep.len() - 1);
-                keep.remove(drop);
-            }
-            let survivors = keep.clone();
-            while keep.len() < rf {
-                let Some((&to, _)) = load.iter().filter(|(b, _)| !keep.contains(b)).min_by_key(|(b, n)| (**n, **b))
-                else {
-                    break; // fewer live brokers than the replication factor: run under-replicated
-                };
-                *load.get_mut(&to).expect("invariant: picked from load") += 1;
-                keep.push(to);
-            }
-            if keep.is_empty() {
-                return err(INVALID_REQUEST, "no live broker left to hold replicas");
-            }
-            p.adding.clear();
-            p.removing.clear();
-            p.isr.retain(|r| keep.contains(r));
-            if p.isr.is_empty() {
-                // Unclean: a surviving replica that is alive, else one that is only down (it leads
-                // once it returns), else (none survived) a new, empty one.
-                let r = survivors.iter().find(|r| live.contains(r)).or(survivors.first()).unwrap_or(&keep[0]);
-                p.isr = vec![*r];
-            }
-            p.replicas = keep;
-            if !p.replicas.contains(&p.leader) {
-                p.leader = NO_LEADER;
-            }
-            settle(p, &before, &live, Election::Online);
-            self.isr_changes.record(&before, p);
         }
         for d in dead {
             if self.maintenance == Some(*d) {
@@ -947,15 +1004,28 @@ impl Meta {
     }
 
     /// Runs `change` on every partition, then settles each one that `change` or the brokers'
-    /// state (fencing) affects.
-    fn settle_all(&mut self, change: impl Fn(&mut Part)) {
+    /// state (fencing) affects. `unclean`: a broker back from an unclean shutdown.
+    fn settle_all(&mut self, change: impl Fn(&mut Part), unclean: Option<i32>) {
         let live: BTreeSet<i32> = self.eligible().into_iter().collect();
-        for p in self.topics.values_mut().flat_map(|t| &mut t.parts) {
-            let before = p.clone();
-            change(p);
-            settle(p, &before, &live, Election::Online);
-            self.isr_changes.record(&before, p);
+        let elr = self.elr_enabled();
+        for t in self.topics.values_mut() {
+            let min_isr = min_isr(t, elr);
+            for p in &mut t.parts {
+                let before = p.clone();
+                change(p);
+                settle(p, &before, &live, Election::Online, min_isr, unclean);
+                self.isr_changes.record(&before, p);
+            }
         }
+    }
+
+    /// Eligible leader replicas are on (Kafka: eligible.leader.replicas.version >= 1).
+    pub fn elr_enabled(&self) -> bool {
+        self.version >= LEVEL_9
+    }
+
+    fn min_isr(&self, topic: &str) -> Option<usize> {
+        self.topics.get(topic).and_then(|t| min_isr(t, self.elr_enabled()))
     }
 
     /// A dynamic broker config of `node`: its own, else the cluster default (Kafka's
@@ -1083,16 +1153,7 @@ impl Meta {
                     used.insert(self.rack(next));
                     replicas.push(next);
                 }
-                Part {
-                    leader: replicas[0],
-                    leader_epoch: 0,
-                    isr: replicas.clone(),
-                    replicas,
-                    epoch: 0,
-                    adding: vec![],
-                    removing: vec![],
-                    offline: vec![],
-                }
+                Part { leader: replicas[0], isr: replicas.clone(), replicas, ..Default::default() }
             })
             .collect())
     }
@@ -1121,27 +1182,36 @@ impl Meta {
                         ),
                     ));
                 };
-                Ok(Part {
-                    replicas: replicas.clone(),
-                    leader,
-                    leader_epoch: 0,
-                    isr,
-                    epoch: 0,
-                    adding: vec![],
-                    removing: vec![],
-                    offline: vec![],
-                })
+                Ok(Part { replicas: replicas.clone(), leader, isr, ..Default::default() })
             })
             .collect()
     }
 }
 
+/// ReplicationControlManager.getTopicEffectiveMinIsr: min.insync.replicas (default 1) capped by
+/// the replication factor, when eligible leader replicas are on; None when off.
+fn min_isr(t: &Topic, elr: bool) -> Option<usize> {
+    let rf = t.parts.first().map_or(1, |p| p.replicas.len());
+    let min = t.configs.get(MIN_ISR).and_then(|v| v.parse().ok()).unwrap_or(1);
+    elr.then_some(min.min(rf))
+}
+
 /// PartitionChangeBuilder.build for a partition whose target replicas, ISR, adding and removing
 /// are already in `p` (`before` is the registration it replaces): complete the reassignment if its
-/// new replicas are in sync (completeReassignmentIfNeeded), elect (tryElection), then bump the
-/// leader epoch when the leader changes or a replica leaves (so removed replicas are fenced), and
-/// the partition epoch on any change. `live`: eligible leaders.
-fn settle(p: &mut Part, before: &Part, live: &BTreeSet<i32>, election: Election) {
+/// new replicas are in sync (completeReassignmentIfNeeded), track eligible leader replicas
+/// (maybePopulateTargetElr), elect (tryElection), keep the last known leader
+/// (maybeUpdateLastKnownLeader), then bump the leader epoch when the leader changes or a replica
+/// leaves (so removed replicas are fenced), and the partition epoch on any change. `live`:
+/// eligible leaders. `min_isr`: the effective min.insync.replicas with ELR on (level 9), else
+/// None. `unclean`: a replica back from an unclean shutdown, never in the ELR or elected here.
+fn settle(
+    p: &mut Part,
+    before: &Part,
+    live: &BTreeSet<i32>,
+    election: Election,
+    min_isr: Option<usize>,
+    unclean: Option<i32>,
+) {
     if p.reassigning()
         && let Some((replicas, isr)) = completed(p)
     {
@@ -1149,26 +1219,77 @@ fn settle(p: &mut Part, before: &Part, live: &BTreeSet<i32>, election: Election)
         p.adding.clear();
         p.removing.clear();
     }
+    // JBOD: replicas whose log is on an offline data dir lead nothing (handleDirectoriesOffline
+    // makes them unacceptable leaders). Kafka may keep them in the ELR, but VayuMQ recreates a
+    // lost replica empty under the same dir identity once the disk is replaced, so an offline
+    // replica leaves the ELR and does not join it: availability over losing acked records.
     p.offline.retain(|r| p.replicas.contains(r));
-    let online = |r: &i32| live.contains(r) && !p.offline.contains(r);
-    let valid = |r: &i32| p.isr.contains(r) && online(r);
-    let elected = match election {
-        Election::Preferred if valid(&p.replicas[0]) => Some(p.replicas[0]),
-        _ if valid(&p.leader) => Some(p.leader),
-        _ => p.replicas.iter().copied().find(|r| valid(r)),
+    // PartitionChangeBuilder.java:567 maybePopulateTargetElr: below min ISR, whoever was in the
+    // ISR or ELR and is not in the new ISR is (still) eligible, unless it shut down uncleanly.
+    // Kafka keeps no ELR when off (maybeUpdateRecordElr, :537). VayuMQ also keeps only replicas.
+    match min_isr {
+        Some(min) if p.isr.len() < min => {
+            let elr: BTreeSet<i32> = p.elr.iter().chain(&before.isr).copied().collect();
+            p.elr = elr
+                .into_iter()
+                .filter(|r| {
+                    !p.isr.contains(r) && Some(*r) != unclean && p.replicas.contains(r) && !p.offline.contains(r)
+                })
+                .collect();
+        }
+        Some(_) => p.elr.clear(),
+        None => {
+            p.elr.clear();
+            p.last_known_elr.clear();
+        }
+    }
+    // :252-:336 electLeader: the preferred replica, the current leader, then the first valid
+    // replica; valid = in the ISR, or in the ELR when the ISR is empty, and acceptable. Then the
+    // last known leader if ISR and ELR are empty (canElectLastKnownLeader), then unclean.
+    p.elr.retain(|r| !p.offline.contains(r));
+    let acceptable = |r: &i32| live.contains(r) && Some(*r) != unclean && !p.offline.contains(r);
+    let valid = |r: &i32| (p.isr.contains(r) || (p.isr.is_empty() && p.elr.contains(r))) && acceptable(r);
+    let last_known = match before.last_known_elr[..] {
+        [l] if min_isr.is_some()
+            && p.isr.is_empty()
+            && p.elr.is_empty()
+            && p.replicas.contains(&l)
+            && acceptable(&l) =>
+        {
+            Some(l)
+        }
+        _ => None,
     };
-    p.leader = match elected {
-        Some(l) => l,
-        None if election == Election::Unclean => match p.replicas.iter().copied().find(|r| online(r)) {
-            Some(l) => {
-                tracing::warn!("unclean leader election: {l} leads without the ISR's data");
-                p.isr = vec![l];
-                l
-            }
-            None => NO_LEADER,
+    let (elected, unclean_election) = match election {
+        Election::Preferred if valid(&p.replicas[0]) => (Some(p.replicas[0]), false),
+        _ if valid(&p.leader) => (Some(p.leader), false),
+        _ => match (p.replicas.iter().copied().find(|r| valid(r)), last_known) {
+            (Some(l), _) => (Some(l), false),
+            (None, Some(l)) => (Some(l), true),
+            (None, None) if election == Election::Unclean => (p.replicas.iter().copied().find(|r| acceptable(r)), true),
+            (None, None) => (None, false),
         },
-        None => NO_LEADER,
     };
+    p.leader = elected.unwrap_or(NO_LEADER);
+    // :339 tryElection: a leader from the ELR becomes the ISR; an unclean one too, and the ELR goes.
+    if p.leader != before.leader && p.elr.contains(&p.leader) {
+        tracing::info!("leader election: {} leads from the eligible leader replicas {:?}", p.leader, p.elr);
+        p.isr = vec![p.leader];
+        p.elr.retain(|r| *r != p.leader);
+    } else if p.leader != before.leader && unclean_election {
+        tracing::warn!("unclean leader election: {} leads without the ISR's data", p.leader);
+        p.isr = vec![p.leader];
+        p.elr.clear();
+    }
+    // :526 maybeUpdateLastKnownLeader: remember the leader the partition lost; forget it once
+    // there is one again.
+    if min_isr.is_some() {
+        if p.leader != NO_LEADER {
+            p.last_known_elr.clear();
+        } else if before.last_known_elr.is_empty() && before.leader != NO_LEADER {
+            p.last_known_elr = vec![before.leader];
+        }
+    }
     if p.leader != before.leader || before.replicas.iter().any(|r| !p.replicas.contains(r)) {
         p.leader_epoch = before.leader_epoch + 1;
     }
@@ -2094,15 +2215,14 @@ mod tests {
         for n in [2, 3, 1] {
             m.apply(&Cmd::Fence { node: n }).unwrap();
         }
-        let p = part(&m, "t", 0);
-        assert_eq!((p.leader, p.isr.clone()), (NO_LEADER, vec![1]));
+        // Level 9: the ISR empties into the ELR (min ISR 1), 1 is the last known leader.
+        assert_eq!(elr_state(&m, "t"), (NO_LEADER, vec![], vec![1], vec![1]));
         assert_eq!(code(m.apply(&elect("t", Election::Unclean))), ELIGIBLE_LEADERS_NOT_AVAILABLE);
         m.apply(&Cmd::BrokerUp { node: 3, host: "h".into(), port: 1 }).unwrap();
         assert_eq!(part(&m, "t", 0).leader, NO_LEADER, "3 is not in the ISR: no clean election");
         assert_eq!(code(m.apply(&elect("t", Election::Preferred))), PREFERRED_LEADER_NOT_AVAILABLE);
         m.apply(&elect("t", Election::Unclean)).unwrap();
-        let p = part(&m, "t", 0);
-        assert_eq!((p.leader, p.isr.clone()), (3, vec![3]));
+        assert_eq!(elr_state(&m, "t"), (3, vec![3], vec![], vec![]));
     }
 
     /// Decommission: refused while the broker holds a replica (including one being added), then
@@ -2353,5 +2473,264 @@ mod tests {
         m.apply(&reassign_cmd("t", Some(vec![1, 2, 4]))).unwrap();
         assert_eq!(code(m.apply(&cancel)), NO_REASSIGNMENT_IN_PROGRESS);
         assert_eq!(part(&m, "t", 0).removing, [3]);
+    }
+
+    /// Level 9 (ELR on): topic `name`, one partition on `replicas` (the first leads),
+    /// min.insync.replicas = `min`.
+    fn elr_topic(m: &mut Meta, name: &str, replicas: Vec<i32>, min: usize) {
+        m.apply(&Cmd::CreateTopic {
+            name: name.into(),
+            id: Uuid::new_v4(),
+            partitions: 1,
+            replication_factor: replicas.len() as i32,
+            configs: BTreeMap::from([(MIN_ISR.into(), min.to_string())]),
+            assignment: vec![replicas],
+        })
+        .unwrap();
+    }
+
+    fn fence(m: &mut Meta, nodes: &[i32]) {
+        for node in nodes {
+            m.apply(&Cmd::Fence { node: *node }).unwrap();
+        }
+    }
+
+    fn up(m: &mut Meta, nodes: &[i32]) {
+        for node in nodes {
+            m.apply(&Cmd::BrokerUp { node: *node, host: "h".into(), port: 9000 + node }).unwrap();
+        }
+    }
+
+    /// (leader, ISR, ELR, last known ELR) of `t`-0.
+    fn elr_state(m: &Meta, t: &str) -> (i32, Vec<i32>, Vec<i32>, Vec<i32>) {
+        let p = part(m, t, 0);
+        (p.leader, p.isr, p.elr, p.last_known_elr)
+    }
+
+    /// ReplicationControlManagerTest.testEligibleLeaderReplicas_BrokerFence and
+    /// PartitionChangeBuilderTest.testEligibleLeaderReplicas_IsrShrinkBelowMinISR: replicas leave
+    /// the ISR for the ELR only once it is below min ISR; brokers coming back while the leader
+    /// stays change nothing.
+    #[test]
+    fn elr_fills_below_min_isr() {
+        let mut m = upgraded(4);
+        elr_topic(&mut m, "t", vec![1, 2, 3, 4], 3);
+        fence(&mut m, &[3]);
+        assert_eq!(elr_state(&m, "t"), (1, vec![1, 2, 4], vec![], vec![]));
+        fence(&mut m, &[4]);
+        assert_eq!(elr_state(&m, "t"), (1, vec![1, 2], vec![4], vec![]));
+        fence(&mut m, &[2]);
+        assert_eq!(elr_state(&m, "t"), (1, vec![1], vec![2, 4], vec![]));
+        let before = part(&m, "t", 0);
+        up(&mut m, &[2, 3, 4]);
+        assert_eq!(part(&m, "t", 0), before);
+    }
+
+    /// JBOD x ELR: a replica on an offline data dir leaves the ELR (a replaced disk's replica
+    /// comes back empty under the same dir identity), so it is never elected from there, not
+    /// even once the dir is reported back.
+    #[test]
+    fn offline_dir_replica_leaves_the_elr() {
+        let mut m = upgraded(4);
+        elr_topic(&mut m, "t", vec![1, 2, 3, 4], 3);
+        fence(&mut m, &[3, 4, 2]);
+        assert_eq!(elr_state(&m, "t"), (1, vec![1], vec![2, 4], vec![]));
+        let dirs = |node, off: bool| Cmd::ReplicaDirs {
+            node,
+            offline: if off { vec![("t".into(), 0)] } else { vec![] },
+            online: if off { vec![] } else { vec![("t".into(), 0)] },
+        };
+        up(&mut m, &[4]);
+        m.apply(&dirs(4, true)).unwrap();
+        assert_eq!(elr_state(&m, "t"), (1, vec![1], vec![2], vec![]));
+        m.apply(&dirs(4, false)).unwrap();
+        fence(&mut m, &[1]);
+        // 4 is live and its dir is back, but it is in neither the ISR nor the ELR: no leader.
+        let (leader, isr, elr, _) = elr_state(&m, "t");
+        assert_eq!((leader, isr, elr), (NO_LEADER, vec![], vec![1, 2]));
+    }
+
+    /// ReplicationControlManagerTest.testEligibleLeaderReplicas_ShrinkAndExpandIsr and
+    /// PartitionChangeBuilderTest.testEligibleLeaderReplicas_IsrExpandAboveMinISR /
+    /// IsrAddNewMemberNotInELR: a leader's ISR change keeps the ELR while below min ISR and
+    /// clears it once the ISR is back at min ISR.
+    #[test]
+    fn elr_follows_alter_isr() {
+        let mut m = upgraded(4);
+        elr_topic(&mut m, "t", vec![1, 2, 3, 4], 3);
+        set_isr(&mut m, "t", vec![1]).unwrap();
+        assert_eq!(elr_state(&m, "t"), (1, vec![1], vec![2, 3, 4], vec![]));
+        set_isr(&mut m, "t", vec![1, 4]).unwrap();
+        assert_eq!(elr_state(&m, "t"), (1, vec![1, 4], vec![2, 3], vec![]));
+        set_isr(&mut m, "t", vec![1, 4, 2]).unwrap();
+        assert_eq!(elr_state(&m, "t"), (1, vec![1, 4, 2], vec![], vec![]));
+    }
+
+    /// ReplicationControlManagerTest.testEligibleLeaderReplicas_CleanElection,
+    /// PartitionChangeBuilderTest.testEligibleLeaderReplicas_ElrCanBeElected and
+    /// IsrCanShrinkToZero: with the ISR empty, a live ELR member leads and becomes the ISR.
+    #[test]
+    fn elr_member_is_elected_when_the_isr_empties() {
+        let mut m = upgraded(4);
+        elr_topic(&mut m, "t", vec![1, 2, 3, 4], 3);
+        fence(&mut m, &[2, 3, 4]);
+        assert_eq!(elr_state(&m, "t"), (1, vec![1], vec![3, 4], vec![]));
+        up(&mut m, &[3]);
+        let epoch = part(&m, "t", 0).leader_epoch;
+        fence(&mut m, &[1]);
+        assert_eq!(elr_state(&m, "t"), (3, vec![3], vec![1, 4], vec![]));
+        assert_eq!(part(&m, "t", 0).leader_epoch, epoch + 1);
+        // Everyone gone: the ISR empties, the last leader is remembered.
+        fence(&mut m, &[3]);
+        assert_eq!(elr_state(&m, "t"), (NO_LEADER, vec![], vec![1, 3, 4], vec![3]));
+    }
+
+    /// ReplicationControlManagerTest.testEligibleLeaderReplicas_ShrinkToEmptyIsr: a clean
+    /// shutdown (fencing) of the last ISR member puts it in the ELR and keeps it as the last
+    /// known leader; it leads again when back.
+    #[test]
+    fn clean_shutdown_of_the_last_isr_member() {
+        let mut m = upgraded(3);
+        elr_topic(&mut m, "t", vec![1, 2, 3], 3);
+        fence(&mut m, &[2, 3]);
+        assert_eq!(elr_state(&m, "t"), (1, vec![1], vec![2, 3], vec![]));
+        fence(&mut m, &[1]);
+        assert_eq!(elr_state(&m, "t"), (NO_LEADER, vec![], vec![1, 2, 3], vec![1]));
+        up(&mut m, &[1]);
+        assert_eq!(elr_state(&m, "t"), (1, vec![1], vec![2, 3], vec![]));
+    }
+
+    /// The tests/elr.sh story: a replica that left the ISR while it was still at min ISR (so it
+    /// may miss committed records) is never elected; an ELR member is, and the stale one joins
+    /// its ISR later, which clears the ELR.
+    #[test]
+    fn stale_replica_outside_the_elr_is_never_elected() {
+        let mut m = upgraded(3);
+        elr_topic(&mut m, "t", vec![1, 2, 3], 2);
+        fence(&mut m, &[2]);
+        assert_eq!(elr_state(&m, "t"), (1, vec![1, 3], vec![], vec![]));
+        fence(&mut m, &[3]);
+        fence(&mut m, &[1]);
+        assert_eq!(elr_state(&m, "t"), (NO_LEADER, vec![], vec![1, 3], vec![1]));
+        up(&mut m, &[2]);
+        assert_eq!(elr_state(&m, "t"), (NO_LEADER, vec![], vec![1, 3], vec![1]));
+        assert_eq!(code(m.apply(&elect("t", Election::Preferred))), PREFERRED_LEADER_NOT_AVAILABLE);
+        up(&mut m, &[3]);
+        assert_eq!(elr_state(&m, "t"), (3, vec![3], vec![1], vec![]));
+        set_isr(&mut m, "t", vec![3, 2]).unwrap();
+        assert_eq!(elr_state(&m, "t"), (3, vec![3, 2], vec![], vec![]));
+    }
+
+    /// ReplicationControlManagerTest.testEligibleLeaderReplicas_UncleanShutdown and
+    /// PartitionChangeBuilderTest.testEligibleLeaderReplicas_RemoveUncleanShutdownReplicasFromElr:
+    /// an unclean shutdown takes a replica out of the ELR; the last ISR member shutting down
+    /// uncleanly becomes the last known leader.
+    #[test]
+    fn unclean_shutdown_leaves_the_elr() {
+        let mut m = upgraded(4);
+        elr_topic(&mut m, "t", vec![1, 2, 3, 4], 3);
+        fence(&mut m, &[2, 3, 4]);
+        assert_eq!(elr_state(&m, "t"), (1, vec![1], vec![3, 4], vec![]));
+        m.apply(&Cmd::UncleanShutdown { node: 4 }).unwrap();
+        assert_eq!(elr_state(&m, "t"), (1, vec![1], vec![3], vec![]));
+        m.apply(&Cmd::UncleanShutdown { node: 1 }).unwrap();
+        assert_eq!(elr_state(&m, "t"), (NO_LEADER, vec![], vec![3], vec![1]));
+        // Not on a node in no ISR or ELR: nothing changes.
+        let before = m.clone();
+        m.apply(&Cmd::UncleanShutdown { node: 2 }).unwrap();
+        assert_eq!(m, before);
+    }
+
+    /// PartitionChangeBuilderTest.testEligibleLeaderReplicas_ElectLastKnownLeader /
+    /// ElectLastKnownLeaderShouldFail / NotEligibleLastKnownLeader and
+    /// EligibleLeaderReplicasIntegrationTest.testLastKnownLeaderShouldBeElectedIfEmptyElr: with
+    /// ISR and ELR empty, only the last known leader may lead, once it is back.
+    #[test]
+    fn last_known_leader_is_elected_when_the_elr_empties() {
+        let mut m = upgraded(3);
+        elr_topic(&mut m, "t", vec![1, 2, 3], 2);
+        fence(&mut m, &[2, 3, 1]);
+        assert_eq!(elr_state(&m, "t"), (NO_LEADER, vec![], vec![1, 3], vec![1]));
+        m.apply(&Cmd::UncleanShutdown { node: 3 }).unwrap();
+        m.apply(&Cmd::UncleanShutdown { node: 1 }).unwrap();
+        assert_eq!(elr_state(&m, "t"), (NO_LEADER, vec![], vec![], vec![1]));
+        up(&mut m, &[2, 3]);
+        assert_eq!(elr_state(&m, "t"), (NO_LEADER, vec![], vec![], vec![1]));
+        up(&mut m, &[1]);
+        assert_eq!(elr_state(&m, "t"), (1, vec![1], vec![], vec![]));
+        // An ELR member alive wins over the last known leader (ElectLastKnownLeaderShouldFail).
+        let mut m = upgraded(3);
+        elr_topic(&mut m, "t", vec![1, 2, 3], 3);
+        fence(&mut m, &[2, 3, 1]);
+        m.apply(&Cmd::UncleanShutdown { node: 1 }).unwrap();
+        assert_eq!(elr_state(&m, "t"), (NO_LEADER, vec![], vec![2, 3], vec![1]));
+        up(&mut m, &[1]);
+        assert_eq!(elr_state(&m, "t"), (NO_LEADER, vec![], vec![2, 3], vec![1]));
+        up(&mut m, &[2]);
+        assert_eq!(elr_state(&m, "t"), (2, vec![2], vec![3], vec![]));
+    }
+
+    /// ReplicationControlManagerTest.testElrsRemovedOnMinIsrUpdate and
+    /// testElrsRemovedShouldNotBumpPartitionEpochIfNoChange.
+    #[test]
+    fn new_min_isr_clears_the_topics_elr() {
+        let mut m = upgraded(3);
+        elr_topic(&mut m, "foo", vec![1, 2, 3], 2);
+        elr_topic(&mut m, "bar", vec![1, 2, 3], 2);
+        elr_topic(&mut m, "baz", vec![1, 2, 3], 2);
+        let baz = part(&m, "baz", 0).epoch;
+        let set = |name: &str, min: &str| Cmd::SetConfigs {
+            name: name.into(),
+            configs: BTreeMap::from([(MIN_ISR.into(), min.into())]),
+        };
+        m.apply(&set("baz", "1")).unwrap();
+        assert_eq!(part(&m, "baz", 0).epoch, baz);
+        fence(&mut m, &[3, 1]);
+        assert_eq!(elr_state(&m, "foo"), (2, vec![2], vec![1], vec![]));
+        m.apply(&set("foo", "2")).unwrap();
+        assert_eq!(elr_state(&m, "foo"), (2, vec![2], vec![1], vec![]), "same value");
+        let epoch = part(&m, "foo", 0).epoch;
+        m.apply(&set("foo", "1")).unwrap();
+        assert_eq!((elr_state(&m, "foo"), part(&m, "foo", 0).epoch), ((2, vec![2], vec![], vec![]), epoch + 1));
+        assert_eq!(elr_state(&m, "bar"), (2, vec![2], vec![1], vec![]));
+    }
+
+    /// Below level 9 ELR is off: the last ISR member stays (leaderless), no ELR fields are
+    /// written (so a 0.6 node reads the same JSON), and UncleanShutdown is refused.
+    #[test]
+    fn elr_is_off_below_level_9() {
+        let mut m = cluster(3);
+        m.apply(&Cmd::SetVersion { level: LEVEL_8 }).unwrap();
+        elr_topic(&mut m, "t", vec![1, 2, 3], 2);
+        fence(&mut m, &[2, 3, 1]);
+        assert_eq!(elr_state(&m, "t"), (NO_LEADER, vec![1], vec![], vec![]));
+        assert_eq!(code(m.apply(&Cmd::UncleanShutdown { node: 1 })), UNSUPPORTED_VERSION);
+        let json = serde_json::to_value(part(&m, "t", 0)).unwrap();
+        assert!(json.get("elr").is_none() && json.get("last_known_elr").is_none(), "{json}");
+        // A 0.7 image with ELR fields still loads (unknown to nothing) and round-trips.
+        let mut m = upgraded(3);
+        elr_topic(&mut m, "t", vec![1, 2, 3], 2);
+        fence(&mut m, &[2, 3, 1]);
+        let back: Meta = serde_json::from_slice(&serde_json::to_vec(&m).unwrap()).unwrap();
+        assert_eq!(back, m);
+    }
+
+    /// `vayu cluster recover` keeps surviving ELR members (one leads when back) instead of an
+    /// unclean election, and forgets dead ones.
+    #[test]
+    fn recover_keeps_surviving_elr() {
+        let mut m = upgraded(4);
+        elr_topic(&mut m, "t", vec![1, 2, 3], 2);
+        fence(&mut m, &[2, 3, 1]);
+        assert_eq!(elr_state(&m, "t"), (NO_LEADER, vec![], vec![1, 3], vec![1]));
+        m.apply(&Cmd::Recover { dead: vec![1, 2] }).unwrap();
+        let p = part(&m, "t", 0);
+        assert_eq!(
+            (p.leader, p.isr.clone(), p.elr.clone(), p.last_known_elr.clone()),
+            (NO_LEADER, vec![], vec![3], vec![])
+        );
+        assert!(p.replicas.contains(&3) && p.replicas.contains(&4) && p.replicas.len() == 2, "{p:?}");
+        up(&mut m, &[3]);
+        assert_eq!(elr_state(&m, "t").0, 3);
     }
 }

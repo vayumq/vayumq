@@ -34,6 +34,10 @@ All notable changes to VayuMQ are listed here. The format follows
   (8 partitions, 1 KB records, acks=all, median of 3): +38% at in-flight 1, +44% at in-flight 5,
   and the same as `partition` with 20 producers (673 vs 690 MB/s, within noise; 360 vs 604
   before the skip). [Design](docs/design/journal.md)
+- Eligible leader replicas (KIP-966): replicas that leave the ISR while it is below
+  min.insync.replicas stay electable, so a partition whose ISR empties gets a leader from them
+  without data loss; a crashed node leaves them on restart. Metadata level 9.
+  [Replication](docs/replication.md#eligible-leader-replicas-kip-966)
 
 ## [0.6.0] - 2026-12-25
 
