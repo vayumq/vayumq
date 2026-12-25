@@ -14,7 +14,8 @@ vayu start --node-id 1 --peers 1@host1:9193,2@host2:9193,3@host3:9193 --advertis
 
 `--peers` lists every node and its **internal** address (Raft and replication traffic). Clients
 still use `--listen` (9092). There is no separate controller or ZooKeeper-like service: each node
-is a Raft voter, and whichever node Raft elects leader is also the controller. Optional:
+of `--peers` is a Raft voter, and whichever node Raft elects leader is also the controller. Nodes
+added later can be broker-only (see [Broker-only nodes](#broker-only-nodes)). Optional:
 `--default-replication-factor` (default 3, capped at the node count). Without `--peers` nothing
 changes: same code paths, same on-disk format, existing data dirs keep working.
 
@@ -65,6 +66,7 @@ Kafka's dynamic quorum (KIP-853), with brokers and controllers in one process:
 vayu start --node-id 4 --peers 4@host4:9193 --join --data-dir /data ...
 # from anywhere
 vayu cluster add-node 4 host4:9193 -b host1:9092     # AddRaftVoter
+vayu cluster add-node 5 host5:9193 --broker-only -b host1:9092   # stores data, never votes
 vayu cluster status -b host1:9092                    # DescribeQuorum + Metadata
 vayu cluster remove-node 1 -b host2:9092 [--throttle BYTES/S]
 vayu cluster cancel-remove 1 -b host2:9092
@@ -92,6 +94,43 @@ to the live broker with the fewest replicas (same position in the replica list, 
 leaders shift as little as possible), optionally throttled, then it calls RemoveRaftVoter; rerun
 it after an interruption and it continues. Stop the removed process afterwards. Re-adding the
 same id later works (`AdmitBroker`) with an empty data dir.
+
+### Broker-only nodes
+
+A large cluster wants a small quorum (3 or 5 voters) and many nodes that only store and serve
+partitions: Kafka's `process.roles=broker` next to a controller quorum, where those brokers are
+KRaft observers (`raft/.../QuorumState.java:71`: an observer is never a candidate or leader).
+`vayu cluster add-node ID ADDR --broker-only` adds the node like any other, but it stays an
+openraft learner: it replicates the metadata log, heartbeats, registers as a broker, gets
+replicas and leads partitions, but it does not vote, does not count toward commits and is never
+elected controller. Losing any number of broker-only nodes never affects the quorum; their
+partitions fail over like any broker's. The role lives in the Raft membership, so it survives
+restarts. `vayu cluster status` and `kafka-metadata-quorum.sh` list them as broker-only nodes
+(DescribeQuorum observers).
+
+- **Promote**: `vayu cluster add-node ID ADDR` on a broker-only node makes it a voter
+  (Kafka's AddRaftVoter of an observer).
+- **Demote**: `vayu cluster add-node ID ADDR --broker-only` on a voter takes it out of the
+  voters and keeps it as a learner (openraft `change_membership(RemoveVoters, retain=true)`,
+  Kafka's RemoveRaftVoter, after which the node keeps fetching as an observer). Refused unless
+  the voters left have a live majority. Demoting the controller hands leadership to a voter.
+- **Remove**: `vayu cluster remove-node` drains it like any node, then removes it from the
+  membership. Maintenance mode, `recover` and auto-repair treat it like any broker.
+- **Lost disk**: start it again with an empty data dir and run `add-node ... --broker-only`: it
+  is fenced (out of every ISR), admitted and catches up, as for a voter.
+
+A demoted controller keeps leading for a moment: openraft leaves a leader removed with
+`retain=true` in charge as a learner, so it then hands leadership to the most caught-up voter
+(`hand_over_controller`, retried on every controller tick), as Kafka's leader resigns once the
+committed voter set lacks it (`RemoveVoterHandler.java:232`). A broker-only node is never
+elected. `tests/broker-only.sh` runs 3 voters and 2 broker-only nodes under an acks=all
+producer: kill -9 of each broker-only node and of the controller, promote and demote (the
+controller included), restarts, then remove-node of a broker-only node; no acked record is
+lost, replicas are byte-identical and no broker-only node is ever the controller.
+
+Needs metadata level 9 (every node on 0.7): an older controller would ignore the flag and add a
+voter. The request carries a private AddRaftVoter tag; a broker older than 0.7 ignores it, so the
+CLI checks the resulting role and says so if the node became a voter.
 
 ### Cancelling a decommission
 
@@ -191,7 +230,9 @@ membership entry with only the given voters, in a term above any the node has se
 that membership is in effect, the survivors elect a controller among themselves, and it commits
 every entry the node had. Metadata changes that only the lost voters had committed are lost:
 topics created or reconfigured in the last moments, for example. If several survivors remain,
-run it on each with the same `--voters`.
+run it on each with the same `--voters`. Broker-only nodes stay broker-only (they never counted
+toward the quorum); a broker-only node may be listed in `--voters` to make it a voter, for example
+when every voter is lost and only broker-only nodes remain.
 
 **Never start a lost node with its old data.** Survivors refuse Raft messages from a node the
 cluster removed, and leader leases keep it from serving reads or writes, but lost voters that
@@ -736,9 +777,9 @@ OffsetFetch and start reporting lag on the next commit.
 
 ## Not done yet (honest list)
 
-- **Every node is a Raft voter**: `add-node` makes the node a voter (an even count tolerates no
-  more failures than one less). Broker-only nodes (learners) exist only transiently while being
-  added.
+- Broker-only nodes are only added with `add-node`: a new cluster's `--peers` are all voters, and
+  there is no controller-only role (every voter also stores partitions). An even voter count
+  tolerates no more failures than one less.
 - Reassignment moves whole partitions between brokers; there is one log dir per broker
   (AlterReplicaLogDirs accepts only that dir). No ELR (KIP-966 eligible leader replicas); unclean election only on
   request.

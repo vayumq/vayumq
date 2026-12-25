@@ -5,7 +5,8 @@
 //! runs the same binary and the same roles; there is no separate controller service.
 //!
 //! - Metadata quorum: every node is a Raft voter (openraft, `cluster/raft.rs`) replicating
-//!   `cluster/meta.rs` (brokers, topics, partition replicas, leaders, leader epochs, ISRs). The
+//!   `cluster/meta.rs` (brokers, topics, partition replicas, leaders, leader epochs, ISRs), except
+//!   broker-only nodes: openraft learners that never vote (Kafka's observers, `add_node`). The
 //!   Raft leader is the controller (Kafka KRaft's active controller).
 //! - Membership (KIP-853's AddRaftVoter / RemoveRaftVoter): a node started with `--join` waits to
 //!   be added; the controller checks it, adds it as a learner, waits until it caught up, then
@@ -101,6 +102,9 @@ pub enum Change {
     Add {
         node: i32,
         addr: String,
+        /// Level 9: keep (or make) the node a broker-only Raft learner instead of a voter.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        broker_only: bool,
     },
     Remove {
         node: i32,
@@ -704,6 +708,12 @@ impl Cluster {
             *self.founding.lock().unwrap() = None;
             return;
         }
+        // openraft keeps a leader that a retained RemoveVoters demoted leading as a learner.
+        // Kafka's resigns once the committed voter set lacks it (RemoveVoterHandler.java:232).
+        if !metrics.membership_config.membership().voter_ids().any(|v| v == self.me as u64) {
+            self.hand_over_controller().await;
+            return;
+        }
         if self.meta.lock().unwrap().is_new() {
             self.found().await;
         }
@@ -828,6 +838,11 @@ impl Cluster {
 
     /// Adds or removes a node through the controller (forwarding to it when it is another node).
     pub async fn change(self: &Arc<Self>, ch: Change) -> Reply {
+        // Checked here too: a controller older than level 9 ignores `broker_only` and would
+        // make the node a voter. Levels never go down, so a stale local view only refuses.
+        if matches!(ch, Change::Add { broker_only: true, .. }) {
+            self.broker_only_allowed()?;
+        }
         let deadline = Instant::now() + CATCH_UP_TIMEOUT + PROPOSE_TIMEOUT;
         let body = serde_json::to_vec(&ch).expect("invariant: Change serializes");
         loop {
@@ -872,17 +887,17 @@ impl Cluster {
             .await
             .map_err(|e| (REQUEST_TIMED_OUT, e.to_string()))?;
         let r = match ch {
-            Change::Add { node, addr } => self.add_node(node, addr).await,
+            Change::Add { node, addr, broker_only } => self.add_node(node, addr, broker_only).await,
             Change::Remove { node, token } => self.remove_node(node, token).await,
             Change::Recover { dead } => self.recover(dead).await,
             Change::Drain { node, drain } => {
                 // Serialize cancellation with the final RemoveRaftVoter. Never clear a
-                // tombstone for an id that has already left the quorum.
-                if !self.members().0.contains(&node) {
+                // tombstone for an id that has already left the quorum (voters and broker-only).
+                if !self.member_set().contains(&node) {
                     return Err((
                         INVALID_REQUEST,
                         format!(
-                            "node {node} is no longer a voter; start with --join and an empty data dir, then run vayu cluster add-node {node} HOST:PORT"
+                            "node {node} is no longer in the quorum; start with --join and an empty data dir, then run vayu cluster add-node {node} HOST:PORT"
                         ),
                     ));
                 }
@@ -899,9 +914,16 @@ impl Cluster {
 
     /// AddRaftVoter: check the node (reachable, the id it claims, no Raft state of another
     /// cluster, a binary that reads the cluster's metadata level), add it as a learner, wait
-    /// until it has caught up, then make it a voter. Safe to repeat.
-    async fn add_node(self: &Arc<Self>, node: i32, addr: String) -> Reply {
-        let (voters, _) = self.members();
+    /// until it has caught up, then make it a voter. With `broker_only` (level 9) it stays a
+    /// learner: a broker that replicates the metadata, registers and holds replicas but never
+    /// votes or becomes controller (Kafka's observer, `process.roles=broker`). `broker_only` on a
+    /// voter demotes it, add-node without it promotes a broker-only node (Kafka: RemoveRaftVoter
+    /// leaves an observer, AddRaftVoter of a caught-up observer). Safe to repeat.
+    async fn add_node(self: &Arc<Self>, node: i32, addr: String, broker_only: bool) -> Reply {
+        if broker_only {
+            self.broker_only_allowed()?;
+        }
+        let (voters, learners) = self.members();
         if voters.contains(&node) {
             match self.addr_of(node) {
                 Some(a) if a == addr => {}
@@ -912,8 +934,14 @@ impl Cluster {
             // assignments stay; it fetches them again and rejoins each ISR once caught up.
             match node_info(&addr, None).await {
                 Ok(i) if i.id == node && i.fresh => self.replace_voter(node).await?,
+                _ if broker_only => return self.demote(node).await,
                 _ => return Ok(()),
             }
+        } else if learners.contains(&node) && node_info(&addr, None).await.is_ok_and(|i| i.id == node && i.fresh) {
+            // A broker-only node that lost its disk: not a voter, so the quorum is safe, but its
+            // empty logs must leave every ISR, as in `replace_voter`.
+            tracing::info!("controller: broker-only node {node} lost its data; fencing it");
+            self.fence_if_unfenced(node).await?;
         }
         let (_, learners) = self.members();
         if !learners.contains(&node) {
@@ -957,7 +985,37 @@ impl Cluster {
                 ));
             }
         }
-        self.membership(openraft::ChangeMembers::AddVoterIds([node as u64].into())).await
+        if broker_only {
+            return Ok(());
+        }
+        self.membership(openraft::ChangeMembers::AddVoterIds([node as u64].into()), false).await
+    }
+
+    fn broker_only_allowed(&self) -> Reply {
+        let version = self.meta.lock().unwrap().version;
+        if version < meta::LEVEL_9 {
+            return Err((
+                UNSUPPORTED_VERSION,
+                format!(
+                    "broker-only nodes need metadata level {} (every node on 0.7); the cluster is at {version}",
+                    meta::LEVEL_9
+                ),
+            ));
+        }
+        Ok(())
+    }
+
+    /// add-node --broker-only on a voter: it leaves the voters and stays a learner (openraft
+    /// `retain`), refused without a live majority of the voters left. A controller that demotes
+    /// itself then hands leadership to a voter (`check_sessions` retries it every tick).
+    async fn demote(&self, node: i32) -> Reply {
+        tracing::info!("controller: node {node} becomes broker-only");
+        self.check_majority_without(&[node])?;
+        self.membership(openraft::ChangeMembers::RemoveVoters(BTreeSet::from([node as u64])), true).await?;
+        if node == self.me {
+            self.hand_over_controller().await;
+        }
+        Ok(())
     }
 
     /// Kafka's controlled shutdown (a heartbeat with wantShutDown; the controller's
@@ -1042,7 +1100,11 @@ impl Cluster {
     async fn replace_voter(self: &Arc<Self>, node: i32) -> Reply {
         tracing::info!("controller: node {node} lost its data; replacing it in the quorum");
         self.check_majority_without(&[node])?;
-        self.membership(openraft::ChangeMembers::RemoveVoters(BTreeSet::from([node as u64]))).await?;
+        self.membership(openraft::ChangeMembers::RemoveVoters(BTreeSet::from([node as u64])), false).await?;
+        self.fence_if_unfenced(node).await
+    }
+
+    async fn fence_if_unfenced(&self, node: i32) -> Reply {
         let unfenced = self.meta.lock().unwrap().brokers.get(&node).is_some_and(|b| !b.fenced);
         if unfenced {
             self.propose(Cmd::Fence { node }).await?;
@@ -1099,9 +1161,9 @@ impl Cluster {
         }
         let id = BTreeSet::from([node as u64]);
         if voters.contains(&node) {
-            self.membership(openraft::ChangeMembers::RemoveVoters(id)).await?;
+            self.membership(openraft::ChangeMembers::RemoveVoters(id), false).await?;
         } else if learners.contains(&node) {
-            self.membership(openraft::ChangeMembers::RemoveNodes(id)).await?;
+            self.membership(openraft::ChangeMembers::RemoveNodes(id), false).await?;
         }
         self.sessions.lock().unwrap().levels.remove(&node);
         Ok(())
@@ -1143,10 +1205,10 @@ impl Cluster {
             self.controller_write(cmd).await.map_err(|e| (REQUEST_TIMED_OUT, e.to_string()))??;
         }
         if !leaving.is_empty() {
-            self.membership(openraft::ChangeMembers::RemoveVoters(leaving)).await?;
+            self.membership(openraft::ChangeMembers::RemoveVoters(leaving), false).await?;
         }
         if !watching.is_empty() {
-            self.membership(openraft::ChangeMembers::RemoveNodes(watching)).await?;
+            self.membership(openraft::ChangeMembers::RemoveNodes(watching), false).await?;
         }
         let mut sessions = self.sessions.lock().unwrap();
         for d in &dead {
@@ -1156,11 +1218,12 @@ impl Cluster {
     }
 
     /// One openraft membership change, retried while an earlier one is still committing.
-    async fn membership(&self, edit: openraft::ChangeMembers<u64, BasicNode>) -> Reply {
+    /// `retain`: voters removed stay as learners.
+    async fn membership(&self, edit: openraft::ChangeMembers<u64, BasicNode>, retain: bool) -> Reply {
         use openraft::errors::{ChangeMembershipError as E, ClientWriteError, RaftError};
         let deadline = Instant::now() + PROPOSE_TIMEOUT;
         loop {
-            match self.raft.change_membership(edit.clone(), false).await {
+            match self.raft.change_membership(edit.clone(), retain).await {
                 Ok(_) => return Ok(()),
                 Err(RaftError::APIError(ClientWriteError::ChangeMembershipError(
                     E::InProgress(_) | E::UncommittedLeaderLog(_),
@@ -2299,6 +2362,32 @@ pub(crate) mod tests {
         b
     }
 
+    /// add-node --broker-only needs level 9: an older controller would ignore the flag and make
+    /// the node a voter. Refused before anything else below it; checked first at level 9 too.
+    #[tokio::test]
+    async fn broker_only_needs_level_9() {
+        let dir = std::env::temp_dir().join(format!("vayu-observer-{}", Uuid::new_v4()));
+        let b = mixed_broker(&dir).await;
+        let c = b.cluster.as_ref().unwrap();
+        let add = |broker_only| Change::Add { node: 3, addr: "127.0.0.1:1".into(), broker_only };
+        assert_eq!(c.change(add(true)).await.unwrap_err().0, UNSUPPORTED_VERSION);
+        // Without the flag the old path runs: the node does not answer.
+        assert_eq!(c.change(add(false)).await.unwrap_err().0, INVALID_REQUEST);
+        c.raft.shutdown().await.unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+
+        let c = single_voter(&dir).await;
+        c.check_sessions().await;
+        assert_eq!(c.meta().version, LEVEL);
+        let (code, msg) = c.change(add(true)).await.unwrap_err();
+        assert_eq!(code, INVALID_REQUEST, "{msg}");
+        assert!(msg.contains("did not answer"), "{msg}");
+        // The flag is left out on the wire when off, so older nodes read the same JSON.
+        assert_eq!(serde_json::to_string(&add(false)).unwrap(), r#"{"Add":{"node":3,"addr":"127.0.0.1:1"}}"#);
+        c.raft.shutdown().await.unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     /// A new cluster's first metadata command is its starting level: no broker registers
     /// before it, so nothing is ever served at level 0.
     #[tokio::test]
@@ -2360,17 +2449,17 @@ pub(crate) mod tests {
 
     /// force-quorum on the survivor of a 3-voter cluster whose other two voters are gone: it
     /// refuses while the data dir is in use, then the survivor alone elects itself, keeps every
-    /// entry it had and serves metadata again.
+    /// entry it had and serves metadata again. Broker-only node 4 stays a learner.
     #[tokio::test]
     async fn force_quorum_gives_a_survivor_back_a_quorum() {
         use openraft::entry::RaftEntry;
         let dir = std::env::temp_dir().join(format!("vayu-force-{}", Uuid::new_v4()));
         let raft_dir = dir.join("raft");
         std::fs::create_dir_all(&raft_dir).unwrap();
-        let peers: BTreeMap<i32, String> = (1..=3).map(|i| (i, format!("127.0.0.1:{}", 1 + i))).collect();
+        let peers: BTreeMap<i32, String> = (1..=4).map(|i| (i, format!("127.0.0.1:{}", 1 + i))).collect();
         let nodes: BTreeMap<u64, BasicNode> =
             peers.iter().map(|(i, a)| (*i as u64, BasicNode { addr: a.clone() })).collect();
-        let ids: BTreeSet<u64> = nodes.keys().copied().collect();
+        let ids = BTreeSet::from([1, 2, 3]);
         let lid = |term, node| openraft::vote::leader_id_adv::LeaderId { term, node_id: node };
         type C = raft::TypeConfig;
         let entries = [
@@ -2396,13 +2485,13 @@ pub(crate) mod tests {
         assert!(raft::force_quorum(&raft_dir, 1, &[2]).is_err(), "must include this node");
         assert!(raft::force_quorum(&raft_dir, 1, &[1, 9]).is_err(), "unknown voter");
         let plan = raft::force_quorum_plan(&raft_dir, 1, &[1]).unwrap();
-        assert!(plan.contains("[{1, 2, 3}] -> [{1}]"), "{plan}");
+        assert!(plan.contains("[{1, 2, 3}] -> [{1}]") && plan.contains("broker-only nodes kept: [4]"), "{plan}");
         raft::force_quorum(&raft_dir, 1, &[1]).unwrap();
 
         let rebalance = Rebalance { enable: false, interval: Duration::ZERO, imbalance_pct: 0, repair_after: None };
         let c = Cluster::open_raft(1, peers, &dir, 1, false, rebalance).await.unwrap();
         c.raft.wait(Some(Duration::from_secs(10))).current_leader(1, "forced survivor").await.unwrap();
-        assert_eq!(c.members().0, BTreeSet::from([1]));
+        assert_eq!(c.members(), (BTreeSet::from([1]), BTreeSet::from([4])));
         c.wait_for(|m| m.brokers.contains_key(&1)).await;
         c.raft.shutdown().await.unwrap();
         std::fs::remove_dir_all(dir).unwrap();

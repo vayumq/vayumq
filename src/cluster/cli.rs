@@ -19,7 +19,7 @@ use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
 
 use super::{
-    apis::{DRAIN_TAG, RECOVER_TAG},
+    apis::{BROKER_ONLY_TAG, DRAIN_TAG, RECOVER_TAG},
     meta::{DRAIN, Drain, MAINTENANCE},
 };
 use anyhow::{Context, Result, bail, ensure};
@@ -35,11 +35,19 @@ use crate::client::{Conn, check};
 
 #[derive(Subcommand)]
 pub enum ClusterCmd {
-    /// Show the controller, the quorum's voters and learners with their log ends, the brokers
+    /// Show the controller, the quorum's voters and broker-only nodes with their log ends, the brokers
     /// with their maintenance state, drain rates and active reassignments
     Status,
-    /// Add a node that was started with --join: its id and internal (--peers) address
-    AddNode { id: i32, addr: String },
+    /// Add a node that was started with --join: its id and internal (--peers) address. Run it
+    /// again on a member to promote it to voter, or with --broker-only to demote it
+    AddNode {
+        id: i32,
+        addr: String,
+        /// Broker only: stores and serves partitions but never votes or becomes controller
+        /// (Kafka's process.roles=broker). Needs metadata level 9
+        #[arg(long)]
+        broker_only: bool,
+    },
     /// Turn maintenance on (wait for zero leaders) or off (allow preferred leadership again)
     Maintenance {
         #[arg(value_enum)]
@@ -241,18 +249,39 @@ async fn recover(c: &mut Conn, dead: &[i32], dry_run: bool, yes: bool) -> Result
 pub(crate) async fn run_on(c: &mut Conn, cmd: ClusterCmd) -> Result<()> {
     match cmd {
         ClusterCmd::Status => status(c).await,
-        ClusterCmd::AddNode { id, addr } => {
+        ClusterCmd::AddNode { id, addr, broker_only } => {
             let (host, port) = addr.rsplit_once(':').ok_or_else(|| anyhow::anyhow!("address needs host:port"))?;
             let l = Listener::default()
                 .with_name(s("INTERNAL"))
                 .with_host(s(host.trim_matches(['[', ']'])))
                 .with_port(port.parse()?);
-            println!("adding node {id} ({addr}): learner, catch up, then voter...");
-            let r = c
-                .call(AddRaftVoterRequest::default().with_timeout_ms(120_000).with_voter_id(id).with_listeners(vec![l]))
-                .await?;
+            let mut req =
+                AddRaftVoterRequest::default().with_timeout_ms(120_000).with_voter_id(id).with_listeners(vec![l]);
+            if broker_only {
+                println!("adding node {id} ({addr}) as broker-only: learner, catch up...");
+                req = req.with_unknown_tagged_field(BROKER_ONLY_TAG, vec![1].into());
+            } else {
+                println!("adding node {id} ({addr}): learner, catch up, then voter...");
+            }
+            let r = c.call(req).await?;
             check(r.error_code, r.error_message.as_deref().unwrap_or("add node"))?;
-            println!("node {id} is a voter");
+            // A broker older than level 9 ignores the tag and makes the node a voter.
+            let q = c.call(DescribeQuorumRequest::default()).await?;
+            check(q.error_code, "describe quorum")?;
+            let voter = q
+                .topics
+                .first()
+                .and_then(|t| t.partitions.first())
+                .is_some_and(|p| p.current_voters.iter().any(|r| r.replica_id.0 == id));
+            match (broker_only, voter) {
+                (false, true) => println!("node {id} is a voter"),
+                (true, false) => println!("node {id} is broker-only"),
+                (false, false) => bail!("node {id} is not a voter yet; run add-node again"),
+                (true, true) => bail!(
+                    "node {id} is a voter: the broker that took the request is older than 0.7. Finish the \
+                     upgrade, then run add-node --broker-only again"
+                ),
+            }
             Ok(())
         }
         ClusterCmd::RemoveNode { id, throttle, timeout_secs } => {
@@ -286,8 +315,8 @@ async fn status(c: &mut Conn) -> Result<()> {
     let brokers: BTreeMap<i32, String> =
         md.brokers.iter().map(|b| (b.node_id.0, format!("{}:{}", b.host, b.port))).collect();
     let states = broker_states(c, p.current_voters.iter().chain(&p.observers).map(|r| r.replica_id.0)).await?;
-    println!("{:<6} {:<8} {:<22} {:>9}  broker  maintenance  drain", "node", "role", "internal", "log-end");
-    for (role, list) in [("voter", &p.current_voters), ("learner", &p.observers)] {
+    println!("{:<6} {:<11} {:<22} {:>9}  broker  maintenance  drain", "node", "role", "internal", "log-end");
+    for (role, list) in [("voter", &p.current_voters), ("broker-only", &p.observers)] {
         for r in list {
             let id = r.replica_id.0;
             let state = states.get(&id);
@@ -298,7 +327,7 @@ async fn status(c: &mut Conn) -> Result<()> {
             };
             let drain = state.and_then(|s| s.drain.as_ref()).map_or_else(|| "-".into(), |d| format!("{} B/s", d.rate));
             println!(
-                "{id:<6} {role:<8} {:<22} {:>9}  {}  maintenance={maintenance}  drain={drain}",
+                "{id:<6} {role:<11} {:<22} {:>9}  {}  maintenance={maintenance}  drain={drain}",
                 addr.get(&id).map_or("?", String::as_str),
                 r.log_end_offset,
                 brokers.get(&id).map_or("not serving", String::as_str)
@@ -442,7 +471,7 @@ async fn cancel_remove(c: &mut Conn, id: i32) -> Result<()> {
         reassign(c, id, None, topics).await?;
     }
     println!(
-        "Removal cancelled. Node {id} remains a voter. Replicas already moved stay moved. Use kafka-reassign-partitions.sh to rebalance replicas. The preferred-leader rebalancer balances leadership."
+        "Removal cancelled. Node {id} stays in the cluster. Replicas already moved stay moved. Use kafka-reassign-partitions.sh to rebalance replicas. The preferred-leader rebalancer balances leadership."
     );
     Ok(())
 }

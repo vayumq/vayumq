@@ -329,6 +329,11 @@ fn forced(dir: &Path, me: i32, voters: &[i32]) -> io::Result<Forced> {
         keep.insert(*v as u64, n.clone());
     }
     let ids: std::collections::BTreeSet<u64> = keep.keys().copied().collect();
+    // Broker-only nodes (learners) stay learners: they never counted toward the quorum, so
+    // losing voters says nothing about them (Kafka: observers are outside the voter set).
+    for id in old.non_write_voter_ids() {
+        keep.entry(id).or_insert_with(|| nodes[&id].clone());
+    }
     let new = openraft::Membership::new(vec![ids], keep).map_err(|e| bad(e.to_string()))?;
     Ok(Forced { store, last, vote, old, new })
 }
@@ -337,8 +342,9 @@ fn forced(dir: &Path, me: i32, voters: &[i32]) -> io::Result<Forced> {
 pub fn force_quorum_plan(dir: &Path, me: i32, voters: &[i32]) -> io::Result<String> {
     let f = forced(dir, me, voters)?;
     let fmt = |m: &openraft::alias::MembershipOf<C>| format!("{:?}", m.get_joint_config());
+    let kept: Vec<u64> = f.new.non_write_voter_ids().collect();
     Ok(format!(
-        "node {me}: last log id {}, vote {}\nvoters {} -> {}",
+        "node {me}: last log id {}, vote {}\nvoters {} -> {}\nbroker-only nodes kept: {kept:?}",
         f.last.map_or("none".into(), |l| l.to_string()),
         f.vote.map_or("none".into(), |v| v.to_string()),
         fmt(&f.old),

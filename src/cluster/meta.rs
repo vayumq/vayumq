@@ -48,7 +48,7 @@ pub const LEVEL: u32 = 9;
 const OPERATIONS_LEVEL: u32 = 6;
 const RECOVER_LEVEL: u32 = 7;
 const LEVEL_8: u32 = 8;
-const LEVEL_9: u32 = 9;
+pub(super) const LEVEL_9: u32 = 9;
 /// Topic configs from level 8: a 0.5 node's `validate_config` refuses them.
 const LEVEL_8_CONFIGS: &[&str] =
     &["compression.type", "compression.gzip.level", "compression.zstd.level", "flush.messages", "flush.ms"];
