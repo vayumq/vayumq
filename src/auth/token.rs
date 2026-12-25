@@ -194,11 +194,11 @@ pub async fn create(az: &Authz, r: CreateDelegationTokenRequest, allowed: bool) 
         Some(n) => format!("{}:{n}", r.owner_principal_type.as_deref().unwrap_or("User")),
         None => requester.clone(),
     };
-    let (ot, on) = split(&owner);
+    let (owner_type, owner_name) = split(&owner);
     let (rt, rn) = split(&requester);
     let resp = CreateDelegationTokenResponse::default()
-        .with_principal_type(s(ot))
-        .with_principal_name(s(on))
+        .with_principal_type(s(owner_type))
+        .with_principal_name(s(owner_name))
         .with_token_requester_principal_type(s(rt))
         .with_token_requester_principal_name(s(rn));
     let fail = |code| resp.clone().with_error_code(code);
@@ -343,10 +343,10 @@ pub fn describe(
             }
         })
         .map(|(id, t)| {
-            let (ot, on) = split(&t.owner);
+            let (owner_type, owner_name) = split(&t.owner);
             let mut d = DescribedDelegationToken::default()
-                .with_principal_type(s(ot))
-                .with_principal_name(s(on))
+                .with_principal_type(s(owner_type))
+                .with_principal_name(s(owner_name))
                 .with_issue_timestamp(t.issue_ms)
                 .with_expiry_timestamp(t.expiry_ms)
                 .with_max_timestamp(t.max_ms)
