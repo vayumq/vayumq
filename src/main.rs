@@ -276,6 +276,20 @@ struct Start {
     /// (docs/design/journal.md)
     #[arg(long, env = "VAYUMQ_DURABILITY_LOG", default_value = "partition", value_parser = ["partition", "journal"])]
     durability_log: String,
+    /// Tiered storage: the S3 bucket (or S3-compatible store) that topics with
+    /// remote.storage.enable=true copy closed segments to; off when unset. Credentials come from
+    /// the AWS environment variables, web identity, ECS or the EC2 instance role
+    #[arg(long, env = "VAYUMQ_REMOTE_STORAGE_BUCKET")]
+    remote_storage_bucket: Option<String>,
+    /// Tiered storage: key prefix for every object in the bucket
+    #[arg(long, env = "VAYUMQ_REMOTE_STORAGE_PREFIX", default_value = "", requires = "remote_storage_bucket")]
+    remote_storage_prefix: String,
+    /// Tiered storage: the bucket's region (default: AWS_REGION, else us-east-1)
+    #[arg(long, env = "VAYUMQ_REMOTE_STORAGE_REGION", requires = "remote_storage_bucket")]
+    remote_storage_region: Option<String>,
+    /// Tiered storage: endpoint of an S3-compatible store, e.g. http://localhost:9000 for MinIO
+    #[arg(long, env = "VAYUMQ_REMOTE_STORAGE_ENDPOINT", requires = "remote_storage_bucket")]
+    remote_storage_endpoint: Option<String>,
     /// Replication factor of topics created without one (default: 3, or the node count if smaller)
     #[arg(long, env = "VAYUMQ_DEFAULT_REPLICATION_FACTOR")]
     default_replication_factor: Option<i32>,
@@ -643,6 +657,18 @@ async fn start(mut s: Start) -> anyhow::Result<()> {
     let clean = data::take_clean_shutdown(&data_dirs[0])?;
     let mut store = data::Store::open_with(&data_dirs, s.durability_log == "journal")?;
     store.audit_topic = s.audit_topic;
+    if let Some(bucket) = &s.remote_storage_bucket {
+        let cfg = data::remote::RemoteConfig {
+            bucket: bucket.clone(),
+            prefix: s.remote_storage_prefix.clone(),
+            region: s.remote_storage_region.clone(),
+            endpoint: s.remote_storage_endpoint.clone(),
+        };
+        store.remote = Some(Arc::new(
+            data::remote::Remote::s3(&cfg).map_err(|e| anyhow::anyhow!("--remote-storage-bucket {bucket}: {e}"))?,
+        ));
+        tracing::info!("tiered storage: bucket {bucket}");
+    }
     data::disk::spawn(store.dirs(), s.min_free_disk_bytes);
     if s.peers.is_none() {
         store.recreate_lost()?;
@@ -700,6 +726,7 @@ async fn start(mut s: Start) -> anyhow::Result<()> {
         let _ = sec.audit.set(audit);
     }
     share::spawn(broker.clone());
+    data::remote::spawn(broker.clone());
     match internal {
         Some(l) => {
             cluster::run(broker.clone(), l, sec.clone(), clean);

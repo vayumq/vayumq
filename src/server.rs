@@ -1731,7 +1731,11 @@ async fn create_topics(b: &Broker, req: CreateTopicsRequest, q: &mut quota::Muta
             // A null value means "use the default", as in Kafka.
             let configs: Vec<(String, String)> =
                 t.configs.iter().filter_map(|c| Some((c.name.to_string(), c.value.as_ref()?.to_string()))).collect();
-            let bad_config = configs.iter().find_map(|(k, v)| data::validate_config(k, v).err());
+            let bad_config = configs
+                .iter()
+                .find_map(|(k, v)| data::validate_config(k, v).err())
+                .or_else(|| data::check_new_topic_configs(&configs).err())
+                .or_else(|| b.store.remote_refused(configs.iter().map(|(k, v)| (k.as_str(), v.as_str()))));
             // Same checks and order as ReplicationControlManager.createTopic, so validate_only
             // answers exactly what a real create would.
             let (code, message) = if seen[&name] > 1 {

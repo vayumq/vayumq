@@ -79,7 +79,7 @@ fn s(v: impl Into<String>) -> StrBytes {
 fn config_type(name: &str) -> i8 {
     match name {
         DRAIN => STRING,
-        MAINTENANCE => 1, // BOOLEAN
+        MAINTENANCE | "remote.storage.enable" => 1, // BOOLEAN
         "cleanup.policy"
         | "log.cleanup.policy"
         | "leader.replication.throttled.replicas"
@@ -155,7 +155,9 @@ fn topic_entry(name: &str, value: &str, overridden: bool, docs: bool) -> Describ
     if overridden {
         synonyms.push(synonym(name, value, TOPIC_CONFIG));
     }
-    if let Some((_, default)) = TOPIC_CONFIGS.iter().find(|c| c.0 == name && !name.ends_with(".throttled.replicas")) {
+    // Topic-only: no broker synonym (ServerTopicConfigSynonyms).
+    let topic_only = name.ends_with(".throttled.replicas") || name == "remote.storage.enable";
+    if let Some((_, default)) = TOPIC_CONFIGS.iter().find(|c| c.0 == name && !topic_only) {
         let (k, v) = broker_default(name, default);
         synonyms.push(synonym(&k, &v, DEFAULT_CONFIG));
     }
@@ -253,7 +255,9 @@ pub async fn describe_configs(b: &Broker, mut r: DescribeConfigsRequest, _v: i16
                     cs.extend(
                         TOPIC_CONFIGS
                             .iter()
-                            .filter(|(k, _)| !k.ends_with(".replication.throttled.replicas")) // topic-only
+                            .filter(|(k, _)| {
+                                !k.ends_with(".replication.throttled.replicas") && *k != "remote.storage.enable"
+                            }) // topic-only
                             .map(|(k, v)| broker_default(k, v))
                             .map(|(k, v)| entry(&k, &v, DEFAULT_CONFIG, true, docs)),
                     );
@@ -599,6 +603,10 @@ async fn alter_topic(
     if let Err(e) = b.store.check_topic_configs(&name, &changes) {
         return (INVALID_CONFIG, Some(e));
     }
+    let set = changes.iter().filter_map(|(k, v)| Some((k.as_str(), v.as_deref()?)));
+    if let Some(e) = b.store.remote_refused(set) {
+        return (INVALID_CONFIG, Some(e));
+    }
     if let Some(c) = &b.cluster {
         // A cluster changes the replicated metadata; every node applies it to its partitions.
         let configs = match b.store.merged_topic_configs(&name, &changes) {
@@ -704,6 +712,9 @@ pub async fn delete_records(b: &Broker, r: DeleteRecordsRequest, _v: i16) -> Del
             if b.cluster.is_some() && crate::schedule::internal_topic(&t.name) || crate::server::old_cdc_topic(&t.name)
             {
                 return (-1, POLICY_VIOLATION);
+            }
+            if let Err(code) = b.store.delete_remote_records(b, &t.name, p.partition_index, p.offset).await {
+                return (-1, code);
             }
             b.store.delete_records(&t.name, p.partition_index, p.offset, timeout).await
         }))
