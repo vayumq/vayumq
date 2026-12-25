@@ -375,6 +375,15 @@ impl Cluster {
         }
     }
 
+    /// Clients may connect: caught up, and this broker registered. Kafka's BrokerServer opens
+    /// its listeners only after the controller accepted its registration and unfenced it
+    /// (BrokerServer.startup: initialCatchUpFuture, setReadyToUnfence, then
+    /// enableRequestProcessing). Fenced is enough here, so a restart serves as soon as it has
+    /// caught up, as before. A node that lost its disk never gets here until add-node.
+    pub fn serves_clients(&self) -> bool {
+        self.caught_up() && self.meta.lock().unwrap().brokers.contains_key(&self.me)
+    }
+
     /// See `ready`; latches once true.
     pub fn caught_up(&self) -> bool {
         use std::sync::atomic::Ordering::SeqCst;
@@ -635,6 +644,12 @@ impl Cluster {
 
     /// Controller side of a heartbeat: note the time; (re)register the broker if needed.
     async fn on_heartbeat(self: &Arc<Self>, node: i32, host: String, port: i32, level: u32) -> Option<u64> {
+        // A new cluster's founders register as soon as its level is written (`found`), not a
+        // heartbeat later. Wait before taking the grant: `found` writes under the write side.
+        let until = Instant::now() + HEARTBEAT_EVERY;
+        while self.founding_pending() && Instant::now() < until {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
         let _grant = self.grants.read().await;
         let read =
             tokio::time::timeout(HEARTBEAT_EVERY, self.raft.ensure_linearizable(openraft::ReadPolicy::ReadIndex))

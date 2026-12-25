@@ -372,8 +372,10 @@ VayuMQ uses one range per broker, from zero to its advertised maximum.
   at `kafka-storage format` as the first records of an empty metadata log
   (`ActivationRecordsGenerator.recordsForEmptyLog`). While no broker has registered and no level
   is set, the controller asks every voter and learner for its level over the node-info RPC (for
-  up to 3 s) and writes the lowest as the first `SetVersion`; it registers no broker and nodes
-  serve no client until that is in the log. So one 0.6 node among 0.7 founders starts the
+  up to 3 s) and writes the lowest as the first `SetVersion`; it registers no broker until that
+  is in the log, then the founders' waiting heartbeats register at once. A node opens its client
+  listeners only once it has caught up and its own broker is registered, as Kafka's
+  `BrokerServer` waits for registration before `enableRequestProcessing`. So one 0.6 node among 0.7 founders starts the
   cluster at level 8, and it rises to 9 the usual way once that node is upgraded. If a member
   does not answer, or the controller runs an older binary, the cluster starts at 0 and the
   level rises once every node has registered, as before. An existing cluster (any broker ever
