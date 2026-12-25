@@ -449,8 +449,8 @@ pub fn legacy_alter_configs_response(
 }
 
 /// Broker configs that can change at runtime (cluster mode), Kafka's QuotaConfig. The log-dir
-/// throttle is accepted so kafka-reassign-partitions.sh can clear it, but VayuMQ has one log dir
-/// per broker and never moves replicas between dirs.
+/// throttle is accepted so kafka-reassign-partitions.sh can clear it, but moves between data dirs
+/// (data/dirs.rs) are not throttled.
 const BROKER_DYNAMIC: &[&str] =
     &[crate::cluster::LEADER_RATE, crate::cluster::FOLLOWER_RATE, "replica.alter.log.dirs.io.max.bytes.per.second"];
 
@@ -970,8 +970,9 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
-    /// AlterReplicaLogDirs with one log dir per broker: the broker's own dir is a no-op success,
-    /// another path is LOG_DIR_NOT_FOUND (LogManager.isLogDirOnline), a partition without a replica here NOT_LEADER_OR_FOLLOWER.
+    /// AlterReplicaLogDirs with one data dir: the broker's own dir is a no-op success, another path
+    /// is LOG_DIR_NOT_FOUND (LogManager.isLogDirOnline), a partition without a log here
+    /// REPLICA_NOT_AVAILABLE (ReplicaManager.alterReplicaLogDirs maps NotLeaderOrFollower to it).
     #[tokio::test]
     async fn alter_replica_log_dirs_with_one_dir() {
         use kafka_protocol::messages::alter_replica_log_dirs_request::{AlterReplicaLogDir, AlterReplicaLogDirTopic};
@@ -998,7 +999,7 @@ mod tests {
         let have: Vec<i32> = (0..2).filter(|p| dir.join(format!("t-{p}")).is_dir()).collect();
         assert!(!have.is_empty(), "the topic has partition dirs");
         assert_eq!(codes(req(&dir, have.clone())), have.iter().map(|&p| (p, 0)).collect::<Vec<_>>());
-        assert_eq!(codes(req(&dir, vec![7])), vec![(7, 6)]);
+        assert_eq!(codes(req(&dir, vec![7])), vec![(7, 9)]);
         assert_eq!(codes(req(std::path::Path::new("/nonexistent"), vec![0])), vec![(0, 57)]);
         let _ = std::fs::remove_dir_all(dir);
     }

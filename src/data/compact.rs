@@ -57,7 +57,7 @@ pub(super) async fn cleaner(topics: std::sync::Weak<Topics>) {
 /// LogCleaningException: markPartitionUncleanable). Other errors (I/O) are retried next pass.
 fn clean_all(parts: &[Arc<Partition>], now: i64) {
     use std::sync::atomic::Ordering::Relaxed;
-    for p in parts.iter().filter(|p| !p.uncleanable.load(Relaxed)) {
+    for p in parts.iter().filter(|p| !p.uncleanable.load(Relaxed) && !p.moving.load(Relaxed) && !p.log_dir.failed()) {
         let e = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| clean(p, now))) {
             Ok(Ok(_)) => continue,
             Ok(Err(e)) if e.kind() != io::ErrorKind::InvalidData => {
@@ -569,12 +569,11 @@ fn swap(p: &Partition, group: &[Segment], out: Segment) -> io::Result<bool> {
         i + group.len() < log.segs.len() // never the active segment
             && group.iter().zip(&log.segs[i..]).all(|(a, b)| a.base == b.base && a.size == b.size)
     });
-    if log.deleted || !unchanged {
+    if log.deleted || !unchanged || p.moving.load(std::sync::atomic::Ordering::Relaxed) {
         remove_temp(dir, base, ".cleaned");
         return Ok(false);
     }
     let i = i.expect("invariant: `unchanged` implies the group's first segment was found");
-    let step = |r: io::Result<()>| r.unwrap_or_else(|e| fatal("compaction swap", e));
     if let Err(e) =
         rename(dir, base, ".cleaned", ".swap", &["index", "timeindex", "log"]).and_then(|_| File::open(dir)?.sync_all())
     {
@@ -587,22 +586,35 @@ fn swap(p: &Partition, group: &[Segment], out: Segment) -> io::Result<bool> {
     if tests::crash_at(1) {
         return Ok(false);
     }
-    for s in &group[1..] {
-        for ext in ["log", "index", "timeindex"] {
-            step(fs::remove_file(seg_path(dir, s.base, ext)));
+    // Past the commit point the first failure stops here and leaves the swap for recovery on
+    // restart: the process exits (first data dir) or the dir goes offline (`io_failed`).
+    let finish = || -> io::Result<bool> {
+        for s in &group[1..] {
+            for ext in ["log", "index", "timeindex"] {
+                fs::remove_file(seg_path(dir, s.base, ext))?;
+            }
+            #[cfg(test)]
+            if tests::crash_at(2) {
+                return Ok(false);
+            }
         }
+        rename(dir, base, ".swap", "", &["index", "timeindex"])?;
         #[cfg(test)]
-        if tests::crash_at(2) {
+        if tests::crash_at(3) {
             return Ok(false);
         }
+        rename(dir, base, ".swap", "", &["log"])?;
+        File::open(dir)?.sync_all()?;
+        Ok(true)
+    };
+    match finish() {
+        Ok(true) => {}
+        Ok(false) => return Ok(false),
+        Err(e) => {
+            p.io_failed(&mut log, "compaction swap", &e);
+            return Err(e);
+        }
     }
-    step(rename(dir, base, ".swap", "", &["index", "timeindex"]));
-    #[cfg(test)]
-    if tests::crash_at(3) {
-        return Ok(false);
-    }
-    step(rename(dir, base, ".swap", "", &["log"]));
-    step(File::open(dir)?.sync_all());
     log.segs.splice(i..i + group.len(), [out]);
     Ok(true)
 }

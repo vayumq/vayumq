@@ -58,6 +58,7 @@ use crate::server::Broker;
 
 mod compact;
 mod config;
+mod dirs;
 pub mod disk;
 mod journal;
 mod partition;
@@ -68,6 +69,7 @@ pub mod session;
 mod validate;
 
 use config::*;
+use disk::LogDir;
 use journal::{Journal, JournalRef};
 use partition::*;
 use producer_state::*;
@@ -133,7 +135,15 @@ type Topics = RwLock<HashMap<String, Arc<Topic>>>;
 pub struct Store {
     /// Reserve __vayu_audit for internal writes only when topic auditing is enabled.
     pub audit_topic: bool,
+    /// The first data dir: topic metadata, producer ids, Raft, coordinators (Kafka's metadata.log.dir).
     dir: PathBuf,
+    /// Every data dir, the first included (`--data-dirs`, Kafka's log.dirs; dirs.rs).
+    dirs: Vec<Arc<LogDir>>,
+    /// A data dir this broker had before is not among `dirs` or was not usable at startup: a
+    /// partition found nowhere may be there, so it is not recreated empty (dirs.rs).
+    dir_missing: bool,
+    /// Replicas moving between data dirs (AlterReplicaLogDirs).
+    moves: dirs::Moves,
     topics: Arc<Topics>,
     /// (next producer id, end of the block reserved in the `producer_id` file).
     next_pid: Mutex<(i64, i64)>,
@@ -156,13 +166,16 @@ impl Store {
     /// runtime, starts the retention/checkpoint and compaction tasks.
     #[cfg(test)]
     pub fn open(dir: &Path) -> anyhow::Result<Store> {
-        Store::open_with(dir, false)
+        Store::open_with(&[dir.to_path_buf()], false)
     }
 
-    /// `open`, with the node journal when `journal` (`--durability-log journal`). A journal left
-    /// by an earlier run is replayed either way, before anything is served.
-    pub fn open_with(dir: &Path, journal: bool) -> anyhow::Result<Store> {
-        fs::create_dir_all(dir)?;
+    /// `open` over every data dir (the first holds the metadata), with the node journal when
+    /// `journal` (`--durability-log journal`). A journal left by an earlier run is replayed
+    /// either way, before anything is served.
+    pub fn open_with(paths: &[PathBuf], journal: bool) -> anyhow::Result<Store> {
+        let (dirs, dir_missing) = dirs::open_dirs(paths)?;
+        let dir = dirs[0].path.clone();
+        let dir = &dir;
         let journal = journal.then(|| Arc::new(Journal::new(dir.join(journal::DIR))));
         let mut topics = HashMap::new();
         let mut max_pid = -1;
@@ -182,11 +195,11 @@ impl Store {
             let cfg = LogConfig::new(&configs);
             let parts = (0..info.partitions)
                 .map(|p| {
-                    let mut part = Partition::open(&dir.join(format!("{name}-{p}")), cfg.clone())?;
+                    let mut part = dirs::open_partition(&dirs, &format!("{name}-{p}"), &cfg)?;
                     part.journal = journal_ref(&journal, info.id, p);
                     Ok(Arc::new(part))
                 })
-                .collect::<io::Result<Vec<_>>>()?;
+                .collect::<anyhow::Result<Vec<_>>>()?;
             topics.insert(info.name.clone(), Arc::new(Topic { info, configs, parts }));
         }
         let next_journal = journal::replay(&dir.join(journal::DIR), &topics)?;
@@ -205,12 +218,16 @@ impl Store {
         let topics = Arc::new(RwLock::new(topics));
         if let Ok(rt) = tokio::runtime::Handle::try_current() {
             rt.spawn(maintenance(Arc::downgrade(&topics), journal.clone()));
+            rt.spawn(dirs::watch_failures(Arc::downgrade(&topics)));
             rt.spawn(expire_producers(Arc::downgrade(&topics)));
             rt.spawn(compact::cleaner(Arc::downgrade(&topics)));
         }
         Ok(Store {
             audit_topic: false,
             dir: dir.to_path_buf(),
+            dirs,
+            dir_missing,
+            moves: Default::default(),
             topics,
             next_pid: Mutex::new((stored.max(max_pid + 1), 0)),
             appended: Notify::new(),
@@ -301,27 +318,36 @@ impl Store {
         }
         let info = TopicInfo { name: name.to_string(), id, partitions };
         // Partition dirs first, metadata file last: a crash in between leaves only ignored dirs.
-        let parts = self.new_partitions(name, id, 0..partitions, &LogConfig::new(&configs))?;
+        let parts = self.new_partitions(&topics, name, id, 0..partitions, &LogConfig::new(&configs))?;
         self.write_meta(&info, &configs)?;
         topics.insert(name.to_string(), Arc::new(Topic { info: info.clone(), configs, parts }));
         Ok(info)
     }
 
-    /// Fresh partitions; leftovers of a deleted topic with the same name (crash mid-delete) are wiped.
+    /// Fresh partitions, each in the data dir with the fewest (LogManager.nextLogDirs); leftovers
+    /// of a deleted topic with the same name (crash mid-delete) are wiped from every dir.
     fn new_partitions(
         &self,
+        topics: &HashMap<String, Arc<Topic>>,
         name: &str,
         id: Uuid,
         range: std::ops::Range<i32>,
         cfg: &LogConfig,
     ) -> io::Result<Vec<Arc<Partition>>> {
+        let mut counts = self.partition_counts(topics);
         range
             .map(|i| {
-                let dir = self.dir.join(format!("{name}-{i}"));
-                if dir.exists() {
-                    fs::remove_dir_all(&dir)?;
+                let leaf = format!("{name}-{i}");
+                for d in self.dirs.iter().filter(|d| !d.failed()) {
+                    if d.path.join(&leaf).exists() {
+                        fs::remove_dir_all(d.path.join(&leaf))?;
+                    }
                 }
-                let mut p = Partition::open(&dir, cfg.clone())?;
+                let at = dirs::least_used(&self.dirs, &counts)
+                    .ok_or_else(|| io::Error::other("every data dir is offline"))?;
+                counts[at] += 1;
+                let mut p = Partition::open(&self.dirs[at].path.join(&leaf), cfg.clone())?;
+                p.log_dir = self.dirs[at].clone();
                 p.journal = journal_ref(&self.journal, id, i);
                 if let Some(me) = *self.cluster_node.lock().unwrap() {
                     p.log.lock().unwrap().repl = Some(Repl::offline(me));
@@ -349,12 +375,22 @@ impl Store {
         fs::remove_file(self.dir.join(format!("{name}.topic")))?;
         File::open(&self.dir)?.sync_all()?;
         topics.remove(name);
-        for (i, p) in t.parts.iter().enumerate() {
+        for p in t.parts.iter() {
             // Stop in-flight appends and checkpoints from writing into the dir (or a recreated one).
-            p.log.lock().unwrap().deleted = true;
+            let missing = {
+                let mut log = p.log.lock().unwrap();
+                log.deleted = true;
+                log.missing
+            };
             p.readable.notify_waiters(); // waiting fetches answer now, not at their deadline
             *p.ckpt.lock().unwrap() = (i64::MAX, i64::MAX, i64::MAX);
-            fs::remove_dir_all(self.dir.join(format!("{name}-{i}")))?;
+            // An offline dir keeps its copy; it is ignored without the topic file and wiped on reuse.
+            match fs::remove_dir_all(&p.dir) {
+                Err(e) if !missing && !p.log_dir.failed() && e.kind() != io::ErrorKind::NotFound => {
+                    return Err(e.into());
+                }
+                _ => {}
+            }
         }
         Ok(())
     }
@@ -370,7 +406,13 @@ impl Store {
             anyhow::bail!("Too many partitions in request.");
         }
         let mut parts = t.parts.clone();
-        parts.extend(self.new_partitions(name, t.info.id, t.info.partitions..total, &LogConfig::new(&t.configs))?);
+        parts.extend(self.new_partitions(
+            &topics,
+            name,
+            t.info.id,
+            t.info.partitions..total,
+            &LogConfig::new(&t.configs),
+        )?);
         let info = TopicInfo { partitions: total, ..t.info.clone() };
         self.write_meta(&info, &t.configs)?;
         topics.insert(name.to_string(), Arc::new(Topic { info, configs: t.configs.clone(), parts }));
@@ -411,8 +453,12 @@ impl Store {
             let mut log = p.log.lock().unwrap();
             // Into fsync before ack: what was acked before fsync must be durable before the journal
             // (which covers only what comes next) is trusted with the rest.
-            if log.cfg.ack_before_fsync() && !cfg.ack_before_fsync() && p.journal.is_some() {
-                log.active().sync().unwrap_or_else(|e| fatal("fsync", e));
+            if log.cfg.ack_before_fsync()
+                && !cfg.ack_before_fsync()
+                && p.journal.is_some()
+                && let Err(e) = log.active().sync()
+            {
+                p.io_failed(&mut log, "fsync", &e);
             }
             log.cfg = cfg.clone();
         }
@@ -513,6 +559,11 @@ async fn maintenance(topics: std::sync::Weak<Topics>, journal: Option<Arc<Journa
 fn maintain(parts: Vec<(Arc<Partition>, bool)>, closed: &[PathBuf]) {
     let mut synced = true;
     for (p, keep_latest) in parts {
+        if p.log_dir.failed() || p.log.lock().unwrap().missing {
+            // Its segments may lack what only the journal holds: keep the journal until restart.
+            synced = false;
+            continue;
+        }
         if let Err(e) = p.retain(now_ms(), keep_latest) {
             tracing::error!("{}: retention: {e}", p.dir.display());
         }
@@ -636,11 +687,11 @@ pub fn produce_txn(
                 Err(INVALID_REQUIRED_ACKS)
             } else if let Err(code) = guard {
                 Err(code)
-            } else if disk::full() {
-                Err(KAFKA_STORAGE_ERROR) // retriable: the client backs off until space frees
             } else {
                 match client_partition(b, &t.name, p.index) {
                     Err(code) => Err(code),
+                    // Retriable: the client backs off until space frees.
+                    Ok(part) if part.log_dir.full() => Err(KAFKA_STORAGE_ERROR),
                     Ok(part) => {
                         let records = p.records.as_deref().unwrap_or_default();
                         validate::request(version, records)
@@ -657,7 +708,9 @@ pub fn produce_txn(
                                     at.0,
                                     at.1,
                                     tokio::spawn(async move {
-                                        part.clone().make_durable(target).await;
+                                        if !part.clone().make_durable(target).await {
+                                            return KAFKA_STORAGE_ERROR;
+                                        }
                                         match epoch {
                                             Some(e) if acks_all => part.wait_replicated(target, e, timeout).await,
                                             _ => 0,
@@ -994,7 +1047,9 @@ impl Store {
             Err(code) => return code,
         };
         self.wake(&part);
-        part.clone().make_durable(target).await;
+        if !part.clone().make_durable(target).await {
+            return KAFKA_STORAGE_ERROR;
+        }
         let code = match leader_epoch {
             Some(e) => part.wait_replicated(target, e, timeout).await,
             None => 0,
@@ -1105,9 +1160,14 @@ impl Store {
         }
     }
 
-    /// The data directory.
+    /// The first data directory (the one holding the metadata).
     pub fn dir(&self) -> &Path {
         &self.dir
+    }
+
+    /// Every data directory, the first included.
+    pub fn dirs(&self) -> Vec<Arc<LogDir>> {
+        self.dirs.clone()
     }
 
     /// Deletes whole segments that end at or below `offset` (and the high watermark), never the

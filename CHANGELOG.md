@@ -12,6 +12,11 @@ All notable changes to VayuMQ are listed here. The format follows
   serves partitions but never votes or becomes controller (Kafka's `process.roles=broker`), so
   large clusters keep a 3- or 5-voter quorum. `add-node` promotes it, `--broker-only` on a voter
   demotes it. Metadata level 9. [Replication](docs/replication.md#broker-only-nodes)
+- Several data dirs per broker: `vayu start --data-dirs /disk1/vayu,/disk2/vayu` (Kafka's
+  `log.dirs`, JBOD). Partitions spread over the dirs, `kafka-log-dirs.sh` and
+  `kafka-reassign-partitions.sh` with `log_dirs` show and move replicas between them online, and
+  a failing disk takes only its partitions offline: they are led elsewhere while the broker keeps
+  serving the rest. One dir works and is stored as before. [Replication](docs/replication.md#several-data-dirs-jbod)
 - `request_percentage` client quota (KIP-124): request handling time per user or client id,
   throttled with `throttle_time_ms`. A cluster takes it once every node runs 0.7 (metadata
   level 9). [Security](docs/security.md#client-quotas)

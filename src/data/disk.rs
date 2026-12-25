@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Copyright (c) 2026 Cubiconix Technologies Private Limited
 
-//! Disk-full guard: once the data dir's file system has less than `--min-free-disk-bytes` free,
-//! produce is refused with KAFKA_STORAGE_ERROR (retriable: clients back off and retry) and
+//! Disk-full guard: once a data dir's file system has less than `--min-free-disk-bytes` free,
+//! produce to the partitions in that dir is refused with KAFKA_STORAGE_ERROR (retriable: clients back off and retry) and
 //! followers stop fetching, so the broker never runs into ENOSPC in the middle of a segment.
 //! Retention and compaction keep running; once space is back (10% above the threshold, at most
 //! 256 MiB more, so it does not flap) writes are accepted again without a restart. Kafka has no such guard (a full
@@ -11,6 +11,7 @@
 //! no segment is left with a partial batch.
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::time::Duration;
 
@@ -18,42 +19,89 @@ const CHECK_EVERY: Duration = Duration::from_secs(1);
 
 /// Limit: process-wide (one broker per process), like cluster::rpc's TLS
 static MIN_FREE: AtomicU64 = AtomicU64::new(0);
-static LOW: AtomicBool = AtomicBool::new(false);
 
-/// True while free space is below the threshold.
-pub fn full() -> bool {
-    LOW.load(Relaxed)
+/// Woken when a log dir fails (`LogDir::fail`), for the store and the cluster to react at once.
+pub static DIR_FAILED: tokio::sync::Notify = tokio::sync::Notify::const_new();
+
+/// One data dir (Kafka's log dir): its disk guard state and whether it failed.
+pub struct LogDir {
+    pub path: PathBuf,
+    /// Position in `--data-dirs`; 0 is the metadata dir (topic files, Raft, coordinators).
+    pub index: usize,
+    low: AtomicBool,
+    failed: AtomicBool,
 }
 
-/// Starts checking `dir` every second; `min_free` 0 disables the guard.
-pub fn spawn(dir: &Path, min_free: u64) {
+impl LogDir {
+    pub fn new(path: PathBuf, index: usize) -> LogDir {
+        LogDir { path, index, low: AtomicBool::new(false), failed: AtomicBool::new(false) }
+    }
+
+    /// True while free space is below the threshold.
+    pub fn full(&self) -> bool {
+        self.low.load(Relaxed)
+    }
+
+    /// The dir failed (I/O error) or was unusable at startup: nothing on it is served until restart.
+    pub fn failed(&self) -> bool {
+        self.failed.load(Relaxed)
+    }
+
+    /// Takes the dir offline (LogDirFailureChannel.maybeAddOfflineLogDir). Returns false for the
+    /// metadata dir: the caller exits instead, as Kafka halts when its metadata log dir fails
+    /// (ReplicaManager.handleLogDirFailure).
+    pub fn fail(&self, what: &str, e: &std::io::Error) -> bool {
+        if self.index == 0 {
+            return false;
+        }
+        if !self.failed.swap(true, Relaxed) {
+            crate::syscheck::record(&format!("{what} failed in {}: {e}", self.path.display()));
+            tracing::error!(
+                "{what} failed in data dir {}: {e}; the dir is offline until restart, its partitions are served elsewhere",
+                self.path.display()
+            );
+        }
+        DIR_FAILED.notify_waiters();
+        true
+    }
+
+    /// Marks the dir unusable at startup.
+    pub fn set_failed(&self) {
+        self.failed.store(true, Relaxed);
+    }
+}
+
+/// Starts checking every dir every second; `min_free` 0 disables the guard.
+pub fn spawn(dirs: Vec<Arc<LogDir>>, min_free: u64) {
     MIN_FREE.store(min_free, Relaxed);
     if min_free == 0 {
         return;
     }
-    let dir: PathBuf = dir.to_path_buf();
     tokio::spawn(async move {
         loop {
-            match free_bytes(&dir) {
-                Ok(free) => {
-                    let was = LOW.load(Relaxed);
-                    let now = low(free, MIN_FREE.load(Relaxed), was);
-                    if now != was {
-                        if now {
-                            tracing::error!(
-                                "disk almost full: {free} bytes free in {} (minimum {min_free}); refusing produce until space frees",
-                                dir.display()
-                            );
-                        } else {
-                            tracing::warn!(
-                                "disk space back: {free} bytes free in {}; accepting produce",
-                                dir.display()
-                            );
+            for d in dirs.iter().filter(|d| !d.failed()) {
+                let dir = &d.path;
+                match free_bytes(dir) {
+                    Ok(free) => {
+                        let was = d.low.load(Relaxed);
+                        let now = low(free, MIN_FREE.load(Relaxed), was);
+                        if now != was {
+                            if now {
+                                tracing::error!(
+                                    "disk almost full: {free} bytes free in {} (minimum {min_free}); refusing produce until space frees",
+                                    dir.display()
+                                );
+                            } else {
+                                tracing::warn!(
+                                    "disk space back: {free} bytes free in {}; accepting produce",
+                                    dir.display()
+                                );
+                            }
+                            d.low.store(now, Relaxed);
                         }
-                        LOW.store(now, Relaxed);
                     }
+                    Err(e) => tracing::warn!("disk guard: statvfs {}: {e}", dir.display()),
                 }
-                Err(e) => tracing::warn!("disk guard: statvfs {}: {e}", dir.display()),
             }
             tokio::time::sleep(CHECK_EVERY).await;
         }

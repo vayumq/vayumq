@@ -34,6 +34,7 @@ node), simplified.
 | Cluster-ops Kafka APIs | `src/cluster/apis.rs` | `ControllerApis` / `KafkaApis` (AlterPartitionReassignments, ListPartitionReassignments, ElectLeaders, AddRaftVoter, RemoveRaftVoter, DescribeQuorum, OffsetForLeaderEpoch, DescribeTopicPartitions, DescribeLogDirs, AlterReplicaLogDirs) |
 | `vayu cluster status/add-node/remove-node/cancel-remove/maintenance` | `src/cluster/cli.rs` | `kafka-metadata-quorum.sh`, `kafka-reassign-partitions.sh` |
 | Disk-full guard | `src/data/disk.rs` | none (Kafka takes the log dir offline) |
+| Several data dirs | `src/data/dirs.rs` | `LogManager` (nextLogDirs, handleLogDirFailure), `ReplicaManager` (alterReplicaLogDirs, describeLogDirs), `ReplicaAlterLogDirsThread` |
 
 ## Metadata quorum (openraft)
 
@@ -452,6 +453,45 @@ resumes by itself. If the disk fills anyway (another process), a failed append i
 last whole batch and that partition goes offline until restart, as before: no segment ever ends
 in a partial batch.
 
+## Several data dirs (JBOD)
+
+`--data-dirs /disk1/vayu,/disk2/vayu` (Kafka's `log.dirs`) instead of `--data-dir`: one dir per
+disk, no RAID needed. The first one also holds the metadata (topic files, Raft, offsets, the
+journal) and must stay first. With one dir nothing changes, on disk either. Code: `src/data/dirs.rs`.
+
+- **Placement**: a new partition goes to the dir with the fewest partitions (LogManager.nextLogDirs).
+  The disk guard checks each dir and refuses produce only for partitions in a full one.
+- **Identity**: each extra dir gets a `vayu-log-dir` file with its id, and the first dir lists
+  them in `log-dirs` (Kafka: `directory.id` in `meta.properties`). A listed dir that is missing,
+  unreadable or empty (an unmounted disk's mount point) starts offline. Its partitions are refused
+  with `KAFKA_STORAGE_ERROR`, never recreated empty somewhere else. A partition found in two dirs,
+  or a non-empty dir without the file, stops the start.
+- **A failing disk**: an I/O error in an extra dir (append, fsync, segment roll, checkpoint) takes
+  that dir offline, with every partition in it, instead of stopping the broker (Kafka's
+  LogDirFailureChannel). Nothing that hit the error is acknowledged. The node reports those replicas
+  offline (`ReplicaDirs`, Kafka: OfflineLogDirs in the heartbeat): they leave the ISR (the last
+  member stays, as when fenced), leadership moves to another in-sync replica, and Metadata and
+  `kafka-topics.sh --describe` list them as offline. The node keeps serving its other dirs. Repair
+  the disk and restart the node: the replicas report back and rejoin the ISR once caught up. An
+  error in the first dir still stops the broker (Kafka halts when its metadata dir fails).
+- **A lost disk**: mount the new one, remove the old id's line from `<first dir>/log-dirs`, restart.
+  The node then recreates each lost replica empty once another replica leads the partition and
+  this node is out of its ISR, and refetches it. If this node was the last in-sync replica it
+  stays offline (and says so in the log): bring the disk back, or elect another replica with
+  `kafka-leader-election.sh --election-type UNCLEAN`.
+- **Moving a replica between dirs** (AlterReplicaLogDirs, `kafka-reassign-partitions.sh` with
+  `log_dirs`): the files are copied to `<dir>/<topic>-<p>.move` while the partition keeps serving,
+  then the last few MiB under the partition's lock, then the copy is swapped in. A crash during the
+  swap keeps the old copy. `kafka-log-dirs.sh --describe` shows the move as a future replica.
+- Reporting replicas offline needs metadata level 9 (every node on 0.7); below it a failed dir's
+  partitions are refused but keep their leader until the node restarts. With
+  `--durability-log journal` the journal (in the first dir) is kept while a dir is offline, so
+  what only it holds is replayed once the dir is back.
+
+`tests/jbod.sh` runs 3 nodes with 2 dirs each: spread, a move under load, one dir failing under
+acks=all load (no acked record lost, its partitions led elsewhere, the node serving its other dir),
+then the repaired node back in every ISR.
+
 **A restarted node does not act on stale metadata.** Until its state machine has applied what the
 cluster has committed (`Cluster::caught_up`: `last_applied >= cluster_committed` with a known
 leader), it neither heartbeats nor gives its partitions a role; every partition of a cluster node
@@ -782,9 +822,8 @@ OffsetFetch and start reporting lag on the next commit.
 - Broker-only nodes are only added with `add-node`: a new cluster's `--peers` are all voters, and
   there is no controller-only role (every voter also stores partitions). An even voter count
   tolerates no more failures than one less.
-- Reassignment moves whole partitions between brokers; there is one log dir per broker
-  (AlterReplicaLogDirs accepts only that dir). No ELR (KIP-966 eligible leader replicas); unclean election only on
-  request.
+- No ELR (KIP-966 eligible leader replicas); unclean election only on request.
+- A move between data dirs that a restart interrupts is dropped (Kafka resumes it); run it again.
 - The rebalancer's imbalance percentage counts partitions, not load. It cannot move
   completed replica assignments back after a cancelled drain.
 - Scheduled topics use the cluster's default replication factor. A new cluster creates

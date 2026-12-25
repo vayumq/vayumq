@@ -180,6 +180,11 @@ struct Start {
     /// Where topics and offsets are stored
     #[arg(long, env = "VAYUMQ_DATA_DIR", default_value = "./data")]
     data_dir: String,
+    /// Several data dirs, one per disk, comma-separated (Kafka log.dirs with JBOD): new partitions
+    /// go to the dir with the fewest, and a failed disk takes only its partitions offline. The
+    /// first holds the metadata (topics, Raft, offsets) and must stay first. Replaces --data-dir
+    #[arg(long, env = "VAYUMQ_DATA_DIRS", conflicts_with = "data_dir", value_delimiter = ',')]
+    data_dirs: Vec<String>,
     /// Host name clients are told to connect to
     #[arg(long, env = "VAYUMQ_ADVERTISED_HOST", default_value = "localhost")]
     advertised_host: String,
@@ -460,7 +465,15 @@ async fn main() -> anyhow::Result<()> {
     }
 }
 
-async fn start(s: Start) -> anyhow::Result<()> {
+async fn start(mut s: Start) -> anyhow::Result<()> {
+    s.data_dirs.retain(|d| !d.trim().is_empty());
+    if let Some(first) = s.data_dirs.first() {
+        s.data_dir = first.trim().to_string();
+    }
+    let data_dirs: Vec<std::path::PathBuf> = match s.data_dirs.is_empty() {
+        true => vec![s.data_dir.clone().into()],
+        false => s.data_dirs.iter().map(|d| d.trim().into()).collect(),
+    };
     refuse_removed(&s, std::env::var_os("VAYUMQ_MCP_AUDIT_LOG").is_some())?;
     refuse_removed_console(&s, std::env::var_os("VAYU_CONSOLE_CONFIG").is_some())?;
     // openraft logs every vote and heartbeat at info.
@@ -557,7 +570,8 @@ async fn start(s: Start) -> anyhow::Result<()> {
         s.schema_registry.as_ref().map(|addr| format!("{}://{addr}", if tls.is_some() { "https" } else { "http" }));
     let proxy_url =
         s.http_proxy.as_ref().map(|addr| format!("{}://{addr}", if tls.is_some() { "https" } else { "http" }));
-    banner(&s.listen, admin_url.as_deref(), registry_url.as_deref(), proxy_url.as_deref(), &s.data_dir);
+    let dirs_label: Vec<String> = data_dirs.iter().map(|d| d.display().to_string()).collect();
+    banner(&s.listen, admin_url.as_deref(), registry_url.as_deref(), proxy_url.as_deref(), &dirs_label.join(", "));
     let mut ready: Vec<String> = listeners.iter().map(|l| l.addr.clone()).collect();
     ready.extend(s.admin.clone());
     ready.extend(s.schema_registry.clone());
@@ -592,9 +606,12 @@ async fn start(s: Start) -> anyhow::Result<()> {
         data::PRODUCER_ID_EXPIRATION_CHECK_MS.store(s.producer_id_expiration_check_interval_ms, Relaxed);
         txn::TRANSACTION_VERSION.store(s.transaction_version, Relaxed);
     }
-    let mut store = data::Store::open_with(s.data_dir.as_ref(), s.durability_log == "journal")?;
+    let mut store = data::Store::open_with(&data_dirs, s.durability_log == "journal")?;
     store.audit_topic = s.audit_topic;
-    data::disk::spawn(s.data_dir.as_ref(), s.min_free_disk_bytes);
+    data::disk::spawn(store.dirs(), s.min_free_disk_bytes);
+    if s.peers.is_none() {
+        store.recreate_lost()?;
+    }
     let (cluster, internal) = match (&s.peers, s.node_id) {
         (Some(peers), Some(me)) => {
             let peers = cluster::parse_peers(peers)?;

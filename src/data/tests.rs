@@ -2775,7 +2775,7 @@ mod journal_tests {
     #[tokio::test]
     async fn replays_what_the_segments_lost_once() {
         let dir = tmpdir("journal-replay");
-        let store = Store::open_with(&dir, true).unwrap();
+        let store = Store::open_with(std::slice::from_ref(&dir), true).unwrap();
         store.create_topic("t", 2).unwrap();
         for i in 0..20 {
             append(&store.partition("t", i % 2).unwrap(), &batch(-1, -1, -1, 1 + i, 100)).await.unwrap();
@@ -2812,9 +2812,9 @@ mod journal_tests {
         fs::create_dir_all(dir.join(journal::DIR)).unwrap();
         fs::write(dir.join(journal::DIR).join("00000000000000000000.journal"), &saved[0]).unwrap();
         lose(&seg(&dir, "t-0"), len(&seg(&dir, "t-0")) / 3);
-        check(&Store::open_with(&dir, true).unwrap());
+        check(&Store::open_with(std::slice::from_ref(&dir), true).unwrap());
         fs::write(dir.join(journal::DIR).join("00000000000000000005.journal"), &saved[0]).unwrap();
-        let store = Store::open_with(&dir, true).unwrap();
+        let store = Store::open_with(std::slice::from_ref(&dir), true).unwrap();
         check(&store);
         assert_eq!(journal_files(&dir), ["00000000000000000006.journal"], "the next file follows the replayed ones");
         drop(store);
@@ -2825,7 +2825,7 @@ mod journal_tests {
     #[tokio::test]
     async fn truncation_is_not_undone_by_replay() {
         let dir = tmpdir("journal-trunc");
-        let store = Store::open_with(&dir, true).unwrap();
+        let store = Store::open_with(std::slice::from_ref(&dir), true).unwrap();
         store.create_topic("t", 1).unwrap();
         let p = store.partition("t", 0).unwrap();
         for _ in 0..5 {
@@ -2847,7 +2847,7 @@ mod journal_tests {
         drop(store);
 
         // Truncated and nothing new: the log stays cut.
-        let store = Store::open_with(&dir, true).unwrap();
+        let store = Store::open_with(std::slice::from_ref(&dir), true).unwrap();
         let p = store.partition("t", 0).unwrap();
         assert!(p.truncate_to(4, None).unwrap());
         let durable = len(&seg(&dir, "t-0"));
@@ -2862,7 +2862,7 @@ mod journal_tests {
     #[tokio::test]
     async fn deleted_and_recreated_topic() {
         let dir = tmpdir("journal-delete");
-        let store = Store::open_with(&dir, true).unwrap();
+        let store = Store::open_with(std::slice::from_ref(&dir), true).unwrap();
         store.create_topic("t", 1).unwrap();
         store.create_topic("gone", 1).unwrap();
         for name in ["t", "gone"] {
@@ -2887,7 +2887,7 @@ mod journal_tests {
     #[tokio::test]
     async fn log_start_survives_replay() {
         let dir = tmpdir("journal-start");
-        let store = Store::open_with(&dir, true).unwrap();
+        let store = Store::open_with(std::slice::from_ref(&dir), true).unwrap();
         store.create_topic("t", 1).unwrap();
         let p = store.partition("t", 0).unwrap();
         for _ in 0..5 {
@@ -2905,7 +2905,7 @@ mod journal_tests {
     #[tokio::test]
     async fn transactions_survive_replay() {
         let dir = tmpdir("journal-txn");
-        let store = Store::open_with(&dir, true).unwrap();
+        let store = Store::open_with(std::slice::from_ref(&dir), true).unwrap();
         store.create_topic("t", 1).unwrap();
         let p = store.partition("t", 0).unwrap();
         // Timestamps of now: an old one would roll the segment (segment.ms) and fsync it.
@@ -2934,7 +2934,7 @@ mod journal_tests {
     #[tokio::test]
     async fn follower_appends_replay_with_their_epochs() {
         let dir = tmpdir("journal-follower");
-        let store = Store::open_with(&dir, true).unwrap();
+        let store = Store::open_with(std::slice::from_ref(&dir), true).unwrap();
         store.create_topic("t", 1).unwrap();
         let p = store.partition("t", 0).unwrap();
         let st = ReplicaState {
@@ -2972,7 +2972,7 @@ mod journal_tests {
     #[tokio::test]
     async fn a_held_writer_still_writes() {
         let dir = tmpdir("journal-hold");
-        let store = Store::open_with(&dir, true).unwrap();
+        let store = Store::open_with(std::slice::from_ref(&dir), true).unwrap();
         store.create_topic("t", 1).unwrap();
         let p = store.partition("t", 0).unwrap();
         let hold = store.journal_hold();
@@ -2989,7 +2989,7 @@ mod journal_tests {
     #[tokio::test]
     async fn maintenance_trims_closed_files() {
         let dir = tmpdir("journal-trim");
-        let store = Store::open_with(&dir, true).unwrap();
+        let store = Store::open_with(std::slice::from_ref(&dir), true).unwrap();
         store.journal.as_ref().unwrap().rotate_at.store(1, std::sync::atomic::Ordering::Relaxed);
         store.create_topic("t", 2).unwrap();
         for i in 0..6 {
@@ -3012,7 +3012,7 @@ mod journal_tests {
     #[tokio::test]
     async fn a_busy_journal_is_skipped() {
         let dir = tmpdir("journal-busy");
-        let store = Store::open_with(&dir, true).unwrap();
+        let store = Store::open_with(std::slice::from_ref(&dir), true).unwrap();
         store.create_topic("t", 1).unwrap();
         let p = store.partition("t", 0).unwrap();
         let journaled = || p.log.lock().unwrap().journaled;
@@ -3051,7 +3051,7 @@ mod journal_tests {
     #[tokio::test]
     async fn ack_before_fsync_topics_skip_the_journal() {
         let dir = tmpdir("journal-fast");
-        let store = Store::open_with(&dir, true).unwrap();
+        let store = Store::open_with(std::slice::from_ref(&dir), true).unwrap();
         store.create_topic_with_configs("t", 1, &[("flush.messages".into(), "1000".into())]).unwrap();
         let p = store.partition("t", 0).unwrap();
         append(&p, &batch(-1, -1, -1, 1, 100)).await.unwrap();
@@ -3093,7 +3093,7 @@ mod journal_tests {
     #[ignore = "child process of write_failure_exits_without_ack"]
     async fn child_journal_full() {
         let Some(dir) = child_mode("data::tests::journal_tests::child_journal_full") else { return };
-        let store = Store::open_with(&dir, true).unwrap();
+        let store = Store::open_with(std::slice::from_ref(&dir), true).unwrap();
         store.create_topic("t", 1).unwrap();
         let p = store.partition("t", 0).unwrap();
         let big = validate::tests::encode(0, -1, -1, -1, 1, &[validate::tests::record(0, 0, None, &[7u8; 1030])]);
@@ -3103,4 +3103,193 @@ mod journal_tests {
         }
         panic!("the file size limit never hit");
     }
+}
+
+// ---------------------------------------------------------------------------
+// Several data dirs (dirs.rs; Kafka: LogManagerTest, ReplicaManagerTest log dir cases).
+
+fn one(n: u8) -> Vec<u8> {
+    validate::tests::encode(0, -1, -1, -1, 1, &[validate::tests::record(0, 0, None, &[n; 10])])
+}
+
+async fn put(s: &Store, t: &str, p: i32, n: u8) -> Result<i64, i16> {
+    let part = s.partition(t, p).unwrap();
+    let (base, target) = part.append(&one(n))?;
+    if !part.clone().make_durable(target).await {
+        return Err(KAFKA_STORAGE_ERROR);
+    }
+    Ok(base)
+}
+
+fn dir_of(s: &Store, t: &str, p: i32) -> usize {
+    s.partition(t, p).unwrap().log_dir.index
+}
+
+fn ends(s: &Store, t: &str, p: i32) -> i64 {
+    s.partition(t, p).unwrap().log.lock().unwrap().next
+}
+
+/// LogManagerTest.testCreateLogWithLogDirFallback / testNextLogDirs: new partitions go to the dir
+/// with the fewest; one dir writes nothing new; a dir missing at startup (an empty mount point)
+/// stays offline and its partitions are refused, not recreated (LogManager.createLog with offline
+/// dirs); once it is back everything is there; the metadata dir must stay first.
+#[tokio::test]
+async fn data_dirs_placement_and_missing_dir() {
+    let root = tmpdir("dirs-place");
+    let (a, b) = (root.join("a"), root.join("b"));
+    let s = Store::open_with(std::slice::from_ref(&a), false).unwrap();
+    s.create_topic("t", 1).unwrap();
+    put(&s, "t", 0, 1).await.unwrap();
+    drop(s);
+    assert!(!a.join("log-dirs").exists() && !a.join("vayu-log-dir").exists(), "one dir: same layout");
+    let both = [a.clone(), b.clone()];
+    let s = Store::open_with(&both, false).unwrap();
+    assert!(b.join("vayu-log-dir").exists() && a.join("log-dirs").exists());
+    s.create_topic("u", 3).unwrap();
+    assert_eq!((0..3).map(|p| dir_of(&s, "u", p)).collect::<Vec<_>>(), [1, 0, 1]);
+    for p in 0..3 {
+        put(&s, "u", p, p as u8).await.unwrap();
+    }
+    drop(s);
+    fs::rename(&b, root.join("b-away")).unwrap();
+    fs::create_dir(&b).unwrap();
+    let s = Store::open_with(&both, false).unwrap();
+    assert!(s.dir_offline());
+    s.recreate_lost().unwrap();
+    let u0 = s.partition("u", 0).unwrap();
+    assert!(u0.log.lock().unwrap().missing);
+    assert_eq!(u0.append(&one(9)), Err(KAFKA_STORAGE_ERROR));
+    assert_eq!(u0.read(0, 1 << 20, true).map(|r| r.0), Err(KAFKA_STORAGE_ERROR));
+    assert_eq!(put(&s, "u", 1, 7).await, Ok(1), "the other dir serves");
+    let offline: Vec<_> = s.offline_partitions().into_iter().map(|(t, p, _)| (t, p)).collect();
+    assert_eq!(offline, [("u".to_string(), 0), ("u".to_string(), 2)]);
+    assert!(fs::read_dir(&b).unwrap().next().is_none(), "nothing written to the empty mount point");
+    drop((u0, s));
+    fs::remove_dir(&b).unwrap();
+    fs::rename(root.join("b-away"), &b).unwrap();
+    let s = Store::open_with(&both, false).unwrap();
+    assert!(!s.dir_offline());
+    assert_eq!((ends(&s, "u", 0), ends(&s, "u", 1), ends(&s, "u", 2)), (1, 2, 1));
+    drop(s);
+    assert!(Store::open_with(&[b.clone(), a.clone()], false).is_err(), "the metadata dir must stay first");
+    fs::create_dir(root.join("c")).unwrap();
+    fs::write(root.join("c/stray"), "x").unwrap();
+    assert!(Store::open_with(&[a.clone(), root.join("c")], false).is_err(), "a non-empty foreign dir");
+    // A partition in two dirs: LogManager refuses to start ("Duplicate log directories").
+    fs::create_dir(b.join("t-0")).unwrap();
+    assert!(Store::open_with(&both, false).is_err());
+    fs::remove_dir_all(&root).unwrap();
+}
+
+/// AlterReplicaLogDirs (ReplicaManagerTest.testFutureReplicaHasNoCleanupOnAlterLogDirs and the
+/// ReplicaAlterLogDirsThread tests): the log moves while it takes appends, ends identical in the
+/// other dir, survives a restart; a crash between the two renames keeps the old copy.
+#[tokio::test]
+async fn data_dirs_move_while_appending() {
+    let root = tmpdir("dirs-move");
+    let (a, b) = (root.join("a"), root.join("b"));
+    let both = [a.clone(), b.clone()];
+    let s = Store::open_with(&both, false).unwrap();
+    s.create_topic_with_configs("m", 1, &[("segment.bytes".into(), "1048576".into())]).unwrap();
+    assert_eq!(dir_of(&s, "m", 0), 0);
+    let big = validate::tests::encode(0, -1, -1, -1, 1, &[validate::tests::record(0, 0, None, &[5; 100_000])]);
+    let p = s.partition("m", 0).unwrap();
+    for _ in 0..60 {
+        let (_, t) = p.append(&big).unwrap();
+        assert!(p.clone().make_durable(t).await);
+    }
+    drop(p);
+    assert!(s.partition("m", 0).unwrap().log.lock().unwrap().segs.len() > 3);
+    assert_eq!(s.alter_replica_dir("m", 0, "/no/such/dir"), Err(57)); // LOG_DIR_NOT_FOUND
+    assert_eq!(s.alter_replica_dir("nope", 0, b.to_str().unwrap()), Err(9)); // REPLICA_NOT_AVAILABLE
+    s.alter_replica_dir("m", 0, b.to_str().unwrap()).unwrap();
+    let mut n = 60;
+    let t0 = std::time::Instant::now();
+    while dir_of(&s, "m", 0) != 1 {
+        match put(&s, "m", 0, 1).await {
+            Err(UNKNOWN_TOPIC_OR_PARTITION) => {} // the old log, swapped out meanwhile: retriable
+            r => {
+                assert_eq!(r, Ok(n), "appends go on during the move");
+                n += 1;
+            }
+        }
+        assert!(t0.elapsed() < Duration::from_secs(30), "the move never finished");
+    }
+    for _ in 0..5 {
+        assert_eq!(put(&s, "m", 0, 2).await, Ok(n));
+        n += 1;
+    }
+    let info = s.describe_dirs();
+    assert!(info[0].parts.is_empty() && info[1].parts.iter().any(|x| x.0 == "m" && !x.3));
+    assert!(b.join("m-0").is_dir() && !a.join("m-0").exists() && !a.join("m-0.delete").exists());
+    let read = |s: &Store| {
+        let p = s.partition("m", 0).unwrap();
+        let (mut at, mut got) = (0, 0);
+        loop {
+            let (_, data) = p.read(at, 1 << 20, true).unwrap();
+            if data.is_empty() {
+                return got;
+            }
+            let mut i = 0;
+            while i < data.len() {
+                at = i64_at(&data, i) + i32_at(&data, i + 23) as i64 + 1;
+                got += 1;
+                i += 12 + i32_at(&data, i + 8) as usize;
+            }
+        }
+    };
+    assert_eq!(read(&s), n);
+    drop(s);
+    let s = Store::open_with(&both, false).unwrap();
+    assert_eq!((dir_of(&s, "m", 0), read(&s)), (1, n));
+    drop(s);
+    // Crashed after renaming the old copy away but before the new one was in place.
+    fs::rename(b.join("m-0"), a.join("m-0.delete")).unwrap();
+    fs::create_dir(b.join("m-0.move")).unwrap();
+    let s = Store::open_with(&both, false).unwrap();
+    assert_eq!((dir_of(&s, "m", 0), read(&s)), (0, n));
+    assert!(!b.join("m-0.move").exists());
+    drop(s);
+    fs::remove_dir_all(&root).unwrap();
+}
+
+/// An fsync failure in a data dir other than the first takes that dir offline instead of
+/// exiting (LogDirFailureChannel, ReplicaManager.handleLogDirFailure): the produce is not acked,
+/// every partition in the dir refuses work, the other dir keeps serving.
+#[test]
+fn fsync_failure_in_extra_dir_takes_only_that_dir_offline() {
+    let dir = tmpdir("dirs-fsync");
+    let out = run_child("data::tests::child_extra_dir_fsync_failure", &dir, "true");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(out.status.success(), "child failed: {stdout}\n{}", String::from_utf8_lossy(&out.stderr));
+    assert!(stdout.contains("DIR OFFLINE OK"), "{stdout}");
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+#[ignore = "child process of fsync_failure_in_extra_dir_takes_only_that_dir_offline"]
+async fn child_extra_dir_fsync_failure() {
+    let Some(dir) = child_mode("data::tests::child_extra_dir_fsync_failure") else { return };
+    let s = Store::open_with(&[dir.join("a"), dir.join("b")], false).unwrap();
+    s.create_topic("f", 4).unwrap();
+    assert_eq!((0..4).map(|p| dir_of(&s, "f", p)).collect::<Vec<_>>(), [0, 1, 0, 1]);
+    for p in 0..4 {
+        put(&s, "f", p, 1).await.unwrap();
+    }
+    FAIL_FSYNC.store(true, std::sync::atomic::Ordering::Relaxed);
+    assert_eq!(put(&s, "f", 1, 2).await, Err(KAFKA_STORAGE_ERROR), "never acked");
+    FAIL_FSYNC.store(false, std::sync::atomic::Ordering::Relaxed);
+    assert!(s.dirs()[1].failed());
+    for _ in 0..50 {
+        if s.partition("f", 3).unwrap().log.lock().unwrap().offline {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(put(&s, "f", 3, 2).await, Err(KAFKA_STORAGE_ERROR), "the whole dir is offline");
+    assert_eq!(put(&s, "f", 0, 2).await, Ok(1), "the first dir serves");
+    assert_eq!(s.alter_replica_dir("f", 0, dir.join("b").to_str().unwrap()), Err(KAFKA_STORAGE_ERROR));
+    let described = s.describe_dirs();
+    assert!(described[0].online && !described[1].online);
+    println!("DIR OFFLINE OK");
 }
