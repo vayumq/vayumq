@@ -43,7 +43,8 @@ pub const NO_LEADER: i32 = -1;
 /// and rack-aware replica placement (`RACK`). Level 6: maintenance and cancellable drains.
 /// Level 7: recovering from permanently lost brokers (`Recover`). Level 8 (0.6): the topic configs
 /// in `LEVEL_8_CONFIGS` (0.5 refuses them, so it would not create such a topic). Level 9 (0.7): the
-/// quota keys in `quota::NEW_KEYS` (0.6 would keep them but not enforce them) and delegation tokens.
+/// quota keys in `quota::NEW_KEYS` (0.6 would keep them but not enforce them), delegation tokens
+/// and replicas offline on a failed data dir (`ReplicaDirs`).
 pub const LEVEL: u32 = 9;
 const OPERATIONS_LEVEL: u32 = 6;
 const RECOVER_LEVEL: u32 = 7;
@@ -200,6 +201,11 @@ pub struct Part {
     pub adding: Vec<i32>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub removing: Vec<i32>,
+    /// Level 9: replicas whose log is on a failed or missing data dir of their broker (KIP-858:
+    /// a replica in a directory its broker does not report online is offline). Neither leader
+    /// nor joining the ISR until the broker reports the log back (`Cmd::ReplicaDirs`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub offline: Vec<i32>,
 }
 
 impl Part {
@@ -355,6 +361,15 @@ pub enum Cmd {
     AlterTokens {
         change: crate::auth::token::Change,
     },
+    /// Level 9: `node`'s logs of these partitions are on a failed or missing data dir
+    /// (`offline`), or back (`online`). Kafka's broker heartbeat with OfflineLogDirs
+    /// (ReplicationControlManager.handleDirectoriesOffline): out of the ISR (unless the last
+    /// member) and leadership moves; back, it is a follower that rejoins once caught up.
+    ReplicaDirs {
+        node: i32,
+        offline: Vec<(String, i32)>,
+        online: Vec<(String, i32)>,
+    },
 }
 
 impl Cmd {
@@ -369,7 +384,7 @@ impl Cmd {
                 LEVEL_8
             }
             Cmd::AlterQuotas { ops } if new_quota_key(ops).is_some() => LEVEL_9,
-            Cmd::AlterTokens { .. } => LEVEL_9,
+            Cmd::AlterTokens { .. } | Cmd::ReplicaDirs { .. } => LEVEL_9,
             Cmd::Reassign { drain: Some(_), .. } | Cmd::SetDrain { .. } | Cmd::Maintenance { .. } => OPERATIONS_LEVEL,
             Cmd::Reassign { .. }
             | Cmd::Elect { .. }
@@ -549,6 +564,27 @@ impl Meta {
                 self.settle_all(|_| {});
                 Ok(())
             }
+            Cmd::ReplicaDirs { node, offline, online } => {
+                let live: BTreeSet<i32> = self.eligible().into_iter().collect();
+                for ((topic, i), down) in offline.iter().map(|x| (x, true)).chain(online.iter().map(|x| (x, false))) {
+                    let Ok(p) = Self::part_mut(&mut self.topics, topic, *i) else { continue };
+                    if !p.replicas.contains(node) || p.offline.contains(node) == down {
+                        continue;
+                    }
+                    let before = p.clone();
+                    if down {
+                        p.offline.push(*node);
+                        if p.isr.len() > 1 {
+                            p.isr.retain(|r| r != node);
+                        }
+                    } else {
+                        p.offline.retain(|r| r != node);
+                    }
+                    settle(p, &before, &live, Election::Online);
+                    self.isr_changes.record(&before, p);
+                }
+                Ok(())
+            }
             Cmd::Fence { node } => {
                 let Some(b) = self.brokers.get_mut(node) else { return Ok(()) };
                 b.fenced = true;
@@ -634,6 +670,9 @@ impl Meta {
                 }
                 if let Some(r) = isr.iter().find(|r| !p.isr.contains(r) && fenced.contains(r)) {
                     return err(INELIGIBLE_REPLICA, format!("broker {r} is fenced"));
+                }
+                if let Some(r) = isr.iter().find(|r| !p.isr.contains(r) && p.offline.contains(r)) {
+                    return err(INELIGIBLE_REPLICA, format!("broker {r}'s log is on an offline data dir"));
                 }
                 let before = p.clone();
                 p.isr = isr.clone();
@@ -1052,6 +1091,7 @@ impl Meta {
                     epoch: 0,
                     adding: vec![],
                     removing: vec![],
+                    offline: vec![],
                 }
             })
             .collect())
@@ -1081,7 +1121,16 @@ impl Meta {
                         ),
                     ));
                 };
-                Ok(Part { replicas: replicas.clone(), leader, leader_epoch: 0, isr, epoch: 0, adding: vec![], removing: vec![] })
+                Ok(Part {
+                    replicas: replicas.clone(),
+                    leader,
+                    leader_epoch: 0,
+                    isr,
+                    epoch: 0,
+                    adding: vec![],
+                    removing: vec![],
+                    offline: vec![],
+                })
             })
             .collect()
     }
@@ -1100,7 +1149,9 @@ fn settle(p: &mut Part, before: &Part, live: &BTreeSet<i32>, election: Election)
         p.adding.clear();
         p.removing.clear();
     }
-    let valid = |r: &i32| p.isr.contains(r) && live.contains(r);
+    p.offline.retain(|r| p.replicas.contains(r));
+    let online = |r: &i32| live.contains(r) && !p.offline.contains(r);
+    let valid = |r: &i32| p.isr.contains(r) && online(r);
     let elected = match election {
         Election::Preferred if valid(&p.replicas[0]) => Some(p.replicas[0]),
         _ if valid(&p.leader) => Some(p.leader),
@@ -1108,7 +1159,7 @@ fn settle(p: &mut Part, before: &Part, live: &BTreeSet<i32>, election: Election)
     };
     p.leader = match elected {
         Some(l) => l,
-        None if election == Election::Unclean => match p.replicas.iter().copied().find(|r| live.contains(r)) {
+        None if election == Election::Unclean => match p.replicas.iter().copied().find(|r| online(r)) {
             Some(l) => {
                 tracing::warn!("unclean leader election: {l} leads without the ISR's data");
                 p.isr = vec![l];
@@ -1661,6 +1712,64 @@ mod tests {
         m.apply(&add(vec![vec![1, 2], vec![3, 1]])).unwrap();
         let t = &m.topics["t"];
         assert_eq!((t.parts.len(), t.parts[4].replicas.clone(), t.parts[4].leader), (5, vec![3, 1], 1));
+    }
+
+    /// ReplicationControlManagerTest.testHandleDirectoriesOffline: a replica on a failed data dir
+    /// leaves the ISR (unless the last member) and leadership moves; it can neither lead nor
+    /// rejoin until its broker reports the log back. Level 9 only.
+    #[test]
+    fn replica_dirs_offline_and_back() {
+        let mut m = cluster(3);
+        create(&mut m, "t", 1, 3).unwrap();
+        let p0 = part(&m, "t", 0);
+        let [a, b, c] = [p0.replicas[0], p0.replicas[1], p0.replicas[2]];
+        let dirs = |node, off: bool| Cmd::ReplicaDirs {
+            node,
+            offline: if off { vec![("t".into(), 0)] } else { vec![] },
+            online: if off { vec![] } else { vec![("t".into(), 0)] },
+        };
+        m.version = 8;
+        assert_eq!(code(m.apply(&dirs(a, true))), UNSUPPORTED_VERSION, "needs level 9");
+        m.version = LEVEL;
+        m.apply(&dirs(a, true)).unwrap();
+        let p = part(&m, "t", 0);
+        assert_eq!((p.leader, p.leader_epoch, p.isr.clone(), p.offline.clone()), (b, 1, vec![b, c], vec![a]));
+        let rejoin = Cmd::AlterIsr {
+            topic: "t".into(),
+            partition: 0,
+            leader: b,
+            leader_epoch: 1,
+            epoch: p.epoch,
+            isr: vec![a, b, c],
+        };
+        assert_eq!(code(m.apply(&rejoin)), INELIGIBLE_REPLICA);
+        // Back: a follower out of the ISR, which it may join again.
+        m.apply(&dirs(a, false)).unwrap();
+        let p = part(&m, "t", 0);
+        assert_eq!((p.leader, p.offline.clone()), (b, vec![]));
+        m.apply(&Cmd::AlterIsr {
+            topic: "t".into(),
+            partition: 0,
+            leader: b,
+            leader_epoch: 1,
+            epoch: p.epoch,
+            isr: vec![a, b, c],
+        })
+        .unwrap();
+        // The last ISR member: leaderless but kept in the ISR; reported back, it leads again.
+        m.apply(&Cmd::Fence { node: a }).unwrap();
+        m.apply(&Cmd::Fence { node: c }).unwrap();
+        m.apply(&dirs(b, true)).unwrap();
+        let p = part(&m, "t", 0);
+        assert_eq!((p.leader, p.isr.clone(), p.offline.clone()), (NO_LEADER, vec![b], vec![b]));
+        m.apply(&dirs(b, false)).unwrap();
+        assert_eq!(part(&m, "t", 0).leader, b);
+        // Old JSON without the field reads fine.
+        m.apply(&dirs(b, true)).unwrap();
+        let mut old = serde_json::to_value(part(&m, "t", 0)).unwrap();
+        assert_eq!(old["offline"], serde_json::json!([b]));
+        old.as_object_mut().unwrap().remove("offline");
+        assert!(serde_json::from_value::<Part>(old).unwrap().offline.is_empty());
     }
 
     /// ReplicationControlManagerTest.testHandleBrokerFenced / PartitionChangeBuilderTest.testElectLeader:

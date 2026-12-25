@@ -1434,8 +1434,12 @@ fn topic_metadata(b: &Broker, t: &data::TopicInfo, cm: Option<&cluster::Meta>) -
             .enumerate()
             .map(|(i, p)| {
                 let ids = |v: &[i32]| v.iter().map(|r| BrokerId(*r)).collect::<Vec<_>>();
-                let offline: Vec<i32> =
-                    p.replicas.iter().copied().filter(|r| m.brokers.get(r).is_none_or(|b| b.fenced)).collect();
+                let offline: Vec<i32> = p
+                    .replicas
+                    .iter()
+                    .copied()
+                    .filter(|r| m.brokers.get(r).is_none_or(|b| b.fenced) || p.offline.contains(r))
+                    .collect();
                 MetadataResponsePartition::default()
                     .with_error_code(if p.leader == cluster::NO_LEADER { LEADER_NOT_AVAILABLE } else { 0 })
                     .with_partition_index(i as i32)

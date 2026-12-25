@@ -10,8 +10,9 @@
 //! - consumers only see offsets below `hw`, and `hw` only moves after an fsync covering them
 //!   (on a replicated partition: on every in-sync replica, see `replica.rs`); so nothing a client
 //!   ever saw can be lost in a crash.
-//! - an fsync failure exits the process before any reply (`fatal`); a failed write takes the
-//!   partition offline until restart (`Log::offline`).
+//! - an fsync failure exits the process before any reply (`fatal`), or, in a data dir other than
+//!   the first, takes that dir offline (`Partition::io_failed`); a failed write takes the
+//!   partition offline until restart (`Log::offline`). Nothing that failed is acknowledged.
 //! - `segs` is never empty; the last segment is the active one.
 
 use super::*;
@@ -56,6 +57,9 @@ pub(super) struct Log {
     /// A log write failed (disk full, I/O error): refuse appends until restart, as Kafka takes
     /// the log dir offline (LogDirFailureChannel) instead of retrying on a disk in an unknown state.
     pub(super) offline: bool,
+    /// No log here: its data dir was offline or lacked it at startup (`Partition::missing`).
+    /// Nothing is read or written, so no offset is ever served from an empty stand-in.
+    pub(super) missing: bool,
     /// Zero-copy fetches may still be sending bytes below this offset from segment files they
     /// hold open. A truncation below it gives the cut segment a new file (`truncate_to`).
     pub(super) zero_copy_to: i64,
@@ -109,12 +113,11 @@ impl Log {
     }
 
     /// Record a batch appended to the active segment at `pos`: index and producer state.
-    pub(super) fn track(&mut self, h: &Header, base: i64, pos: u64) {
-        if let Err(e) = self.active_mut().track(h, base, pos) {
-            fatal("index write", e);
-        }
+    pub(super) fn track(&mut self, h: &Header, base: i64, pos: u64) -> io::Result<()> {
+        self.active_mut().track(h, base, pos)?;
         self.next = base + h.last_delta as i64 + 1;
         self.track_producer(h, base);
+        Ok(())
     }
 
     /// Kafka's LogSegment.shouldRoll: segment full, too old (by first batch timestamp), or offsets
@@ -210,9 +213,97 @@ pub(super) struct Partition {
     /// Set with `--durability-log journal`: batches appended with fsync before ack also go to the
     /// node journal, and its fsync is what makes them durable.
     pub(super) journal: Option<JournalRef>,
+    /// The data dir holding this partition (`Store::open_with`).
+    pub(super) log_dir: Arc<LogDir>,
+    /// Being copied to another data dir (dirs.rs): compaction leaves it alone meanwhile, as
+    /// Kafka pauses cleaning for a log with a future log (LogManager.abortAndPauseCleaning).
+    pub(super) moving: std::sync::atomic::AtomicBool,
 }
 
 impl Partition {
+    /// A stand-in for a partition whose log is not here: its data dir is offline, or it is in
+    /// none of the dirs (Kafka's HostedPartition.Offline). Refuses everything with
+    /// KAFKA_STORAGE_ERROR and touches no file; `dir` is where it would be.
+    pub(super) fn missing(dir: &Path, cfg: LogConfig, log_dir: Arc<LogDir>) -> io::Result<Partition> {
+        let null = || File::open("/dev/null").map(Arc::new);
+        let seg = Segment {
+            base: 0,
+            log: null()?,
+            index: null()?,
+            timeindex: null()?,
+            size: 0,
+            index_len: 0,
+            timeindex_len: 0,
+            max_ts: -1,
+            max_ts_off: -1,
+            last_index: (0, 0),
+            last_ts: -1,
+            since: 0,
+            first_ts: -1,
+            created: now_ms(),
+        };
+        let log = Log {
+            cfg,
+            segs: vec![seg],
+            next: 0,
+            start: 0,
+            durable: 0,
+            synced: 0,
+            flush_pending: false,
+            hw: 0,
+            repl: None,
+            epochs: vec![],
+            producers: HashMap::new(),
+            txns: BTreeMap::new(),
+            aborted: vec![],
+            verifying: HashMap::new(),
+            deleted: false,
+            offline: true,
+            missing: true,
+            zero_copy_to: 0,
+            truncations: 0,
+            generation: 0,
+            journaled: 0,
+            skipped: 0,
+        };
+        Ok(Partition {
+            dir: dir.to_path_buf(),
+            log: Mutex::new(log),
+            sync: tokio::sync::Mutex::new(()),
+            ckpt: Mutex::new((i64::MAX, i64::MAX, i64::MAX)),
+            rates: Default::default(),
+            hw_moved: Notify::new(),
+            readable: Notify::new(),
+            uncleanable: Default::default(),
+            journal: None,
+            log_dir,
+            moving: Default::default(),
+        })
+    }
+
+    /// An I/O error on this partition's files. In the first data dir (which also holds the
+    /// metadata) the process exits, as before; in another, that dir goes offline with every
+    /// partition in it (LogDirFailureChannel, ReplicaManager.handleLogDirFailure) and this one
+    /// refuses work at once. The caller then answers with an error, never an ack.
+    pub(super) fn io_failed(&self, log: &mut Log, what: &str, e: &io::Error) {
+        if !self.log_dir.fail(what, e) {
+            fatal(what, io::Error::new(e.kind(), e.to_string()));
+        }
+        log.offline = true;
+        self.hw_changed();
+    }
+
+    /// The write at the active segment's end failed: cut it back so no partial batch stays, and
+    /// take the partition (in the first dir) or the whole dir (in another) offline.
+    pub(super) fn write_failed(&self, log: &mut Log, pos: u64, e: &io::Error) {
+        tracing::error!("{}: append failed: {e}; partition is offline until restart", self.dir.display());
+        if let Err(e) = log.active().log.set_len(pos) {
+            self.io_failed(log, "truncate after failed append", &e);
+        }
+        log.offline = true;
+        self.log_dir.fail("append", e);
+        self.hw_changed();
+    }
     /// Loads the segments: those before the checkpoint as-is, the rest re-scanned with CRC checks
     /// from the checkpoint position (Kafka's LogLoader.recoverLog). A torn or corrupt tail is
     /// truncated and any later segments deleted.
@@ -271,6 +362,7 @@ impl Partition {
             verifying: HashMap::new(),
             deleted: false,
             offline: false,
+            missing: false,
             zero_copy_to: 0,
             truncations: 0,
             generation: journal::load_generation(dir),
@@ -353,7 +445,7 @@ impl Partition {
                 if bad || last - b > i32::MAX as i64 {
                     break;
                 }
-                log.track(&h, base, pos);
+                log.track(&h, base, pos)?;
                 pos += len;
             }
             scanned += pos - from_pos;
@@ -391,6 +483,8 @@ impl Partition {
             readable: Notify::new(),
             uncleanable: Default::default(),
             journal: None,
+            log_dir: Arc::new(LogDir::new(dir.parent().unwrap_or(dir).to_path_buf(), 0)),
+            moving: Default::default(),
         };
         let log = p.log.lock().unwrap();
         match ckpt_key {
@@ -453,16 +547,26 @@ impl Partition {
     pub(super) fn checkpoint(&self) -> io::Result<()> {
         let Some((key, bytes, seg)) = self.capture_checkpoint() else { return Ok(()) };
         if let Err(e) = seg.sync() {
-            fatal("fsync", e);
+            self.io_failed(&mut self.log.lock().unwrap(), "fsync", &e);
+            return Err(io::Error::other("fsync failed"));
         }
-        self.write_checkpoint(key, &bytes)
+        let res = self.write_checkpoint(key, &bytes);
+        // Outside the first dir a failed checkpoint takes the dir offline, as Kafka's
+        // checkpointLogRecoveryOffsetsInDir sends it to the LogDirFailureChannel.
+        if let Err(e) = &res
+            && self.log_dir.fail("checkpoint", e)
+        {
+            self.log.lock().unwrap().offline = true;
+            self.hw_changed();
+        }
+        res
     }
 
     /// What `checkpoint` writes, taken under the log lock; None if nothing is new.
     pub(super) fn capture_checkpoint(&self) -> Option<((i64, i64, i64), Vec<u8>, Segment)> {
         let log = self.log.lock().unwrap();
         let (truncations, last, _) = *self.ckpt.lock().unwrap();
-        if log.deleted || log.next <= last {
+        if log.deleted || log.missing || log.next <= last {
             return None;
         }
         Some(((truncations, log.next, log.active().base), encode_checkpoint(&log), log.active().clone()))
@@ -504,7 +608,8 @@ impl Partition {
             if n == log.segs.len() {
                 // Everything expired: roll so a (new, empty) active segment remains, as Kafka does.
                 if let Err(e) = self.roll(&mut log) {
-                    fatal("roll", e);
+                    self.io_failed(&mut log, "roll", &e);
+                    return Ok(0);
                 }
             }
             let doomed: Vec<Segment> = log.segs.drain(..n).collect();
@@ -681,19 +786,19 @@ impl Partition {
         if log.should_roll(buf.len(), h.max_ts, base + h.last_delta as i64)
             && let Err(e) = self.roll(log)
         {
-            fatal("segment roll", e);
+            self.io_failed(log, "segment roll", &e);
+            return Err(KAFKA_STORAGE_ERROR);
         }
         let seg = log.active();
         let start = seg.size;
         if let Err(e) = seg.log.write_all_at(&buf, start) {
-            tracing::error!("{}: append failed: {e}; partition is offline until restart", self.dir.display());
-            if let Err(e) = seg.log.set_len(start) {
-                fatal("truncate after failed append", e);
-            }
-            log.offline = true;
+            self.write_failed(log, start, &e);
             return Err(KAFKA_STORAGE_ERROR);
         }
-        log.track(h, base, start);
+        if let Err(e) = log.track(h, base, start) {
+            self.io_failed(log, "index write", &e);
+            return Err(KAFKA_STORAGE_ERROR);
+        }
         self.journal(log, &buf, if epoch.is_some() { journal::WITH_EPOCH } else { journal::PLAIN });
         Ok(base)
     }
@@ -746,7 +851,8 @@ impl Partition {
     /// that means fsynced here (in the node journal with `--durability-log journal`). With
     /// flush.messages above 1 it only means written: the fsync follows after flush.messages
     /// records or flush.ms, whichever comes first.
-    pub(super) async fn make_durable(self: Arc<Self>, target: i64) {
+    /// Returns false if the partition went offline (a write or fsync failed): no ack then.
+    pub(super) async fn make_durable(self: Arc<Self>, target: i64) -> bool {
         // No batch that skipped the journal waits for a segment fsync (`Partition::journal`).
         let mut by_journal = false;
         let flush_now = {
@@ -772,13 +878,14 @@ impl Partition {
         };
         match flush_now {
             // A flush in progress picks up the backlog on its next round.
-            Some(true) if self.sync.try_lock().is_ok() => drop(tokio::spawn(self.flush(i64::MAX))),
+            Some(true) if self.sync.try_lock().is_ok() => drop(tokio::spawn(self.clone().flush(i64::MAX))),
             Some(_) => {}
             None => match &self.journal {
                 Some(j) if by_journal => self.journal_durable(j, target).await,
-                _ => self.flush(target).await,
+                _ => self.clone().flush(target).await,
             },
         }
+        !self.log.lock().unwrap().offline
     }
 
     /// Waits for the journal fsync covering everything below `target`: it was all journaled up
@@ -817,7 +924,8 @@ impl Partition {
         });
         // A panic in the blocking task is no more trustworthy than an fsync error.
         if let Err(e) = synced.await.unwrap_or_else(|e| Err(io::Error::other(e))) {
-            fatal("fsync", e);
+            self.io_failed(&mut self.log.lock().unwrap(), "fsync", &e);
+            return;
         }
         let mut log = self.log.lock().unwrap();
         if log.truncations != truncations {
@@ -925,6 +1033,9 @@ impl Partition {
         loop {
             let (hw, upto, seg, next_base, truncations) = {
                 let log = self.log.lock().unwrap();
+                if log.missing {
+                    return Err(KAFKA_STORAGE_ERROR);
+                }
                 // Past the high watermark but within the log is not an error, just nothing yet
                 // (UnifiedLog.read): a new leader's high watermark can trail what consumers saw.
                 if offset < log.start || offset > log.next {
@@ -1024,7 +1135,7 @@ impl Log {
 
 /// `len` bytes of `file` at `pos`, read into fresh memory that is not zeroed first: zeroing the
 /// buffer took about 15% of the broker's busy time in a fetch-heavy profile.
-fn read_at(file: &File, len: usize, pos: u64) -> io::Result<Vec<u8>> {
+pub(super) fn read_at(file: &File, len: usize, pos: u64) -> io::Result<Vec<u8>> {
     use std::os::fd::AsRawFd;
     let mut buf = Vec::with_capacity(len);
     while buf.len() < len {

@@ -415,6 +415,9 @@ impl Partition {
                 if log.deleted {
                     return UNKNOWN_TOPIC_OR_PARTITION;
                 }
+                if log.offline {
+                    return KAFKA_STORAGE_ERROR; // a write or fsync failed: what we hold may not be durable
+                }
                 match &log.repl {
                     None => return 0,
                     Some(r) if r.role != Role::Leader || r.leader_epoch != epoch => return NOT_LEADER_OR_FOLLOWER,
@@ -588,19 +591,19 @@ impl Partition {
         if log.should_roll(b.len(), h.max_ts, base + h.last_delta as i64)
             && let Err(e) = self.roll(log)
         {
-            fatal("segment roll", e);
+            self.io_failed(log, "segment roll", &e);
+            return Err(e);
         }
         let seg = log.active();
         let pos = seg.size;
         if let Err(e) = seg.log.write_all_at(b, pos) {
-            tracing::error!("{}: replica append failed: {e}; partition is offline until restart", self.dir.display());
-            if let Err(e) = seg.log.set_len(pos) {
-                fatal("truncate after failed append", e);
-            }
-            log.offline = true;
+            self.write_failed(log, pos, &e);
             return Err(e);
         }
-        log.track(h, base, pos);
+        if let Err(e) = log.track(h, base, pos) {
+            self.io_failed(log, "index write", &e);
+            return Err(e);
+        }
         Ok(())
     }
 
@@ -998,7 +1001,7 @@ impl Store {
         timeout: Duration,
     ) -> Result<(i64, i64, Option<i32>), i16> {
         let part = self.partition(topic, p).ok_or(UNKNOWN_TOPIC_OR_PARTITION)?;
-        if super::disk::full() {
+        if part.log_dir.full() {
             return Err(KAFKA_STORAGE_ERROR);
         }
         let fence = |e: Option<i32>| match leader_epoch {
@@ -1029,7 +1032,7 @@ impl Store {
         let Some(part) = usize::try_from(p).ok().and_then(|p| t.parts.get(p)) else {
             return UNKNOWN_TOPIC_OR_PARTITION;
         };
-        if super::disk::full() {
+        if part.log_dir.full() {
             return KAFKA_STORAGE_ERROR;
         }
         match part.append_checked(batch, true, None, expect_next, replay, fence) {
@@ -1048,7 +1051,7 @@ impl Store {
         self.wake(&part);
         // Like Produce, finish the fsync even if the caller is cancelled after the append.
         // Otherwise the log end can stay ahead of the high watermark and fence all retries.
-        if tokio::spawn(part.clone().make_durable(target)).await.is_err() {
+        if !tokio::spawn(part.clone().make_durable(target)).await.unwrap_or(false) {
             return KAFKA_STORAGE_ERROR;
         }
         match epoch {

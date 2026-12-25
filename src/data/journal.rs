@@ -292,7 +292,7 @@ pub(super) fn replay(dir: &Path, topics: &HashMap<String, Arc<Topic>>) -> io::Re
         .values()
         .flat_map(|t| t.parts.iter().enumerate().map(move |(i, p)| ((t.info.id, i as i32), p)))
         .collect();
-    let (mut touched, mut broken) = (HashSet::new(), HashSet::new());
+    let (mut touched, mut broken, mut keep) = (HashSet::new(), HashSet::new(), false);
     let (mut records, mut replayed) = (0u64, 0u64);
     for (_, path) in &files {
         let buf = fs::read(path)?;
@@ -304,6 +304,10 @@ pub(super) fn replay(dir: &Path, topics: &HashMap<String, Arc<Topic>>) -> io::Re
             records += 1;
             let key = (r.topic, r.partition);
             let Some(p) = parts.get(&key) else { continue }; // deleted topic, or an older one of the same name
+            if p.log.lock().unwrap().missing {
+                keep = true; // its data dir is offline: replay again once it is back
+                continue;
+            }
             if broken.contains(&key) {
                 continue;
             }
@@ -324,6 +328,10 @@ pub(super) fn replay(dir: &Path, topics: &HashMap<String, Arc<Topic>>) -> io::Re
         parts[key].finish_replay()?;
     }
     tracing::info!("journal: {records} records, {replayed} replayed into {} partitions", touched.len());
+    if keep {
+        tracing::warn!("journal: kept for partitions in an offline data dir");
+        return Ok(last + 1);
+    }
     // Every partition is durable now: recovery fsynced what it scanned, finish_replay the rest.
     for (_, path) in &files {
         fs::remove_file(path)?;

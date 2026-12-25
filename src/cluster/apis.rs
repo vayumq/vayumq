@@ -53,11 +53,9 @@ pub(super) const RECOVER_TAG: i32 = 0x56415956;
 
 const UNKNOWN_TOPIC_OR_PARTITION: i16 = 3;
 const LEADER_NOT_AVAILABLE: i16 = 5;
-const NOT_LEADER_OR_FOLLOWER: i16 = 6;
 const INVALID_TOPIC_EXCEPTION: i16 = 17;
 const INVALID_REQUEST: i16 = 42;
 const KAFKA_STORAGE_ERROR: i16 = 56;
-const LOG_DIR_NOT_FOUND: i16 = 57;
 const ELECTION_NOT_NEEDED: i16 = 84;
 /// The metadata "topic" DescribeQuorum reports on (Kafka's __cluster_metadata).
 const METADATA_TOPIC: &str = "__cluster_metadata";
@@ -439,8 +437,12 @@ pub fn describe_topic_partitions(
                     .with_last_known_elr(Some(vec![]));
                 match meta.as_ref().and_then(|m| Some((m, m.topics.get(&name)?.parts.get(i as usize)?))) {
                     Some((m, cp)) => {
-                        let offline: Vec<i32> =
-                            cp.replicas.iter().copied().filter(|r| m.brokers.get(r).is_none_or(|b| b.fenced)).collect();
+                        let offline: Vec<i32> = cp
+                            .replicas
+                            .iter()
+                            .copied()
+                            .filter(|r| m.brokers.get(r).is_none_or(|b| b.fenced) || cp.offline.contains(r))
+                            .collect();
                         p.with_error_code(if cp.leader == NO_LEADER { LEADER_NOT_AVAILABLE } else { 0 })
                             .with_leader_id(BrokerId(cp.leader))
                             .with_leader_epoch(cp.leader_epoch)
@@ -472,10 +474,10 @@ pub fn describe_topic_partitions(
     Ok(resp)
 }
 
-/// DescribeLogDirs (KafkaApis.handleDescribeLogDirsRequest, ReplicaManager.describeLogDirs): the
-/// one data dir, with the requested partitions (null = all) that have a log here. Kafka tools ask
-/// for it before a reassignment (kafka-reassign-partitions.sh) and for disk usage.
-// Limit: one log dir per broker, so no future (moving) logs and offset_lag is always 0.
+/// DescribeLogDirs (KafkaApis.handleDescribeLogDirsRequest, ReplicaManager.describeLogDirs): each
+/// data dir with its size and free space and the requested partitions (null = all) that have a
+/// log there, moves in progress as future logs with their offset lag; an offline dir only with
+/// KAFKA_STORAGE_ERROR. Kafka tools ask for it before a reassignment (kafka-reassign-partitions.sh).
 pub fn describe_log_dirs(b: &Broker, az: &Authz, r: DescribeLogDirsRequest) -> DescribeLogDirsResponse {
     use kafka_protocol::messages::describe_log_dirs_response::{
         DescribeLogDirsPartition, DescribeLogDirsResult, DescribeLogDirsTopic,
@@ -483,59 +485,52 @@ pub fn describe_log_dirs(b: &Broker, az: &Authz, r: DescribeLogDirsRequest) -> D
     if !az.cluster(acl::DESCRIBE) {
         return DescribeLogDirsResponse::default().with_error_code(auth::CLUSTER_AUTHORIZATION_FAILED);
     }
-    let dir = b.store.dir();
     let wanted = |t: &str, p: i32| {
         r.topics.as_ref().is_none_or(|ts| ts.iter().any(|x| x.topic.as_str() == t && x.partitions.contains(&p)))
     };
-    let mut topics = vec![];
-    for t in b.store.topics() {
-        let Some(stats) = b.store.partition_stats(&t.name) else { continue };
-        let parts: Vec<_> = (0..)
-            .zip(stats)
-            .filter(|(p, _)| wanted(&t.name, *p) && dir.join(format!("{}-{p}", t.name)).is_dir())
-            .map(|(p, st)| {
-                DescribeLogDirsPartition::default()
-                    .with_partition_index(p)
-                    .with_partition_size(st.bytes as i64)
-                    .with_offset_lag(0) // no future (moving) logs: one dir per broker
-            })
-            .collect();
-        if !parts.is_empty() {
-            topics.push(DescribeLogDirsTopic::default().with_name(TopicName(s(&t.name))).with_partitions(parts));
+    let mut results = vec![];
+    for d in b.store.describe_dirs() {
+        let path = std::fs::canonicalize(&d.path).unwrap_or_else(|_| d.path.clone());
+        let res = DescribeLogDirsResult::default().with_log_dir(s(path.to_string_lossy()));
+        let space = if d.online { crate::data::disk::space(&d.path).ok() } else { None };
+        let Some((total, usable)) = space else {
+            results.push(res.with_error_code(KAFKA_STORAGE_ERROR));
+            continue;
+        };
+        let mut topics: Vec<DescribeLogDirsTopic> = vec![];
+        for (name, p, bytes, future, lag) in d.parts.into_iter().filter(|x| wanted(&x.0, x.1)) {
+            let part = DescribeLogDirsPartition::default()
+                .with_partition_index(p)
+                .with_partition_size(bytes as i64)
+                .with_offset_lag(lag)
+                .with_is_future_key(future);
+            match topics.iter_mut().find(|t| t.name.as_str() == name) {
+                Some(t) => t.partitions.push(part),
+                None => topics
+                    .push(DescribeLogDirsTopic::default().with_name(TopicName(s(name))).with_partitions(vec![part])),
+            }
         }
+        results.push(res.with_topics(topics).with_total_bytes(total as i64).with_usable_bytes(usable as i64));
     }
-    let path = std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
-    let res = DescribeLogDirsResult::default().with_log_dir(s(path.to_string_lossy()));
-    let res = match crate::data::disk::space(dir) {
-        Ok((total, usable)) => res.with_topics(topics).with_total_bytes(total as i64).with_usable_bytes(usable as i64),
-        Err(_) => res.with_error_code(KAFKA_STORAGE_ERROR),
-    };
-    DescribeLogDirsResponse::default().with_results(vec![res])
+    DescribeLogDirsResponse::default().with_results(results)
 }
 
 /// AlterReplicaLogDirs (KafkaApis.handleAlterReplicaLogDirsRequest, ReplicaManager.alterReplicaLogDirs):
-/// a broker has one log dir, so the only valid destination is that dir and nothing moves. Another
-/// path is not a configured log dir (LOG_DIR_NOT_FOUND, LogManager.isLogDirOnline); a partition
-/// without a replica here is NOT_LEADER_OR_FOLLOWER, as in Kafka.
+/// moves each partition's log to the given data dir of this broker while it keeps serving
+/// (data/dirs.rs). A path that is not a data dir is LOG_DIR_NOT_FOUND (LogManager.isLogDirOnline),
+/// an offline one KAFKA_STORAGE_ERROR, a partition without a log here REPLICA_NOT_AVAILABLE.
 pub fn alter_replica_log_dirs(b: &Broker, az: &Authz, r: AlterReplicaLogDirsRequest) -> AlterReplicaLogDirsResponse {
     use kafka_protocol::messages::alter_replica_log_dirs_response::{
         AlterReplicaLogDirPartitionResult, AlterReplicaLogDirTopicResult,
     };
-    let dir = b.store.dir();
-    let ours = std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
     let mut results: Vec<AlterReplicaLogDirTopicResult> = vec![];
     for d in r.dirs {
-        let same = std::fs::canonicalize(d.path.as_str()).is_ok_and(|p| p == ours);
         for t in d.topics {
             let parts = t.partitions.iter().map(|&p| {
                 let code = if !az.cluster(acl::ALTER) {
                     auth::CLUSTER_AUTHORIZATION_FAILED
-                } else if !same {
-                    LOG_DIR_NOT_FOUND
-                } else if dir.join(format!("{}-{p}", t.name.as_str())).is_dir() {
-                    0
                 } else {
-                    NOT_LEADER_OR_FOLLOWER
+                    b.store.alter_replica_dir(t.name.as_str(), p, d.path.as_str()).err().unwrap_or(0)
                 };
                 AlterReplicaLogDirPartitionResult::default().with_partition_index(p).with_error_code(code)
             });

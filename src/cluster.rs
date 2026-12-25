@@ -49,7 +49,7 @@ use openraft::async_runtime::WatchReceiver;
 use tokio::sync::watch;
 use uuid::Uuid;
 
-use crate::data::{ReplicaFetch, ReplicaFetched, ReplicaState, Role, disk};
+use crate::data::{ReplicaFetch, ReplicaFetched, ReplicaState, Role};
 use crate::server::Broker;
 pub use meta::{COORDINATOR_PARTITIONS, Cmd, Election, LEVEL, Meta, NO_LEADER, Reply};
 
@@ -1628,6 +1628,16 @@ pub fn run(b: Arc<Broker>, listener: tokio::net::TcpListener, sec: Arc<crate::au
         }
     });
 
+    // Replicas on a failed or missing data dir go offline in the metadata, so leadership moves.
+    let (b2, c2) = (b.clone(), c.clone());
+    tokio::spawn(async move {
+        let mut warned = HashSet::new();
+        loop {
+            report_replica_dirs(&b2, &c2, &mut warned).await;
+            let _ = tokio::time::timeout(Duration::from_secs(1), crate::data::disk::DIR_FAILED.notified()).await;
+        }
+    });
+
     // Consumer groups: a group's records go to its partition of __consumer_offsets; the leader of
     // each partition loads it and coordinates its groups.
     b.groups.set_sink(sink(&b, OFFSETS_TOPIC));
@@ -2046,6 +2056,57 @@ fn reconcile_topic(
     Ok(())
 }
 
+/// This node's replicas whose log is on a failed or missing data dir are reported offline, and
+/// back once the log serves again (Kafka: OfflineLogDirs in the broker heartbeat,
+/// ReplicationControlManager.handleDirectoriesOffline; AssignReplicasToDirs when it is back). A log
+/// lost with its dir is recreated empty only while no dir is offline (LogManager.createLog) and
+/// another replica holds the data: this node is out of the ISR and the partition has a leader.
+/// As the last ISR member it stays offline: its data may come back with the disk.
+async fn report_replica_dirs(b: &Arc<Broker>, c: &Arc<Cluster>, warned: &mut HashSet<(String, i32)>) {
+    if !c.caught_up() {
+        return;
+    }
+    let m = c.meta();
+    let (mut offline, mut online) = (vec![], vec![]);
+    let cmd_level = Cmd::ReplicaDirs { node: c.me, offline: vec![], online: vec![] }.level();
+    let local: HashMap<(String, i32), bool> =
+        b.store.offline_partitions().into_iter().map(|(t, p, missing)| ((t, p), missing)).collect();
+    for (name, t) in &m.topics {
+        if b.store.topic(name).is_none_or(|l| l.id != t.id) {
+            continue;
+        }
+        for (i, p) in t.parts.iter().enumerate() {
+            let key = (name.clone(), i as i32);
+            let bad = local.get(&key).copied();
+            let safe = !p.isr.contains(&c.me) && p.leader != NO_LEADER && p.offline.contains(&c.me);
+            if bad == Some(true) && !b.store.dir_offline() && (!p.replicas.contains(&c.me) || safe) {
+                match b.store.recreate(name, i as i32) {
+                    Ok(_) => continue,
+                    Err(e) => tracing::error!("cluster: {name}-{i}: recreating its log: {e}"),
+                }
+            }
+            if !p.replicas.contains(&c.me) || m.version < cmd_level {
+                continue;
+            }
+            match (bad, p.offline.contains(&c.me)) {
+                (Some(_), false) => offline.push(key),
+                (None, true) => online.push(key),
+                (Some(true), true) if p.isr == [c.me] && warned.insert(key.clone()) => tracing::error!(
+                    "cluster: {name}-{i}: its log is on no online data dir and this node is its last in-sync replica: it stays offline until the disk is back (or elect another replica: kafka-leader-election.sh --election-type unclean)"
+                ),
+                _ => {}
+            }
+        }
+    }
+    if offline.is_empty() && online.is_empty() {
+        return;
+    }
+    tracing::warn!("cluster: replicas on an offline data dir: {offline:?}; back: {online:?}");
+    if let Err((code, msg)) = c.propose(Cmd::ReplicaDirs { node: c.me, offline, online }).await {
+        tracing::warn!("cluster: reporting data dir state: {msg} ({code}); retrying");
+    }
+}
+
 /// Follower loop for one partition (ReplicaFetcherThread): fetch from the leader at our log
 /// end, truncate when told the logs diverge, append + fsync, take the leader's high watermark.
 /// Ends when this node stops following the partition.
@@ -2056,7 +2117,7 @@ async fn follow(b: Arc<Broker>, c: Arc<Cluster>, topic: String, p: i32, id: Uuid
         let Some((Role::Follower(leader), leader_epoch)) = b.store.replica_role(&topic, p) else { return };
         let Some((offset, last_epoch, log_start)) = b.store.follower_position(&topic, p) else { return };
         let Some(addr) = c.addr_of(leader) else { return };
-        if disk::full() {
+        if b.store.disk_full(&topic, p) {
             pause().await; // never fill the disk mid-segment; fall behind instead
             continue;
         }
