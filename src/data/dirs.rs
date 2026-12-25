@@ -565,6 +565,7 @@ fn swap_in(
     {
         let mut n = new.log.lock().unwrap();
         n.repl = log.repl.take();
+        n.remote = std::mem::take(&mut log.remote);
         // Everything copied is fsynced: on a single node it is all visible.
         n.hw = if n.repl.is_some() { log.hw.min(n.next) } else { n.next };
         n.verifying = std::mem::take(&mut log.verifying);

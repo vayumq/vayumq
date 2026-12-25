@@ -12,6 +12,7 @@
 //!   `config.rs`          topic configs and names (`LogConfig`, `Topic`)
 //!   `validate.rs`        produce validation (`LogValidator`)
 //!   `compact.rs`         log compaction (`LogCleaner`)
+//!   `remote.rs`          tiered storage: copies, remote reads, remote retention (`RemoteLogManager`)
 //!
 //! On-disk layout under the data dir:
 //!   `<topic>.topic`              "uuid\npartitions\n" then "key=value\n" config overrides, written atomically
@@ -24,6 +25,8 @@
 //!   `<topic>-<p>/<base>.timeindex` (max timestamp so far: i64, offset of that batch - base: u32)
 //!   `<topic>-<p>/checkpoint`     recovery point + producer state at it (see `encode_checkpoint`)
 //!   `<topic>-<p>/cleaner-checkpoint` first dirty offset of a compacted partition (see `compact.rs`)
+//!   `<topic>-<p>/<base>.snapshot` tiered topics: producer state at a sealed segment's end (`remote.rs`)
+//!   `<topic>-<p>/remote-log-segments` tiered topics on a single node: the remote segments (`remote.rs`)
 //!   `producer_id`                next producer id to hand out
 //!
 //! Durability: every produce fdatasyncs the partitions it touched before
@@ -63,6 +66,7 @@ pub mod disk;
 mod journal;
 mod partition;
 mod producer_state;
+pub mod remote;
 mod replica;
 mod segment;
 pub mod session;
@@ -73,6 +77,7 @@ use disk::LogDir;
 use journal::{Journal, JournalRef};
 use partition::*;
 use producer_state::*;
+use remote::*;
 use replica::*;
 use segment::*;
 
@@ -90,8 +95,8 @@ pub fn colliding_name<'a>(existing: impl Iterator<Item = &'a String>, name: &str
 }
 
 pub use config::{
-    CLEANUP_POLICY_DOC, KAFKA_TOPIC_CONFIGS, MAX_PARTITIONS_PER_REQUEST, TOPIC_CONFIGS, config_note,
-    unsupported_config, validate_config, validate_topic_name,
+    CLEANUP_POLICY_DOC, KAFKA_TOPIC_CONFIGS, MAX_PARTITIONS_PER_REQUEST, TOPIC_CONFIGS, check_new_topic_configs,
+    config_note, unsupported_config, validate_config, validate_topic_name,
 };
 
 const OFFSET_OUT_OF_RANGE: i16 = 1;
@@ -171,6 +176,8 @@ pub struct Store {
     ineligible: Mutex<Vec<i32>>,
     /// `--durability-log journal`: the node journal (journal.rs).
     journal: Option<Arc<Journal>>,
+    /// `--remote-storage-bucket`: the object store tiered topics copy segments to (remote.rs).
+    pub remote: Option<Arc<Remote>>,
 }
 
 impl Store {
@@ -247,6 +254,7 @@ impl Store {
             cluster_node: Mutex::new(None),
             ineligible: Mutex::new(vec![]),
             journal,
+            remote: None,
         })
     }
 
@@ -404,6 +412,18 @@ impl Store {
         fs::remove_file(self.dir.join(format!("{name}.topic")))?;
         File::open(&self.dir)?.sync_all()?;
         topics.remove(name);
+        if let (Some(remote), true) = (self.remote.clone(), LogConfig::new(&t.configs).remote)
+            && let Ok(rt) = tokio::runtime::Handle::try_current()
+        {
+            // ponytail: best effort; objects of a delete cut short by a crash stay in the bucket
+            let (name, id) = (name.to_string(), t.info.id);
+            rt.spawn(async move {
+                match remote.delete_topic(&name, id).await {
+                    Ok(n) => tracing::info!("{name}: deleted {n} objects from remote storage"),
+                    Err(e) => tracing::warn!("{name}: deleting its objects from remote storage: {e}"),
+                }
+            });
+        }
         for p in t.parts.iter() {
             // Stop in-flight appends and checkpoints from writing into the dir (or a recreated one).
             let missing = {
@@ -841,7 +861,7 @@ pub async fn fetch_with(b: &Broker, req: FetchRequest, zero_copy: bool) -> (Fetc
         for n in &mut woken {
             n.as_mut().enable();
         }
-        let (resp, ranges, bytes, error) = fetch_once(b, &req, zero_copy);
+        let (resp, ranges, bytes, error) = fetch_once(b, &req, zero_copy).await;
         if error || bytes >= req.min_bytes.max(0) as usize || tokio::time::Instant::now() >= deadline {
             return (resp, ranges);
         }
@@ -867,16 +887,26 @@ fn follower_partition(b: &Broker, name: &str, index: i32) -> Result<Arc<Partitio
     topic.parts.get(index as usize).cloned().ok_or(UNKNOWN_TOPIC_OR_PARTITION)
 }
 
-/// One partition's records for a fetch: with `zero_copy`, a stand-in for a file range (pushed to
+/// One partition's records for a fetch: from the remote segment holding `offset` when it is below
+/// the local log (tiered storage), else with `zero_copy` a stand-in for a file range (pushed to
 /// `ranges`), else the bytes.
-#[allow(clippy::type_complexity)]
-fn fetch_part(
+#[allow(clippy::type_complexity, clippy::too_many_arguments)]
+async fn fetch_part(
+    b: &Broker,
+    (topic, index): (&str, i32),
     part: &Partition,
     offset: i64,
     (limit, at_least_one, committed): (usize, bool, bool),
     zero_copy: bool,
     ranges: &mut Vec<FileRange>,
 ) -> Result<(i64, i64, Bytes, Vec<(i64, i64)>), i16> {
+    if offset < part.local_start()
+        && let Some(dir) = b.store.remote_dir(topic, index)
+        && let Some(r) =
+            part.fetch_remote(b.store.remote.as_deref(), &dir, offset, (limit, at_least_one, committed)).await
+    {
+        return r;
+    }
     if !zero_copy {
         return part.fetch(offset, limit, at_least_one, committed);
     }
@@ -897,7 +927,7 @@ fn fetch_part(
     Ok((hw, lso, records, aborted))
 }
 
-fn fetch_once(b: &Broker, req: &FetchRequest, zero_copy: bool) -> (FetchResponse, Vec<FileRange>, usize, bool) {
+async fn fetch_once(b: &Broker, req: &FetchRequest, zero_copy: bool) -> (FetchResponse, Vec<FileRange>, usize, bool) {
     let mut ranges = vec![];
     let mut total = 0usize;
     // An error or a redirect to another replica: answer at once, don't long-poll.
@@ -917,24 +947,34 @@ fn fetch_once(b: &Broker, req: &FetchRequest, zero_copy: bool) -> (FetchResponse
             let limit = remaining.min(p.partition_max_bytes.max(0) as usize);
             let committed = req.isolation_level == 1;
             let mut preferred = None;
+            let topic: &str = &t.topic;
+            let at = (topic, p.partition);
             let result = match client_partition(b, &t.topic, p.partition) {
-                Err(NOT_LEADER_OR_FOLLOWER) if !racks.is_empty() => follower_partition(b, &t.topic, p.partition)
-                    .and_then(|part| {
-                        part.check_follower(p.current_leader_epoch)
-                            .and_then(|_| {
-                                let how = (limit, total == 0, committed);
-                                fetch_part(&part, p.fetch_offset, how, zero_copy, &mut ranges)
-                            })
-                            .map(|r| (r, part.log_start()))
-                    }),
+                Err(NOT_LEADER_OR_FOLLOWER) if !racks.is_empty() => {
+                    match follower_partition(b, &t.topic, p.partition)
+                        .and_then(|part| part.check_follower(p.current_leader_epoch).map(|_| part))
+                    {
+                        Ok(part) => {
+                            let how = (limit, total == 0, committed);
+                            let read = fetch_part(b, at, &part, p.fetch_offset, how, zero_copy, &mut ranges).await;
+                            read.map(|r| (r, part.log_start()))
+                        }
+                        Err(code) => Err(code),
+                    }
+                }
                 Err(code) => Err(code),
-                Ok(part) => part.check_leader(p.current_leader_epoch).and_then(|_| {
-                    // A replica in the consumer's rack: send it there, with no records.
-                    preferred = (!racks.is_empty()).then(|| part.preferred_replica(p.fetch_offset, in_rack)).flatten();
-                    let limit = if preferred.is_some() { 0 } else { limit };
-                    let how = (limit, total == 0 && preferred.is_none(), committed);
-                    fetch_part(&part, p.fetch_offset, how, zero_copy, &mut ranges).map(|r| (r, part.log_start()))
-                }),
+                Ok(part) => match part.check_leader(p.current_leader_epoch) {
+                    Ok(()) => {
+                        // A replica in the consumer's rack: send it there, with no records.
+                        preferred =
+                            (!racks.is_empty()).then(|| part.preferred_replica(p.fetch_offset, in_rack)).flatten();
+                        let limit = if preferred.is_some() { 0 } else { limit };
+                        let how = (limit, total == 0 && preferred.is_none(), committed);
+                        let read = fetch_part(b, at, &part, p.fetch_offset, how, zero_copy, &mut ranges).await;
+                        read.map(|r| (r, part.log_start()))
+                    }
+                    Err(code) => Err(code),
+                },
             };
             if preferred.is_some() {
                 error = true;
@@ -970,41 +1010,58 @@ fn fetch_once(b: &Broker, req: &FetchRequest, zero_copy: bool) -> (FetchResponse
 }
 
 /// ListOffsets: by timestamp, or the special values -1 latest, -2 earliest, -3 max timestamp,
-/// -4 earliest local, -5/-6 tiered storage (none here).
+/// -4 earliest local, -5 latest tiered, -6 earliest pending upload. Timestamps below the local
+/// log are looked up in remote storage first (UnifiedLog.fetchOffsetByTimestamp).
 pub async fn list_offsets(b: &Broker, req: ListOffsetsRequest, version: i16) -> ListOffsetsResponse {
     let committed = req.isolation_level == 1;
-    let topics = req
-        .topics
-        .into_iter()
-        .map(|t| {
-            let parts = t
-                .partitions
-                .iter()
-                .map(|p| {
-                    let r = ListOffsetsPartitionResponse::default().with_partition_index(p.partition_index);
-                    let part = match client_partition(b, &t.name, p.partition_index) {
-                        Ok(part) => part,
-                        Err(code) => return r.with_error_code(code).with_timestamp(-1).with_offset(-1),
-                    };
-                    // Take one snapshot: HW can catch up between choosing the bound and checking it.
-                    let log = part.log.lock().unwrap();
-                    if let Err(code) = log.check_leader(p.current_leader_epoch) {
-                        return r.with_error_code(code).with_timestamp(-1).with_offset(-1);
+    let mut topics = vec![];
+    for t in req.topics {
+        let mut parts = vec![];
+        for p in &t.partitions {
+            let r = ListOffsetsPartitionResponse::default().with_partition_index(p.partition_index);
+            let fail =
+                |r: ListOffsetsPartitionResponse, code| r.with_error_code(code).with_timestamp(-1).with_offset(-1);
+            let part = match client_partition(b, &t.name, p.partition_index) {
+                Ok(part) => part,
+                Err(code) => {
+                    parts.push(fail(r, code));
+                    continue;
+                }
+            };
+            let mut remote = None;
+            if p.timestamp >= 0
+                && part.log.lock().unwrap().cfg.remote
+                && let Some(dir) = b.store.remote_dir(&t.name, p.partition_index)
+            {
+                match part.remote_offset_for_time(b.store.remote.as_deref(), &dir, p.timestamp).await {
+                    Ok(found) => remote = found,
+                    Err(code) => {
+                        parts.push(fail(r, code));
+                        continue;
                     }
-                    let (ts, off) = log.offset_for_isolation(p.timestamp, committed);
-                    let past_bound = p.timestamp == -1 || ((p.timestamp >= 0 || p.timestamp == -3) && off < 0);
-                    if past_bound && log.hw_behind_epoch_start() {
-                        // ReplicaManager: only ListOffsets v5 and newer know OFFSET_NOT_AVAILABLE.
-                        let code = if version >= 5 { OFFSET_NOT_AVAILABLE } else { LEADER_NOT_AVAILABLE };
-                        r.with_error_code(code).with_timestamp(-1).with_offset(-1)
-                    } else {
-                        r.with_timestamp(ts).with_offset(off)
-                    }
-                })
-                .collect();
-            ListOffsetsTopicResponse::default().with_name(t.name).with_partitions(parts)
-        })
-        .collect();
+                }
+            }
+            // Take one snapshot: HW can catch up between choosing the bound and checking it.
+            let log = part.log.lock().unwrap();
+            if let Err(code) = log.check_leader(p.current_leader_epoch) {
+                parts.push(fail(r, code));
+                continue;
+            }
+            let bound = if committed { log.lso() } else { log.hw };
+            let (ts, off) = match remote.filter(|f| f.1 < bound) {
+                Some(found) => found,
+                None => log.offset_for_isolation(p.timestamp, committed),
+            };
+            let past_bound = p.timestamp == -1 || ((p.timestamp >= 0 || p.timestamp == -3) && off < 0);
+            parts.push(if past_bound && log.hw_behind_epoch_start() {
+                // ReplicaManager: only ListOffsets v5 and newer know OFFSET_NOT_AVAILABLE.
+                fail(r, if version >= 5 { OFFSET_NOT_AVAILABLE } else { LEADER_NOT_AVAILABLE })
+            } else {
+                r.with_timestamp(ts).with_offset(off)
+            });
+        }
+        topics.push(ListOffsetsTopicResponse::default().with_name(t.name).with_partitions(parts));
+    }
     ListOffsetsResponse::default().with_topics(topics)
 }
 
@@ -1137,7 +1194,7 @@ impl Store {
                     let log = p.log.lock().unwrap();
                     let bytes = log.segs.iter().map(|s| s.size).sum();
                     PartStats {
-                        start: log.start,
+                        start: log.log_start(),
                         end: log.hw,
                         bytes,
                         offline: log.offline || log.deleted,
@@ -1216,9 +1273,7 @@ impl Store {
             doomed
         };
         for s in &doomed {
-            for ext in ["log", "index", "timeindex"] {
-                fs::remove_file(seg_path(&part.dir, s.base, ext))?;
-            }
+            remove_segment(&part.dir, s.base)?;
         }
         Ok(doomed.len())
     }
@@ -1267,8 +1322,9 @@ impl Store {
         part.fetch(offset, limit, true, committed).map(|(_, _, b, aborted)| (b, aborted))
     }
 
+    /// Share groups read the local log only (ponytail: not from remote storage).
     pub fn share_log_start(&self, topic: &str, p: i32) -> Option<i64> {
-        Some(self.partition(topic, p)?.log_start())
+        Some(self.partition(topic, p)?.local_start())
     }
 
     /// ListOffsets' lookup (-1 latest, -2 earliest, else a timestamp); None if nothing is that late.

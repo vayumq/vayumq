@@ -610,9 +610,15 @@ impl Partition {
     /// Follower: the leader's high watermark, capped by what this log has.
     /// Follower: takes the leader's log start, never past its own high watermark
     /// (ReplicaFetcherThread: maybeIncrementLogStartOffset(LeaderOffsetIncremented)).
+    /// Tiered: not past what this node's view of the remote segments covers, so the log start
+    /// its own readers see never jumps over data only the metadata it has not applied yet names.
     pub(super) fn follow_start(&self, leader_start: i64) {
-        let hw = self.log.lock().unwrap().hw;
-        let _ = self.advance_start(leader_start.min(hw), None); // a storage error is logged there
+        let limit = {
+            let log = self.log.lock().unwrap();
+            let covered = if log.cfg.remote { (log.remote_end() + 1).max(log.remote.start) } else { i64::MAX };
+            log.hw.min(covered)
+        };
+        let _ = self.advance_start(leader_start.min(limit), None); // a storage error is logged there
     }
 
     /// The lowest log start among this replica and every live one (Partition.lowWatermarkIfLeader;
@@ -620,12 +626,12 @@ impl Partition {
     pub(super) fn low_watermark(&self) -> i64 {
         let log = self.log.lock().unwrap();
         let now = Instant::now();
-        let Some(r) = log.repl.as_ref() else { return log.start };
+        let Some(r) = log.repl.as_ref() else { return log.log_start() };
         r.followers
             .values()
             .filter(|f| now.duration_since(f.last_fetch) <= REPLICA_LAG_MAX)
             .map(|f| f.log_start)
-            .fold(log.start, i64::min)
+            .fold(log.log_start(), i64::min)
     }
 
     /// Returns whether the high watermark moved (consumers fetching from this follower wake up).
@@ -680,9 +686,7 @@ impl Partition {
             log.generation += 1;
         }
         for s in log.segs.iter().filter(|s| wipe || s.base >= offset) {
-            for ext in ["log", "index", "timeindex"] {
-                fs::remove_file(seg_path(&self.dir, s.base, ext))?;
-            }
+            remove_segment(&self.dir, s.base)?;
         }
         if wipe {
             log.epochs.clear();
@@ -720,6 +724,7 @@ impl Partition {
         let fresh = Partition::open(&self.dir, log.cfg.clone())?;
         let mut new = fresh.log.into_inner().unwrap();
         new.repl = log.repl.take();
+        new.remote = std::mem::take(&mut log.remote);
         new.hw = log.hw.min(new.next);
         // Ranges already handed out keep their own fds; the cut files hold nothing above `offset`.
         (new.zero_copy_to, new.truncations) = (log.zero_copy_to.min(offset), log.truncations + 1);
