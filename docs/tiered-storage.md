@@ -62,9 +62,9 @@ bucket.
   last 512 segments read are cached in memory. Followers can serve remote reads too
   (`client.rack` fetching).
 - **ListOffsets.** `earliest` (-2) is the first offset still readable, remote included;
-  `earliest-local` (-4) the local log start; `latest-tiered` (-5) the last remote offset;
-  `earliest-pending-upload` (-6) the first offset not yet copied. By timestamp, remote segments
-  are searched first.
+  `earliest-local` (-4) the local log start; `latest-tiered` (-5, ListOffsets v9+) the last
+  remote offset. `earliest-pending-upload` (-6) is computed but needs ListOffsets v11, which
+  VayuMQ does not offer yet. By timestamp, remote segments are searched first.
 - **Remote retention.** The leader deletes remote segments older than `retention.ms`, the oldest
   while local plus remote size exceeds `retention.bytes`, and those below a DeleteRecords
   offset. DeleteRecords records the new log start in the metadata before the local log moves.
@@ -93,7 +93,7 @@ by streams groups on another branch; this branch must merge after it.
 
 | Area | Risk | Handling |
 |---|---|---|
-| Replication | A new follower can't fetch offsets that are only remote | It gets OFFSET_OUT_OF_RANGE with the leader's local log start and starts there (Kafka's follower does the same with tiered storage). |
+| Replication | A new follower can't fetch offsets that are only remote | It gets OFFSET_OUT_OF_RANGE with the leader's local log start and starts there. Kafka sends OFFSET_MOVED_TO_TIERED_STORAGE (109) and also restores producer state and leader epochs from the remote copy; VayuMQ does not (see Limits). |
 | Leader change | Two leaders copy the same segment | Epoch fence on every change; the stale one's entries are cleaned by the new leader. Overlapping `Ready` copies are allowed and read correctly. |
 | Unclean election | Remote segments from the lost lineage | Not read and not deleted (epoch check). |
 | Crash recovery | Upload half done; local deleted before upload done | `Copying` entries cleaned; local deletion waits for `Ready`. |

@@ -137,7 +137,7 @@ echo "checksum with every segment local: $SUM ($N records)"
 # Local retention: the closed segments may go once they are in MinIO.
 alter local.retention.ms=1000 || fail "could not set local.retention.ms"
 t0=$SECONDS
-until { for i in $NODES; do for p in 0 1 2; do s=$(local_start "$i" "$p"); [ "${s:-0}" -gt 0 ] || exit 1; done; done; }; do
+until (for i in $NODES; do for p in 0 1 2; do s=$(local_start "$i" "$p"); [ "${s:-0}" -gt 0 ] || exit 1; done; done); do
   [ $((SECONDS - t0)) -gt 120 ] && { for i in $NODES; do ls "$DATA/n$i/$TOPIC-0"; done; fail "local segments not deleted 120 s after local.retention.ms=1000"; }
   sleep 1
 done
@@ -145,6 +145,7 @@ echo "local segments deleted after $((SECONDS - t0)) s; local log starts of part
 echo "ListOffsets earliest: $(offsets earliest | tr '\n' ' ')/ earliest-local: $(offsets earliest-local | tr '\n' ' ')/ latest-tiered: $(offsets latest-tiered | tr '\n' ' ')"
 [ "$(offsets earliest | awk '$2 != 0' | wc -l)" = 0 ] || fail "earliest offset is not 0 with remote segments"
 [ "$(offsets earliest-local | awk '$2 > 0' | wc -l)" = 3 ] || fail "earliest-local did not move up"
+[ "$(join <(offsets latest-tiered) <(offsets earliest-local) | awk '$2 >= $3 - 1 && $2 >= 0' | wc -l)" = 3 ] || fail "latest-tiered is not at or above earliest-local - 1"
 read -r SUM2 N2 < <(checksum)
 [ "$SUM2 $N2" = "$SUM $N" ] || fail "read back from remote: $SUM2 ($N2 records), expected $SUM ($N)"
 echo "checksum read back from MinIO: same"
@@ -177,6 +178,7 @@ until [ "$(objects)" = 0 ] && [ "$(offsets earliest | awk '$2 > 0' | wc -l)" = 3
   sleep 1
 done
 echo "remote retention: $before segments deleted from MinIO after $((SECONDS - t0)) s"
-echo "segments copied: $(cat "$WORK"/n*.log | grep -c 'to remote storage'), tiering errors logged: $(cat "$WORK"/n*.log | grep -c 'tiered storage: ')"
+echo "segments copied: $(cat "$WORK"/n*.log | grep -c 'to remote storage'), tiering errors logged: $(cat "$WORK"/n*.log | grep -c ': tiered storage: ')"
+cat "$WORK"/n*.log | grep ': tiered storage: ' | sed 's/.*tiered storage: //; s/[0-9a-f-]\{36\}/<id>/g' | sort | uniq -c | head -5
 echo "PASS: tiered storage: $N records read back from MinIO unchanged across 2 leader kills and a restart; local and remote retention"
 rm -rf "$WORK" "$DATA"

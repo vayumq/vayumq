@@ -45,7 +45,9 @@ const SUPPORTED: &[(ApiKey, i16, i16)] = &[
     // v12: transactions V2 (KIP-890), the partition joins the transaction on produce.
     (ApiKey::Produce, 3, 12),
     (ApiKey::Fetch, 4, 12),
-    (ApiKey::ListOffsets, 1, 8),
+    // v9: latest-tiered (-5, KIP-1005); v10: TimeoutMs, for remote lookups (remote ones are awaited
+    // here, so it is not needed). earliest-pending-upload (-6) is v11, past kafka-protocol 0.18.
+    (ApiKey::ListOffsets, 1, 10),
     (ApiKey::InitProducerId, 0, 5),
     // v0: bare tokens follow (pre-KIP-152 clients); librdkafka sends a handshake only to brokers
     // listing v0, then uses v1 and SaslAuthenticate.
