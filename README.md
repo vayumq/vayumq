@@ -57,7 +57,7 @@ acknowledged record may be lost. Results and how to run the tests: [docs/testing
 
 ## Status
 
-0.6.0 is ready for production pilots. What is not supported yet:
+0.7.0 is ready for production pilots. What is not supported yet:
 [docs/replication.md](docs/replication.md#not-done-yet-honest-list).
 
 ## Community
