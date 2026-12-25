@@ -20,6 +20,19 @@ All notable changes to VayuMQ are listed here. The format follows
   ListOffsets below the local log read from the bucket; the `earliest-local` and `latest-tiered`
   offsets work. Remote segment metadata is in the Raft metadata,
   fenced by leader epoch (metadata level 11). [Tiered storage](docs/tiered-storage.md)
+- Named listeners with their own advertised addresses, as Kafka's `listeners`,
+  `advertised.listeners` and `listener.security.protocol.map`: `--listen
+  INTERNAL://0.0.0.0:9092,EXTERNAL://0.0.0.0:9094 --advertised-listeners
+  INTERNAL://pod-0.svc:9092,EXTERNAL://lb.example.com:31094 --listener-security-protocol-map
+  INTERNAL:PLAINTEXT,EXTERNAL:SASL_SSL`. Clients get every broker's address for the listener they
+  connected to (Metadata, DescribeCluster, FindCoordinator, share fetch hints). The old
+  `--advertised-host` and `--advertised-port` work as before. No new metadata level.
+  [Replication](docs/replication.md#listeners-and-advertised-addresses)
+
+### Fixed
+
+- With several listeners, clients of the second and later listeners got the other brokers'
+  first-listener port; each listener now gives its own port for every broker.
 
 ## [0.7.0] - 2026-12-26
 
