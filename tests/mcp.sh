@@ -11,13 +11,13 @@
 #   6. The audit log has one line per call, with record data redacted.
 #   7. With SASL, each HTTP Basic user runs as itself: ACLs let one user read a topic, not another.
 #   tests/mcp.sh            builds target/release/vayu first; needs Docker (node:22-slim)
-# Env: PORT (default 38092; MCP on PORT+1 and +2, a SASL broker on PORT+3), INSPECTOR (npm version, pinned).
+# Env: PORT (default 31092; MCP on PORT+1 and +2, a SASL broker on PORT+3), INSPECTOR (npm version, pinned).
 # The npm cache lives in the Docker volume vayu-mcp-test-npm (docker volume rm it to clear).
 set -u
 cd "$(dirname "$0")/.."
 cargo build --release --locked -q || exit 1
 VAYU=$PWD/target/release/vayu
-PORT=${PORT:-38092}
+PORT=${PORT:-31092}
 MCP_URL=http://127.0.0.1:$((PORT + 1))/mcp
 INSPECTOR=${INSPECTOR:-2.17.0}
 WORK=$(mktemp -d "${TMPDIR:-/tmp}/vayumq-mcp.XXXXXX")

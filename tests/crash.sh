@@ -1,9 +1,9 @@
 #!/bin/bash
 # Crash test: kill -9 the broker N times while an idempotent acks=all producer writes numbered
 # messages, then verify every acknowledged message is present exactly once, in order.
-#   tests/crash.sh                                     build VayuMQ (release), run it on :49092, kill it KILLS times
+#   tests/crash.sh                                     build VayuMQ (release), run it on :23092, kill it KILLS times
 #   CONTAINER="c1 [c2]" BOOTSTRAP=host:port tests/crash.sh  crash existing Docker container(s): docker kill -s KILL, docker start
-# Env: PORT (default 49092), KILLS (default 10), SEED (random), RATE msgs/s (default 20000), UP_MIN/UP_MAX seconds of
+# Env: PORT (default 23092), KILLS (default 10), SEED (random), RATE msgs/s (default 20000), UP_MIN/UP_MAX seconds of
 # uptime between kills (default 1-4), START_ARGS extra broker flags (e.g. --durability-log journal). Exits 0 on PASS.
 set -u
 T=$(cd "$(dirname "$0")" && pwd)
@@ -27,7 +27,7 @@ if [ -n "${CONTAINER:-}" ]; then
   kill_broker() { docker kill -s KILL $CONTAINER >/dev/null; }
   TARGET="container $CONTAINER"
 else
-  PORT=${PORT:-49092} # PORT=... to run beside another broker
+  PORT=${PORT:-23092} # PORT=... to run beside another broker
   BOOTSTRAP=localhost:$PORT
   (cd "$ROOT" && ~/.cargo/bin/cargo build -q --release) || exit 1
   DATA=$WORK/data

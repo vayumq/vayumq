@@ -8,12 +8,12 @@
 # writes and deletes on them.
 #   OLD_VERSION=0.4.0 tests/cdc-moved.sh        # old binary from GitHub releases (default 0.4.0)
 #   OLD_VAYU=path/to/vayu tests/cdc-moved.sh    # or any prebuilt binary that still has `vayu cdc`
-# Env: VAYU (default target/release/vayu), PORT (default 53092), DATA (default /var/tmp/vayu-cdc-moved).
+# Env: VAYU (default target/release/vayu), PORT (default 21092), DATA (default /var/tmp/vayu-cdc-moved).
 set -uo pipefail
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 NEW=${VAYU:-$ROOT/target/release/vayu}
 OLD_VERSION=${OLD_VERSION:-0.4.0}
-PORT=${PORT:-53092} B=127.0.0.1:${PORT:-53092}
+PORT=${PORT:-21092} B=127.0.0.1:${PORT:-21092}
 DATA=$(mkdir -p "${DATA:-/var/tmp/vayu-cdc-moved}" && mktemp -d "${DATA:-/var/tmp/vayu-cdc-moved}/run.XXXXXX") || exit 1
 PID=
 trap '[ -n "$PID" ] && kill -9 "$PID" 2>/dev/null' EXIT

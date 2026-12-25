@@ -4,12 +4,12 @@
 # (tests/ShareWorker.java) accepts every job but one "poison" job, which it releases each time.
 # The poison job must come back after about 1 s, 2 s, 3 s, 3 s (doubling, capped) and be archived
 # after its 5th delivery (share.delivery.count.limit); the other jobs are delivered once.
-#   PORT_BASE=40092 tests/share-backoff.sh
+#   PORT_BASE=31592 tests/share-backoff.sh
 set -u
 T=$(cd "$(dirname "$0")" && pwd)
 ROOT=$(dirname "$T")
 VAYU=$ROOT/target/release/vayu
-PORT=${PORT_BASE:-40092}
+PORT=${PORT_BASE:-31592}
 KAFKA_IMAGE=apache/kafka:4.3.1 JDK_IMAGE=eclipse-temurin:21.0.13.1_2-jdk # same pins as compat/
 LIBS=vayumq-compat-kafkalibs-${KAFKA_IMAGE##*:}
 WORK=$(mktemp -d "${TMPDIR:-/tmp}/vayumq-backoff.XXXXXX")

@@ -8,15 +8,15 @@
 #      now mostly from MinIO, and every acked record exactly once (tests/crash.py verify);
 #   4. one node is killed and restarted: the checksum and the verify again;
 #   5. remote retention: retention.ms lowered, the remote objects go and the log start moves up.
-#   PORT_BASE=33092 DATA=/var/tmp/vayu-tiered tests/tiered-storage.sh
-# Env: DATA (wiped), PORT_BASE, MINIO_PORT (default 33900), RATE msgs/s (default 3000).
+#   PORT_BASE=17092 DATA=/var/tmp/vayu-tiered tests/tiered-storage.sh
+# Env: DATA (wiped), PORT_BASE, MINIO_PORT (default 17900), RATE msgs/s (default 3000).
 set -u
-export DATA=${DATA:-/var/tmp/vayu-tiered} PORT_BASE=${PORT_BASE:-33092}
+export DATA=${DATA:-/var/tmp/vayu-tiered} PORT_BASE=${PORT_BASE:-17092}
 source "$(dirname "$0")/lib-cluster.sh"
 KAFKA_IMAGE=apache/kafka:4.3.1
 # MinIO's own images are no longer on Docker Hub; Bitnami's archived build of the same release.
 MINIO_IMAGE=bitnamilegacy/minio:2025.4.22
-MINIO=vayu-tiered-minio MINIO_PORT=${MINIO_PORT:-33900} BUCKET=vayu-tiered
+MINIO=vayu-tiered-minio MINIO_PORT=${MINIO_PORT:-17900} BUCKET=vayu-tiered
 export RATE=${RATE:-3000}
 WORK=$(mktemp -d "${TMPDIR:-/tmp}/vayumq-tiered.XXXXXX")
 chmod 777 "$WORK"

@@ -13,9 +13,9 @@
 #
 # Runs from a copy of the binary (VAYU_BIN, default target/release/vayu at start), so later
 # builds don't change the running cluster. WORK (default ~/broker/work/soak-<date>) is kept.
-# Own ports (PORT_BASE 46092) so other cluster tests can run meanwhile.
+# Own ports (PORT_BASE 18092) so other cluster tests can run meanwhile.
 set -u
-PORT_BASE=${PORT_BASE:-46092}
+PORT_BASE=${PORT_BASE:-18092}
 source "$(dirname "$0")/lib-cluster.sh"
 DURATION=${DURATION:-259200} CHAOS_EVERY=${CHAOS_EVERY:-600} RATE=${RATE:-200} WARMUP=${WARMUP:-1800}
 WORK=${WORK:-$HOME/broker/work/soak-$(date +%Y%m%d-%H%M)}

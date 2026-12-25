@@ -9,14 +9,14 @@
 #   4. A 3-node cluster with GSSAPI client listeners: kcat produces through node 1, the Java
 #      consumer reads through node 3.
 #   tests/gssapi.sh        builds target/release/vayu --features gssapi first (SKIP_BUILD=1: don't)
-# Env: DATA (default /var/tmp/vayu-gs, wiped), PORT (single node, 33992), PORT_BASE (cluster,
-# 33092), KDC_PORT (33088). Needs Docker; the KDC/kcat image is built from debian:trixie-slim.
+# Env: DATA (default /var/tmp/vayu-gs, wiped), PORT (single node, 26992), PORT_BASE (cluster,
+# 26092), KDC_PORT (26088). Needs Docker; the KDC/kcat image is built from debian:trixie-slim.
 set -u
 export DATA=${DATA:-/var/tmp/vayu-gs}
-export PORT_BASE=${PORT_BASE:-33092}
+export PORT_BASE=${PORT_BASE:-26092}
 source "$(dirname "$0")/lib-cluster.sh"
-PORT=${PORT:-33992}
-KDC_PORT=${KDC_PORT:-33088}
+PORT=${PORT:-26992}
+KDC_PORT=${KDC_PORT:-26088}
 KAFKA_IMAGE=apache/kafka:4.3.1
 KRB_IMAGE=vayumq-test-krb5
 REALM=VAYU.TEST

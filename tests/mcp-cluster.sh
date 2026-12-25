@@ -6,9 +6,9 @@
 #   2. cluster_health is healthy with 3 brokers; after kill -9 of one node it reports the
 #      under-replicated partitions (degraded), and consume still reads all 600 records.
 #   tests/mcp-cluster.sh            builds target/release/vayu first
-# Env: DATA (default /var/tmp/vayu-repl-mcp, wiped), PORT_BASE (default 38292).
+# Env: DATA (default /var/tmp/vayu-repl-mcp, wiped), PORT_BASE (default 30092).
 set -u
-export DATA=${DATA:-/var/tmp/vayu-repl-mcp} PORT_BASE=${PORT_BASE:-38292}
+export DATA=${DATA:-/var/tmp/vayu-repl-mcp} PORT_BASE=${PORT_BASE:-30092}
 source "$(dirname "$0")/lib-cluster.sh"
 cd "$ROOT" && cargo build --release --locked -q || exit 1
 WORK=$(mktemp -d "${TMPDIR:-/tmp}/vayumq-mcp-cluster.XXXXXX")

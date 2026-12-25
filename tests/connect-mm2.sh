@@ -6,9 +6,9 @@
 # 2. MirrorMaker 2 (connect-mirror-maker.sh) from that cluster (alias A) to a single node (alias B):
 #    every record of A's topic arrives in B's A.<topic> with the same key and value, and a group's
 #    committed offsets on A are translated onto B (checkpoints + sync.group.offsets).
-#   PORT_BASE=39092 DATA=/var/tmp/vayu-connect tests/connect-mm2.sh      Env: N lines (default 20000).
+#   PORT_BASE=22092 DATA=/var/tmp/vayu-connect tests/connect-mm2.sh      Env: N lines (default 20000).
 set -u
-PORT_BASE=${PORT_BASE:-39092} DATA=${DATA:-/var/tmp/vayu-connect}
+PORT_BASE=${PORT_BASE:-22092} DATA=${DATA:-/var/tmp/vayu-connect}
 source "$(dirname "$0")/lib-cluster.sh"
 N=${N:-20000}
 KAFKA_IMAGE=apache/kafka:4.3.1 # same pin as compat/
