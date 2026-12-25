@@ -123,9 +123,12 @@ For example, Kafka's default local `OAuthBearerLoginModule` can generate a test 
 
 ## Kerberos (GSSAPI)
 
-Kafka clients with `sasl.mechanism=GSSAPI` log in with Kerberos. This needs a `vayu` built
-with `cargo build --release --features gssapi` (MIT krb5: `libkrb5-dev` and libclang to build,
-`libgssapi_krb5.so.2` to run); release binaries and the Docker image don't include it yet.
+Kafka clients with `sasl.mechanism=GSSAPI` log in with Kerberos. Use the Kerberos builds:
+the `vayu-<target>-kerberos.tar.gz` Linux archives on each release (they need MIT krb5's
+`libgssapi_krb5.so.2`: `apt install libgssapi-krb5-2` or `dnf install krb5-libs`), or the
+`ghcr.io/vayumq/vayumq:<version>-kerberos` image, with krb5.conf and the keytab mounted. To
+build it yourself: `cargo build --release --features gssapi` (needs `libkrb5-dev` and libclang).
+The standard binaries and image don't include it.
 
 ```sh
 vayu start --listen SASL_SSL://0.0.0.0:9093 --advertised-host broker1.example.com \
