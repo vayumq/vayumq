@@ -156,6 +156,9 @@ pub struct Cluster {
     /// Controller only: when it first saw each broker fenced (auto-repair counts from there; a new
     /// controller starts counting again).
     down_since: Mutex<HashMap<i32, Instant>>,
+    /// Controller only, while the metadata `is_new`: the members it asked and the lowest
+    /// metadata level their binaries support, 0 if one did not answer (`found`).
+    founding: Mutex<Option<(BTreeSet<i32>, u32)>>,
     /// This node has applied the metadata log up to what the cluster has committed, at least once
     /// since it started. Until then it neither heartbeats nor serves partitions: after a restart
     /// its metadata is stale and could still name it leader (Kafka: a broker catches up with the
@@ -316,6 +319,7 @@ impl Cluster {
             throttle: Mutex::new(Throttle::default()),
             rebalance,
             down_since: Mutex::new(HashMap::new()),
+            founding: Mutex::new(None),
             ready: std::sync::atomic::AtomicBool::new(false),
             admitted: std::sync::atomic::AtomicBool::new(admitted),
             stopping: std::sync::atomic::AtomicBool::new(false),
@@ -641,6 +645,10 @@ impl Cluster {
         if !voters.contains(&node) && !learners.contains(&node) {
             return None;
         }
+        // A new cluster registers no broker until its starting level is in the log (`found`).
+        if self.founding_pending() {
+            return None;
+        }
         let needs_up = {
             let m = self.meta.lock().unwrap();
             // ClusterControlManager.processRegistrationFeature: an incompatible broker
@@ -693,7 +701,11 @@ impl Cluster {
     async fn check_sessions(self: &Arc<Self>) {
         let metrics = self.raft.metrics().borrow_watched().clone();
         if metrics.current_leader != Some(self.me as u64) {
+            *self.founding.lock().unwrap() = None;
             return;
+        }
+        if self.meta.lock().unwrap().is_new() {
+            self.found().await;
         }
         let brokers: Vec<i32> =
             self.meta.lock().unwrap().brokers.iter().filter(|(_, b)| !b.fenced).map(|(id, _)| *id).collect();
@@ -714,6 +726,82 @@ impl Cluster {
         {
             tracing::debug!("controller: metadata upgrade deferred: {e}");
         }
+    }
+
+    /// A new cluster starts at the lowest level its members' binaries support, so its first
+    /// served metadata already has it. Kafka writes the metadata.version chosen at format time
+    /// as the first records of an empty log (ActivationRecordsGenerator.recordsForEmptyLog);
+    /// here every member is asked over NODE_INFO instead, so a founding node on an older
+    /// binary holds the level down. If one does not answer, the level rises the usual way once
+    /// every node has registered (`can_finalize`).
+    async fn found(&self) {
+        let members = self.member_set();
+        let known = self.founding.lock().unwrap().clone().filter(|(m, _)| *m == members);
+        let level = match known {
+            Some((_, level)) => level,
+            None => {
+                let level = self.lowest_level(&members).await;
+                *self.founding.lock().unwrap() = Some((members, level));
+                level
+            }
+        };
+        if level == 0 {
+            return;
+        }
+        match self.controller_write(Cmd::SetVersion { level }).await {
+            Ok(Ok(())) => tracing::info!("controller: new cluster starts at metadata level {level}"),
+            Ok(Err((_, e))) => tracing::debug!("controller: new cluster level deferred: {e}"),
+            Err(e) => tracing::debug!("controller: new cluster level deferred: {e}"),
+        }
+    }
+
+    /// The lowest LEVEL of this binary and every other member, asking for up to 3 s (they may
+    /// still be starting); 0 if one does not answer.
+    async fn lowest_level(&self, members: &BTreeSet<i32>) -> u32 {
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let mut level = LEVEL;
+        for &id in members.iter().filter(|&&id| id != self.me) {
+            loop {
+                let info = match self.addr_of(id) {
+                    Some(addr) => tokio::time::timeout(Duration::from_secs(1), node_info(&addr, None)).await.ok(),
+                    None => None,
+                };
+                match info {
+                    Some(Ok(info)) if info.id == id => {
+                        level = level.min(info.level);
+                        break;
+                    }
+                    _ if Instant::now() >= deadline => {
+                        tracing::info!(
+                            "controller: node {id} did not answer: the new cluster's metadata level rises once every node registers"
+                        );
+                        return 0;
+                    }
+                    _ => tokio::time::sleep(Duration::from_millis(200)).await,
+                }
+            }
+        }
+        level
+    }
+
+    /// Voters and learners.
+    fn member_set(&self) -> BTreeSet<i32> {
+        let (voters, learners) = self.members();
+        voters.into_iter().chain(learners).collect()
+    }
+
+    /// The metadata `is_new` and this controller has not yet either written its starting level
+    /// or given up on it.
+    fn founding_pending(&self) -> bool {
+        self.meta.lock().unwrap().is_new()
+            && !matches!(&*self.founding.lock().unwrap(), Some((m, 0)) if *m == self.member_set())
+    }
+
+    /// `found` may write `SetVersion { level }`: the metadata is still new and every current
+    /// member reported at least `level`.
+    fn founding_allows(&self, level: u32) -> bool {
+        self.meta.lock().unwrap().is_new()
+            && matches!(&*self.founding.lock().unwrap(), Some((m, l)) if *l >= level && *m == self.member_set())
     }
 
     /// QuorumController.updateFeatures / FeatureControlManager.reasonNotSupported.
@@ -2209,6 +2297,46 @@ pub(crate) mod tests {
         assert!(c.meta().leases_enabled());
         assert!(c.valid_lease(0));
         b
+    }
+
+    /// A new cluster's first metadata command is its starting level: no broker registers
+    /// before it, so nothing is ever served at level 0.
+    #[tokio::test]
+    async fn new_cluster_starts_at_level() {
+        let dir = std::env::temp_dir().join(format!("vayu-found-{}", Uuid::new_v4()));
+        let c = single_voter(&dir).await;
+        assert!(c.meta().is_new());
+        assert!(c.on_heartbeat(2, "h".into(), 9002, LEVEL).await.is_none());
+        assert!(c.meta().brokers.is_empty());
+        c.check_sessions().await;
+        assert_eq!(c.meta().version, LEVEL);
+        assert!(c.meta().brokers.is_empty());
+        c.on_heartbeat(2, "h".into(), 9002, LEVEL).await;
+        c.wait_for(|m| m.brokers.contains_key(&2)).await;
+        assert!(c.meta().brokers.contains_key(&2));
+        c.raft.shutdown().await.unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// An existing cluster below LEVEL (registered brokers) is not bootstrapped: it moves up only
+    /// once every registered broker has reported LEVEL.
+    #[tokio::test]
+    async fn existing_cluster_upgrades_only_after_every_node_registers() {
+        let dir = std::env::temp_dir().join(format!("vayu-old-{}", Uuid::new_v4()));
+        let c = single_voter(&dir).await;
+        c.propose(Cmd::BrokerUp { node: 2, host: "h".into(), port: 9002 }).await.unwrap();
+        c.propose(Cmd::BrokerUp { node: 3, host: "h".into(), port: 9003 }).await.unwrap();
+        c.check_sessions().await;
+        assert_eq!(c.meta().version, 0);
+        c.on_heartbeat(2, "h".into(), 9002, LEVEL).await.unwrap();
+        c.check_sessions().await;
+        assert_eq!(c.meta().version, 0, "broker 3 has not reported a level");
+        c.sessions.lock().unwrap().levels.insert(3, LEVEL);
+        c.sessions.lock().unwrap().seen.insert(3, Instant::now());
+        c.check_sessions().await;
+        assert_eq!(c.meta().version, LEVEL);
+        c.raft.shutdown().await.unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     /// FeatureControlManagerTest.testUpdateFeaturesErrorCases: even a registration

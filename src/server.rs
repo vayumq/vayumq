@@ -198,7 +198,8 @@ pub async fn run(
             // metadata (BrokerServer: initialCatchUpFuture); until then connections wait in the
             // backlog. Serving earlier answers from an empty image: every topic "unknown".
             if let Some(c) = &broker.cluster {
-                while !c.caught_up() {
+                // A new cluster serves once its starting level or first broker is in the log.
+                while !c.caught_up() || c.meta().is_new() {
                     tokio::time::sleep(std::time::Duration::from_millis(50)).await;
                 }
             }

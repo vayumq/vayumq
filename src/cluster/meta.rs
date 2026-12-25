@@ -405,6 +405,11 @@ impl Meta {
         m
     }
 
+    /// No broker has ever registered and no level is set: a cluster that has just formed.
+    pub fn is_new(&self) -> bool {
+        self.version == 0 && self.brokers.is_empty() && self.removed.is_empty()
+    }
+
     pub(super) fn leases_enabled(&self) -> bool {
         self.version >= LEASE_LEVEL
     }

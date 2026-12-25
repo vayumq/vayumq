@@ -557,8 +557,8 @@ pub async fn find_coordinator(b: &Broker, r: FindCoordinatorRequest, v: i16) -> 
 
 /// Creates a coordinator topic (`__consumer_offsets`, `__transaction_state`) at the cluster's
 /// default replication factor on the first lookup with enough live brokers: with
-/// `COORDINATOR_PARTITIONS` once every node runs metadata level 5. A fresh cluster reaches it
-/// within seconds; a cluster that stays below it (a 0.3 node during a rolling upgrade) gets 1
+/// `COORDINATOR_PARTITIONS` once every node runs metadata level 5. A new cluster starts there
+/// (`Cluster::found`); a cluster that stays below it (a 0.3 node during a rolling upgrade) gets 1
 /// partition after `WAIT`. The count never changes once created, as in Kafka.
 pub(crate) fn ensure_topic(c: &Arc<crate::cluster::Cluster>, topic: &'static str) {
     static STARTED: Mutex<Vec<&str>> = Mutex::new(vec![]);

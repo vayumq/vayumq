@@ -138,7 +138,8 @@ impl Cluster {
         let read = self.raft.ensure_linearizable(openraft::ReadPolicy::ReadIndex).await?;
         if let Cmd::SetVersion { level } = cmd {
             // Recheck after any intervening election, registration or legacy heartbeat.
-            if level > LEVEL || !self.can_finalize(level, read.committed_leader_id().term) {
+            let term = read.committed_leader_id().term;
+            if level > LEVEL || !(self.can_finalize(level, term) || self.founding_allows(level)) {
                 return Ok(Err((UNSUPPORTED_VERSION, format!("cannot finalize metadata level {level}"))));
             }
         }

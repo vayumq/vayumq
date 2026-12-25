@@ -91,6 +91,10 @@ Measured on one 8-core laptop, median of 3 interleaved runs:
 
 ### Fixed
 
+- A new cluster serves at its metadata level from the start. It used to serve at level 0 for
+  about 1.5 s, refusing level-gated changes such as the replication throttle with
+  `UNSUPPORTED_VERSION`. A founding node on an older binary holds the starting level down.
+  [Replication](docs/replication.md#rolling-upgrades-metadata-level)
 - `vayu mcp --http` with SASL: after 256 distinct logins every new one got 503 until a restart.
   The least recently used login is now dropped instead, and a kept login is checked with the
   cluster again after 5 minutes, so a changed password stops working.

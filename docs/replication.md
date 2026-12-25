@@ -368,6 +368,16 @@ VayuMQ uses one range per broker, from zero to its advertised maximum.
   the next level (`Cmd::SetVersion`) once every voter, learner and registered broker has
   reported support in the current controller term. A missing broker delays finalization.
   The Raft log and snapshots preserve the finalized level across restarts. Levels never go down.
+- A new cluster starts at its level instead of at 0, as Kafka writes the metadata.version chosen
+  at `kafka-storage format` as the first records of an empty metadata log
+  (`ActivationRecordsGenerator.recordsForEmptyLog`). While no broker has registered and no level
+  is set, the controller asks every voter and learner for its level over the node-info RPC (for
+  up to 3 s) and writes the lowest as the first `SetVersion`; it registers no broker and nodes
+  serve no client until that is in the log. So one 0.6 node among 0.7 founders starts the
+  cluster at level 8, and it rises to 9 the usual way once that node is upgraded. If a member
+  does not answer, or the controller runs an older binary, the cluster starts at 0 and the
+  level rises once every node has registered, as before. An existing cluster (any broker ever
+  registered) never takes this path.
 - A node whose binary is older than the cluster's level stops instead of corrupting state: a
   checksummed Raft log entry it can't parse is an error at startup (never cut off as a torn
   tail), and a snapshot or an applied `SetVersion` above its `LEVEL` exits the process.
