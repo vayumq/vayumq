@@ -341,6 +341,10 @@ mod tests {
             }
         };
         s.write_all(b"GET /v1/overview HTTP/1.1\r\nHost: localhost\r\n").await.unwrap();
+        // Paused time jumps ahead as soon as the runtime is idle: let the kernel deliver the
+        // accept and the bytes first (a real wait), so the server has started its 30 s timer
+        // before the 40 s one below can fire. Without it the test failed under load.
+        std::thread::sleep(std::time::Duration::from_millis(200));
         let r = tokio::time::timeout(Duration::from_secs(40), s.read_to_end(&mut vec![])).await;
         let _ = std::fs::remove_dir_all(&dir);
         assert!(matches!(r, Ok(Ok(_))), "connection still open after 40 s: {r:?}");

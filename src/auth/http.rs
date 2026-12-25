@@ -252,6 +252,8 @@ mod tests {
     async fn quiet_http2_connection_closes() {
         let mut s = TcpStream::connect(listening(8).await).await.unwrap();
         s.write_all(b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n").await.unwrap();
+        // Let the kernel deliver the bytes before paused time can jump (see admin_api tests).
+        std::thread::sleep(std::time::Duration::from_millis(200));
         let start = Instant::now();
         let r = tokio::time::timeout(IDLE_TIMEOUT * 2, s.read_to_end(&mut vec![])).await;
         assert!(matches!(r, Ok(Ok(_))), "still open: {r:?}");
@@ -263,6 +265,8 @@ mod tests {
     async fn idle_keep_alive_closes() {
         let mut s = TcpStream::connect(listening(8).await).await.unwrap();
         s.write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n").await.unwrap();
+        // Let the kernel deliver the bytes before paused time can jump (see admin_api tests).
+        std::thread::sleep(std::time::Duration::from_millis(200));
         let start = Instant::now();
         let mut got = vec![];
         let r = tokio::time::timeout(IDLE_TIMEOUT, s.read_to_end(&mut got)).await;
