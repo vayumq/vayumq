@@ -58,9 +58,10 @@ to us: [vayumq.com/enterprise](https://vayumq.com/enterprise/).
 - **Across separate servers:** 3 VMs on AWS, one node each, a producer on a fourth. 12 rounds
   of kill -9, 30-second network cuts (iptables) and restarts per run: 3,698,766 and 3,702,657
   records acknowledged with acks=all, every one read back, 0 lost, 0 duplicated, 0 out of order.
+- **3-day soak:** 3 nodes on AWS, 408 kills and restarts (340 `kill -9`), on a 0.4.0 build:
+  51,840,315 records acknowledged, every one read back once and in order, 0 lost, no leak.
 - **Not proven yet:** there is no independent Jepsen analysis (our own Jepsen runs pass on
-  current code); the longest finished soak is 16 hours, on an early 0.4 build (a 3-day soak is
-  running on AWS).
+  current code), and no multi-day soak of 0.7 itself.
 - **Not supported yet:** Kafka Streams groups (KIP-1071),
   tiered storage. A cluster upgraded from 0.3 keeps one partition each in
   `__consumer_offsets` and `__transaction_state`.
