@@ -676,7 +676,7 @@ pub fn produce_txn(
         }
         responses.push(TopicProduceResponse::default().with_name(own(&t.name)).with_partition_responses(parts));
     }
-    drop(hold); // every record of this request is queued
+    let busy = hold.map(journal::Hold::queued); // every record of this request is queued
     let b = b.clone();
     if !pending.is_empty() {
         b.store.appended.notify_waiters();
@@ -694,6 +694,7 @@ pub fn produce_txn(
         if durable {
             b.store.appended.notify_waiters();
         }
+        drop(busy);
         ProduceResponse::default().with_responses(responses)
     }
 }

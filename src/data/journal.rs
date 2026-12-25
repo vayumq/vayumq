@@ -11,7 +11,7 @@
 
 use std::collections::HashSet;
 use std::sync::Condvar;
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
 
 use super::*;
 
@@ -20,6 +20,8 @@ pub(super) const DIR: &str = "journal";
 const ROTATE_AT: u64 = 64 << 20;
 /// A writer woken from idle waits at most this long for requests still queuing (`Journal::hold`).
 const SETTLE_MAX: Duration = Duration::from_millis(1);
+/// Produce requests waiting for their ack above which new batches skip the journal (`busy`).
+const BUSY_ABOVE: usize = 8;
 /// len, crc, kind, topic id, partition, generation.
 pub(super) const HEAD: usize = 4 + 4 + 1 + 16 + 4 + 4;
 /// A batch whose leader epoch field is not assigned (single node).
@@ -44,6 +46,10 @@ pub(super) struct Journal {
     current: AtomicU64,
     /// `ROTATE_AT`; tests rotate sooner.
     pub(super) rotate_at: AtomicU64,
+    /// Produce requests queued and waiting for their ack (`Hold::queued`).
+    requests: AtomicUsize,
+    /// `BUSY_ABOVE`; tests change it.
+    pub(super) busy_above: AtomicUsize,
 }
 
 #[derive(Default)]
@@ -64,6 +70,8 @@ impl Journal {
             durable: tokio::sync::watch::Sender::new(0),
             current: AtomicU64::new(0),
             rotate_at: AtomicU64::new(ROTATE_AT),
+            requests: AtomicUsize::new(0),
+            busy_above: AtomicUsize::new(BUSY_ABOVE),
         }
     }
 
@@ -149,6 +157,14 @@ impl Journal {
         Hold(self.clone())
     }
 
+    /// Many produce requests wait for their ack. Then the disk is busy with bytes rather than
+    /// fsync round trips, and each partition's own fsync covers many requests at once (group
+    /// commit). Writing every batch twice (journal and segment) only halves the bandwidth then,
+    /// so new batches skip the journal until the load drops.
+    pub(super) fn busy(&self) -> bool {
+        self.requests.load(Relaxed) > self.busy_above.load(Relaxed)
+    }
+
     fn settle<'a>(&'a self, mut q: std::sync::MutexGuard<'a, Queue>) -> std::sync::MutexGuard<'a, Queue> {
         let start = std::time::Instant::now();
         while q.holds > 0 {
@@ -168,10 +184,28 @@ impl Journal {
 /// See `Journal::hold`.
 pub(super) struct Hold(Arc<Journal>);
 
+impl Hold {
+    /// The request queued all its records; it counts for `Journal::busy` until the returned
+    /// guard drops, after its ack.
+    pub(super) fn queued(self) -> Busy {
+        self.0.requests.fetch_add(1, Relaxed);
+        Busy(self.0.clone())
+    }
+}
+
 impl Drop for Hold {
     fn drop(&mut self) {
         self.0.queue.lock().unwrap().holds -= 1;
         self.0.queued.notify_one();
+    }
+}
+
+/// See `Hold::queued`.
+pub(super) struct Busy(Arc<Journal>);
+
+impl Drop for Busy {
+    fn drop(&mut self) {
+        self.0.requests.fetch_sub(1, Relaxed);
     }
 }
 

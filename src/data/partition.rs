@@ -65,6 +65,9 @@ pub(super) struct Log {
     pub(super) generation: u32,
     /// Journal position of this partition's last record (`Journal::append`).
     pub(super) journaled: u64,
+    /// End of the last batch that skipped the journal (`Journal::busy`): until the segment is
+    /// fsynced past it, acks need a segment fsync and later batches skip the journal too.
+    pub(super) skipped: i64,
 }
 
 /// How far a read may go.
@@ -272,6 +275,7 @@ impl Partition {
             truncations: 0,
             generation: journal::load_generation(dir),
             journaled: 0,
+            skipped: 0,
         };
         let from = ckpt.as_ref().map_or(0, |c| {
             bases.iter().position(|b| *b == c.base).expect("invariant: the checkpoint filter kept only known segments")
@@ -695,11 +699,18 @@ impl Partition {
     }
 
     /// Queues the batch just written in the node journal, unless this partition acks before fsync.
+    /// While the journal is busy the batch skips it and is acked by a segment fsync, as without
+    /// the journal; so do the batches after it until that fsync is done, so a journal record
+    /// always follows a durable log and replay never leaves a gap.
     pub(super) fn journal(&self, log: &mut Log, batch: &[u8], kind: u8) {
         if let Some(j) = &self.journal
             && !log.cfg.ack_before_fsync()
         {
-            log.journaled = j.journal.append(kind, j.topic, j.index, log.generation, batch);
+            if log.skipped > log.synced || j.journal.busy() {
+                log.skipped = log.next;
+            } else {
+                log.journaled = j.journal.append(kind, j.topic, j.index, log.generation, batch);
+            }
         }
     }
 
@@ -736,6 +747,8 @@ impl Partition {
     /// flush.messages above 1 it only means written: the fsync follows after flush.messages
     /// records or flush.ms, whichever comes first.
     pub(super) async fn make_durable(self: Arc<Self>, target: i64) {
+        // No batch that skipped the journal waits for a segment fsync (`Partition::journal`).
+        let mut by_journal = false;
         let flush_now = {
             let mut log = self.log.lock().unwrap();
             if log.cfg.ack_before_fsync() {
@@ -753,6 +766,7 @@ impl Partition {
                 }
                 Some(log.next - log.synced >= log.cfg.flush_messages)
             } else {
+                by_journal = log.skipped <= log.synced;
                 None
             }
         };
@@ -761,8 +775,8 @@ impl Partition {
             Some(true) if self.sync.try_lock().is_ok() => drop(tokio::spawn(self.flush(i64::MAX))),
             Some(_) => {}
             None => match &self.journal {
-                Some(j) => self.journal_durable(j, target).await,
-                None => self.flush(target).await,
+                Some(j) if by_journal => self.journal_durable(j, target).await,
+                _ => self.flush(target).await,
             },
         }
     }

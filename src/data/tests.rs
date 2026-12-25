@@ -3007,6 +3007,46 @@ mod journal_tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
+    /// Batches written while the journal is busy skip it and are acked by a segment fsync; the
+    /// batches after them skip it too until that fsync, so replay never leaves a gap.
+    #[tokio::test]
+    async fn a_busy_journal_is_skipped() {
+        let dir = tmpdir("journal-busy");
+        let store = Store::open_with(&dir, true).unwrap();
+        store.create_topic("t", 1).unwrap();
+        let p = store.partition("t", 0).unwrap();
+        let journaled = || p.log.lock().unwrap().journaled;
+        append(&p, &batch(-1, -1, -1, 1, 100)).await.unwrap();
+        let first = journaled();
+        assert!(first > 0);
+
+        store.journal.as_ref().unwrap().busy_above.store(0, std::sync::atomic::Ordering::Relaxed);
+        let busy = store.journal_hold().unwrap().queued(); // one produce waits for its ack: busy
+        let (_, target) = p.append(&batch(-1, -1, -1, 1, 100)).unwrap();
+        assert_eq!(journaled(), first, "skipped");
+        drop(busy);
+        // Not busy any more, but the skipped batch is not fsynced yet: this one skips too.
+        let (_, target2) = p.append(&batch(-1, -1, -1, 1, 100)).unwrap();
+        assert_eq!(journaled(), first, "follows the skipped batch");
+        assert_eq!(log_end(&p).1, 1, "not acked before the segment fsync");
+        p.clone().make_durable(target).await;
+        p.clone().make_durable(target2).await;
+        assert_eq!(log_end(&p).1, 3);
+        let synced = len(&seg(&dir, "t-0"));
+        // The segment fsync covered them: back to the journal.
+        append(&p, &batch(-1, -1, -1, 1, 100)).await.unwrap();
+        assert!(journaled() > first);
+        let before = read_batches(&p, 0);
+        drop((p, store));
+
+        // Power loss: only what the segment fsync covered stays; the journal puts back the rest.
+        lose(&seg(&dir, "t-0"), synced);
+        let p = Store::open(&dir).unwrap().partition("t", 0).unwrap();
+        assert_eq!(read_batches(&p, 0), before);
+        assert_eq!(log_end(&p), (0, 4, 4));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
     /// Topics that ack before fsync skip the journal; switching back fsyncs the segment first.
     #[tokio::test]
     async fn ack_before_fsync_topics_skip_the_journal() {
