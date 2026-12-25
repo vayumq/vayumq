@@ -50,6 +50,10 @@ pub const SUPPORTED: &[(ApiKey, i16, i16)] = &[
 pub(super) const DRAIN_TAG: i32 = 0x56415955;
 /// RemoveRaftVoter tagged field from `vayu cluster recover`: the JSON list of lost brokers.
 pub(super) const RECOVER_TAG: i32 = 0x56415956;
+/// AddRaftVoter tagged field from `vayu cluster add-node --broker-only` (any value): add the
+/// node as, or demote it to, a broker-only learner. Older brokers ignore it, so the CLI checks
+/// the resulting role.
+pub(super) const BROKER_ONLY_TAG: i32 = 0x56415957;
 
 const UNKNOWN_TOPIC_OR_PARTITION: i16 = 3;
 const LEADER_NOT_AVAILABLE: i16 = 5;
@@ -245,7 +249,8 @@ pub async fn add_raft_voter(b: &Broker, az: &Authz, r: AddRaftVoterRequest) -> A
             } else {
                 format!("{}:{}", l.host, l.port)
             };
-            c.change(Change::Add { node: r.voter_id, addr }).await
+            let broker_only = r.unknown_tagged_fields.contains_key(&BROKER_ONLY_TAG);
+            c.change(Change::Add { node: r.voter_id, addr, broker_only }).await
         }
     };
     match res {

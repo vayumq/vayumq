@@ -8,6 +8,10 @@ All notable changes to VayuMQ are listed here. The format follows
 
 ### Added
 
+- Broker-only nodes: `vayu cluster add-node ID ADDR --broker-only` adds a node that stores and
+  serves partitions but never votes or becomes controller (Kafka's `process.roles=broker`), so
+  large clusters keep a 3- or 5-voter quorum. `add-node` promotes it, `--broker-only` on a voter
+  demotes it. Metadata level 9. [Replication](docs/replication.md#broker-only-nodes)
 - `request_percentage` client quota (KIP-124): request handling time per user or client id,
   throttled with `throttle_time_ms`. A cluster takes it once every node runs 0.7 (metadata
   level 9). [Security](docs/security.md#client-quotas)
