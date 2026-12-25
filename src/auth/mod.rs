@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Copyright (c) 2026 Cubiconix Technologies Private Limited
 
-//! Security: SASL authentication (PLAIN, SCRAM-SHA-256/512, OAUTHBEARER), the user store, Kafka ACLs and
+//! Security: SASL authentication (PLAIN, SCRAM-SHA-256/512, OAUTHBEARER, GSSAPI), the user store, Kafka ACLs and
 //! per-connection sessions. TLS lives in `tls.rs`, per-API authorization rules in `apis.rs`.
 //!
 //! Users and ACLs are small JSON files in the data dir (`users.json`, `acls.json`), written
@@ -18,7 +18,12 @@
 pub mod acl;
 pub mod apis;
 pub mod cli;
+#[cfg(feature = "gssapi")]
+pub mod gssapi;
 pub mod http;
+// Used by `gssapi`; its rule tests run in every build.
+#[cfg_attr(not(feature = "gssapi"), allow(dead_code))]
+pub mod kerberos;
 pub mod oauthbearer;
 pub mod principal;
 pub mod scram;
@@ -86,6 +91,8 @@ pub struct Config {
     /// connections.max.reauth.ms (0 = no broker limit, OAuth tokens still expire).
     pub reauth_ms: i64,
     pub oauthbearer: Option<Arc<oauthbearer::Validator>>,
+    #[cfg(feature = "gssapi")]
+    pub kerberos: Option<Arc<gssapi::Kerberos>>,
     /// max.connections, max.connections.per.ip, max.connections.per.ip.overrides
     pub connections: crate::quota::ConnectionLimits,
     /// Delegation tokens (delegation.token.*); None without a secret key.
@@ -503,6 +510,8 @@ enum State {
     Scram(Box<scram::ScramPending>),
     OAuth,
     OAuthError,
+    #[cfg(feature = "gssapi")]
+    Gssapi(Box<gssapi::Acceptor>),
     Done,
 }
 
@@ -523,6 +532,8 @@ pub struct Session {
     token_expires_ms: Option<i64>,
     /// Logged in with a delegation token (KafkaPrincipal.tokenAuthenticated).
     token_auth: bool,
+    /// SaslHandshake v0: the tokens that follow come without Kafka headers.
+    pub raw: bool,
 }
 
 impl Session {
@@ -541,6 +552,7 @@ impl Session {
             expires: None,
             token_expires_ms: None,
             token_auth: false,
+            raw: false,
         }
     }
 
@@ -551,6 +563,25 @@ impl Session {
 
     pub fn authenticated(&self) -> bool {
         self.authenticated
+    }
+
+    /// The next frame is a bare SASL token (after a v0 SaslHandshake, until the exchange ends).
+    pub fn raw_tokens(&self) -> bool {
+        self.raw && !matches!(self.state, State::Start | State::Done)
+    }
+
+    /// One bare token (SaslServerAuthenticator.handleSaslToken without Kafka headers, Kafka's
+    /// SaslServerAuthenticator.java:430). Returns (token to send, keep connection); a failure
+    /// closes the connection unanswered.
+    pub async fn raw_token(&mut self, token: Bytes) -> (Option<Bytes>, bool) {
+        let (r, keep) = self.authenticate(SaslAuthenticateRequest::default().with_auth_bytes(token), 0).await;
+        if r.error_code != 0 {
+            return (None, false);
+        }
+        // Kafka sends nothing when the SaslServer returns null: GSSAPI's last step, no other
+        // mechanism (PLAIN and OAUTHBEARER answer an empty token).
+        let null = matches!(self.state, State::Done) && self.mechanism.as_deref() == Some("GSSAPI");
+        ((!null).then_some(r.auth_bytes), keep)
     }
 
     pub fn oauth_exchange(&self) -> bool {
@@ -584,6 +615,8 @@ impl Session {
         let next = match wanted.as_str() {
             "PLAIN" => Some(State::Plain),
             oauthbearer::MECHANISM => self.az.sec.cfg.oauthbearer.as_ref().map(|_| State::OAuth),
+            #[cfg(feature = "gssapi")]
+            gssapi::MECHANISM => self.az.sec.cfg.kerberos.as_ref().map(|k| State::Gssapi(Box::new(k.acceptor()))),
             name => Mechanism::from_name(name).map(State::HandshakedScram),
         };
         match self.state {
@@ -690,6 +723,28 @@ impl Session {
                         }
                     }
                 },
+                #[cfg(feature = "gssapi")]
+                State::Gssapi(mut acceptor) => {
+                    let token = r.auth_bytes.clone();
+                    let step = tokio::task::spawn_blocking(move || {
+                        let step = acceptor.step(&token);
+                        (acceptor, step)
+                    })
+                    .await;
+                    match step {
+                        Ok((acceptor, Ok(gssapi::Step::Reply(reply)))) => {
+                            self.state = State::Gssapi(acceptor);
+                            return (resp.with_auth_bytes(reply.into()), true);
+                        }
+                        Ok((_, Ok(gssapi::Step::Done(user)))) => Ok((user, Bytes::new())),
+                        Ok((_, Err(reason))) => {
+                            // Kerberos reasons (wrong key, no rule matches) help the operator and hold no secrets.
+                            tracing::info!(peer = %self.ip, %reason, "GSSAPI authentication failed");
+                            Err(None)
+                        }
+                        Err(_) => Err(None),
+                    }
+                }
                 State::OAuthError => {
                     let msg = (r.auth_bytes.as_ref() == b"\x01").then_some(oauthbearer::INVALID_TOKEN);
                     tokio::time::sleep(FAILED_AUTH_DELAY).await;

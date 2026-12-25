@@ -8,6 +8,10 @@ All notable changes to VayuMQ are listed here. The format follows
 
 ### Added
 
+- SASL GSSAPI (Kerberos) for Kafka clients, with `--sasl-kerberos-keytab`,
+  `--sasl-kerberos-principal` and `--sasl-kerberos-principal-to-local-rules` (Kafka's
+  `DEFAULT` and `RULE:` forms). Built with `--features gssapi` (MIT krb5).
+  [Security](docs/security.md#kerberos-gssapi)
 - `request_percentage` client quota (KIP-124): request handling time per user or client id,
   throttled with `throttle_time_ms`. A cluster takes it once every node runs 0.7 (metadata
   level 9). [Security](docs/security.md#client-quotas)
@@ -25,6 +29,12 @@ All notable changes to VayuMQ are listed here. The format follows
   (8 partitions, 1 KB records, acks=all, median of 3): +38% at in-flight 1, +44% at in-flight 5,
   and the same as `partition` with 20 producers (673 vs 690 MB/s, within noise; 360 vs 604
   before the skip). [Design](docs/design/journal.md)
+
+### Fixed
+
+- librdkafka clients (checked with kcat) can log in with SASL: SaslHandshake v0 is listed
+  and served (bare tokens after it, as Kafka). librdkafka skipped the handshake on brokers
+  without v0 and failed.
 
 ## [0.6.0] - 2026-12-25
 

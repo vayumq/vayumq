@@ -47,8 +47,9 @@ const SUPPORTED: &[(ApiKey, i16, i16)] = &[
     (ApiKey::Fetch, 4, 12),
     (ApiKey::ListOffsets, 1, 8),
     (ApiKey::InitProducerId, 0, 5),
-    // v1 only: the token comes in SaslAuthenticate (v0 sends raw tokens, pre-KIP-152 clients).
-    (ApiKey::SaslHandshake, 1, 1),
+    // v0: bare tokens follow (pre-KIP-152 clients); librdkafka sends a handshake only to brokers
+    // listing v0, then uses v1 and SaslAuthenticate.
+    (ApiKey::SaslHandshake, 0, 1),
     (ApiKey::SaslAuthenticate, 0, 2),
     (ApiKey::CreateAcls, 1, 3),
     (ApiKey::DescribeAcls, 1, 3),
@@ -383,6 +384,22 @@ where
             let held = Arc::new(std::sync::Mutex::new(Some((permit, slot))));
             let (frame, release) =
                 (Bytes::from_owner(Request { bytes: frame, _release: Release(held.clone()) }), Release(held));
+            if sess.raw_tokens() {
+                let (reply, keep) = sess.raw_token(frame).await;
+                if let Some(token) = reply {
+                    let mut bytes = BytesMut::with_capacity(4 + token.len());
+                    bytes.put_i32(token.len() as i32);
+                    bytes.put_slice(&token);
+                    let frame = Frame { bytes, files: vec![], guarded: None };
+                    if tx.send((ready(Ok(frame)), None, release)).await.is_err() {
+                        return Ok(());
+                    }
+                }
+                if !keep {
+                    return Ok(());
+                }
+                continue;
+            }
             let timer = metrics::RequestTimer::start(key);
             let is_sasl = key == ApiKey::SaslHandshake as i16 || key == ApiKey::SaslAuthenticate as i16;
             if sess.sasl && (is_sasl || authenticating || (!authed && key != ApiKey::ApiVersions as i16)) {
@@ -536,6 +553,7 @@ async fn sasl(sess: &mut auth::Session, mut frame: Bytes) -> Result<(Frame, bool
         Err(e) => return Err(e).context("request body"),
         Ok(RequestKind::SaslHandshake(r)) => {
             let (r, keep) = sess.handshake(r);
+            sess.raw = version == 0;
             (ResponseKind::SaslHandshake(r), keep)
         }
         Ok(RequestKind::SaslAuthenticate(r)) => {
@@ -1959,6 +1977,34 @@ mod tests {
             auth::SASL_AUTHENTICATION_FAILED
         );
         assert!(response(&mut sock).await.is_none());
+
+        // SaslHandshake v0: a bare PLAIN token, answered by a bare (empty) token, then requests.
+        let mut sock = tokio::net::TcpStream::connect(&addr).await.unwrap();
+        sock.write_all(&frame(
+            SaslHandshakeRequest::default().with_mechanism(StrBytes::from_static_str("PLAIN")),
+            0,
+            1,
+        ))
+        .await
+        .unwrap();
+        assert_eq!(response(&mut sock).await.map(|r| r.0), Some(1));
+        let token = b"\0alice\0pw";
+        sock.write_all(&[&(token.len() as i32).to_be_bytes()[..], token].concat()).await.unwrap();
+        assert_eq!(sock.read_i32().await.unwrap(), 0);
+        sock.write_all(&frame(MetadataRequest::default().with_topics(None), 12, 2)).await.unwrap();
+        assert_eq!(response(&mut sock).await.map(|r| r.0), Some(2));
+        // A wrong bare token closes the connection unanswered.
+        let mut sock = tokio::net::TcpStream::connect(&addr).await.unwrap();
+        sock.write_all(&frame(
+            SaslHandshakeRequest::default().with_mechanism(StrBytes::from_static_str("PLAIN")),
+            0,
+            1,
+        ))
+        .await
+        .unwrap();
+        assert_eq!(response(&mut sock).await.map(|r| r.0), Some(1));
+        sock.write_all(&[&10i32.to_be_bytes()[..], b"\0alice\0bad"].concat()).await.unwrap();
+        assert!(sock.read_i32().await.is_err());
 
         // SCRAM login through the client: ACLs apply per topic.
         let sasl = client::Security { tls: None, sasl: Some(("SCRAM-SHA-512".into(), "alice".into(), "pw".into())) };

@@ -121,6 +121,37 @@ vayu start --listen SASL_PLAINTEXT://127.0.0.1:9093 \
 For example, Kafka's default local `OAuthBearerLoginModule` can generate a test token with
 `unsecuredLoginStringClaim_sub="alice"` in `sasl.jaas.config`.
 
+## Kerberos (GSSAPI)
+
+Kafka clients with `sasl.mechanism=GSSAPI` log in with Kerberos. This needs a `vayu` built
+with `cargo build --release --features gssapi` (MIT krb5: `libkrb5-dev` and libclang to build,
+`libgssapi_krb5.so.2` to run); release binaries and the Docker image don't include it yet.
+
+```sh
+vayu start --listen SASL_SSL://0.0.0.0:9093 --advertised-host broker1.example.com \
+  --ssl-cert broker-chain.pem --ssl-key broker-key.pem \
+  --sasl-enabled-mechanisms GSSAPI,SCRAM-SHA-512 \
+  --sasl-kerberos-keytab /etc/vayumq/kafka.keytab \
+  --sasl-kerberos-principal kafka/broker1.example.com@EXAMPLE.COM \
+  --authorizer --super-users User:admin
+```
+
+- The principal is the broker's own (Kafka's JAAS `principal`), and the keytab holds its key.
+  Clients ask for a ticket to `<sasl.kerberos.service.name>/<broker host>`, so the first part
+  (`kafka`) is their service name and the host is the advertised host. Each broker in a
+  cluster has its own principal and keytab. Keep the keytab readable by the broker user only.
+- `--sasl-kerberos-principal-to-local-rules` (Kafka `sasl.kerberos.principal.to.local.rules`,
+  default `DEFAULT`) turns the Kerberos name into the user name for ACLs and quotas.
+  `DEFAULT` drops the realm when it is the broker principal's realm (Kafka uses krb5.conf's
+  `default_realm`, normally the same): `alice@EXAMPLE.COM` and `alice/host@EXAMPLE.COM` are
+  `User:alice`. `RULE:[n:format](match)s/from/to/g/L` rules work as in Kafka, for example
+  `RULE:[1:$1@$0](.*@PARTNER\.COM)s/@.*//,DEFAULT`. A name no rule matches cannot log in.
+- No SASL security layer is offered (as Kafka's default `auth` QOP); use `SASL_SSL` to
+  encrypt traffic. Re-authentication (`--connections-max-reauth-ms`) works as for SCRAM.
+- MIT krb5 settings come from the environment as usual: `KRB5_CONFIG`, and `KRB5RCACHEDIR`
+  for the replay cache. The broker needs no KDC access; clients do.
+- Broker-to-broker traffic does not use Kerberos.
+
 ## ACLs
 
 `--authorizer` enforces Kafka ACLs, as Kafka's `StandardAuthorizer` does. `--super-users` (Kafka

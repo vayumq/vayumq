@@ -45,7 +45,7 @@ To run a cluster, see the [cluster guide](https://vayumq.github.io/guides/cluste
 - Scheduled delivery
 - Schema Registry and HTTP Proxy, built in and optional
 - Raft clustering, racks, follower fetching, rolling upgrades
-- TLS, SASL (PLAIN, SCRAM, OAUTHBEARER), audit log
+- TLS, SASL (PLAIN, SCRAM, OAUTHBEARER; GSSAPI as a build option), audit log
 - Prometheus metrics and a Grafana dashboard
 
 Related projects: [VayuMQ Console](https://github.com/vayumq/console) and [VayuMQ Connect](https://github.com/vayumq/connect) (Postgres CDC).

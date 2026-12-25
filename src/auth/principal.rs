@@ -5,7 +5,7 @@
 //! replacement at startup. A failed match must never fall back to anonymous.
 
 use anyhow::{Context, Result, bail, ensure};
-use regex_automata::{PatternID, meta::Regex};
+use regex_automata::{PatternID, meta::Regex, util::captures::Captures};
 
 #[derive(Clone)]
 pub struct Mapper(Vec<Rule>);
@@ -17,7 +17,7 @@ enum Rule {
 }
 
 #[derive(Clone)]
-enum Piece {
+pub(super) enum Piece {
     Text(String),
     Group(usize),
 }
@@ -82,7 +82,7 @@ fn split_rules(input: &str) -> Result<Vec<Option<Fields<'_>>>> {
 // Matcher.appendReplacement and SslPrincipalMapper.escapeLiteralBackReferences.
 // $123 takes the longest valid group prefix. An out-of-range first digit
 // with capturing groups present is literal. Backslash quotes the next character.
-fn replacement(re: &Regex, value: &str) -> Result<Vec<Piece>> {
+pub(super) fn replacement(re: &Regex, value: &str) -> Result<Vec<Piece>> {
     let groups = re.group_info();
     let count = groups.group_len(PatternID::ZERO);
     let mut parts = vec![];
@@ -134,9 +134,23 @@ fn replacement(re: &Regex, value: &str) -> Result<Vec<Piece>> {
     Ok(parts)
 }
 
+/// Matcher.appendReplacement: the replacement with the groups of `caps` (a match in `hay`) filled in.
+pub(super) fn expand(parts: &[Piece], caps: &Captures, hay: &str, out: &mut String) {
+    for part in parts {
+        match part {
+            Piece::Text(s) => out.push_str(s),
+            Piece::Group(i) => {
+                if let Some(span) = caps.get_group(*i) {
+                    out.push_str(&hay[span.range()]);
+                }
+            }
+        }
+    }
+}
+
 // java.util.regex.Pattern uses ASCII predefined classes by default. Keep
 // Unicode enabled for the rest of the pattern, including dots and literals.
-fn pattern_classes(pattern: &str) -> String {
+pub(super) fn pattern_classes(pattern: &str) -> String {
     let mut chars = pattern.chars();
     let mut out = String::new();
     while let Some(c) = chars.next() {
@@ -187,16 +201,7 @@ impl Mapper {
                 continue;
             }
             let mut out = String::new();
-            for part in parts {
-                match part {
-                    Piece::Text(s) => out.push_str(s),
-                    Piece::Group(i) => {
-                        if let Some(span) = caps.get_group(*i) {
-                            out.push_str(&dn[span.range()]);
-                        }
-                    }
-                }
-            }
+            expand(parts, &caps, dn, &mut out);
             return Ok(match case {
                 Some('L') => out.to_lowercase(),
                 Some('U') => out.to_uppercase(),

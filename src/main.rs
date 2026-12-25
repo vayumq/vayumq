@@ -117,7 +117,8 @@ struct Start {
     #[arg(long, env = "VAYUMQ_SSL_PRINCIPAL_MAPPING_RULES", default_value = "DEFAULT")]
     ssl_principal_mapping_rules: String,
     /// SASL mechanisms offered on SASL listeners (Kafka sasl.enabled.mechanisms): any of
-    /// SCRAM-SHA-256, SCRAM-SHA-512, PLAIN, OAUTHBEARER. Use SASL_SSL for PLAIN and OAUTHBEARER.
+    /// SCRAM-SHA-256, SCRAM-SHA-512, PLAIN, OAUTHBEARER, GSSAPI (Kerberos, in builds with the
+    /// `gssapi` feature). Use SASL_SSL for PLAIN and OAUTHBEARER.
     #[arg(
         long,
         env = "VAYUMQ_SASL_ENABLED_MECHANISMS",
@@ -127,6 +128,22 @@ struct Start {
     sasl_enabled_mechanisms: Vec<String>,
     #[command(flatten)]
     oauthbearer: auth::oauthbearer::Options,
+    /// Keytab with the broker's Kerberos key, for GSSAPI (Kafka JAAS keyTab)
+    #[arg(long, env = "VAYUMQ_SASL_KERBEROS_KEYTAB")]
+    sasl_kerberos_keytab: Option<String>,
+    /// The broker's Kerberos principal, e.g. kafka/broker1.example.com@EXAMPLE.COM (Kafka JAAS
+    /// principal). Its first part is the service name clients set (sasl.kerberos.service.name)
+    #[arg(long, env = "VAYUMQ_SASL_KERBEROS_PRINCIPAL")]
+    sasl_kerberos_principal: Option<String>,
+    /// Kerberos name to user name rules, comma-separated (Kafka
+    /// sasl.kerberos.principal.to.local.rules), e.g. RULE:[2:$1@$0](.*@EXAMPLE.COM)s/@.*//,DEFAULT
+    #[arg(
+        long,
+        env = "VAYUMQ_SASL_KERBEROS_PRINCIPAL_TO_LOCAL_RULES",
+        default_value = "DEFAULT",
+        value_delimiter = ','
+    )]
+    sasl_kerberos_principal_to_local_rules: Vec<String>,
     /// Enforce ACLs (Kafka authorizer.class.name=StandardAuthorizer). Manage them with
     /// `vayu acl` or kafka-acls.sh
     #[arg(long, env = "VAYUMQ_AUTHORIZER")]
@@ -491,11 +508,22 @@ async fn start(s: Start) -> anyhow::Result<()> {
     let port = listeners[0].advertised_port;
     for m in &s.sasl_enabled_mechanisms {
         anyhow::ensure!(
-            matches!(m.as_str(), "PLAIN" | "SCRAM-SHA-256" | "SCRAM-SHA-512" | auth::oauthbearer::MECHANISM),
-            "unsupported SASL mechanism {m} (use PLAIN, SCRAM-SHA-256, SCRAM-SHA-512, OAUTHBEARER)"
+            matches!(m.as_str(), "PLAIN" | "SCRAM-SHA-256" | "SCRAM-SHA-512" | auth::oauthbearer::MECHANISM | "GSSAPI"),
+            "unsupported SASL mechanism {m} (use PLAIN, SCRAM-SHA-256, SCRAM-SHA-512, OAUTHBEARER, GSSAPI)"
         );
     }
     let sasl = listeners.iter().any(|l| l.protocol.sasl());
+    let gssapi = sasl && s.sasl_enabled_mechanisms.iter().any(|m| m == "GSSAPI");
+    #[cfg(not(feature = "gssapi"))]
+    anyhow::ensure!(!gssapi, "this vayu was built without GSSAPI (Kerberos): build it with `--features gssapi`");
+    #[cfg(feature = "gssapi")]
+    let kerberos = match (gssapi, &s.sasl_kerberos_keytab, &s.sasl_kerberos_principal) {
+        (false, ..) => None,
+        (true, Some(keytab), Some(principal)) => {
+            Some(Arc::new(auth::gssapi::Kerberos::new(keytab, principal, &s.sasl_kerberos_principal_to_local_rules)?))
+        }
+        _ => anyhow::bail!("GSSAPI needs --sasl-kerberos-keytab and --sasl-kerberos-principal"),
+    };
     let oauthbearer = s
         .oauthbearer
         .validator(sasl && s.sasl_enabled_mechanisms.iter().any(|m| m == auth::oauthbearer::MECHANISM))
@@ -517,6 +545,8 @@ async fn start(s: Start) -> anyhow::Result<()> {
             mechanisms: s.sasl_enabled_mechanisms.clone(),
             reauth_ms: s.connections_max_reauth_ms.max(0),
             oauthbearer,
+            #[cfg(feature = "gssapi")]
+            kerberos,
             connections: quota::ConnectionLimits {
                 max: s.max_connections,
                 per_ip: s.max_connections_per_ip,
@@ -563,7 +593,10 @@ async fn start(s: Start) -> anyhow::Result<()> {
     ready.extend(s.schema_registry.clone());
     ready.extend(s.http_proxy.clone());
     tokio::spawn(announce_ready(ready, port));
-    if sasl && !sec.has_users() && s.sasl_enabled_mechanisms.iter().any(|m| m != auth::oauthbearer::MECHANISM) {
+    if sasl
+        && !sec.has_users()
+        && s.sasl_enabled_mechanisms.iter().any(|m| m != auth::oauthbearer::MECHANISM && m != "GSSAPI")
+    {
         tracing::warn!(
             "SASL listener but no users yet: add one with `vayu user add NAME --data-dir {}` (broker stopped) or kafka-configs.sh",
             s.data_dir
