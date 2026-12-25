@@ -1029,7 +1029,7 @@ impl Cluster {
     /// itself then hands leadership to a voter (`check_sessions` retries it every tick).
     async fn demote(&self, node: i32) -> Reply {
         tracing::info!("controller: node {node} becomes broker-only");
-        self.check_majority_without(&[node])?;
+        self.check_majority_without(&[node]).await?;
         self.membership(openraft::ChangeMembers::RemoveVoters(BTreeSet::from([node as u64])), true).await?;
         if node == self.me {
             self.hand_over_controller().await;
@@ -1150,7 +1150,7 @@ impl Cluster {
     /// old directory id, and the broker re-registering after an unclean shutdown.
     async fn replace_voter(self: &Arc<Self>, node: i32) -> Reply {
         tracing::info!("controller: node {node} lost its data; replacing it in the quorum");
-        self.check_majority_without(&[node])?;
+        self.check_majority_without(&[node]).await?;
         self.membership(openraft::ChangeMembers::RemoveVoters(BTreeSet::from([node as u64])), false).await?;
         self.fence_if_unfenced(node).await
     }
@@ -1164,7 +1164,20 @@ impl Cluster {
     }
 
     /// Err unless a majority of the voters other than `nodes` have heartbeated within a session.
-    fn check_majority_without(&self, nodes: &[i32]) -> Reply {
+    /// A controller that just took over starts with no sessions (`Sessions::enter`), so it looks
+    /// again for up to a session before refusing; a dead majority is refused after that.
+    async fn check_majority_without(&self, nodes: &[i32]) -> Reply {
+        let until = tokio::time::Instant::now() + SESSION_TIMEOUT;
+        loop {
+            let r = self.majority_without(nodes);
+            if r.is_ok() || tokio::time::Instant::now() >= until {
+                return r;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    }
+
+    fn majority_without(&self, nodes: &[i32]) -> Reply {
         let (voters, _) = self.members();
         let rest: Vec<i32> = voters.iter().copied().filter(|v| !nodes.contains(v)).collect();
         let now = Instant::now();
@@ -1198,7 +1211,7 @@ impl Cluster {
         }
         let (voters, learners) = self.members();
         if voters.contains(&node) {
-            self.check_majority_without(&[node])?;
+            self.check_majority_without(&[node]).await?;
         }
         let registered = {
             let m = self.meta.lock().unwrap();
@@ -1246,7 +1259,7 @@ impl Cluster {
         };
         let (leaving, watching) = (ids(&voters), ids(&learners));
         if !leaving.is_empty() {
-            self.check_majority_without(&dead)?;
+            self.check_majority_without(&dead).await?;
         }
         let removed = {
             let m = self.meta.lock().unwrap();
