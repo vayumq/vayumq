@@ -8,9 +8,9 @@
 # nothing else (Metadata, DescribeCluster), and must produce and consume (FindCoordinator, group)
 # through it. Node 3 takes its listener flags from environment variables.
 #   tests/listeners.sh          builds target/release/vayu first (VAYU_BIN: a prebuilt one)
-# Env: PORT_BASE (default 36092: Kafka ports 36192.., cluster ports 36193..), KAFKA_IMAGE.
+# Env: PORT_BASE (default 20092: Kafka ports 20192.., cluster ports 20193..), KAFKA_IMAGE.
 set -u
-export PORT_BASE=${PORT_BASE:-36092}
+export PORT_BASE=${PORT_BASE:-20092}
 source "$(dirname "$0")/lib-cluster.sh"
 WORK=$(mktemp -d "${TMPDIR:-/tmp}/vayumq-listeners.XXXXXX") || exit 1
 DATA=$WORK/data
@@ -59,20 +59,10 @@ sasl.mechanism=SCRAM-SHA-512
 sasl.jaas.config=org.apache.kafka.common.security.scram.ScramLoginModule required username="admin" password="admin-pw";
 EOF
 
-up() { # node: start it, again if one of its ports was taken (36xxx is in Linux's ephemeral port range)
-  local i=$1 p ok
-  for _ in 1 2 3; do
-    start "$i"
-    ok=1
-    for p in $(client_port "$i") $(ext_port "$i") $(sasl_port "$i"); do wait_port "127.0.0.1:$p" 150 || { ok=0; break; }; done
-    [ $ok = 1 ] && return 0
-    node_kill "$i"
-    grep -q "Address already in use" "$WORK/n$i.log" || return 1
-    echo "node $i: a port was taken, starting it again"
-  done
-  return 1
-}
-for i in $NODES; do up "$i" || fail "node $i did not start"; done
+for i in $NODES; do start "$i"; done
+for i in $NODES; do
+  for p in $(client_port "$i") $(ext_port "$i") $(sasl_port "$i"); do wait_port "127.0.0.1:$p" 150 || fail "node $i: port $p"; done
+done
 echo "3 nodes up (pids ${PID[1]} ${PID[2]} ${PID[3]}), 3 listeners each"
 # Each node records its endpoints in the metadata once the cluster runs.
 for _ in $(seq 150); do
