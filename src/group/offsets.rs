@@ -889,6 +889,9 @@ impl Offsets {
     /// Appends to partition `p` the records `recs` returns from `mem` (none: nothing to do),
     /// decided by the writer task once every write queued before it is durable and applied.
     /// For the rare writes that read `mem`.
+    // ponytail: each such write starts its own append, so transaction markers for one offsets
+    // partition go one append each, as before; keep a pending-transaction view beside `mem` if
+    // EOS marker rates ever make that the limit.
     async fn append_with(&self, p: i32, recs: impl FnOnce(&Mem) -> Vec<Rec> + Send + 'static) -> io::Result<()> {
         self.push(p, Vec::new(), Some(Box::new(recs)), None)?.wait().await
     }
