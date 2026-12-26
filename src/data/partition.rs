@@ -1309,7 +1309,11 @@ impl SyncQueue {
                     q.idle -= 1;
                 }
             };
-            p.sync_rounds();
+            // A panic here would leave this partition's waiters hanging with acks silently stopped:
+            // stop instead, as on an fsync failure.
+            if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| p.sync_rounds())).is_err() {
+                fatal("fsync thread", io::Error::other("panicked"));
+            }
         }
     }
 }
