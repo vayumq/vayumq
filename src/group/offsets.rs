@@ -27,10 +27,12 @@
 //! Older readers stop after metadata. Older commits still serve OffsetFetch unchanged.
 //! A group is classic or consumer: a record of one type replaces a stored group of the other type
 //! (online upgrade). Metadata records are written in the order their snapshots were taken
-//! (`store_with` snapshots under the log lock), so the last one of a group wins.
+//! (`store_with` snapshots while queueing its write), so the last one of a group wins.
 //! Strings are `u16 len | utf8` (so at most 65535 bytes; longer ones are refused, never truncated),
 //! `x?` is `u8 present | x`, subscription and assignment are `u32 len | bytes`.
 //! A torn or corrupt tail is truncated on open, like data.rs.
+//!
+//! Writes are batched (group commit, Kafka's CoordinatorRuntime): see `Part`.
 //!
 //! Compaction: records carry no keys, so the log is rewritten as a snapshot of the live state
 //! (`snapshot`) once enough has been written since the last one (`Compaction`), on open and while
@@ -102,13 +104,77 @@ pub struct MemberMeta {
 }
 
 /// One coordinator partition: its log and the state replayed from it.
+///
+/// Writes are batched like Kafka's CoordinatorRuntime (append.linger.ms -1, the 4.x default:
+/// flush as soon as the previous write is done, no timer). A write decides its records
+/// (`check`, `snapshot`) and queues them in one synchronous step under `queue`, so the log holds
+/// records in the order they were decided. One writer task at a time takes everything queued and
+/// appends it as one replicated, fsynced write, applies it to `mem` and only then answers every
+/// write in it. While an append is in flight, new writes queue behind it.
+///
+/// Why deciding before earlier writes are durable is correct:
+/// - Checks and snapshots read the group state in `group.rs`, which already changes before its
+///   record is written (as Kafka's uncommitted timeline state). Deciding in queue order means a
+///   write sees every write queued before it, e.g. a commit checked against the generation of
+///   a group record queued just before it.
+/// - Writes that read `mem` (transaction markers, OffsetDelete, topic deletes) are decided by the
+///   writer task once everything queued before them is durable and applied (`append_with`).
+/// - If an append fails, nothing of it reaches `mem`, and every write queued after it was decided
+///   against state that included it: all of them fail too, their `failed` undo runs, and only
+///   then can the next write decide (the undo runs with `queue` held). Like Kafka reverting to
+///   the last committed offset and failing the pending writes.
+/// - A write with nothing to record (a check that refused, a group with nothing new) still waits
+///   for the writes queued before it and fails with them: its answer may rest on them.
+///
+/// Readers only see `mem`, so they never see a record that isn't durable.
 struct Part {
-    /// Writers hold this across write + apply, so memory changes in log order and readers never
-    /// see an offset that isn't durable yet.
-    // Limit: commits to one partition are serialized, one write each; batch concurrent commits if commit rate matters
+    /// Held by the writer task across append + apply + compaction.
     log: tokio::sync::Mutex<Log>,
+    queue: Mutex<Queue>,
     mem: Mutex<Mem>,
 }
+
+impl Part {
+    fn new(log: Log, mem: Mem) -> Part {
+        Part { log: tokio::sync::Mutex::new(log), queue: Mutex::new(Queue::default()), mem: Mutex::new(mem) }
+    }
+}
+
+/// Writes decided but not yet appended, oldest first.
+#[derive(Default)]
+struct Queue {
+    ops: std::collections::VecDeque<Op>,
+    /// A writer task is running (it takes `ops` until they are gone).
+    writing: bool,
+}
+
+/// Records that the writer task decides from `mem`, once everything before them is applied.
+type Later = Box<dyn FnOnce(&Mem) -> Vec<Rec> + Send>;
+
+struct Op {
+    recs: Vec<Rec>,
+    frames: Vec<u8>,
+    later: Option<Later>,
+    failed: Option<Box<dyn FnOnce() + Send>>,
+    done: tokio::sync::oneshot::Sender<io::Result<()>>,
+}
+
+/// A queued write; `wait` resolves once it (and everything queued before it) is durable.
+#[must_use]
+pub struct Written(Option<tokio::sync::oneshot::Receiver<io::Result<()>>>);
+
+impl Written {
+    pub async fn wait(self) -> io::Result<()> {
+        match self.0 {
+            Some(done) => done.await.unwrap_or_else(|_| Err(io::Error::other("the offsets writer stopped"))),
+            None => Ok(()),
+        }
+    }
+}
+
+/// The most bytes of whole writes one append takes, as the snapshot batches in cluster.rs: well
+/// under the default max.message.bytes (1 MiB). A single larger write still goes alone.
+const MAX_APPEND: usize = 512 << 10;
 
 pub struct Offsets {
     /// The partitions this node coordinates: partition 0 alone on a single node; in a cluster
@@ -456,7 +522,7 @@ impl Offsets {
             map.offsets.len(),
             map.groups.len() + map.consumer.len()
         );
-        let part = Arc::new(Part { log: tokio::sync::Mutex::new(log), mem: Mutex::new(map) });
+        let part = Arc::new(Part::new(log, map));
         Ok(Offsets {
             parts: Mutex::new(BTreeMap::from([(0, part)])),
             count: AtomicI32::new(1),
@@ -502,8 +568,7 @@ impl Offsets {
             }
             at += 8 + len;
         }
-        let part = Part { log: tokio::sync::Mutex::new(Log::replicated(frames.len(), epoch)), mem: Mutex::new(map) };
-        self.parts.lock().unwrap().insert(p, Arc::new(part));
+        self.parts.lock().unwrap().insert(p, Arc::new(Part::new(Log::replicated(frames.len(), epoch), map)));
     }
 
     /// Cluster mode: no longer the coordinator of partition `p`.
@@ -511,9 +576,9 @@ impl Offsets {
         self.parts.lock().unwrap().remove(&p);
     }
 
-    /// Runs `f` while the log of `group`'s partition is held (tests: a write queued behind it).
+    /// Runs `f` while the writer of `group`'s partition is held (tests: writes queue behind it).
     #[cfg(test)]
-    pub(super) async fn with_log_held<T>(&self, group: &str, f: impl Future<Output = T>) -> T {
+    pub(super) async fn with_writer_held<T>(&self, group: &str, f: impl Future<Output = T>) -> T {
         let part = self.part(self.partition(group)).expect("loaded");
         let _held = part.log.lock().await;
         f.await
@@ -619,39 +684,52 @@ impl Offsets {
         self.commit_if(group, entries, |_| Ok(())).await.map(drop)
     }
 
-    /// `commit`, after `check` passes with the log held, so no other write of the partition
+    /// `commit`, after `check` passes as the write queues, so no other write of the partition
     /// (a rebalance's group record, another commit) comes between the check and this write.
     /// Ok(Err(code)): refused, nothing written.
+    #[cfg(test)]
     pub async fn commit_if(
         &self,
         group: &str,
         entries: Vec<(String, i32, Committed)>,
         check: impl FnOnce(&[(String, i32, Committed)]) -> Result<(), i16>,
     ) -> io::Result<Result<(), i16>> {
+        let (res, written) = self.queue_commit(group, entries, check)?;
+        written.wait().await?;
+        Ok(res)
+    }
+
+    /// `commit_if`, queued now (in the order of the calls) and durable once `Written` resolves.
+    /// OffsetCommit queues as it is read, so one connection's commits go out together.
+    pub fn queue_commit(
+        &self,
+        group: &str,
+        entries: Vec<(String, i32, Committed)>,
+        check: impl FnOnce(&[(String, i32, Committed)]) -> Result<(), i16>,
+    ) -> io::Result<(Result<(), i16>, Written)> {
         let mut res = Ok(());
-        self.append_with(self.partition(group), |_| {
+        let written = self.queue(self.partition(group), None, || {
             res = check(&entries);
             if res.is_err() {
                 return vec![];
             }
             entries.into_iter().map(|(t, p, c)| Rec::Commit(group.to_string(), t, p, c)).collect()
-        })
-        .await?;
-        Ok(res)
+        })?;
+        Ok((res, written))
     }
 
-    /// Durably records a group's metadata snapshot, taken by `snapshot` once this writer holds the
-    /// log: snapshots are written in the order they are taken, so a later one never loses to an
+    /// Durably records a group's metadata snapshot, taken by `snapshot` as this write queues:
+    /// snapshots are written in the order they are taken, so a later one never loses to an
     /// earlier one. Returns whether there was anything to write. `failed` runs if the write
-    /// fails, before the log is released, so the next writer sees what it undoes.
+    /// fails (or one queued before it), before any later write decides, so it sees what it undoes.
     pub async fn store_with(
         &self,
         group: &str,
         snapshot: impl FnOnce() -> Option<Meta>,
-        failed: impl FnOnce(),
+        failed: impl FnOnce() + Send + 'static,
     ) -> io::Result<bool> {
         let mut wrote = false;
-        let recs = |_: &Mem| {
+        let recs = || {
             let rec = snapshot().map(|m| match m {
                 Meta::Classic(m) => Rec::Group(group.to_string(), m),
                 Meta::Consumer(c) => Rec::Consumer(group.to_string(), c),
@@ -659,7 +737,7 @@ impl Offsets {
             wrote = rec.is_some();
             rec.into_iter().collect()
         };
-        self.append_or(self.partition(group), recs, failed).await?;
+        self.queue(self.partition(group), Some(Box::new(failed)), recs)?.wait().await?;
         Ok(wrote)
     }
 
@@ -683,21 +761,22 @@ impl Offsets {
     /// transactions V2 markers must be newer than the data, V1 ones not older), so it belongs
     /// to an earlier transaction and is ignored. Err: `p` is not loaded here, or the write failed.
     pub async fn end_txn(&self, pid: i64, epoch: i16, tv2: bool, commit: bool, p: i32) -> io::Result<i16> {
-        let mut code = 0;
-        self.append_with(p, |m| {
+        let code = Arc::new(std::sync::atomic::AtomicI16::new(0));
+        let c = code.clone();
+        self.append_with(p, move |m| {
             if !m.pending.contains_key(&pid) {
                 return vec![];
             }
             let pending = m.pending_epoch.get(&pid).copied().unwrap_or(-1);
             let retry = epoch == pending && epoch == i16::MAX; // V2 cannot bump past the last epoch
             if epoch < pending || (tv2 && epoch == pending && !retry) {
-                code = INVALID_PRODUCER_EPOCH;
+                c.store(INVALID_PRODUCER_EPOCH, Ordering::Relaxed);
                 return vec![];
             }
             vec![Rec::TxnEnd(pid, commit)]
         })
         .await?;
-        Ok(code)
+        Ok(code.load(Ordering::Relaxed))
     }
 
     /// A transaction has an offset of this group and partition pending (OffsetFetch with
@@ -716,17 +795,19 @@ impl Offsets {
     /// OffsetDelete: forgets the committed and pending offsets of these partitions; writes only
     /// for those that have one.
     pub async fn delete_offsets(&self, group: &str, parts: Vec<(String, i32)>) -> io::Result<()> {
-        self.append_with(self.partition(group), |map| {
+        let p = self.partition(group);
+        let group = group.to_string();
+        self.append_with(p, move |map| {
             let has = |t: &String, p: i32| {
-                map.offsets.get(group).is_some_and(|o| o.contains_key(&(t.clone(), p)))
-                    || map.pending.values().flatten().any(|(g, pt, pp, _)| g == group && pt == t && *pp == p)
+                map.offsets.get(&group).is_some_and(|o| o.contains_key(&(t.clone(), p)))
+                    || map.pending.values().flatten().any(|(g, pt, pp, _)| *g == group && pt == t && *pp == p)
             };
             parts
                 .into_iter()
                 .filter(|(t, p)| has(t, *p))
                 .map(|(t, p)| {
                     let tombstone = Committed { offset: -1, leader_epoch: -1, metadata: String::new(), topic_id: None };
-                    Rec::Commit(group.to_string(), t, p, tombstone)
+                    Rec::Commit(group.clone(), t, p, tombstone)
                 })
                 .collect()
         })
@@ -739,9 +820,10 @@ impl Offsets {
     pub async fn delete_topic(&self, topic: &str) -> io::Result<()> {
         let loaded: Vec<i32> = self.parts.lock().unwrap().keys().copied().collect();
         for p in loaded {
-            self.append_with(p, |m| {
-                let used = m.offsets.values().any(|g| g.keys().any(|(t, _)| t == topic));
-                if used { vec![Rec::DeleteTopic(topic.to_string())] } else { vec![] }
+            let topic = topic.to_string();
+            self.append_with(p, move |m| {
+                let used = m.offsets.values().any(|g| g.keys().any(|(t, _)| *t == topic));
+                if used { vec![Rec::DeleteTopic(topic)] } else { vec![] }
             })
             .await?;
         }
@@ -756,7 +838,8 @@ impl Offsets {
     pub async fn drop_deleted(&self, p: i32, live: &HashMap<String, Uuid>) -> io::Result<()> {
         // ponytail: one batch per sweep; a recreated topic committed by very many groups makes a
         // large batch. Chunk it if that shows up.
-        self.append_with(p, |m| {
+        let live = live.clone();
+        self.append_with(p, move |m| {
             let mut gone = BTreeSet::new();
             let mut recs = vec![];
             for (g, offsets) in &m.offsets {
@@ -800,47 +883,147 @@ impl Offsets {
     }
 
     async fn append(&self, group: &str, recs: Vec<Rec>) -> io::Result<()> {
-        self.append_with(self.partition(group), |_| recs).await
+        self.queue(self.partition(group), None, || recs)?.wait().await
     }
 
-    /// Appends to partition `p` the records `recs` returns once its log is held (none: nothing
-    /// to do), applies them, and compacts the log when due.
-    async fn append_with(&self, p: i32, recs: impl FnOnce(&Mem) -> Vec<Rec>) -> io::Result<()> {
-        self.append_or(p, recs, || ()).await
+    /// Appends to partition `p` the records `recs` returns from `mem` (none: nothing to do),
+    /// decided by the writer task once every write queued before it is durable and applied.
+    /// For the rare writes that read `mem`.
+    async fn append_with(&self, p: i32, recs: impl FnOnce(&Mem) -> Vec<Rec> + Send + 'static) -> io::Result<()> {
+        self.push(p, Vec::new(), Some(Box::new(recs)), None)?.wait().await
     }
 
-    /// `append_with`, running `failed` with the log still held when the write fails.
-    async fn append_or(&self, p: i32, recs: impl FnOnce(&Mem) -> Vec<Rec>, failed: impl FnOnce()) -> io::Result<()> {
+    /// Decides the write (`recs`) and queues it for partition `p`. `failed` runs if it, or a
+    /// write queued before it, is not written.
+    fn queue(
+        &self,
+        p: i32,
+        failed: Option<Box<dyn FnOnce() + Send>>,
+        recs: impl FnOnce() -> Vec<Rec>,
+    ) -> io::Result<Written> {
         let part = self.part(p).ok_or_else(|| io::Error::other(format!("offsets partition {p} is not loaded here")))?;
-        let mut log = part.log.lock().await;
-        let recs = { recs(&part.mem.lock().unwrap()) };
-        if recs.is_empty() {
-            return Ok(());
+        let mut q = part.queue.lock().unwrap();
+        let recs = recs();
+        if recs.is_empty() && q.ops.is_empty() && !q.writing {
+            return Ok(Written(None)); // nothing to write, nothing before it to wait for
         }
         if recs.iter().any(too_long) {
-            failed();
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "group id, topic or metadata longer than 65535 bytes",
-            ));
+            if let Some(f) = failed {
+                f();
+            }
+            return Err(too_long_err());
         }
-        let mut buf = vec![];
+        Ok(self.push_locked(&part, &mut q, p, recs, None, failed))
+    }
+
+    fn push(
+        &self,
+        p: i32,
+        recs: Vec<Rec>,
+        later: Option<Later>,
+        failed: Option<Box<dyn FnOnce() + Send>>,
+    ) -> io::Result<Written> {
+        let part = self.part(p).ok_or_else(|| io::Error::other(format!("offsets partition {p} is not loaded here")))?;
+        let mut q = part.queue.lock().unwrap();
+        Ok(self.push_locked(&part, &mut q, p, recs, later, failed))
+    }
+
+    fn push_locked(
+        &self,
+        part: &Arc<Part>,
+        q: &mut Queue,
+        p: i32,
+        recs: Vec<Rec>,
+        later: Option<Later>,
+        failed: Option<Box<dyn FnOnce() + Send>>,
+    ) -> Written {
+        let mut frames = vec![];
         for r in &recs {
-            frame(&mut buf, r);
+            frame(&mut frames, r);
         }
-        if let Err(e) = log.append(self.sink.get(), p, buf, "the offsets log").await {
-            failed();
-            return Err(e);
+        let (done, rx) = tokio::sync::oneshot::channel();
+        q.ops.push_back(Op { recs, frames, later, failed, done });
+        if !std::mem::replace(&mut q.writing, true) {
+            let (sink, dir, min) =
+                (self.sink.get().cloned(), self.dir.clone(), self.compact_min.load(Ordering::Relaxed));
+            tokio::spawn(write_queued(part.clone(), sink, p, dir, min));
         }
-        {
-            let mut map = part.mem.lock().unwrap();
-            for r in recs {
-                apply(&mut map, r);
+        Written(Some(rx))
+    }
+}
+
+fn too_long_err() -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidInput, "group id, topic or metadata longer than 65535 bytes")
+}
+
+/// Takes the next append's writes off the queue: whole writes up to `MAX_APPEND` bytes (one
+/// larger write alone). A write decided from `mem` (`later`) decides here and goes first in its
+/// append: everything before it was applied by the previous appends.
+fn next_batch(part: &Part, q: &mut Queue) -> Vec<Op> {
+    let (mut batch, mut size) = (Vec::<Op>::new(), 0);
+    while let Some(op) = q.ops.front() {
+        if !batch.is_empty() && (op.later.is_some() || size + op.frames.len() > MAX_APPEND) {
+            break;
+        }
+        let mut op = q.ops.pop_front().expect("front");
+        if let Some(later) = op.later.take() {
+            op.recs = later(&part.mem.lock().unwrap());
+            if op.recs.iter().any(too_long) {
+                let _ = op.done.send(Err(too_long_err()));
+                continue;
+            }
+            op.recs.iter().for_each(|r| frame(&mut op.frames, r));
+        }
+        size += op.frames.len();
+        batch.push(op);
+    }
+    batch
+}
+
+/// The writer task of a partition: appends what is queued, as few appends as fit `MAX_APPEND`,
+/// until the queue is empty. A spawned task, so a request dropped midway never leaves the
+/// writes queued with it unanswered.
+async fn write_queued(part: Arc<Part>, sink: Option<Sink>, p: i32, dir: PathBuf, min: u64) {
+    let mut log = part.log.lock().await;
+    loop {
+        let batch = {
+            let mut q = part.queue.lock().unwrap();
+            if q.ops.is_empty() {
+                q.writing = false;
+                return;
+            }
+            next_batch(&part, &mut q)
+        };
+        let buf: Vec<u8> = batch.iter().flat_map(|op| op.frames.iter().copied()).collect();
+        let res = if buf.is_empty() { Ok(()) } else { log.append(sink.as_ref(), p, buf, "the offsets log").await };
+        match res {
+            Ok(()) => {
+                let mut dones = Vec::with_capacity(batch.len());
+                {
+                    let mut map = part.mem.lock().unwrap();
+                    for op in batch {
+                        op.recs.into_iter().for_each(|r| apply(&mut map, r));
+                        dones.push(op.done);
+                    }
+                }
+                log.compact_if_due(sink.as_ref(), p, min, (&dir, FILE), || snapshot(&part.mem.lock().unwrap())).await;
+                for done in dones {
+                    let _ = done.send(Ok(()));
+                }
+            }
+            Err(e) => {
+                // Everything queued meanwhile was decided against what just failed: it fails too.
+                // `queue` stays held until every undo ran, so the next write decides after them.
+                let mut q = part.queue.lock().unwrap();
+                let later: Vec<Op> = q.ops.drain(..).collect();
+                for op in batch.into_iter().chain(later) {
+                    if let Some(f) = op.failed {
+                        f();
+                    }
+                    let _ = op.done.send(Err(io::Error::new(e.kind(), e.to_string())));
+                }
             }
         }
-        let min = self.compact_min.load(Ordering::Relaxed);
-        log.compact_if_due(self.sink.get(), p, min, (&self.dir, FILE), || snapshot(&part.mem.lock().unwrap())).await;
-        Ok(())
     }
 }
 
@@ -931,9 +1114,10 @@ mod tests {
         fs::remove_dir_all(dir).unwrap();
     }
 
-    /// G4: a failed snapshot write marks its group dirty again before the log is released, so
-    /// a heartbeat queued behind it (whose change was in the failed snapshot) writes it again
-    /// instead of answering from state that is not durable.
+    /// G4: a failed snapshot write marks its group dirty again before any later write decides. A
+    /// heartbeat that queued behind it (and found nothing to write, the change being in the
+    /// failed snapshot) fails with it rather than answer from state that is not durable; the
+    /// next one writes the change again.
     #[tokio::test]
     async fn failed_store_restores_dirty_before_the_next_writer() {
         use std::sync::atomic::AtomicBool;
@@ -956,28 +1140,262 @@ mod tests {
         };
         let (o1, d1) = (o.clone(), dirty.clone());
         let first =
-            tokio::spawn(async move { o1.store_with("g", snap(&d1), || d1.store(true, Ordering::SeqCst)).await });
-        tokio::task::yield_now().await; // first holds the log, waiting on the sink
-        let seen = Arc::new(AtomicBool::new(false));
-        let (o2, d2, s2) = (o.clone(), dirty.clone(), seen.clone());
-        let second = tokio::spawn(async move {
-            let take = snap(&d2);
-            o2.store_with(
-                "g",
-                move || {
-                    let m = take();
-                    s2.store(m.is_some(), Ordering::SeqCst);
-                    None
-                },
-                || (),
-            )
-            .await
-        });
+            tokio::spawn(async move { o1.store_with("g", snap(&d1), move || d1.store(true, Ordering::SeqCst)).await });
+        tokio::task::yield_now().await; // first is in flight, waiting on the sink
+        let (o2, d2) = (o.clone(), dirty.clone());
+        let second = tokio::spawn(async move { o2.store_with("g", snap(&d2), || ()).await });
         tokio::task::yield_now().await;
         gate.notify_one();
         assert!(first.await.unwrap().is_err());
-        second.await.unwrap().unwrap();
-        assert!(seen.load(Ordering::SeqCst), "the queued writer saw the group dirty");
+        assert!(second.await.unwrap().is_err(), "queued behind the failed write: fails with it");
+        assert!(dirty.load(Ordering::SeqCst), "undone before anything else decides");
+        let seen = Arc::new(AtomicBool::new(false));
+        let (d3, s3) = (dirty.clone(), seen.clone());
+        let third = o.store_with(
+            "g",
+            move || {
+                s3.store(d3.load(Ordering::SeqCst), Ordering::SeqCst);
+                None
+            },
+            || (),
+        );
+        third.await.unwrap();
+        assert!(seen.load(Ordering::SeqCst), "the next writer saw the group dirty");
+    }
+
+    /// A sink that counts appends and holds each one until `gate` lets it go (when `held`).
+    struct Counting {
+        appends: Arc<std::sync::Mutex<Vec<Vec<u8>>>>,
+        gate: Arc<tokio::sync::Semaphore>,
+        fail: Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    fn counting(o: &Offsets) -> Counting {
+        let w = Counting {
+            appends: Default::default(),
+            gate: Arc::new(tokio::sync::Semaphore::new(0)),
+            fail: Default::default(),
+        };
+        let (a, g, f) = (w.appends.clone(), w.gate.clone(), w.fail.clone());
+        o.set_sink(Arc::new(move |_, _, r| {
+            let (a, g, f) = (a.clone(), g.clone(), f.clone());
+            Box::pin(async move {
+                g.acquire().await.unwrap().forget();
+                if f.load(Ordering::SeqCst) {
+                    return Err(io::Error::other("not the leader any more"));
+                }
+                if let crate::cluster::Records::Append(b) = r {
+                    a.lock().unwrap().push(b);
+                }
+                Ok(())
+            })
+        }));
+        o.set_partitions(1);
+        o.reload(0, &[], 0);
+        w
+    }
+
+    async fn settle() {
+        for _ in 0..20 {
+            tokio::task::yield_now().await;
+        }
+    }
+
+    /// Group commit: commits arriving while an append is in flight go out together as one append,
+    /// each answered once it is durable; the log replays to the same offsets.
+    #[tokio::test]
+    async fn concurrent_commits_are_batched() {
+        let o = Arc::new(Offsets::open(&tmpdir("batched")).unwrap());
+        let w = counting(&o);
+        let tasks: Vec<_> = (0..200)
+            .map(|i| {
+                let o = o.clone();
+                tokio::spawn(async move { o.commit("g", vec![("t".into(), i, c(i64::from(i)))]).await })
+            })
+            .collect();
+        settle().await;
+        assert!(tasks.iter().all(|t| !t.is_finished()), "nothing answered before it is durable");
+        assert_eq!(o.get("g", "t", 0), None, "nothing visible before it is durable");
+        w.gate.add_permits(1000);
+        for t in tasks {
+            t.await.unwrap().unwrap();
+        }
+        let appends = w.appends.lock().unwrap().clone();
+        assert!(appends.len() <= 2, "200 commits in {} appends", appends.len());
+        assert_eq!(o.all("g").len(), 200);
+        o.reload(0, &appends.concat(), 0);
+        assert_eq!(o.all("g"), (0..200).map(|i| ("t".to_string(), i, c(i64::from(i)))).collect::<Vec<_>>());
+        // A big burst is split so no append goes over MAX_APPEND (one write per append at least).
+        let before = appends.len();
+        let meta = "m".repeat(60_000);
+        let tasks: Vec<_> = (0..20)
+            .map(|i| {
+                let (o, meta) = (o.clone(), meta.clone());
+                tokio::spawn(
+                    async move { o.commit("g", vec![("t".into(), i, Committed { metadata: meta, ..c(1) })]).await },
+                )
+            })
+            .collect();
+        for t in tasks {
+            t.await.unwrap().unwrap();
+        }
+        let appends = w.appends.lock().unwrap().clone();
+        assert!(appends[before..].iter().all(|a| a.len() <= MAX_APPEND), "split");
+        assert!(appends.len() >= before + 3, "20 x 60 KB needs at least 3 appends");
+    }
+
+    /// A failed append fails every write in it and every write queued behind it; their undo runs;
+    /// none of it becomes visible. Writes after that go on.
+    #[tokio::test]
+    async fn failed_batch_fails_every_member() {
+        use std::sync::atomic::AtomicUsize;
+        let o = Arc::new(Offsets::open(&tmpdir("batch-fail")).unwrap());
+        let w = counting(&o);
+        w.gate.add_permits(1);
+        o.commit("g", vec![("t".into(), 0, c(1))]).await.unwrap();
+        w.fail.store(true, Ordering::SeqCst);
+        let undone = Arc::new(AtomicUsize::new(0));
+        let mut tasks = vec![];
+        for i in 0..50 {
+            let (o, u) = (o.clone(), undone.clone());
+            tasks.push(tokio::spawn(async move {
+                if i % 5 == 0 {
+                    let m = GroupMeta { generation: i, ..Default::default() };
+                    o.store_with(
+                        "g",
+                        || Some(Meta::Classic(m)),
+                        move || {
+                            u.fetch_add(1, Ordering::SeqCst);
+                        },
+                    )
+                    .await
+                    .map(drop)
+                } else {
+                    o.commit("g", vec![("t".into(), 0, c(100 + i64::from(i)))]).await
+                }
+            }));
+        }
+        settle().await;
+        w.gate.add_permits(1); // the first append fails; the rest were queued behind it
+        for t in tasks {
+            assert!(t.await.unwrap().is_err());
+        }
+        assert_eq!(undone.load(Ordering::SeqCst), 10, "every undo ran");
+        assert_eq!(w.appends.lock().unwrap().len(), 1, "only the first commit was written");
+        assert_eq!(o.all("g"), vec![("t".into(), 0, c(1))], "mem unchanged");
+        assert_eq!(o.groups(0), vec![("g".into(), Stored::None)]);
+        w.fail.store(false, Ordering::SeqCst);
+        w.gate.add_permits(1);
+        o.commit("g", vec![("t".into(), 0, c(2))]).await.unwrap();
+        assert_eq!(o.get("g", "t", 0), Some(c(2)));
+    }
+
+    /// Inside a batch each write decides after the ones queued before it: a commit checked against
+    /// a group record queued before it sees the new generation (and one queued before the group
+    /// record the old one); a transaction marker sees the transactional commits queued before it.
+    #[tokio::test]
+    async fn writes_in_a_batch_see_the_ones_before() {
+        use std::sync::atomic::AtomicI32;
+        let o = Arc::new(Offsets::open(&tmpdir("batch-order")).unwrap());
+        let w = counting(&o);
+        let generation = Arc::new(AtomicI32::new(4));
+        // Something in flight, so what follows queues up.
+        let first = tokio::spawn({
+            let o = o.clone();
+            async move { o.commit("other", vec![("t".into(), 0, c(1))]).await }
+        });
+        settle().await;
+        let commit_at = |gen_id: i32, offset: i64| {
+            let (o, g) = (o.clone(), generation.clone());
+            tokio::spawn(async move {
+                let check = |_: &[(String, i32, Committed)]| {
+                    if g.load(Ordering::SeqCst) == gen_id { Ok(()) } else { Err(22) }
+                };
+                o.commit_if("g", vec![("t".into(), 0, c(offset))], check).await.unwrap()
+            })
+        };
+        let early = commit_at(5, 10); // queued before the rebalance: generation 4, refused
+        settle().await;
+        let rebalance = tokio::spawn({
+            let (o, g) = (o.clone(), generation.clone());
+            async move {
+                let snap = || {
+                    g.store(5, Ordering::SeqCst);
+                    Some(Meta::Classic(GroupMeta { generation: 5, ..Default::default() }))
+                };
+                o.store_with("g", snap, || ()).await.unwrap()
+            }
+        });
+        settle().await;
+        let late = commit_at(5, 20);
+        settle().await;
+        let txn = tokio::spawn({
+            let o = o.clone();
+            async move { o.txn_commit(9, 3, "g", vec![("t".into(), 1, c(30))]).await }
+        });
+        settle().await;
+        let marker = tokio::spawn({
+            let o = o.clone();
+            async move { o.end_txn(9, 3, false, true, 0).await }
+        });
+        settle().await;
+        w.gate.add_permits(1000);
+        first.await.unwrap().unwrap();
+        assert_eq!(early.await.unwrap(), Err(22));
+        assert!(rebalance.await.unwrap());
+        assert_eq!(late.await.unwrap(), Ok(()));
+        txn.await.unwrap().unwrap();
+        assert_eq!(marker.await.unwrap().unwrap(), 0, "the marker saw the pending commit");
+        assert_eq!(o.get("g", "t", 0), Some(c(20)));
+        assert_eq!(o.get("g", "t", 1), Some(c(30)));
+        // Replays the same: the group record lands before the commit checked against it.
+        let log = w.appends.lock().unwrap().concat();
+        o.reload(0, &log, 0);
+        assert_eq!(o.get("g", "t", 0), Some(c(20)));
+        assert_eq!(o.get("g", "t", 1), Some(c(30)));
+        assert!(matches!(&o.groups(0)[..], [(g, Stored::Classic(m)), _] if g == "g" && m.generation == 5));
+    }
+
+    /// Transactional commits and markers of many producers in batches: each marker applies or
+    /// drops only its producer's commits, fenced markers are refused, all of it replays the same.
+    #[tokio::test]
+    async fn transactions_in_batches() {
+        let o = Arc::new(Offsets::open(&tmpdir("batch-txn")).unwrap());
+        let w = counting(&o);
+        let hold = tokio::spawn({
+            let o = o.clone();
+            async move { o.commit("x", vec![("t".into(), 0, c(0))]).await }
+        });
+        settle().await;
+        let txns: Vec<_> = (0..40i64)
+            .map(|pid| {
+                let o = o.clone();
+                tokio::spawn(async move {
+                    o.txn_commit(pid, 2, "g", vec![("t".into(), pid as i32, c(pid))]).await.unwrap();
+                    let late = o.end_txn(pid, 1, false, false, 0).await.unwrap(); // fenced: older epoch
+                    let code = o.end_txn(pid, 2, false, pid % 2 == 0, 0).await.unwrap();
+                    (late, code)
+                })
+            })
+            .collect();
+        settle().await;
+        w.gate.add_permits(10_000);
+        hold.await.unwrap().unwrap();
+        for t in txns {
+            assert_eq!(t.await.unwrap(), (INVALID_PRODUCER_EPOCH, 0));
+        }
+        let check = |o: &Offsets| {
+            for pid in 0..40i64 {
+                let want = (pid % 2 == 0).then(|| c(pid));
+                assert_eq!(o.get("g", "t", pid as i32), want);
+                assert!(!o.pending("g", "t", pid as i32));
+            }
+        };
+        check(&o);
+        assert!(w.appends.lock().unwrap().len() < 80, "batched: {} appends", w.appends.lock().unwrap().len());
+        let log = w.appends.lock().unwrap().concat();
+        o.reload(0, &log, 0);
+        check(&o);
     }
 
     /// Online upgrade/downgrade: a group's record of one type replaces its stored group of the

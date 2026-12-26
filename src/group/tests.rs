@@ -506,28 +506,35 @@ async fn offset_commit_validation() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// G2: validation and the write are one step (Kafka runs both in one coordinator event). A
-/// commit validated just before a rebalance completed, and queued behind another write, must
-/// not land afterwards with the old generation.
+/// G2: validation and queueing are one step (Kafka runs both in one coordinator event). A commit
+/// validated before a rebalance completed is ordered before it, even while it waits for the
+/// write; one validated after it is refused.
 #[tokio::test(start_paused = true)]
-async fn offset_commit_is_revalidated_when_written() {
+async fn offset_commit_is_validated_where_it_queues() {
     let dir = tmpdir("commit-race");
     let b = broker(&dir);
     b.store.create_topic("t", 1).unwrap();
     let (l, _f, g) = two_stable(&b).await;
-    let (b2, l2) = (b.clone(), l.clone());
-    let late = tokio::spawn(async move { commit_code(&b2, commit(&l2, g, "t", 0, None), 9).await });
-    b.groups
+    let (early, late) = b
+        .groups
         .offsets
-        .with_log_held(G, async {
+        .with_writer_held(G, async {
+            let early = tokio::spawn(offset_commit(&b, commit(&l, g, "t", 0, None), 9));
             for _ in 0..10 {
-                tokio::task::yield_now().await; // validated, now waiting for the log
+                tokio::task::yield_now().await; // validated and queued, waiting for the writer
             }
             b.groups.groups.lock().unwrap().classic.get_mut(G).unwrap().generation += 1; // rebalanced
+            let late = tokio::spawn(offset_commit(&b, commit(&l, g, "t", 0, None), 9));
+            for _ in 0..10 {
+                tokio::task::yield_now().await;
+            }
+            assert!(!early.is_finished(), "answered once durable");
+            (early, late)
         })
         .await;
-    let code = late.await.unwrap();
-    assert_eq!(code, ILLEGAL_GENERATION);
+    let code = |r: OffsetCommitResponse| r.topics[0].partitions[0].error_code;
+    assert_eq!(code(early.await.unwrap()), 0);
+    assert_eq!(code(late.await.unwrap()), ILLEGAL_GENERATION);
     let _ = std::fs::remove_dir_all(&dir);
 }
 

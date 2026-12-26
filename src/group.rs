@@ -165,9 +165,9 @@ pub struct Coordinator {
 }
 
 /// Writes the group's metadata record if its state machine asked for one (`Group::take_store`,
-/// `ConsumerGroup::take_snapshot`), then lets the group go on. The snapshot is taken once this
-/// writer holds the log, so records land in the order their snapshots were taken.
-async fn store(groups: &Groups, offsets: &Offsets, group: String) -> Result<(), i16> {
+/// `ConsumerGroup::take_snapshot`), then lets the group go on. The snapshot is taken as this
+/// write queues, so records land in the order their snapshots were taken.
+async fn store(groups: &Arc<Groups>, offsets: &Offsets, group: String) -> Result<(), i16> {
     let mut generation = None;
     let snapshot = || {
         let mut gs = groups.lock().unwrap();
@@ -183,10 +183,12 @@ async fn store(groups: &Groups, offsets: &Offsets, group: String) -> Result<(), 
         let snapshot = gs.consumer.get_mut(&group)?.take_snapshot()?;
         Some(Meta::Consumer(snapshot))
     };
-    // Not durable: dirty again before the log is released, so a heartbeat queued behind this
-    // write (whose change was in the snapshot) writes it again instead of answering at once.
-    let failed = || {
-        let mut gs = groups.lock().unwrap();
+    // Not durable: dirty again before any later write decides, so the next heartbeat (whose
+    // change was in the snapshot) writes it again instead of answering at once.
+    let (gs, id) = (groups.clone(), group.clone());
+    let failed = move || {
+        let mut gs = gs.lock().unwrap();
+        let group = id;
         if let Some(g) = gs.consumer.get_mut(&group) {
             g.dirty = true;
         }
@@ -834,7 +836,13 @@ impl Older {
     }
 }
 
-pub async fn offset_commit(b: &Broker, r: OffsetCommitRequest, v: i16) -> OffsetCommitResponse {
+/// Validates and queues the commit at once (so a connection's pipelined commits keep their order
+/// and go out in one append); the returned future answers once it is durable.
+pub fn offset_commit(
+    b: &Broker,
+    r: OffsetCommitRequest,
+    v: i16,
+) -> std::pin::Pin<Box<dyn Future<Output = OffsetCommitResponse> + Send>> {
     let group = r.group_id.0.to_string();
     // Group checks (OffsetMetadataManager.validateOffsetCommit); one error fails every partition.
     // The empty group id is allowed for old clients, as in Kafka; offsets.rs can't store longer ids.
@@ -919,11 +927,14 @@ pub async fn offset_commit(b: &Broker, r: OffsetCommitRequest, v: i16) -> Offset
                 OffsetCommitResponsePartition::default().with_partition_index(p.partition_index).with_error_code(code)
             })
             .collect();
-        topics.push(OffsetCommitResponseTopic::default().with_name(t.name).with_partitions(parts));
+        // A copy: the response must not hold the request's bytes, or the connection reads its
+        // next request only once this one is answered (server.rs `Release`).
+        let name = TopicName(s(t.name.as_str()));
+        topics.push(OffsetCommitResponseTopic::default().with_name(name).with_partitions(parts));
     }
     if !entries.is_empty() {
-        // Checked again with the offsets log held: a rebalance that completed while this
-        // commit waited for the log must refuse it (Kafka validates and writes in one event).
+        // Checked again as the write queues: a rebalance that completed (and queued its group
+        // record) since the check above must refuse it (Kafka validates and writes in one event).
         let recheck = |entries: &[(String, i32, Committed)]| {
             let groups = b.groups.groups.lock().unwrap();
             if let Some(g) = groups.consumer.get(&group) {
@@ -946,19 +957,27 @@ pub async fn offset_commit(b: &Broker, r: OffsetCommitRequest, v: i16) -> Offset
                 Ok(()) // deleted meanwhile: a commit recreates it, as before
             }
         };
-        let code = match b.groups.offsets.commit_if(&group, entries, recheck).await {
-            Ok(Ok(())) => 0,
-            Ok(Err(code)) => code,
-            Err(e) => {
-                tracing::error!("persist offsets for group {group}: {e}");
-                NOT_COORDINATOR // Kafka maps a storage error on commit to this
+        let queued = b.groups.offsets.queue_commit(&group, entries, recheck);
+        return Box::pin(async move {
+            let code = match queued {
+                Ok((res, written)) => match written.wait().await {
+                    Ok(()) => res.err().unwrap_or(0),
+                    Err(e) => storage_error(&group, e),
+                },
+                Err(e) => storage_error(&group, e),
+            };
+            for p in topics.iter_mut().flat_map(|t| t.partitions.iter_mut()).filter(|p| p.error_code == 0) {
+                p.error_code = code;
             }
-        };
-        for p in topics.iter_mut().flat_map(|t| t.partitions.iter_mut()).filter(|p| p.error_code == 0) {
-            p.error_code = code;
-        }
+            OffsetCommitResponse::default().with_topics(topics)
+        });
     }
-    OffsetCommitResponse::default().with_topics(topics)
+    Box::pin(std::future::ready(OffsetCommitResponse::default().with_topics(topics)))
+}
+
+fn storage_error(group: &str, e: std::io::Error) -> i16 {
+    tracing::error!("persist offsets for group {group}: {e}");
+    NOT_COORDINATOR // Kafka maps a storage error on commit to this
 }
 
 /// TxnOffsetCommit: offsets committed inside a transaction, pending until its marker reaches the

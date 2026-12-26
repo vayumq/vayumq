@@ -998,8 +998,10 @@ async fn request(
                     OffsetCommitResponse::default().with_topics(denied),
                 ))));
             }
+            // Queued now, in the order the connection sent them; answered once durable.
+            let committed = group::offset_commit(&b, r, version);
             Box::pin(async move {
-                let mut resp = group::offset_commit(&b, r, version).await;
+                let mut resp = committed.await;
                 resp.topics.extend(denied);
                 done(ResponseKind::OffsetCommit(resp))
             })
