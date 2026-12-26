@@ -445,6 +445,11 @@ impl Cluster {
         self.meta.lock().unwrap().streams_groups()
     }
 
+    /// `Meta::endpoints`, without copying the metadata.
+    pub fn endpoints(&self, name: &str) -> Vec<(i32, String, i32)> {
+        self.meta.lock().unwrap().endpoints(name)
+    }
+
     /// Each broker's recorded rack, without copying the metadata.
     pub fn racks(&self) -> HashMap<i32, String> {
         let m = self.meta.lock().unwrap();
@@ -1598,27 +1603,37 @@ impl Cluster {
 pub fn run(b: Arc<Broker>, listener: tokio::net::TcpListener, sec: Arc<crate::auth::Security>, clean: bool) {
     let c = b.cluster.clone().expect("invariant: run is only called in cluster mode");
 
-    // This node's rack (or none) into the metadata, as Kafka's broker registration carries it.
+    // This node's rack (or none) and client endpoints into the metadata, as Kafka's broker
+    // registration carries them.
     // ponytail: replaces the node's whole dynamic config map, so a throttle changed in the same
     // second can be lost; it runs once per start.
-    let c2 = c.clone();
+    let (c2, b2) = (c.clone(), b.clone());
     tokio::spawn(async move {
+        let endpoints = Some(b2.advertised_listeners());
         loop {
             // SetBrokerConfigs needs level 1, finalized soon after a new cluster forms.
             if c2.caught_up() && c2.meta().version >= 1 {
                 let m = c2.meta();
                 let mut configs = m.broker_configs.get(&c2.me).cloned().unwrap_or_default();
-                let want = c2.rack.get().cloned();
-                if configs.get(meta::RACK) == want.as_ref() {
+                let want = [(meta::RACK, c2.rack.get().cloned()), (meta::ADVERTISED_LISTENERS, endpoints.clone())];
+                if want.iter().all(|(k, v)| configs.get(*k) == v.as_ref()) {
                     return;
                 }
-                match &want {
-                    Some(r) => drop(configs.insert(meta::RACK.into(), r.clone())),
-                    None => drop(configs.remove(meta::RACK)),
+                for (k, v) in &want {
+                    match v {
+                        Some(v) => drop(configs.insert(k.to_string(), v.clone())),
+                        None => drop(configs.remove(*k)),
+                    }
                 }
                 match c2.propose(Cmd::SetBrokerConfigs { broker: c2.me, configs }).await {
-                    Ok(()) => tracing::info!("cluster: broker rack {}", want.as_deref().unwrap_or("(none)")),
-                    Err((code, msg)) => tracing::warn!("cluster: recording the broker rack: {msg} ({code}); retrying"),
+                    Ok(()) => tracing::info!(
+                        "cluster: broker rack {}, endpoints {}",
+                        want[0].1.as_deref().unwrap_or("(none)"),
+                        want[1].1.as_deref().unwrap_or("(none)")
+                    ),
+                    Err((code, msg)) => {
+                        tracing::warn!("cluster: recording the broker rack and endpoints: {msg} ({code}); retrying")
+                    }
                 }
             }
             tokio::time::sleep(Duration::from_secs(1)).await;
@@ -2044,7 +2059,7 @@ async fn forwarded(b: &Arc<Broker>, sec: Arc<crate::auth::Security>, body: Vec<u
     let h: ForwardHeader = serde_json::from_slice(head).map_err(io::Error::other)?;
     let frame = bytes::Bytes::from(body).slice(4 + n..);
     let host = h.host.unwrap_or(std::net::Ipv4Addr::LOCALHOST.into());
-    let sess = crate::auth::Session::new(sec, h.principal, host, b.port, false);
+    let sess = crate::auth::Session::new(sec, h.principal, host, 0, false);
     let reply = crate::server::handle(b, &sess, crate::share::next_conn_id(), frame).await.map_err(io::Error::other)?;
     reply.await.and_then(|frame| frame.forwarded(b)).map_err(io::Error::other)
 }
@@ -2461,6 +2476,7 @@ pub(crate) mod tests {
             node_id: 2,
             host: "h".into(),
             port: 9002,
+            listeners: vec![],
             default_partitions: 1,
             cluster: None,
         }

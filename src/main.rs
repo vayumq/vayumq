@@ -95,11 +95,22 @@ enum Cmd {
 
 #[derive(clap::Args)]
 struct Start {
-    /// Addresses to listen on for Kafka clients, comma-separated [PROTOCOL://]host:port with
-    /// PROTOCOL one of PLAINTEXT (default), SSL, SASL_PLAINTEXT, SASL_SSL (Kafka `listeners`),
+    /// Addresses to listen on for Kafka clients, comma-separated [NAME://]host:port (Kafka
+    /// `listeners`). NAME is a protocol, PLAINTEXT (default), SSL, SASL_PLAINTEXT or SASL_SSL,
+    /// or a name from --listener-security-protocol-map,
     /// e.g. SASL_SSL://0.0.0.0:9093,PLAINTEXT://127.0.0.1:9092
     #[arg(long, env = "VAYUMQ_LISTEN", default_value = "0.0.0.0:9092")]
     listen: String,
+    /// What clients of each listener are told to connect to, comma-separated NAME://host:port with
+    /// names from --listen (Kafka `advertised.listeners`), e.g.
+    /// INTERNAL://pod-0.svc:9092,EXTERNAL://lb.example.com:31094. A listener left out advertises
+    /// --advertised-host and its own port
+    #[arg(long, env = "VAYUMQ_ADVERTISED_LISTENERS", default_value = "")]
+    advertised_listeners: String,
+    /// Each listener name's protocol, comma-separated NAME:PROTOCOL (Kafka
+    /// `listener.security.protocol.map`), e.g. INTERNAL:PLAINTEXT,EXTERNAL:SASL_SSL
+    #[arg(long, env = "VAYUMQ_LISTENER_SECURITY_PROTOCOL_MAP", default_value = "")]
+    listener_security_protocol_map: String,
     /// TLS certificate chain (PEM) for SSL / SASL_SSL listeners and the HTTPS servers
     #[arg(long, env = "VAYUMQ_SSL_CERT", requires = "ssl_key")]
     ssl_cert: Option<String>,
@@ -529,20 +540,14 @@ async fn start(mut s: Start) -> anyhow::Result<()> {
     };
     let ssl_mapper = auth::principal::Mapper::parse(&s.ssl_principal_mapping_rules)
         .map_err(|e| e.context("--ssl-principal-mapping-rules"))?;
-    let parsed = server::parse_listeners(&s.listen)?;
-    anyhow::ensure!(!parsed.is_empty(), "--listen is empty");
-    let listeners = parsed
-        .iter()
-        .enumerate()
-        .map(|(i, (protocol, addr))| {
-            let advertised_port = match s.advertised_port.filter(|_| i == 0) {
-                Some(p) => p,
-                None => port_of(addr)?,
-            };
-            Ok(server::Listener { protocol: *protocol, addr: addr.clone(), advertised_port })
-        })
-        .collect::<anyhow::Result<Vec<_>>>()?;
-    let port = listeners[0].advertised_port;
+    let listeners = server::listeners(&server::ListenerFlags {
+        listen: &s.listen,
+        advertised: &s.advertised_listeners,
+        protocol_map: &s.listener_security_protocol_map,
+        host: &s.advertised_host,
+        port: s.advertised_port,
+    })?;
+    let (host, port) = (listeners[0].host.clone(), listeners[0].port);
     for m in &s.sasl_enabled_mechanisms {
         anyhow::ensure!(
             matches!(m.as_str(), "PLAIN" | "SCRAM-SHA-256" | "SCRAM-SHA-512" | auth::oauthbearer::MECHANISM | "GSSAPI"),
@@ -612,7 +617,7 @@ async fn start(mut s: Start) -> anyhow::Result<()> {
             anyhow::bail!(
                 "cannot listen on {}: {e}\n\nSomething else (another vayu, or Kafka) is using that port. Stop it, or pick another port:\n  vayu start --listen 0.0.0.0:{}",
                 l.addr,
-                l.advertised_port + 1
+                port_of(&l.addr)? + 1
             );
         }
     }
@@ -728,8 +733,9 @@ async fn start(mut s: Start) -> anyhow::Result<()> {
         groups,
         txn: txn::Coordinator::open(s.data_dir.as_ref())?,
         node_id: s.node_id.unwrap_or(0),
-        host: s.advertised_host,
+        host,
         port,
+        listeners: listeners.clone(),
         default_partitions: s.default_partitions,
         cluster,
     });

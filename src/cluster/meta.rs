@@ -78,6 +78,11 @@ pub(super) const RACK_LEVEL: u32 = 5;
 /// A broker's rack (`--broker-rack`, Kafka's broker.rack), kept with its dynamic configs; each node
 /// sets its own at startup (`SetBrokerConfigs`, level 1, so any node can apply it).
 pub const RACK: &str = "broker.rack";
+/// A broker's client endpoints by listener name, `NAME://host:port,...` (Kafka's
+/// advertised.listeners, which its broker registration carries). Kept like `RACK`: each node sets
+/// its own at startup with `SetBrokerConfigs`, which every release applies the same way (older ones
+/// keep the key and ignore it), so it needs no new metadata level.
+pub const ADVERTISED_LISTENERS: &str = "advertised.listeners";
 /// Partitions of `__consumer_offsets` and `__transaction_state` when created at level 5 (Kafka's
 /// offsets.topic.num.partitions and transaction.state.log.num.partitions default to 50).
 pub const COORDINATOR_PARTITIONS: i32 = 16;
@@ -1153,6 +1158,29 @@ impl Meta {
         }
     }
 
+    /// Every live broker's endpoint for clients of listener `name`, as Kafka's
+    /// MetadataCache.getAliveBrokerNodes(listenerName). A broker that recorded its endpoints
+    /// (`ADVERTISED_LISTENERS`) but has none named `name` is left out; one that recorded none (an
+    /// older release) gives its registered endpoint, for every listener.
+    pub fn endpoints(&self, name: &str) -> Vec<(i32, String, i32)> {
+        self.brokers
+            .iter()
+            .filter(|(_, b)| !b.fenced)
+            .filter_map(|(id, b)| {
+                let recorded = self.broker_configs.get(id).and_then(|c| c.get(ADVERTISED_LISTENERS));
+                // Trusted only if it holds the registered endpoint: a node restarted on an older
+                // release registers again but leaves the record as it was.
+                let eps = recorded
+                    .and_then(|r| crate::server::parse_endpoints(r))
+                    .filter(|eps| eps.iter().any(|(_, h, p)| *h == b.host && *p == b.port));
+                match eps {
+                    Some(eps) => eps.into_iter().find(|(n, ..)| n == name).map(|(_, h, p)| (*id, h, p)),
+                    None => Some((*id, b.host.clone(), b.port)),
+                }
+            })
+            .collect()
+    }
+
     /// A broker's rack, once placement may use it (level 5: every node places the same way).
     pub fn rack(&self, node: i32) -> Option<&str> {
         if self.version < RACK_LEVEL {
@@ -1771,6 +1799,28 @@ mod tests {
             }
         }
         assert!(load.values().max().unwrap() - load.values().min().unwrap() <= 1, "{load:?}");
+    }
+
+    /// Endpoints per listener: recorded ones by name, none for a missing name, the registered one
+    /// for a broker that recorded none or whose record no longer holds its registration.
+    #[test]
+    fn endpoints_by_listener() {
+        let mut m = Meta { version: LEVEL, ..Default::default() };
+        for node in 1..=5 {
+            m.apply(&Cmd::BrokerUp { node, host: format!("h{node}"), port: 9000 + node }).unwrap();
+        }
+        let set = |m: &mut Meta, broker, v: &str| {
+            let configs = [(ADVERTISED_LISTENERS.to_string(), v.to_string())].into();
+            m.apply(&Cmd::SetBrokerConfigs { broker, configs }).unwrap();
+        };
+        set(&mut m, 1, "IN://h1:9001,OUT://lb:31001");
+        set(&mut m, 3, "IN://h3:9003"); // no OUT listener
+        set(&mut m, 4, "IN://old:9004,OUT://lb:31004"); // restarted on an older release elsewhere
+        m.apply(&Cmd::Fence { node: 5 }).unwrap();
+        let e = |n| m.endpoints(n);
+        let ep = |id, h: &str, p| (id, h.to_string(), p);
+        assert_eq!(e("IN"), [ep(1, "h1", 9001), ep(2, "h2", 9002), ep(3, "h3", 9003), ep(4, "h4", 9004)]);
+        assert_eq!(e("OUT"), [ep(1, "lb", 31001), ep(2, "h2", 9002), ep(4, "h4", 9004)]);
     }
 
     /// A survivor that is only down (fenced, not declared dead) leads once it is back.

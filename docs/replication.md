@@ -298,6 +298,48 @@ trip; it never shows uncommitted or later-truncated records. In `tests/rack.sh` 
 reads 12000 records almost entirely from the az2 node (12 MB from it, under 1 KB from each
 leader in az1).
 
+## Listeners and advertised addresses
+
+Clients of different networks often need different addresses for the same broker: inside
+Kubernetes `pod-0.kafka-headless:9092`, outside a load balancer or NodePort. As in Kafka, each
+client listener can have a name and its own advertised address:
+
+```sh
+vayu start --listen INTERNAL://0.0.0.0:9092,EXTERNAL://0.0.0.0:9094 \
+  --advertised-listeners INTERNAL://pod-0.svc:9092,EXTERNAL://lb.example.com:31094 \
+  --listener-security-protocol-map INTERNAL:PLAINTEXT,EXTERNAL:SASL_SSL
+```
+
+- `--listen` is Kafka's `listeners`, `--advertised-listeners` its `advertised.listeners` and
+  `--listener-security-protocol-map` its `listener.security.protocol.map` (env
+  `VAYUMQ_LISTEN`, `VAYUMQ_ADVERTISED_LISTENERS`, `VAYUMQ_LISTENER_SECURITY_PROTOCOL_MAP`).
+  Names are case-insensitive. A name not in the map must be a protocol (`SASL_SSL://:9093`), as
+  before.
+- Each connection keeps the listener it came in on. Metadata, DescribeCluster, FindCoordinator
+  and the leader hints in ShareFetch and ShareAcknowledge give every broker's address for that
+  listener. A broker with no address for it is left out, and its partitions show no leader
+  (`LEADER_NOT_AVAILABLE`), as in Kafka.
+- Refused at startup: two listeners with the same name, an advertised name that is not in
+  `--listen`, an unknown protocol, a name with no protocol, and `0.0.0.0` (or an empty host) as
+  an advertised host.
+- A listener left out of `--advertised-listeners` advertises `--advertised-host` and its own
+  port. The old flags work as before: `--advertised-host` for every listener, `--advertised-port`
+  for the first. Kafka advertises nothing for such a listener.
+- Each node records its addresses in the metadata at startup under the broker config
+  `advertised.listeners` (beside `broker.rack`), with the existing `SetBrokerConfigs` command.
+  Older releases keep that key and ignore it, so this needs no new metadata level. During a
+  rolling upgrade a node that has not recorded addresses (still on the old release) is given
+  with its single registered address on every listener, as before. A record that does not hold
+  the node's registered address (the node went back to an older release with other flags) is
+  ignored the same way. `kafka-configs.sh --describe --entity-type brokers` shows a node's
+  `advertised.listeners`.
+- The HTTP proxy, schema registry and admin API talk to the broker in-process; they use the
+  first listener.
+
+`tests/listeners.sh` runs three nodes with an INTERNAL, an EXTERNAL and a SASL listener under
+different host names, checks that clients of each see only that listener's addresses, and
+produces and consumes through each.
+
 ## Auto-repair
 
 `--auto-repair-after-secs 900` (off by default; Redpanda's `partition_autobalancing_mode:

@@ -761,12 +761,20 @@ pub fn next_conn_id() -> u64 {
 // Request handlers
 
 /// Dispatches the share APIs (server.rs). `client` is the request header's client id.
-pub async fn handle(b: &Broker, req: RequestKind, az: &Authz, conn: u64, client: String) -> Option<ResponseKind> {
+/// `listener`: the connection's (NOT_LEADER_OR_FOLLOWER answers carry endpoints on it).
+pub async fn handle(
+    b: &Broker,
+    req: RequestKind,
+    az: &Authz,
+    conn: u64,
+    client: String,
+    listener: usize,
+) -> Option<ResponseKind> {
     Some(match req {
         RequestKind::ShareGroupHeartbeat(r) => ResponseKind::ShareGroupHeartbeat(heartbeat(b, r, az, &client).await),
         RequestKind::ShareGroupDescribe(r) => ResponseKind::ShareGroupDescribe(describe(b, r, az)),
-        RequestKind::ShareFetch(r) => ResponseKind::ShareFetch(fetch(b, r, az, conn).await),
-        RequestKind::ShareAcknowledge(r) => ResponseKind::ShareAcknowledge(share_acknowledge(b, r, az).await),
+        RequestKind::ShareFetch(r) => ResponseKind::ShareFetch(fetch(b, r, az, conn, listener).await),
+        RequestKind::ShareAcknowledge(r) => ResponseKind::ShareAcknowledge(share_acknowledge(b, r, az, listener).await),
         RequestKind::DescribeShareGroupOffsets(r) => {
             ResponseKind::DescribeShareGroupOffsets(describe_offsets(b, r, az))
         }
@@ -973,12 +981,12 @@ fn partition_error(az: &Authz, name: &Option<String>) -> Option<i16> {
     }
 }
 
-/// For NOT_LEADER_OR_FOLLOWER: the current leader (id, epoch) and its endpoint.
-fn leader_of(b: &Broker, topic: &str, p: i32) -> (i32, i32, Option<(String, i32)>) {
+/// For NOT_LEADER_OR_FOLLOWER: the current leader (id, epoch) and its endpoint on `listener`.
+fn leader_of(b: &Broker, topic: &str, p: i32, listener: usize) -> (i32, i32, Option<(String, i32)>) {
     let Some(c) = &b.cluster else { return (b.node_id, 0, None) };
     let m = c.meta();
     let Some(part) = m.topics.get(topic).and_then(|t| t.parts.get(p as usize)) else { return (-1, -1, None) };
-    let ep = m.brokers.get(&part.leader).map(|x| (x.host.clone(), x.port));
+    let ep = b.endpoint(part.leader, listener);
     (part.leader, part.leader_epoch, ep)
 }
 
@@ -1010,7 +1018,7 @@ fn acks_of(batches: Vec<share_fetch_request::AcknowledgementBatch>) -> Vec<Ack> 
         .collect()
 }
 
-async fn fetch(b: &Broker, r: ShareFetchRequest, az: &Authz, conn: u64) -> ShareFetchResponse {
+async fn fetch(b: &Broker, r: ShareFetchRequest, az: &Authz, conn: u64, listener: usize) -> ShareFetchResponse {
     use share_fetch_response::{
         AcquiredRecords, LeaderIdAndEpoch, NodeEndpoint, PartitionData, ShareFetchableTopicResponse,
     };
@@ -1143,7 +1151,7 @@ async fn fetch(b: &Broker, r: ShareFetchRequest, az: &Authz, conn: u64) -> Share
         if g.error == NOT_LEADER_OR_FOLLOWER
             && let Some(name) = ids.get(&t)
         {
-            let (leader, epoch, ep) = leader_of(b, name, p);
+            let (leader, epoch, ep) = leader_of(b, name, p, listener);
             pd = pd.with_current_leader(LeaderIdAndEpoch::default().with_leader_id(leader).with_leader_epoch(epoch));
             if let Some((host, port)) = ep
                 && !endpoints.iter().any(|e| e.node_id.0 == leader)
@@ -1170,7 +1178,12 @@ async fn fetch(b: &Broker, r: ShareFetchRequest, az: &Authz, conn: u64) -> Share
         .with_node_endpoints(endpoints)
 }
 
-async fn share_acknowledge(b: &Broker, r: ShareAcknowledgeRequest, az: &Authz) -> ShareAcknowledgeResponse {
+async fn share_acknowledge(
+    b: &Broker,
+    r: ShareAcknowledgeRequest,
+    az: &Authz,
+    listener: usize,
+) -> ShareAcknowledgeResponse {
     use share_acknowledge_response::{LeaderIdAndEpoch, NodeEndpoint, PartitionData, ShareAcknowledgeTopicResponse};
     let top = |code: i16, msg: &str| {
         ShareAcknowledgeResponse::default().with_error_code(code).with_error_message(Some(s(msg)))
@@ -1215,7 +1228,7 @@ async fn share_acknowledge(b: &Broker, r: ShareAcknowledgeRequest, az: &Authz) -
         if code == NOT_LEADER_OR_FOLLOWER
             && let Some(name) = ids.get(&t)
         {
-            let (leader, epoch, ep) = leader_of(b, name, p);
+            let (leader, epoch, ep) = leader_of(b, name, p, listener);
             pd = pd.with_current_leader(LeaderIdAndEpoch::default().with_leader_id(leader).with_leader_epoch(epoch));
             if let Some((host, port)) = ep
                 && !endpoints.iter().any(|e| e.node_id.0 == leader)
@@ -1579,6 +1592,7 @@ mod tests {
             node_id: 0,
             host: "localhost".into(),
             port: 0,
+            listeners: vec![],
             default_partitions: 1,
             cluster: None,
         });

@@ -28,8 +28,12 @@ pub struct Broker {
     pub groups: group::Coordinator,
     pub txn: txn::Coordinator,
     pub node_id: i32,
+    /// The first listener's advertised endpoint: what this node registers in a cluster.
     pub host: String,
     pub port: i32,
+    /// The client listeners, in `--listen` order (a session names one by its index). Empty: one
+    /// PLAINTEXT listener advertising `host:port`.
+    pub listeners: Vec<Listener>,
     pub default_partitions: i32,
     /// Multi-node mode (`--peers`); None on a single node.
     pub cluster: Option<Arc<crate::cluster::Cluster>>,
@@ -141,38 +145,136 @@ impl Protocol {
     pub fn sasl(self) -> bool {
         matches!(self, Protocol::SaslPlaintext | Protocol::SaslSsl)
     }
+    fn parse(p: &str) -> Result<Protocol> {
+        Ok(match p.to_ascii_uppercase().as_str() {
+            "PLAINTEXT" => Protocol::Plaintext,
+            "SSL" => Protocol::Ssl,
+            "SASL_PLAINTEXT" => Protocol::SaslPlaintext,
+            "SASL_SSL" => Protocol::SaslSsl,
+            _ => bail!("unknown listener protocol {p} (use PLAINTEXT, SSL, SASL_PLAINTEXT or SASL_SSL)"),
+        })
+    }
 }
 
+/// A client listener: its name (Kafka's listener name), protocol, bind address, and the endpoint
+/// clients are told to connect to for it (`advertised.listeners`).
+#[derive(Clone, Debug, PartialEq)]
 pub struct Listener {
+    pub name: String,
     pub protocol: Protocol,
     pub addr: String,
-    pub advertised_port: i32,
+    pub host: String,
+    pub port: i32,
 }
 
-/// `--listen`: comma-separated `[PROTOCOL://]host:port` (no protocol = PLAINTEXT), as Kafka's
-/// `listeners=SASL_SSL://:9093,PLAINTEXT://:9092` (an empty host means all interfaces).
-pub fn parse_listeners(s: &str) -> Result<Vec<(Protocol, String)>> {
-    s.split(',')
-        .map(str::trim)
-        .filter(|l| !l.is_empty())
-        .map(|l| {
-            let (p, addr) = match l.split_once("://") {
-                None => (Protocol::Plaintext, l),
-                Some((p, a)) => (
-                    match p.to_ascii_uppercase().as_str() {
-                        "PLAINTEXT" => Protocol::Plaintext,
-                        "SSL" => Protocol::Ssl,
-                        "SASL_PLAINTEXT" => Protocol::SaslPlaintext,
-                        "SASL_SSL" => Protocol::SaslSsl,
-                        _ => bail!("unknown listener protocol {p} (use PLAINTEXT, SSL, SASL_PLAINTEXT or SASL_SSL)"),
-                    },
-                    a,
-                ),
-            };
-            let addr = if addr.starts_with(':') { format!("0.0.0.0{addr}") } else { addr.to_string() };
-            Ok((p, addr))
-        })
-        .collect()
+/// The listener flags of `vayu start`, as given.
+pub struct ListenerFlags<'a> {
+    /// `--listen`: comma-separated `[NAME://]host:port` (Kafka `listeners`; an empty host means all
+    /// interfaces). No name means PLAINTEXT. Without a protocol map the name is the protocol.
+    pub listen: &'a str,
+    /// `--advertised-listeners`: `NAME://host:port`, names from `--listen` (Kafka `advertised.listeners`).
+    pub advertised: &'a str,
+    /// `--listener-security-protocol-map`: `NAME:PROTOCOL` (Kafka `listener.security.protocol.map`).
+    pub protocol_map: &'a str,
+    /// `--advertised-host`: for listeners `advertised` leaves out.
+    pub host: &'a str,
+    /// `--advertised-port`: the first listener's port, unless `advertised` names it.
+    pub port: Option<i32>,
+}
+
+/// `NAME://host:port` (or `host:port` with `default` as name): (upper-case name, host, port).
+/// An IPv6 host may be in brackets, as Kafka writes it.
+fn parse_endpoint(s: &str, default: Option<&str>) -> Result<(String, String, i32)> {
+    let (name, hp) = match (s.split_once("://"), default) {
+        (Some((n, hp)), _) => (n.to_ascii_uppercase(), hp),
+        (None, Some(d)) => (d.to_string(), s),
+        (None, None) => bail!("{s}: expected NAME://host:port"),
+    };
+    anyhow::ensure!(!name.is_empty(), "{s}: empty listener name");
+    let (host, port) = hp.rsplit_once(':').with_context(|| format!("{s}: expected host:port"))?;
+    let port = port.parse::<u16>().map_err(|_| anyhow::anyhow!("{s}: bad port {port}"))?;
+    let host = host.strip_prefix('[').and_then(|h| h.strip_suffix(']')).unwrap_or(host);
+    Ok((name, host.to_string(), i32::from(port)))
+}
+
+/// `host:port`, with brackets around an IPv6 host.
+fn host_port(host: &str, port: i32) -> String {
+    if host.contains(':') { format!("[{host}]:{port}") } else { format!("{host}:{port}") }
+}
+
+/// Endpoints as the `advertised.listeners` config writes them: `NAME://host:port,...`.
+pub fn format_endpoints<'a>(eps: impl IntoIterator<Item = (&'a str, &'a str, i32)>) -> String {
+    eps.into_iter().map(|(n, h, p)| format!("{n}://{}", host_port(h, p))).collect::<Vec<_>>().join(",")
+}
+
+/// The other way; None if any entry does not parse.
+pub fn parse_endpoints(s: &str) -> Option<Vec<(String, String, i32)>> {
+    s.split(',').map(str::trim).filter(|e| !e.is_empty()).map(|e| parse_endpoint(e, None).ok()).collect()
+}
+
+/// The client listeners from the `vayu start` flags, validated as Kafka's KafkaConfig does.
+/// Without `--advertised-listeners` and `--listener-security-protocol-map`, the old form keeps
+/// its meaning: the name is the protocol, every listener advertises `--advertised-host` and its
+/// own port (`--advertised-port` for the first), and two listeners may share a protocol.
+pub fn listeners(f: &ListenerFlags) -> Result<Vec<Listener>> {
+    let entries =
+        |s: &str| s.split(',').map(str::trim).filter(|e| !e.is_empty()).map(str::to_string).collect::<Vec<_>>();
+    let named = !f.advertised.trim().is_empty() || !f.protocol_map.trim().is_empty();
+    let mut map = std::collections::HashMap::new();
+    for e in entries(f.protocol_map) {
+        let (n, p) = e
+            .split_once(':')
+            .with_context(|| format!("--listener-security-protocol-map: {e}: expected NAME:PROTOCOL"))?;
+        let n = n.trim().to_ascii_uppercase();
+        anyhow::ensure!(!n.is_empty(), "--listener-security-protocol-map: {e}: empty listener name");
+        let p = Protocol::parse(p.trim()).context("--listener-security-protocol-map")?;
+        anyhow::ensure!(map.insert(n.clone(), p).is_none(), "--listener-security-protocol-map: {n} is given twice");
+    }
+    let mut out: Vec<Listener> = vec![];
+    for e in entries(f.listen) {
+        let (name, host, port) = parse_endpoint(&e, Some("PLAINTEXT")).context("--listen")?;
+        let host = if host.is_empty() { "0.0.0.0".to_string() } else { host };
+        // A name in the map has its protocol; else the name must be a protocol (the PROTOCOL:// form).
+        let protocol = match map.get(&name) {
+            Some(p) => *p,
+            None if map.is_empty() => Protocol::parse(&name)?,
+            None => Protocol::parse(&name).map_err(|_| {
+                anyhow::anyhow!("--listen: no security protocol for listener {name}; add {name}:PROTOCOL to --listener-security-protocol-map")
+            })?,
+        };
+        anyhow::ensure!(
+            !named || !out.iter().any(|l| l.name == name),
+            "--listen: each listener must have a different name, {name} is given twice"
+        );
+        let advertised_port = match f.port.filter(|_| out.is_empty()) {
+            Some(p) => p,
+            None => port,
+        };
+        out.push(Listener {
+            name,
+            protocol,
+            addr: host_port(&host, port),
+            host: f.host.to_string(),
+            port: advertised_port,
+        });
+    }
+    anyhow::ensure!(!out.is_empty(), "--listen is empty");
+    let mut seen = std::collections::HashSet::new();
+    for e in entries(f.advertised) {
+        let (name, host, port) = parse_endpoint(&e, None).context("--advertised-listeners")?;
+        anyhow::ensure!(seen.insert(name.clone()), "--advertised-listeners: {name} is given twice");
+        anyhow::ensure!(
+            !host.is_empty() && host != "0.0.0.0" && host != "::",
+            "--advertised-listeners: {e}: advertise a host name or IP clients can reach, not {}",
+            if host.is_empty() { "an empty host" } else { host.as_str() }
+        );
+        let l = out
+            .iter_mut()
+            .find(|l| l.name == name)
+            .with_context(|| format!("--advertised-listeners: {name} is not a listener in --listen"))?;
+        (l.host, l.port) = (host, port);
+    }
+    Ok(out)
 }
 
 pub async fn run(
@@ -184,12 +286,17 @@ pub async fn run(
     let mut tasks = tokio::task::JoinSet::new();
     // One count for all client listeners, as Kafka's ConnectionQuotas (cluster traffic has its own port).
     let conns = quota::Connections::new(sec.cfg.connections.clone());
-    for l in listeners {
+    for (index, l) in listeners.into_iter().enumerate() {
         let listen = l.addr.clone();
         let listener = TcpListener::bind(&listen).await.with_context(|| {
             format!("cannot listen on {listen} for the Kafka API (is another vayu or Kafka already running? use --listen to pick another port)")
         })?;
-        tracing::info!("{:?} listener on {listen}, advertised as {}:{}", l.protocol, broker.host, l.advertised_port);
+        tracing::info!(
+            "{} ({:?}) listener on {listen}, advertised as {}",
+            l.name,
+            l.protocol,
+            host_port(&l.host, l.port)
+        );
         let acceptor = match (l.protocol.tls(), &tls) {
             (false, _) => None,
             (true, Some(c)) => Some(tokio_rustls::TlsAcceptor::from(c.clone())),
@@ -234,7 +341,7 @@ pub async fn run(
                     }
                 };
                 let (broker, sec, acceptor) = (broker.clone(), sec.clone(), acceptor.clone());
-                let (port, sasl) = (l.advertised_port, l.protocol.sasl());
+                let sasl = l.protocol.sasl();
                 metrics::add(&metrics::CONNECTIONS_TOTAL, 1);
                 metrics::CONNECTIONS.fetch_add(1, Relaxed);
                 tokio::spawn(async move {
@@ -243,7 +350,7 @@ pub async fn run(
                     let res = match acceptor {
                         None => {
                             let (rd, wr) = sock.into_split();
-                            serve(broker, rd, wr, auth::Session::new(sec, anon(), peer.ip(), port, sasl)).await
+                            serve(broker, rd, wr, auth::Session::new(sec, anon(), peer.ip(), index, sasl)).await
                         }
                         Some(a) => match tokio::time::timeout(TLS_HANDSHAKE_TIMEOUT, a.accept(sock)).await {
                             Err(_) => Err(anyhow::anyhow!("TLS handshake timed out")),
@@ -259,7 +366,7 @@ pub async fn run(
                                     Err(e) => Err(e),
                                     Ok(name) => {
                                         let (rd, wr) = tokio::io::split(tls);
-                                        serve(broker, rd, wr, auth::Session::new(sec, name, peer.ip(), port, sasl))
+                                        serve(broker, rd, wr, auth::Session::new(sec, name, peer.ip(), index, sasl))
                                             .await
                                     }
                                 }
@@ -641,7 +748,7 @@ async fn request(
     let b = b.clone();
     // Authorization (KafkaApis): filter the request, run the handler, merge the denials back.
     let az = sess.az.clone();
-    let port = sess.port;
+    let listener = sess.listener;
     // Handler in another module: `async fn(&Broker, Request, version) -> Response`.
     macro_rules! call {
         ($kind:ident, $f:path, $r:expr) => {
@@ -663,7 +770,7 @@ async fn request(
     Ok(match req {
         RequestKind::ApiVersions(_) => ready(done(ResponseKind::ApiVersions(api_versions_response(&b)))),
         RequestKind::Metadata(r) => {
-            Box::pin(async move { done(ResponseKind::Metadata(metadata(&b, r, &az, port).await)) })
+            Box::pin(async move { done(ResponseKind::Metadata(metadata(&b, r, &az, listener).await)) })
         }
         RequestKind::CreateTopics(mut r) => {
             let denied = apis::create_topics(&az, &mut r);
@@ -783,12 +890,23 @@ async fn request(
             Box::pin(async move {
                 let mut resp =
                     apis::find_coordinator(&az, key_type, group::find_coordinator(&b, r, version).await, version, &key);
-                // Each listener advertises its own port.
-                if resp.node_id.0 == b.node_id && resp.port == b.port {
-                    resp.port = port;
+                // The coordinator's endpoint on this connection's listener; none there: not available.
+                let brokers = b.brokers(listener);
+                let fix = |code: &mut i16, node: &mut BrokerId, host: &mut StrBytes, port: &mut i32| {
+                    if *code != 0 {
+                        return;
+                    }
+                    (*code, *node, *host, *port) = match brokers.iter().find(|b| b.0 == node.0) {
+                        Some((_, h, p)) => (0, *node, StrBytes::from_string(h.clone()), *p),
+                        None => (COORDINATOR_NOT_AVAILABLE, BrokerId(-1), StrBytes::default(), -1),
+                    };
+                };
+                // v4+ answers in `coordinators` only (the top-level fields must stay unset).
+                if resp.coordinators.is_empty() {
+                    fix(&mut resp.error_code, &mut resp.node_id, &mut resp.host, &mut resp.port);
                 }
-                for c in resp.coordinators.iter_mut().filter(|c| c.node_id.0 == b.node_id && c.port == b.port) {
-                    c.port = port;
+                for c in resp.coordinators.iter_mut() {
+                    fix(&mut c.error_code, &mut c.node_id, &mut c.host, &mut c.port);
                 }
                 done(ResponseKind::FindCoordinator(resp))
             })
@@ -999,13 +1117,10 @@ async fn request(
         RequestKind::DescribeCluster(r) => Box::pin(async move {
             // AuthHelper.computeDescribeClusterResponse: operations only with DESCRIBE on the cluster.
             let with_ops = r.include_cluster_authorized_operations;
-            let mut resp = admin::describe_cluster(&b, r, version).await;
+            let mut resp = admin::describe_cluster(&b, r, listener).await;
             if with_ops {
                 resp.cluster_authorized_operations =
                     if az.cluster(acl::DESCRIBE) { az.operations(acl::CLUSTER, acl::CLUSTER_NAME) } else { 0 };
-            }
-            for br in resp.brokers.iter_mut().filter(|br| br.broker_id.0 == b.node_id) {
-                br.port = port; // each listener advertises its own port
             }
             done(ResponseKind::DescribeCluster(resp))
         }),
@@ -1142,7 +1257,7 @@ async fn request(
         | RequestKind::DeleteShareGroupOffsets(_)) => {
             let client = header.client_id.map(|c| c.to_string()).unwrap_or_default();
             Box::pin(async move {
-                let resp = share::handle(&b, r, &az, conn, client).await.expect("invariant: a share API");
+                let resp = share::handle(&b, r, &az, conn, client, listener).await.expect("invariant: a share API");
                 done(resp)
             })
         }
@@ -1604,20 +1719,34 @@ impl Broker {
         }
     }
 
-    /// The brokers clients can reach, (id, host, port); `port` is this listener's for this node.
-    pub fn brokers(&self, port: i32) -> Vec<(i32, String, i32)> {
-        let me = (self.node_id, self.host.clone(), port);
+    /// Listener `i`'s name and the endpoint this node advertises on it.
+    pub fn advertised(&self, i: usize) -> (&str, &str, i32) {
+        match self.listeners.get(i) {
+            Some(l) => (&l.name, &l.host, l.port),
+            None => ("PLAINTEXT", &self.host, self.port),
+        }
+    }
+
+    /// This node's client endpoints as Kafka's `advertised.listeners` writes them.
+    pub fn advertised_listeners(&self) -> String {
+        format_endpoints((0..self.listeners.len().max(1)).map(|i| self.advertised(i)))
+    }
+
+    /// The brokers clients of listener `i` can reach, (id, host, port), as Kafka's
+    /// MetadataCache.getAliveBrokerNodes(listenerName) (`Cluster::endpoints`).
+    pub fn brokers(&self, i: usize) -> Vec<(i32, String, i32)> {
+        let (name, host, port) = self.advertised(i);
+        let me = (self.node_id, host.to_string(), port);
         let Some(c) = &self.cluster else { return vec![me] };
-        let m = c.meta();
-        let mut out: Vec<_> = m
-            .brokers
-            .iter()
-            .filter(|(id, b)| !b.fenced && **id != self.node_id)
-            .map(|(id, b)| (*id, b.host.clone(), b.port))
-            .collect();
+        let mut out: Vec<_> = c.endpoints(name).into_iter().filter(|b| b.0 != self.node_id).collect();
         out.push(me);
         out.sort();
         out
+    }
+
+    /// Broker `node`'s endpoint for listener `i`'s clients, if it is live and has one.
+    pub fn endpoint(&self, node: i32, i: usize) -> Option<(String, i32)> {
+        self.brokers(i).into_iter().find(|b| b.0 == node).map(|(_, h, p)| (h, p))
     }
 
     /// Each broker's rack (`--broker-rack`), as Metadata and DescribeCluster report them.
@@ -1631,10 +1760,13 @@ impl Broker {
     }
 }
 
+/// Kafka error COORDINATOR_NOT_AVAILABLE.
+const COORDINATOR_NOT_AVAILABLE: i16 = 15;
+
 /// Kafka error UNKNOWN_TOPIC_ID.
 const UNKNOWN_TOPIC_ID: i16 = 100;
 
-async fn metadata(b: &Broker, req: MetadataRequest, az: &auth::Authz, port: i32) -> MetadataResponse {
+async fn metadata(b: &Broker, req: MetadataRequest, az: &auth::Authz, listener: usize) -> MetadataResponse {
     let denied = |name: String| {
         MetadataResponseTopic::default()
             .with_name(Some(TopicName(StrBytes::from_string(name))))
@@ -1712,8 +1844,16 @@ async fn metadata(b: &Broker, req: MetadataRequest, az: &auth::Authz, port: i32)
         }
     }
     let racks = b.racks();
-    let brokers = b
-        .brokers(port)
+    let brokers = b.brokers(listener);
+    // KRaftMetadataCache.partitionMetadata: a leader with no endpoint on this listener is no
+    // leader for its clients (LEADER_NOT_AVAILABLE).
+    for p in topics.iter_mut().flat_map(|t| t.partitions.iter_mut()) {
+        if p.leader_id.0 != cluster::NO_LEADER && !brokers.iter().any(|b| b.0 == p.leader_id.0) {
+            p.leader_id = BrokerId(cluster::NO_LEADER);
+            p.error_code = LEADER_NOT_AVAILABLE;
+        }
+    }
+    let brokers = brokers
         .into_iter()
         .map(|(id, host, port)| {
             MetadataResponseBroker::default()
@@ -1931,6 +2071,88 @@ mod tests {
     use crate::client::{self, Conn};
     use kafka_protocol::protocol::Request;
 
+    /// KafkaConfig / SocketServerConfigs.listenerListToEndPoints: listener names, the protocol
+    /// map, advertised.listeners as a subset of listeners, and the old single-host form unchanged.
+    #[test]
+    fn listener_flags() {
+        let parse = |listen: &str, advertised: &str, map: &str| {
+            listeners(&ListenerFlags { listen, advertised, protocol_map: map, host: "localhost", port: None })
+        };
+        let err =
+            |listen: &str, advertised: &str, map: &str| format!("{:#}", parse(listen, advertised, map).unwrap_err());
+        let l = |name: &str, protocol, addr: &str, host: &str, port| Listener {
+            name: name.into(),
+            protocol,
+            addr: addr.into(),
+            host: host.into(),
+            port,
+        };
+        // The old form: the name is the protocol, an empty host binds everywhere, and listeners
+        // may share a protocol; --advertised-port moves only the first.
+        let old = listeners(&ListenerFlags {
+            listen: ":9092, sasl_ssl://[::1]:9093,127.0.0.1:9094",
+            advertised: "",
+            protocol_map: "",
+            host: "h",
+            port: Some(9393),
+        })
+        .unwrap();
+        assert_eq!(
+            old,
+            [
+                l("PLAINTEXT", Protocol::Plaintext, "0.0.0.0:9092", "h", 9393),
+                l("SASL_SSL", Protocol::SaslSsl, "[::1]:9093", "h", 9093),
+                l("PLAINTEXT", Protocol::Plaintext, "127.0.0.1:9094", "h", 9094),
+            ]
+        );
+        // Named listeners; one left out of --advertised-listeners keeps --advertised-host.
+        let named = parse(
+            "INTERNAL://0.0.0.0:9092,external://:9094,SSL://:9095",
+            "INTERNAL://pod-0.svc:9092,EXTERNAL://[2001:db8::1]:31094",
+            "INTERNAL:PLAINTEXT, EXTERNAL:sasl_ssl",
+        )
+        .unwrap();
+        assert_eq!(
+            named,
+            [
+                l("INTERNAL", Protocol::Plaintext, "0.0.0.0:9092", "pod-0.svc", 9092),
+                l("EXTERNAL", Protocol::SaslSsl, "0.0.0.0:9094", "2001:db8::1", 31094),
+                l("SSL", Protocol::Ssl, "0.0.0.0:9095", "localhost", 9095),
+            ]
+        );
+        let config = format_endpoints(named.iter().map(|l| (&*l.name, &*l.host, l.port)));
+        assert_eq!(config, "INTERNAL://pod-0.svc:9092,EXTERNAL://[2001:db8::1]:31094,SSL://localhost:9095");
+        let back = parse_endpoints(&config).unwrap();
+        assert_eq!(back[1], ("EXTERNAL".to_string(), "2001:db8::1".to_string(), 31094));
+        assert_eq!(parse_endpoints("A://h:1,B://nope"), None);
+        // Errors.
+        let e = err("A://:1,a://:2", "", "A:PLAINTEXT");
+        assert!(e.contains("different name"), "{e}");
+        let e = err("PLAINTEXT://:1,PLAINTEXT://:2", "PLAINTEXT://h:1", "");
+        assert!(e.contains("different name"), "{e}");
+        let e = err("A://:1", "B://h:1", "A:PLAINTEXT");
+        assert!(e.contains("B is not a listener in --listen"), "{e}");
+        let e = err("A://:1", "A://h:1,A://g:1", "A:PLAINTEXT");
+        assert!(e.contains("A is given twice"), "{e}");
+        let e = err("A://:1", "", "A:TLS");
+        assert!(e.contains("unknown listener protocol TLS"), "{e}");
+        let e = err("TLS://:1", "", "");
+        assert!(e.contains("unknown listener protocol TLS"), "{e}");
+        let e = err("A://:1,B://:2", "", "A:SSL");
+        assert!(e.contains("no security protocol for listener B"), "{e}");
+        let e = err("A://:1", "", "A:SSL,a:SSL");
+        assert!(e.contains("A is given twice"), "{e}");
+        for host in ["0.0.0.0", "", "[::]"] {
+            let e = err("A://:1", &format!("A://{host}:1"), "A:PLAINTEXT");
+            assert!(e.contains("advertise a host name or IP clients can reach"), "{host}: {e}");
+        }
+        let e = err("A://:1", "A://h:99999", "A:PLAINTEXT");
+        assert!(e.contains("bad port"), "{e}");
+        let e = err("A://:1", "h:1", "A:PLAINTEXT");
+        assert!(e.contains("expected NAME://host:port"), "{e}");
+        assert!(err(" , ", "", "").contains("--listen is empty"));
+    }
+
     fn frame<R: Request>(req: R, version: i16, cid: i32) -> Vec<u8> {
         let mut b = BytesMut::new();
         b.put_i32(0);
@@ -1967,6 +2189,7 @@ mod tests {
             node_id: 0,
             host: "localhost".into(),
             port: 0,
+            listeners: vec![],
             default_partitions: 1,
             cluster: None,
         });
@@ -2003,7 +2226,7 @@ mod tests {
             loop {
                 let (sock, peer) = listener.accept().await.unwrap();
                 let (rd, wr) = sock.into_split();
-                let sess = auth::Session::new(sec2.clone(), "User:ANONYMOUS".into(), peer.ip(), 9092, true);
+                let sess = auth::Session::new(sec2.clone(), "User:ANONYMOUS".into(), peer.ip(), 0, true);
                 tokio::spawn(serve(b2.clone(), rd, wr, sess));
             }
         });
@@ -2124,8 +2347,7 @@ mod tests {
         let connect = || {
             let (sock, server) = tokio::io::duplex(4096);
             let (rd, wr) = tokio::io::split(server);
-            let sess =
-                auth::Session::new(sec.clone(), "User:ANONYMOUS".into(), "127.0.0.1".parse().unwrap(), 9092, true);
+            let sess = auth::Session::new(sec.clone(), "User:ANONYMOUS".into(), "127.0.0.1".parse().unwrap(), 0, true);
             (sock, tokio::spawn(serve(broker.clone(), rd, wr, sess)))
         };
         let jwt = sign("alice", auth::oauthbearer::unix_ms() / 1000 + 60);
@@ -2206,6 +2428,7 @@ mod tests {
             node_id: 0,
             host: "localhost".into(),
             port: 0,
+            listeners: vec![],
             default_partitions: 2,
             cluster: None,
         });
@@ -2252,7 +2475,7 @@ mod tests {
             Arc::new(Security::disabled()),
             "User:admin".into(),
             std::net::Ipv4Addr::LOCALHOST.into(),
-            9002,
+            0,
             false,
         );
         let task = tokio::spawn(serve(b.clone(), rd, wr, session));
@@ -2277,6 +2500,61 @@ mod tests {
         assert!(err.to_string().contains("add-node 3"), "{err}");
         drop(conn);
         task.await.unwrap().unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// Each listener's clients get that listener's endpoint: Metadata, DescribeCluster and
+    /// FindCoordinator (v3 at the top level, v4+ in `coordinators` only).
+    #[tokio::test]
+    async fn endpoints_per_listener() {
+        let (old, dir) = test_broker("listeners");
+        drop(old);
+        let l = |name: &str, host: &str, port| Listener {
+            name: name.into(),
+            protocol: Protocol::Plaintext,
+            addr: String::new(),
+            host: host.into(),
+            port,
+        };
+        let b = Arc::new(Broker {
+            store: data::Store::open(&dir).unwrap(),
+            groups: group::Coordinator::open(&dir).unwrap(),
+            txn: crate::txn::Coordinator::open(&dir).unwrap(),
+            node_id: 0,
+            host: "in".into(),
+            port: 9092,
+            listeners: vec![l("IN", "in", 9092), l("OUT", "out", 31094)],
+            default_partitions: 1,
+            cluster: None,
+        });
+        drop(b.store.create_topic("t", 1));
+        for (i, host, port) in [(0, "in", 9092), (1, "out", 31094)] {
+            let sess = auth::Session::new(
+                Arc::new(Security::disabled()),
+                "User:ANONYMOUS".into(),
+                std::net::Ipv4Addr::LOCALHOST.into(),
+                i,
+                false,
+            );
+            let ask = async |req: Vec<u8>| {
+                let reply = handle(&b, &sess, share::next_conn_id(), Bytes::from(req).slice(4..)).await.unwrap();
+                let mut body = Bytes::from(reply.await.unwrap().forwarded(&b).unwrap()).slice(4..);
+                ResponseHeader::decode(&mut body, 1).unwrap();
+                body
+            };
+            let md = MetadataResponse::decode(&mut ask(frame(MetadataRequest::default(), 12, 1)).await, 12).unwrap();
+            assert_eq!((md.brokers[0].host.as_str(), md.brokers[0].port), (host, port));
+            let dc = DescribeClusterResponse::decode(&mut ask(frame(DescribeClusterRequest::default(), 0, 2)).await, 0)
+                .unwrap();
+            assert_eq!((dc.brokers[0].host.as_str(), dc.brokers[0].port), (host, port));
+            let v3 = FindCoordinatorRequest::default().with_key(StrBytes::from_static_str("g"));
+            let r = FindCoordinatorResponse::decode(&mut ask(frame(v3, 3, 3)).await, 3).unwrap();
+            assert_eq!((r.error_code, r.host.as_str(), r.port), (0, host, port));
+            let v4 = FindCoordinatorRequest::default().with_coordinator_keys(vec![StrBytes::from_static_str("g")]);
+            let r = FindCoordinatorResponse::decode(&mut ask(frame(v4, 4, 4)).await, 4).unwrap();
+            let c = &r.coordinators[0];
+            assert_eq!((c.error_code, c.host.as_str(), c.port), (0, host, port));
+        }
         std::fs::remove_dir_all(dir).unwrap();
     }
 
@@ -2405,7 +2683,7 @@ mod tests {
         let sec = Arc::new(Security::open(&dir, cfg).unwrap());
         let audit = Arc::new(crate::audit::Audit::file(&path).unwrap());
         assert!(sec.audit.set(audit.clone()).is_ok());
-        let sess = auth::Session::new(sec, "User:root".into(), "::1".parse().unwrap(), 9092, false);
+        let sess = auth::Session::new(sec, "User:root".into(), "::1".parse().unwrap(), 0, false);
         let send = |bytes: Vec<u8>| async {
             handle(&b, &sess, 1, Bytes::from(bytes).slice(4..)).await.unwrap().await.unwrap();
         };
@@ -2601,7 +2879,13 @@ mod tests {
     /// Starts `run` on a free port with no security; returns the address.
     async fn start(b: &Arc<Broker>) -> String {
         let addr = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().to_string();
-        let l = Listener { protocol: Protocol::Plaintext, addr: addr.clone(), advertised_port: 0 };
+        let l = Listener {
+            name: "PLAINTEXT".into(),
+            protocol: Protocol::Plaintext,
+            addr: addr.clone(),
+            host: "localhost".into(),
+            port: 0,
+        };
         tokio::spawn(run(b.clone(), vec![l], Arc::new(Security::disabled()), None));
         for _ in 0..100 {
             if tokio::net::TcpStream::connect(&addr).await.is_ok() {
@@ -2886,7 +3170,7 @@ mod tests {
             loop {
                 let (sock, peer) = listener.accept().await.unwrap();
                 let (rd, wr) = sock.into_split();
-                let sess = auth::Session::new(sec.clone(), "User:ANONYMOUS".into(), peer.ip(), 9092, false);
+                let sess = auth::Session::new(sec.clone(), "User:ANONYMOUS".into(), peer.ip(), 0, false);
                 tokio::spawn(serve(b.clone(), rd, wr, sess));
             }
         });
@@ -3008,7 +3292,7 @@ mod tests {
             Arc::new(Security::disabled()),
             "User:ANONYMOUS".into(),
             std::net::Ipv4Addr::LOCALHOST.into(),
-            9092,
+            0,
             false,
         );
         (client, tokio::spawn(serve_in(b, rd, wr, sess, pool)))

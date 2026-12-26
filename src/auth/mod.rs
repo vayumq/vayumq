@@ -519,8 +519,8 @@ enum State {
 pub struct Session {
     pub az: Authz,
     pub ip: IpAddr,
-    /// Advertised port of the listener this connection came in on.
-    pub port: i32,
+    /// The listener this connection came in on, by index in `Broker::listeners`.
+    pub listener: usize,
     /// The listener is SASL_PLAINTEXT or SASL_SSL.
     pub sasl: bool,
     /// Fetches may send records straight from segment files (sendfile): a plaintext listener.
@@ -538,12 +538,12 @@ pub struct Session {
 
 impl Session {
     /// `principal`: User:ANONYMOUS, or the mapped client certificate DN on SSL listeners.
-    pub fn new(sec: Arc<Security>, principal: String, ip: IpAddr, port: i32, sasl: bool) -> Session {
+    pub fn new(sec: Arc<Security>, principal: String, ip: IpAddr, listener: usize, sasl: bool) -> Session {
         let az = Authz { sec, principal: principal.into(), host: ip.to_string().into() };
         Session {
             az,
             ip,
-            port,
+            listener,
             sasl,
             zero_copy: false,
             state: State::Start,
@@ -818,7 +818,7 @@ mod tests {
         let d = tmp("sm");
         let sec = sec(&d, &["PLAIN", "SCRAM-SHA-512"]);
         let ip: IpAddr = "127.0.0.1".parse().unwrap();
-        let new = || Session::new(sec.clone(), "User:ANONYMOUS".into(), ip, 9092, true);
+        let new = || Session::new(sec.clone(), "User:ANONYMOUS".into(), ip, 0, true);
 
         // PLAIN success.
         let mut ss = new();
@@ -886,12 +886,12 @@ mod tests {
         let d = tmp("oauth-mixed");
         let mut security = sec(&d, &["PLAIN", "SCRAM-SHA-256", "SCRAM-SHA-512", oauthbearer::MECHANISM]);
         let ip = "127.0.0.1".parse().unwrap();
-        let mut missing = Session::new(security.clone(), "User:ANONYMOUS".into(), ip, 9092, true);
+        let mut missing = Session::new(security.clone(), "User:ANONYMOUS".into(), ip, 0, true);
         let handshake = |mech: &str| SaslHandshakeRequest::default().with_mechanism(s(mech));
         assert_eq!(missing.handshake(handshake(oauthbearer::MECHANISM)).0.error_code, UNSUPPORTED_SASL_MECHANISM);
         drop(missing);
         Arc::get_mut(&mut security).unwrap().cfg.oauthbearer = Some(oauthbearer::tests::signed().await.0);
-        let new = |sasl| Session::new(security.clone(), "User:ANONYMOUS".into(), ip, 9092, sasl);
+        let new = |sasl| Session::new(security.clone(), "User:ANONYMOUS".into(), ip, 0, sasl);
         let anon = new(false);
         assert!(anon.authenticated() && !anon.expired() && !anon.oauth_exchange());
         assert_eq!(&*anon.az.principal, "User:ANONYMOUS");
@@ -933,7 +933,7 @@ mod tests {
                 },
             )
             .unwrap();
-            Session::new(Arc::new(sec), "User:ANONYMOUS".into(), "127.0.0.1".parse().unwrap(), 9092, true)
+            Session::new(Arc::new(sec), "User:ANONYMOUS".into(), "127.0.0.1".parse().unwrap(), 0, true)
         };
         let handshake = |sess: &mut Session| {
             let (res, keep) = sess.handshake(SaslHandshakeRequest::default().with_mechanism(s(oauthbearer::MECHANISM)));
@@ -1057,7 +1057,7 @@ mod tests {
         sec.cfg.mechanisms = vec![oauthbearer::MECHANISM.into(), "PLAIN".into()];
         sec.cfg.oauthbearer = Some(validator);
         let sec = Arc::new(sec);
-        let new = || Session::new(sec.clone(), "User:ANONYMOUS".into(), "192.0.2.7".parse().unwrap(), 9092, true);
+        let new = || Session::new(sec.clone(), "User:ANONYMOUS".into(), "192.0.2.7".parse().unwrap(), 0, true);
         let handshake = || SaslHandshakeRequest::default().with_mechanism(s(oauthbearer::MECHANISM));
         let now = oauthbearer::unix_ms() / 1000;
         let jwt = sign("sensitive-claim", now + 60);
@@ -1145,7 +1145,7 @@ mod tests {
         let audit = Arc::new(crate::audit::Audit::file(&path).unwrap());
         assert!(sec.audit.set(audit.clone()).is_ok());
         let session = |mechanism: &str| {
-            let mut ss = Session::new(sec.clone(), "User:ANONYMOUS".into(), "10.2.3.4".parse().unwrap(), 9092, true);
+            let mut ss = Session::new(sec.clone(), "User:ANONYMOUS".into(), "10.2.3.4".parse().unwrap(), 0, true);
             assert!(ss.handshake(SaslHandshakeRequest::default().with_mechanism(s(mechanism))).1);
             ss
         };
