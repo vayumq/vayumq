@@ -404,8 +404,7 @@ impl Partition {
 
     /// acks=all: wait until the high watermark covers `target` while this node is still leader in
     /// `epoch` (Partition.checkEnoughReplicasReachOffset). Returns the error code (0 = acked).
-    pub(super) async fn wait_replicated(&self, target: i64, epoch: i32, timeout: Duration) -> i16 {
-        let deadline = tokio::time::Instant::now() + timeout;
+    pub(super) async fn wait_replicated(&self, target: i64, epoch: i32, deadline: tokio::time::Instant) -> i16 {
         loop {
             let moved = self.hw_moved.notified();
             tokio::pin!(moved);
@@ -1054,14 +1053,15 @@ impl Store {
         timeout: Duration,
     ) -> i16 {
         self.wake(&part);
-        // Like Produce, finish the fsync even if the caller is cancelled after the append.
-        // Otherwise the log end can stay ahead of the high watermark and fence all retries.
-        if !tokio::spawn(part.clone().make_durable(target)).await.unwrap_or(false) {
-            return KAFKA_STORAGE_ERROR;
-        }
+        // Like Produce, the fsync finishes even if the caller is cancelled after the append
+        // (`make_durable` queues it at once). Otherwise the log end could stay ahead of the high
+        // watermark and fence all retries.
+        let durable = part.clone().make_durable(target);
         match epoch {
-            Some(e) => part.wait_replicated(target, e, timeout).await,
-            None => 0,
+            // The high watermark never passes what is durable here.
+            Some(e) => part.wait_replicated(target, e, tokio::time::Instant::now() + timeout).await,
+            None if durable.await => 0,
+            None => KAFKA_STORAGE_ERROR,
         }
     }
 

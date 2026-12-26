@@ -15,6 +15,9 @@
 //!   partition offline until restart (`Log::offline`). Nothing that failed is acknowledged.
 //! - `segs` is never empty; the last segment is the active one.
 
+use std::sync::Condvar;
+use std::sync::atomic::{AtomicU8, Ordering::SeqCst};
+
 use super::*;
 
 pub(super) struct Log {
@@ -201,8 +204,10 @@ struct ReadStart {
 pub(super) struct Partition {
     pub(super) dir: PathBuf,
     pub(super) log: Mutex<Log>,
-    /// Serializes fsyncs so concurrent producers share one (group commit).
-    pub(super) sync: tokio::sync::Mutex<()>,
+    /// Its place in the data dir's fsync queue (`Syncer`): IDLE, QUEUED, SYNCING or AGAIN.
+    pub(super) sync_state: AtomicU8,
+    /// Woken after each fsync round of this partition (`Syncer`), and when it fails.
+    pub(super) synced_moved: Notify,
     /// (truncations, next offset, segment base) of the newest checkpoint written (i64::MAX once
     /// deleted); serializes checkpoint writes. Next and base only grow between truncations, so
     /// the cleaner may rewrite any segment below the base: no checkpoint will ever name a
@@ -280,7 +285,8 @@ impl Partition {
         Ok(Partition {
             dir: dir.to_path_buf(),
             log: Mutex::new(log),
-            sync: tokio::sync::Mutex::new(()),
+            sync_state: AtomicU8::new(IDLE),
+            synced_moved: Notify::new(),
             ckpt: Mutex::new((i64::MAX, i64::MAX, i64::MAX)),
             rates: Default::default(),
             hw_moved: Notify::new(),
@@ -492,7 +498,8 @@ impl Partition {
         let p = Partition {
             dir: dir.to_path_buf(),
             log: Mutex::new(log),
-            sync: tokio::sync::Mutex::new(()),
+            sync_state: AtomicU8::new(IDLE),
+            synced_moved: Notify::new(),
             ckpt: Mutex::new((0, -1, -1)),
             rates: Default::default(),
             hw_moved: Notify::new(),
@@ -876,11 +883,13 @@ impl Partition {
     /// that means fsynced here (in the node journal with `--durability-log journal`). With
     /// flush.messages above 1 it only means written: the fsync follows after flush.messages
     /// records or flush.ms, whichever comes first.
-    /// Returns false if the partition went offline (a write or fsync failed): no ack then.
-    pub(super) async fn make_durable(self: Arc<Self>, target: i64) -> bool {
+    /// The fsync is queued before this returns, so it happens and moves the high watermark even
+    /// if the future is dropped (a client that went away). The future resolves to false if the
+    /// partition went offline (a write or fsync failed): no ack then.
+    pub(super) fn make_durable(self: Arc<Self>, target: i64) -> impl Future<Output = bool> + Send + 'static {
         // No batch that skipped the journal waits for a segment fsync (`Partition::journal`).
         let mut by_journal = false;
-        let flush_now = {
+        let ack_before_fsync = {
             let mut log = self.log.lock().unwrap();
             if log.cfg.ack_before_fsync() {
                 log.durable = log.durable.max(target);
@@ -892,30 +901,46 @@ impl Partition {
                     let (p, after) = (self.clone(), Duration::from_millis(log.cfg.flush_ms.max(1) as u64));
                     tokio::spawn(async move {
                         tokio::time::sleep(after).await;
-                        p.flush(i64::MAX).await;
+                        p.log.lock().unwrap().flush_pending = false;
+                        p.request_sync();
                     });
                 }
-                Some(log.next - log.synced >= log.cfg.flush_messages)
+                if log.next - log.synced >= log.cfg.flush_messages {
+                    // A round in progress picks up the backlog on its next round.
+                    drop(log);
+                    self.request_sync();
+                }
+                true
             } else {
                 by_journal = log.skipped <= log.synced;
-                None
+                false
             }
         };
-        match flush_now {
-            // A flush in progress picks up the backlog on its next round.
-            Some(true) if self.sync.try_lock().is_ok() => drop(tokio::spawn(self.clone().flush(i64::MAX))),
-            Some(_) => {}
-            None => match &self.journal {
-                Some(j) if by_journal => self.journal_durable(j, target).await,
-                _ => self.clone().flush(target).await,
-            },
+        let journal = match &self.journal {
+            // The journal waiter moves the log's durable offset itself: run it even if this is dropped.
+            Some(_) if by_journal && !ack_before_fsync => {
+                let p = self.clone();
+                Some(tokio::spawn(async move { p.journal_durable(target).await }))
+            }
+            _ => None,
+        };
+        if !ack_before_fsync && journal.is_none() {
+            self.request_sync();
         }
-        !self.log.lock().unwrap().offline
+        async move {
+            if let Some(task) = journal {
+                let _ = task.await;
+            } else if !ack_before_fsync {
+                self.clone().flush(target).await;
+            }
+            !self.log.lock().unwrap().offline
+        }
     }
 
     /// Waits for the journal fsync covering everything below `target`: it was all journaled up
     /// to `Log::journaled`, or made durable before (recovery, or a switch from ack before fsync).
-    async fn journal_durable(&self, j: &JournalRef, target: i64) {
+    async fn journal_durable(&self, target: i64) {
+        let Some(j) = &self.journal else { return };
         let pos = self.log.lock().unwrap().journaled;
         j.journal.wait(pos).await;
         let mut log = self.log.lock().unwrap();
@@ -927,39 +952,84 @@ impl Partition {
         }
     }
 
-    /// Fsync the active segment unless everything below `target` already is (i64::MAX: whatever
-    /// was written). Concurrent callers share one fsync (group commit).
+    /// Waits until everything below `target` (i64::MAX: whatever was written by now) is fsynced,
+    /// or the partition went offline or was deleted. The fsync runs on the data dir's fsync
+    /// threads (`Syncer`), shared by every waiter of the partition (group commit).
     pub(super) async fn flush(self: Arc<Self>, target: i64) {
-        let _g = self.sync.lock().await;
-        let (next, file, truncations) = {
-            let mut log = self.log.lock().unwrap();
-            log.flush_pending = false;
-            if log.synced >= target.min(log.next) || log.deleted || log.offline {
-                return; // someone else's fsync already covered us
+        let goal = target.min(self.log.lock().unwrap().next);
+        loop {
+            let synced = self.synced_moved.notified();
+            tokio::pin!(synced);
+            synced.as_mut().enable();
+            {
+                let log = self.log.lock().unwrap();
+                if log.synced >= goal.min(log.next) || log.deleted || log.offline {
+                    return;
+                }
             }
-            // Earlier segments were fsynced when they were rolled.
-            (log.next, log.active().log.clone(), log.truncations)
-        };
-        let synced = tokio::task::spawn_blocking(move || {
-            #[cfg(test)]
-            if super::tests::FAIL_FSYNC.load(std::sync::atomic::Ordering::Relaxed) {
-                return Err(io::Error::other("injected fsync failure"));
+            self.request_sync();
+            synced.await;
+        }
+    }
+
+    /// Queues this partition for an fsync of everything written so far, unless one that will
+    /// cover it is already queued. Never blocks.
+    pub(super) fn request_sync(self: &Arc<Self>) {
+        let mut state = self.sync_state.load(SeqCst);
+        loop {
+            let next = match state {
+                IDLE => QUEUED,
+                SYNCING => AGAIN,
+                _ => return, // QUEUED or AGAIN: a round that reads the log end after now follows
+            };
+            match self.sync_state.compare_exchange(state, next, SeqCst, SeqCst) {
+                Ok(_) if next == QUEUED => return self.log_dir.syncer.push(self.clone()),
+                Ok(_) => return,
+                Err(now) => state = now,
             }
-            file.sync_data()
-        });
-        // A panic in the blocking task is no more trustworthy than an fsync error.
-        if let Err(e) = synced.await.unwrap_or_else(|e| Err(io::Error::other(e))) {
-            self.io_failed(&mut self.log.lock().unwrap(), "fsync", &e);
-            return;
         }
-        let mut log = self.log.lock().unwrap();
-        if log.truncations != truncations {
-            return; // the log was cut and reloaded meanwhile: `next` may be past its end
-        }
-        log.synced = log.synced.max(next);
-        log.durable = log.durable.max(next);
-        if log.update_hw() {
-            self.hw_changed();
+    }
+
+    /// One or more fsync rounds, on an fsync thread (`Syncer`): fsync the active segment up to the
+    /// log end, then record it durable, move the high watermark and wake the waiters.
+    fn sync_rounds(&self) {
+        loop {
+            self.sync_state.store(SYNCING, SeqCst); // requests from now on get another round
+            let todo = {
+                let log = self.log.lock().unwrap();
+                // Earlier segments were fsynced when they were rolled.
+                (log.synced < log.next && !log.deleted && !log.offline)
+                    .then(|| (log.next, log.active().log.clone(), log.truncations))
+            };
+            if let Some((next, file, truncations)) = todo {
+                let res = {
+                    #[cfg(test)]
+                    if super::tests::FAIL_FSYNC.load(std::sync::atomic::Ordering::Relaxed) {
+                        Err(io::Error::other("injected fsync failure"))
+                    } else {
+                        file.sync_data()
+                    }
+                    #[cfg(not(test))]
+                    file.sync_data()
+                };
+                let mut log = self.log.lock().unwrap();
+                match res {
+                    Err(e) => self.io_failed(&mut log, "fsync", &e),
+                    // A truncation meanwhile: `next` may be past the log end; the next round covers it.
+                    Ok(()) if log.truncations != truncations => {}
+                    Ok(()) => {
+                        log.synced = log.synced.max(next);
+                        log.durable = log.durable.max(next);
+                        if log.update_hw() {
+                            self.hw_changed();
+                        }
+                    }
+                }
+            }
+            self.synced_moved.notify_waiters();
+            if self.sync_state.compare_exchange(SYNCING, IDLE, SeqCst, SeqCst).is_ok() {
+                return;
+            }
         }
     }
 
@@ -1159,6 +1229,88 @@ impl Log {
                 None
             })
             .unwrap_or((-1, -1))
+    }
+}
+
+/// `Partition::sync_state`: not queued; queued; being fsynced; being fsynced and asked for
+/// another round (more was written after this round read the log end).
+pub(super) const IDLE: u8 = 0;
+const QUEUED: u8 = 1;
+const SYNCING: u8 = 2;
+const AGAIN: u8 = 3;
+
+/// Most fsyncs one data dir runs at once. Kafka fsyncs on its request threads (num.io.threads,
+/// 8) and replica fetcher threads; an NVMe drive and the file system's log gain from a few at once.
+const SYNC_THREADS: usize = 8;
+
+/// The fsync threads of one data dir. A partition is queued at most once (`request_sync`); a
+/// thread fsyncs everything written to it so far, records it durable, moves the high watermark
+/// and wakes the waiters itself, so an fsync costs no async task, and waiters that pile up while
+/// one runs share the next. Threads start as needed, up to `SYNC_THREADS`, and stop with the dir.
+/// This replaces a blocking-pool task per fsync (tokio `spawn_blocking`), whose hand-offs cost
+/// more CPU than the fsyncs under load.
+#[derive(Default)]
+pub(crate) struct Syncer(Arc<SyncQueue>);
+
+#[derive(Default)]
+struct SyncQueue {
+    queue: Mutex<Queued>,
+    ready: Condvar,
+}
+
+#[derive(Default)]
+struct Queued {
+    parts: VecDeque<Arc<Partition>>,
+    threads: usize,
+    idle: usize,
+    closed: bool,
+}
+
+impl Syncer {
+    fn push(&self, p: Arc<Partition>) {
+        let mut q = self.0.queue.lock().unwrap();
+        q.parts.push_back(p);
+        if q.idle > 0 {
+            drop(q);
+            self.0.ready.notify_one();
+        } else if q.threads < SYNC_THREADS {
+            let sq = self.0.clone();
+            match std::thread::Builder::new().name("fsync".into()).spawn(move || sq.run()) {
+                Ok(_) => q.threads += 1,
+                // Nothing would ever be fsynced, so nothing acked: stop, as on an fsync failure.
+                Err(e) if q.threads == 0 => fatal("start an fsync thread", e),
+                Err(_) => {} // the running threads take it
+            }
+        }
+    }
+}
+
+impl Drop for Syncer {
+    fn drop(&mut self) {
+        self.0.queue.lock().unwrap().closed = true;
+        self.0.ready.notify_all();
+    }
+}
+
+impl SyncQueue {
+    fn run(&self) {
+        loop {
+            let p = {
+                let mut q = self.queue.lock().unwrap();
+                loop {
+                    if let Some(p) = q.parts.pop_front() {
+                        break p;
+                    }
+                    if q.closed {
+                        return;
+                    }
+                    q.idle += 1;
+                    q = self.ready.wait(q).unwrap();
+                    q.idle -= 1;
+                }
+            };
+            p.sync_rounds();
+        }
     }
 }
 

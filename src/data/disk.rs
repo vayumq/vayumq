@@ -30,11 +30,13 @@ pub struct LogDir {
     pub index: usize,
     low: AtomicBool,
     failed: AtomicBool,
+    /// Fsyncs the partitions in this dir.
+    pub(crate) syncer: super::partition::Syncer,
 }
 
 impl LogDir {
     pub fn new(path: PathBuf, index: usize) -> LogDir {
-        LogDir { path, index, low: AtomicBool::new(false), failed: AtomicBool::new(false) }
+        LogDir { path, index, low: AtomicBool::new(false), failed: AtomicBool::new(false), syncer: Default::default() }
     }
 
     /// True while free space is below the threshold.

@@ -156,6 +156,8 @@ pub struct Cluster {
     /// One membership change at a time through this controller.
     changing: tokio::sync::Mutex<()>,
     throttle: Mutex<Throttle>,
+    /// The fetcher of each leader this node follows partitions of (`Fetcher`).
+    fetchers: Mutex<HashMap<i32, Arc<Fetcher>>>,
     rebalance: Rebalance,
     /// Controller only: when it first saw each broker fenced (auto-repair counts from there; a new
     /// controller starts counting again).
@@ -321,6 +323,7 @@ impl Cluster {
             inflight: Mutex::new(HashSet::new()),
             changing: tokio::sync::Mutex::new(()),
             throttle: Mutex::new(Throttle::default()),
+            fetchers: Mutex::default(),
             rebalance,
             down_since: Mutex::new(HashMap::new()),
             founding: Mutex::new(None),
@@ -2025,6 +2028,30 @@ async fn handle(b: &Arc<Broker>, c: &Arc<Cluster>, kind: u8, body: Vec<u8>) -> i
             out.extend_from_slice(&r.records);
             out
         }
+        rpc::FETCH_MANY => {
+            let fs: Vec<ReplicaFetch> = serde_json::from_slice(&body).map_err(io::Error::other)?;
+            // A throttled replica's partition sends nothing until its bucket allows (`throttle`).
+            let throttled: Vec<_> = fs.iter().map(|f| c.throttle(true, &f.topic, f.partition, f.replica)).collect();
+            let caps: Vec<usize> = throttled
+                .iter()
+                .map(|t| t.map_or(FETCH_MAX_BYTES, |(delay, cap, _)| if delay.is_zero() { cap } else { 0 }))
+                .collect();
+            let rs = b.store.serve_replica_fetches(&fs, &caps, FETCH_WAIT, FETCH_MAX_BYTES).await;
+            for ((f, t), r) in fs.iter().zip(&throttled).zip(&rs) {
+                if let Some((_, _, drain)) = t {
+                    c.throttled_bytes(true, &f.topic, f.partition, *drain, r.records.len());
+                }
+            }
+            let head = serde_json::to_vec(&rs.iter().map(|r| (r, r.records.len())).collect::<Vec<_>>())
+                .map_err(io::Error::other)?;
+            let mut out = Vec::with_capacity(4 + head.len() + rs.iter().map(|r| r.records.len()).sum::<usize>());
+            out.extend((head.len() as u32).to_be_bytes());
+            out.extend(head);
+            for r in &rs {
+                out.extend_from_slice(&r.records);
+            }
+            out
+        }
         rpc::AUDIT => {
             crate::audit::receive(b, body).await.map_err(io::Error::other)?;
             Vec::new()
@@ -2269,6 +2296,7 @@ async fn report_replica_dirs(b: &Arc<Broker>, c: &Arc<Cluster>, warned: &mut Has
 async fn follow(b: Arc<Broker>, c: Arc<Cluster>, topic: String, p: i32, id: Uuid) {
     let mut conns: HashMap<i32, rpc::Conn> = HashMap::new();
     let pause = || tokio::time::sleep(Duration::from_millis(200));
+    let mut alone = false; // fetch on our own once: the shared fetcher handed back an error
     loop {
         let Some((Role::Follower(leader), leader_epoch)) = b.store.replica_role(&topic, p) else { return };
         let Some((offset, last_epoch, log_start)) = b.store.follower_position(&topic, p) else { return };
@@ -2278,6 +2306,10 @@ async fn follow(b: Arc<Broker>, c: Arc<Cluster>, topic: String, p: i32, id: Uuid
             continue;
         }
         let throttled = c.throttle(false, &topic, p, c.me);
+        if throttled.is_none() && !std::mem::take(&mut alone) && c.meta.lock().unwrap().fetch_many() {
+            alone = fetch_together(&b, &c, leader, (&topic, p, id, leader_epoch)).await;
+            continue;
+        }
         if let Some((delay, _, _)) = throttled {
             // Recheck long debts so cancelling a slow drain promptly releases the fetcher.
             if delay > FETCH_WAIT {
@@ -2321,7 +2353,7 @@ async fn follow(b: Arc<Broker>, c: Arc<Cluster>, topic: String, p: i32, id: Uuid
                 continue;
             }
         };
-        let Some(f) = decode_fetched(&out) else {
+        let Some(f) = decode_fetched(out) else {
             pause().await;
             continue;
         };
@@ -2348,6 +2380,167 @@ async fn follow(b: Arc<Broker>, c: Arc<Cluster>, topic: String, p: i32, id: Uuid
             tokio::time::sleep(Duration::from_secs(1)).await;
         }
     }
+}
+
+/// The partitions this node follows from one leader, fetched together in one request per round
+/// (rpc::FETCH_MANY), appended, then fsynced all at once: Kafka's replica fetcher thread
+/// (AbstractFetcherThread, one per leader with num.replica.fetchers=1), instead of a request, a
+/// reply and an fsync wait per partition. Only the common case runs here: a partition whose
+/// answer is an error or a divergence, or that stops following this leader in its epoch, goes
+/// back to its own `follow` loop, which handles it alone as before and then rejoins.
+#[derive(Default)]
+struct Fetcher {
+    /// Waiting for the next round; partitions that join meanwhile go in the next one, as in Kafka.
+    members: Mutex<Vec<Member>>,
+}
+
+struct Member {
+    topic: String,
+    p: i32,
+    id: Uuid,
+    epoch: i32,
+    /// Hands the partition back to its `follow` loop; true: to fetch on its own once.
+    back: tokio::sync::oneshot::Sender<bool>,
+}
+
+/// `follow`'s partition fetches with the others from `leader` until it is handed back. Returns
+/// whether to fetch on its own once.
+async fn fetch_together(
+    b: &Arc<Broker>,
+    c: &Arc<Cluster>,
+    leader: i32,
+    (topic, p, id, epoch): (&str, i32, Uuid, i32),
+) -> bool {
+    let (back, handed_back) = tokio::sync::oneshot::channel();
+    {
+        let mut fetchers = c.fetchers.lock().unwrap();
+        let f = fetchers.entry(leader).or_insert_with(|| {
+            let f = Arc::new(Fetcher::default());
+            tokio::spawn(run_fetcher(b.clone(), c.clone(), leader, f.clone()));
+            f
+        });
+        f.members.lock().unwrap().push(Member { topic: topic.to_string(), p, id, epoch, back });
+    }
+    handed_back.await.unwrap_or(true)
+}
+
+/// The fetch for a member this round, or None when it must go back to its own loop: no longer
+/// following `leader` in its epoch, offline, on a full disk, or throttled.
+fn member_fetch(b: &Broker, c: &Cluster, leader: i32, m: &Member) -> Option<ReplicaFetch> {
+    if b.store.replica_role(&m.topic, m.p) != Some((Role::Follower(leader), m.epoch)) {
+        return None;
+    }
+    let (offset, last_epoch, log_start) = b.store.follower_position(&m.topic, m.p)?;
+    if b.store.disk_full(&m.topic, m.p) || c.throttle(false, &m.topic, m.p, c.me).is_some() {
+        return None;
+    }
+    Some(ReplicaFetch {
+        topic: m.topic.clone(),
+        partition: m.p,
+        replica: c.me,
+        leader_epoch: m.epoch,
+        offset,
+        last_epoch,
+        max_bytes: FETCH_MAX_BYTES,
+        log_start,
+    })
+}
+
+async fn run_fetcher(b: Arc<Broker>, c: Arc<Cluster>, leader: i32, f: Arc<Fetcher>) {
+    let mut conn: Option<rpc::Conn> = None;
+    let mut turn = 0;
+    loop {
+        let (mut members, mut reqs) = (vec![], vec![]);
+        for m in std::mem::take(&mut *f.members.lock().unwrap()) {
+            if m.back.is_closed() {
+                continue; // its `follow` loop is gone
+            }
+            match member_fetch(&b, &c, leader, &m) {
+                Some(req) => {
+                    members.push(m);
+                    reqs.push(req);
+                }
+                None => {
+                    let _ = m.back.send(false);
+                }
+            }
+        }
+        if members.is_empty() {
+            let mut fetchers = c.fetchers.lock().unwrap();
+            if f.members.lock().unwrap().is_empty() {
+                fetchers.remove(&leader); // under the map lock: nobody can join a fetcher that ends
+                return;
+            }
+            continue;
+        }
+        // Take turns at the front: the reply's byte budget goes to the partitions in order.
+        turn = (turn + 1) % members.len();
+        members.rotate_left(turn);
+        reqs.rotate_left(turn);
+        let Some(addr) = c.addr_of(leader) else {
+            members.into_iter().for_each(|m| {
+                let _ = m.back.send(false);
+            });
+            continue;
+        };
+        let body = serde_json::to_vec(&reqs).expect("invariant: serializes");
+        let call = conn.get_or_insert_with(|| rpc::Conn::new(addr)).call(
+            rpc::FETCH_MANY,
+            &body,
+            FETCH_WAIT + Duration::from_secs(5),
+        );
+        let led: Vec<_> = members.iter().map(|m| (m.topic.as_str(), m.p, (m.id, leader, m.epoch))).collect();
+        // A leadership change drops the fetch, as `follow` does, and sends the partition home.
+        let moved = c.wait_for_metadata(|m| led.iter().any(|(t, p, l)| partition_leader(m, t, *p) != Some(*l)));
+        let fetched = tokio::select! {
+            biased;
+            _ = moved => None,
+            out = call => out.ok().and_then(|out| decode_fetched_many(out, reqs.len())),
+        };
+        let Some(fetched) = fetched else {
+            conn = None;
+            // Each partition retries on its own, with its own back-off, then rejoins.
+            members.into_iter().for_each(|m| {
+                let _ = m.back.send(true);
+            });
+            continue;
+        };
+        let mut done = vec![];
+        for (m, r) in members.into_iter().zip(fetched) {
+            if r.error != 0 || r.diverging.is_some() {
+                let _ = m.back.send(true);
+            } else {
+                done.push((m, r));
+            }
+        }
+        // Appends now, fsyncs queued as each is appended and awaited together.
+        let appended =
+            futures_util::future::join_all(done.iter().map(|(m, r)| b.store.follower_append(&m.topic, m.p, r))).await;
+        let mut members = f.members.lock().unwrap();
+        for ((m, _), res) in done.into_iter().zip(appended) {
+            match res {
+                Ok(()) => members.push(m),
+                Err(_) => {
+                    let _ = m.back.send(true); // its own loop reports it and backs off
+                }
+            }
+        }
+    }
+}
+
+/// A FETCH_MANY reply: one answer per partition asked, in order.
+fn decode_fetched_many(out: Vec<u8>, n: usize) -> Option<Vec<ReplicaFetched>> {
+    let len = u32::from_be_bytes(out.get(..4)?.try_into().ok()?) as usize;
+    let head: Vec<(ReplicaFetched, usize)> = serde_json::from_slice(out.get(4..4 + len)?).ok()?;
+    let out = bytes::Bytes::from(out);
+    let mut at = 4 + len;
+    let mut fetched = Vec::with_capacity(n);
+    for (mut r, len) in head {
+        r.records = out.get(at..at + len).map(|_| out.slice(at..at + len))?;
+        at += len;
+        fetched.push(r);
+    }
+    (fetched.len() == n).then_some(fetched)
 }
 
 /// What a coordinator (groups, transactions) writes to its replicated partition.
@@ -2455,10 +2648,10 @@ pub(crate) fn load_frames(b: &Broker, topic: &str, p: i32) -> Result<Vec<u8>, i1
     Ok(frames)
 }
 
-fn decode_fetched(out: &[u8]) -> Option<ReplicaFetched> {
+fn decode_fetched(out: Vec<u8>) -> Option<ReplicaFetched> {
     let n = u32::from_be_bytes(out.get(..4)?.try_into().ok()?) as usize;
     let mut f: ReplicaFetched = serde_json::from_slice(out.get(4..4 + n)?).ok()?;
-    f.records = bytes::Bytes::copy_from_slice(&out[4 + n..]);
+    f.records = bytes::Bytes::from(out).slice(4 + n..); // the batches, not copied
     Some(f)
 }
 

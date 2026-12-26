@@ -26,6 +26,29 @@ async fn append(p: &Arc<Partition>, rec: &[u8]) -> Result<i64, i16> {
     Ok(base)
 }
 
+/// The fsync is queued as the batch is appended: a produce whose reply is dropped (the client
+/// went away) still makes it durable and visible, and concurrent waiters share fsync rounds.
+#[tokio::test]
+async fn fsync_runs_without_a_waiter_and_is_shared() {
+    let p = Arc::new(Partition::open(&tmpdir("sync-dropped"), cfg(1 << 30)).unwrap());
+    let (_, target) = p.append(&batch(-1, -1, -1, 1, 1)).unwrap();
+    drop(p.clone().make_durable(target));
+    for _ in 0..200 {
+        if p.log.lock().unwrap().hw == target {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(p.log.lock().unwrap().hw, target, "durable and visible with nobody waiting");
+    let waits: Vec<_> =
+        (0..50).map(|_| p.append(&batch(-1, -1, -1, 1, 1)).unwrap().1).map(|t| p.clone().make_durable(t)).collect();
+    for w in waits {
+        assert!(w.await);
+    }
+    let log = p.log.lock().unwrap();
+    assert_eq!((log.synced, log.hw), (51, 51));
+}
+
 #[tokio::test]
 async fn roundtrip_and_recovery() {
     let dir = tmpdir("rt");
@@ -2027,10 +2050,13 @@ mod replication {
         let (_, bytes) = l.read(0, 1 << 20, true).unwrap();
         assert_eq!(i32_at(&bytes, 12), 4, "partitionLeaderEpoch stamped");
         assert_eq!(l.log.lock().unwrap().epochs, [(4, 0)]);
-        assert_eq!(l.wait_replicated(3, 4, Duration::from_millis(10)).await, 0);
+        assert_eq!(l.wait_replicated(3, 4, tokio::time::Instant::now() + Duration::from_millis(10)).await, 0);
         // Not replicated in time: no ack.
         let t = lead(&l, 1).await;
-        assert_eq!(l.wait_replicated(t, 4, Duration::from_millis(50)).await, REQUEST_TIMED_OUT);
+        assert_eq!(
+            l.wait_replicated(t, 4, tokio::time::Instant::now() + Duration::from_millis(50)).await,
+            REQUEST_TIMED_OUT
+        );
         // Fetches with the wrong leader epoch are fenced (Partition.getLeaderEpoch checks).
         assert_eq!(l.note_fetch(&fetch(2, 3, 3, 4)).unwrap_err().error, FENCED_LEADER_EPOCH);
         assert_eq!(l.note_fetch(&fetch(2, 5, 3, 4)).unwrap_err().error, UNKNOWN_LEADER_EPOCH);
@@ -2101,7 +2127,7 @@ mod replication {
                 for id in [2, 3] {
                     l.note_fetch(&fetch(id, 6, end, 6)).unwrap();
                 }
-                assert_eq!(l.wait_replicated(end, 6, Duration::ZERO).await, 0);
+                assert_eq!(l.wait_replicated(end, 6, tokio::time::Instant::now() + Duration::ZERO).await, 0);
                 if end == 1 {
                     b.store.save_hws().unwrap();
                 }
@@ -2171,7 +2197,7 @@ mod replication {
         l.clone().make_durable(t).await;
         let waiting = tokio::spawn({
             let l = l.clone();
-            async move { l.wait_replicated(t, e.unwrap(), Duration::from_secs(10)).await }
+            async move { l.wait_replicated(t, e.unwrap(), tokio::time::Instant::now() + Duration::from_secs(10)).await }
         });
         tokio::time::sleep(Duration::from_millis(20)).await;
         l.set_state(1, &st(Role::Follower(2), 1, 3, &[2, 3]), None).unwrap();

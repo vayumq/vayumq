@@ -3,7 +3,8 @@
 
 //! Node-to-node transport on the `--peers` address, one request at a time per connection.
 //! Request `u32 len | u8 kind | body`, reply `u32 len | body`. Bodies are JSON, except that a
-//! replica fetch reply is `u32 json_len | JSON | record batches` (batches go as stored).
+//! replica fetch reply is `u32 json_len | JSON | record batches` (batches go as stored), and a
+//! FETCH_MANY reply `u32 json_len | JSON [[answer, records length], ...] | each one's batches`.
 //!
 //! With `use_tls` (cluster certificates given) every connection is mutual TLS: both ends present a
 //! certificate signed by the cluster CA, and the server also checks that the client's principal
@@ -69,6 +70,8 @@ pub const ADMIT: u8 = 23;
 pub const SHUTDOWN: u8 = 24;
 /// Raft leadership transfer (openraft `TransferLeaderRequest`), sent by a stopping controller.
 pub const RAFT_TRANSFER: u8 = 25;
+/// A follower's fetch of many partitions from one leader (`cluster::Fetcher`), metadata level 11.
+pub const FETCH_MANY: u8 = 26;
 
 /// Snapshots and fetch replies fit well below this.
 const MAX_FRAME: usize = 256 << 20;
@@ -152,10 +155,29 @@ impl Conn {
         if len > MAX_FRAME {
             return Err(io::Error::other(format!("reply of {len} bytes from {}", self.addr)));
         }
-        let mut out = vec![0u8; len];
-        s.read_exact(&mut out).await?;
+        // Not zeroed first: a fetch reply can be megabytes.
+        let mut out = Vec::with_capacity(len);
+        while out.len() < len {
+            if (&mut *s).take((len - out.len()) as u64).read_buf(&mut out).await? == 0 {
+                return Err(io::ErrorKind::UnexpectedEof.into());
+            }
+        }
         Ok(out)
     }
+}
+
+/// Writes `u32 len | body` without copying the body behind its length.
+async fn write_frame(sock: &mut (impl AsyncWrite + Unpin), body: &[u8]) -> io::Result<()> {
+    let len = (body.len() as u32).to_be_bytes();
+    let mut bufs = [io::IoSlice::new(&len), io::IoSlice::new(body)];
+    let mut left = &mut bufs[..];
+    while !left.is_empty() {
+        match sock.write_vectored(left).await? {
+            0 => return Err(io::ErrorKind::WriteZero.into()),
+            n => io::IoSlice::advance_slices(&mut left, n),
+        }
+    }
+    Ok(())
 }
 
 /// Serves `handle(kind, body) -> reply` on every connection; a handler error closes it.
@@ -242,10 +264,7 @@ where
         let kind = buf[0];
         buf.remove(0);
         let reply = handle(kind, buf).await?;
-        let mut out = Vec::with_capacity(reply.len() + 4);
-        out.extend((reply.len() as u32).to_be_bytes());
-        out.extend(reply);
-        sock.write_all(&out).await?;
+        write_frame(&mut sock, &reply).await?;
     }
 }
 

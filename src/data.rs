@@ -715,13 +715,14 @@ pub fn produce_txn(
     version: i16,
     txn: Option<TxnChecks>,
 ) -> impl Future<Output = ProduceResponse> + Send + 'static {
-    // Detached tasks, not a JoinSet: if the client goes away the reply is dropped, but the fsync
-    // must still run and advance the high watermark (Kafka's append doesn't depend on the connection).
-    // Each yields the partition's error code: 0, or a replication error under acks=all.
-    let mut pending: Vec<(usize, usize, tokio::task::JoinHandle<i16>)> = vec![];
+    // What each appended partition waits for, in one future per request: no task per partition.
+    // The fsync is queued as the batch is appended (`make_durable`), so if the client goes away
+    // and the reply is dropped it still runs and advances the high watermark (Kafka's append
+    // doesn't depend on the connection either).
+    let mut pending = vec![];
     let mut responses = vec![];
     let acks_all = req.acks == -1;
-    let timeout = Duration::from_millis(req.timeout_ms.max(0) as u64);
+    let deadline = tokio::time::Instant::now() + Duration::from_millis(req.timeout_ms.max(0) as u64);
     let hold = b.store.journal_hold();
     for t in req.topic_data {
         let mut parts = vec![];
@@ -752,20 +753,9 @@ pub fn produce_txn(
                                 let n = i32_at(records, 57).max(0) as u64;
                                 part.rates.add_in(n, records.len() as u64);
                                 crate::metrics::TOTAL.add_in(n, records.len() as u64);
-                                let at = (responses.len(), parts.len());
-                                pending.push((
-                                    at.0,
-                                    at.1,
-                                    tokio::spawn(async move {
-                                        if !part.clone().make_durable(target).await {
-                                            return KAFKA_STORAGE_ERROR;
-                                        }
-                                        match epoch {
-                                            Some(e) if acks_all => part.wait_replicated(target, e, timeout).await,
-                                            _ => 0,
-                                        }
-                                    }),
-                                ));
+                                let durable = part.clone().make_durable(target);
+                                let replicated = epoch.filter(|_| acks_all);
+                                pending.push((responses.len(), parts.len(), part, target, replicated, durable));
                                 (base, start)
                             })
                     }
@@ -785,9 +775,14 @@ pub fn produce_txn(
     }
     async move {
         let durable = !pending.is_empty();
-        for (t, p, task) in pending {
-            // make_durable exits the process rather than fail; a panicked task is no ack.
-            let code = task.await.unwrap_or(KAFKA_STORAGE_ERROR);
+        // In order: a partition done meanwhile costs no wakeup, and the deadline is shared.
+        for (t, p, part, target, replicated, durable) in pending {
+            let code = match replicated {
+                // The high watermark never passes what is durable here: no wait for the fsync alone.
+                Some(e) => part.wait_replicated(target, e, deadline).await,
+                None if durable.await => 0,
+                None => KAFKA_STORAGE_ERROR,
+            };
             if code != 0 {
                 let r: &mut PartitionProduceResponse = &mut responses[t].partition_responses[p];
                 (r.error_code, r.base_offset, r.log_start_offset) = (code, -1, -1);
@@ -1137,7 +1132,7 @@ impl Store {
             return KAFKA_STORAGE_ERROR;
         }
         let code = match leader_epoch {
-            Some(e) => part.wait_replicated(target, e, timeout).await,
+            Some(e) => part.wait_replicated(target, e, tokio::time::Instant::now() + timeout).await,
             None => 0,
         };
         self.wake(&part); // the last stable offset may have moved
