@@ -1,0 +1,30 @@
+Commit order: 20 s per run, work dir /tmp/vayumq-commit-order.57bybq, ports from 25592
+t=8s sent=155097 acked=155097 errors=0 reads=394
+t=15s sent=316704 acked=316704 errors=0 reads=745
+1 classic: RESULT PASS sent=364191 acked=364191 errors=0 unanswered=0 final=364191 admin_reads=867 sameconn_checks=92
+t=17s sent=115617 acked=114634 errors=0 reads=849
+t=17s sent=115717 acked=114734 errors=0 reads=849
+t=17s sent=115817 acked=114834 errors=0 reads=850
+t=17s sent=115917 acked=114934 errors=0 reads=851
+t=17s sent=116017 acked=115034 errors=0 reads=852
+1 consumer: RESULT PASS sent=116017 acked=116017 errors=0 unanswered=0 final=116017 admin_reads=859 sameconn_checks=0
+t=12s sent=145763 acked=145763 errors=0 reads=555
+3 classic: RESULT PASS sent=219850 acked=219850 errors=0 unanswered=0 final=219850 admin_reads=801 sameconn_checks=60
+t=17s sent=178700 acked=178459 errors=0 reads=805
+t=17s sent=178800 acked=178560 errors=0 reads=806
+t=17s sent=178900 acked=178638 errors=0 reads=806
+t=17s sent=179000 acked=178736 errors=0 reads=806
+t=17s sent=179100 acked=178842 errors=0 reads=807
+3 consumer: RESULT PASS sent=179100 acked=179100 errors=0 unanswered=0 final=179100 admin_reads=812 sameconn_checks=0
+killing node 2 (coordinator of order-group-k-classic)
+first failed commit 69448: org.apache.kafka.clients.consumer.RetriableCommitFailedException: Offset commit failed with a retriable exception. You should retry committing the latest consumed offsets., cause org.apache.kafka.common.errors.DisconnectException
+t=18s sent=130245 acked=130245 errors=3500 reads=603
+k classic: RESULT PASS sent=217050 acked=217050 errors=3500 unanswered=0 final=217050 admin_reads=1328 sameconn_checks=78
+t=32s sent=108858 acked=107858 errors=0 reads=1535
+t=32s sent=108858 acked=107862 errors=0 reads=1535
+t=32s sent=108958 acked=107962 errors=0 reads=1536
+t=32s sent=108977 acked=107977 errors=0 reads=1536
+t=32s sent=108977 acked=107977 errors=0 reads=1537
+k consumer: RESULT PASS sent=108977 acked=108977 errors=0 unanswered=0 final=108977 admin_reads=1607 sameconn_checks=0
+PASS: commit order
+
