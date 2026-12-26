@@ -13,6 +13,11 @@ below is a script you can run yourself.
 | [`compat/run.sh`](../compat/) | 25 scenarios across 5 Kafka clients, plus a perf test | 26 of 26 pass |
 | [`compat/admin-scripts.sh`](../compat/README.md#admin-scripts) | Apache Kafka 4.3.1 admin tools against a 3-node cluster, output checked | 18 of 18 scenarios pass |
 | [`tests/upgrade.sh`](../tests/upgrade.sh) | Rolling upgrade 0.4.0 → 0.5.0 under load, with rollbacks before and after finalizing | 220,552 acked, 0 lost, 0 duplicated |
+| [`tests/upgrade.sh`](../tests/upgrade.sh) | Rolling upgrade 0.7.0 → 0.8.0 under load, with rollbacks before and after finalizing | 158,678 read, every ack read, 0 lost, 0 duplicated |
+| [`tests/tiered-storage.sh`](../tests/tiered-storage.sh) | 3 nodes copying old segments to S3 (MinIO), `kill -9` the leader twice during uploads, then restart a node | 156,594 acked, all read back from offset 0 unchanged, 0 lost, 0 duplicated |
+| [`tests/commit-storm.sh`](../tests/commit-storm.sh) | 4 consumers commit after every poll on 100 partitions; `kill -9` the group coordinator | 202,686 commits, 0 timeouts, committed offsets never went backwards, 100 of 100 partitions match |
+| [`tests/streams-groups.sh`](../tests/streams-groups.sh) | Kafka Streams with `group.protocol=streams` and exactly-once, 1 and 3 nodes, kills and scaling | pass |
+| [`tests/listeners.sh`](../tests/listeners.sh) | 3 named listeners per node (one SASL) under different host names | each listener's clients see only their own addresses |
 | [`tests/elr.sh`](../tests/elr.sh) | 3 nodes, min.insync.replicas=2: stop both followers (one while the ISR is still at 2), `kill -9` the leader, restart the crashed leader and the stale follower | no leader until the eligible replica is back, then it leads; 19,208 acked, 0 lost, 0 duplicated |
 | [`tests/controlled-shutdown.sh`](../tests/controlled-shutdown.sh) | SIGTERM each node of a 3-node cluster in turn under load | longest pause 1.9 s; 54,050 acked, 0 lost, 0 duplicated |
 | [`tests/auto-repair.sh`](../tests/auto-repair.sh) | `kill -9` a node and leave it down | full replicas again 20 s after the kill (10 s timeout); 30,306 acked, 0 lost |
@@ -42,7 +47,7 @@ machine. This is not an independent Jepsen analysis.
 
 ## Status
 
-**0.7.0 is ready for production pilots.** Use it for development, CI, internal tools and
+**0.8.0 is ready for production pilots.** Use it for development, CI, internal tools and
 workloads you can pilot first. For business-critical production, start with a pilot and talk
 to us: [vayumq.com/enterprise](https://vayumq.com/enterprise/).
 

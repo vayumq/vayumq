@@ -40,11 +40,12 @@ To run a cluster, see the [cluster guide](https://vayumq.github.io/guides/cluste
 
 ## Features
 
-- Kafka protocol: transactions, exactly-once, both consumer group protocols, compaction, quotas, ACLs
+- Kafka protocol: transactions, exactly-once, both consumer group protocols, Kafka Streams groups, compaction, quotas, ACLs
 - Queues with Kafka share groups (KIP-932)
 - Scheduled delivery
 - Schema Registry and HTTP Proxy, built in and optional
-- Raft clustering, racks, follower fetching, rolling upgrades
+- Tiered storage: older data moves to S3 or an S3-compatible store
+- Raft clustering, racks, follower fetching, named listeners, rolling upgrades
 - TLS, SASL (PLAIN, SCRAM, OAUTHBEARER; GSSAPI in the Kerberos builds), audit log
 - Prometheus metrics and a Grafana dashboard
 
@@ -57,7 +58,7 @@ acknowledged record may be lost. Results and how to run the tests: [docs/testing
 
 ## Status
 
-0.7.0 is ready for production pilots. What is not supported yet:
+0.8.0 is ready for production pilots. What is not supported yet:
 [docs/replication.md](docs/replication.md#not-done-yet-honest-list).
 
 ## Community

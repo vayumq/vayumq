@@ -6,6 +6,8 @@ All notable changes to VayuMQ are listed here. The format follows
 
 ## [Unreleased]
 
+## [0.8.0] - 2026-12-27
+
 ### Added
 
 - Kafka Streams groups (KIP-1071, `group.protocol=streams` in Kafka Streams 4.x): the broker
@@ -700,7 +702,8 @@ First public release.
   directory per broker; rebalancing counts partitions, not load. Do not run critical production workloads on it yet.
 - Share groups have no scheduled (delayed) delivery yet.
 
-[Unreleased]: https://github.com/vayumq/vayumq/compare/v0.7.0...HEAD
+[Unreleased]: https://github.com/vayumq/vayumq/compare/v0.8.0...HEAD
+[0.8.0]: https://github.com/vayumq/vayumq/compare/v0.7.0...v0.8.0
 [0.7.0]: https://github.com/vayumq/vayumq/compare/v0.6.0...v0.7.0
 [0.6.0]: https://github.com/vayumq/vayumq/compare/v0.5.0...v0.6.0
 [0.5.0]: https://github.com/vayumq/vayumq/compare/v0.4.0...v0.5.0
