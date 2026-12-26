@@ -36,6 +36,13 @@ All notable changes to VayuMQ are listed here. The format follows
   Kafka does (KAFKA-17492).
 - With several listeners, clients of the second and later listeners got the other brokers'
   first-listener port; each listener now gives its own port for every broker.
+- Offset commits timed out under load (consumers calling `commitAsync` after every poll, as the
+  OpenMessaging Benchmark does): each commit waited for a full replicated, fsynced write of its
+  own, one after another, and one connection's commits were handled one at a time. Commits
+  that arrive while a write is in flight now go out together in the next write (group commit,
+  as Kafka's coordinator does), and a connection's commits queue as they are read. Each commit
+  is still answered only once it is durable. On a 3-node test cluster: 77 commits/s and 104,566
+  client timeouts before, 747 commits/s and none after (`tests/commit-storm.sh`).
 
 ## [0.7.0] - 2026-12-26
 
