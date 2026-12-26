@@ -3,8 +3,7 @@
 
 //! Node-to-node transport on the `--peers` address, one request at a time per connection.
 //! Request `u32 len | u8 kind | body`, reply `u32 len | body`. Bodies are JSON, except that a
-//! replica fetch reply is `u32 json_len | JSON | record batches` (batches go as stored), and a
-//! FETCH_MANY reply `u32 json_len | JSON [[answer, records length], ...] | each one's batches`.
+//! replica fetch reply is `u32 json_len | JSON | record batches` (batches go as stored).
 //!
 //! With `use_tls` (cluster certificates given) every connection is mutual TLS: both ends present a
 //! certificate signed by the cluster CA, and the server also checks that the client's principal
@@ -70,8 +69,6 @@ pub const ADMIT: u8 = 23;
 pub const SHUTDOWN: u8 = 24;
 /// Raft leadership transfer (openraft `TransferLeaderRequest`), sent by a stopping controller.
 pub const RAFT_TRANSFER: u8 = 25;
-/// A follower's fetch of many partitions from one leader (`cluster::Fetcher`), metadata level 11.
-pub const FETCH_MANY: u8 = 26;
 
 /// Snapshots and fetch replies fit well below this.
 const MAX_FRAME: usize = 256 << 20;
