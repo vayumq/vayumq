@@ -47,6 +47,14 @@ All notable changes to VayuMQ are listed here. The format follows
   commits/s and over 100,000 client timeouts in 4 minutes before, 650 to 750 commits/s and none
   after (`tests/commit-storm.sh`).
 
+### Performance
+
+- Less broker CPU per produced byte with acks=all: fsyncs run on a few threads per data dir that
+  serve every partition in it, instead of one blocking-pool task per fsync, and a produce no
+  longer starts a task per partition. Follower fetch replies are no longer copied on either side.
+  On a 3-node test cluster on one machine at 60 MB/s: about 9% less CPU per GB and 7% fewer
+  context switches, same p99. Still fsync before ack. [Performance notes](docs/performance.md)
+
 ## [0.7.0] - 2026-12-26
 
 ### Added
