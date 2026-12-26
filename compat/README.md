@@ -9,6 +9,7 @@ compat/run.sh                          # build VayuMQ, start it on :19092 (fresh
 compat/run.sh --kafka                  # baseline: start Apache Kafka 4.3.1 (KRaft) on :29092, run, remove it
 BOOTSTRAP=host:port compat/run.sh      # run against any already-running broker
 CLIENTS="python go" compat/run.sh      # subset
+VAYU_BIN=path/to/vayu compat/run.sh    # a prebuilt broker, e.g. an older release
 ```
 
 Prints a PASS/FAIL table per client and scenario and exits non-zero on any FAIL. Full client
@@ -20,9 +21,16 @@ and broker logs go to the temp dir printed on the first line.
 |------------|-------------------------------------------------------------|-----------------|
 | `java-cli` | official tools: kafka-topics, console producer/consumer, kafka-consumer-groups, kafka-producer-perf-test (`java/cli.sh`) | `apache/kafka:4.3.1` |
 | `java`     | small program on kafka-clients 4.3.1 (`java/Compat.java`)   | `eclipse-temurin:21.0.13.1_2-jdk`, jars from the kafka image |
+| `java-2.8`, `java-3.0`, `java-3.6`, `java-3.7` | the same program on kafka-clients 2.8.2, 3.0.2, 3.6.2, 3.7.2 | `eclipse-temurin:21.0.13.1_2-jdk`, jars from Maven Central, checked by sha256 |
 | `python`   | confluent-kafka 2.16.2 / librdkafka (`python/compat.py`)    | `python:3.12.16-slim` |
+| `python-1.9` | the same program on confluent-kafka 1.9.2                 | `python:3.10.19-slim` |
 | `go`       | franz-go v1.22.3 (`go/main.go`, pinned in `go/go.mod`)     | `golang:1.26.11` |
 | `node`     | kafkajs 2.2.4 (`node/compat.js`)                            | `node:22.23.5-slim` |
+
+Old clients are there because 0.7.0 broke Java clients older than 3.9: they dropped the
+connection right after ApiVersions (VayuMQ listed features with a minimum version of 0, which
+those clients refuse; Kafka leaves them out below ApiVersions v4). `java-3.6` and `java-3.7` fail
+every scenario against 0.7.0 and pass from 0.8.0.
 
 Library downloads are cached in `vayumq-compat-*` Docker volumes (`docker volume rm` them to reset).
 
@@ -38,6 +46,7 @@ Each client uses its own topic `compat-<client>-<timestamp>`.
 | `d-consume` | assign partitions 0-2 explicitly from earliest (no group); the 1,000 key/value pairs read back match exactly |
 | `e-group`   | subscribe with a consumer group, read all 1,000, commit, then read the committed offsets back (they must sum to 1,000) |
 | `f-perf`    | `java-cli` only: kafka-producer-perf-test sends 10,000 records with acks=all |
+| `g-txn`     | Java clients only: one committed transaction (10 records and a group offset) and one aborted (10 records); `read_committed` reads exactly the committed 10, and the group offset is there |
 
 kafkajs has no assign API, so its `d-consume` uses a group consumer too.
 
@@ -59,13 +68,23 @@ temporary data after the run.
 
 ## Transactions
 
-The scenarios above cover idempotent producers only. Transactions and exactly-once are checked
+`g-txn` checks only the basics, on every Java version. Transactions and exactly-once are checked
 by `tests/transactions.sh` (docs/transactions.md): kafka-clients 4.3.1 (transactions V2, Produce
 v12) runs a consume-transform-produce loop with commits and deliberate aborts on 3 nodes under
 `kill -9` and on a single node, checks `read_committed` / `read_uncommitted` results, and runs
 `kafka-transactions.sh list`, `describe` and `describe-producers` from `apache/kafka:4.3.1`.
 Clients on transactions V1 (librdkafka, older Java) are served too; start the broker with
 `--transaction-version 0` to make Java 4.x use V1 as well.
+
+## Commit order
+
+`tests/commit-order.sh` checks that one connection's offset commits are applied in the order they
+were sent. One kafka-clients 4.3.1 consumer sends commits for one partition with offsets 1, 2, 3, ...
+without waiting for the answers, while the committed offset is read back on another connection
+and, with the classic protocol, on the same one. The offset must never go backwards or behind an acknowledged commit, and at the
+end it must be the last one sent. It runs on 1 node, on 3 nodes, and on 3 nodes with the group
+coordinator killed with `kill -9` (then the end offset may be older than the last commit sent,
+but not older than the last acknowledged one), with both group protocols.
 
 ## Admin scripts
 

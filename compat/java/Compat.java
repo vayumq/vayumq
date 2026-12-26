@@ -1,4 +1,5 @@
-// kafka-clients (the jar shipped in apache/kafka) compat client.
+// kafka-clients compat client: the jar shipped in apache/kafka, or an older kafka-clients jar
+// (run.sh's java-2.8 ... clients), so only APIs present from 2.8 to 4.x are used.
 // Usage: java -cp '/opt/kafka/libs/*' Compat.java <bootstrap> <topic>
 // Prints one "RESULT <scenario> PASS|FAIL <detail>" line per scenario.
 import java.time.Duration;
@@ -64,7 +65,14 @@ public class Compat {
             });
             run("b-create", () -> {
                 admin.createTopics(List.of(new NewTopic(topic, 3, (short) 1))).all().get(30, TimeUnit.SECONDS);
-                int p = admin.describeTopics(List.of(topic)).allTopicNames().get(30, TimeUnit.SECONDS).get(topic).partitions().size();
+                // partitionsFor, not describeTopics: its result type changed between 2.8 and 4.x.
+                int p = 0;
+                try (Consumer<String, String> c = new KafkaConsumer<>(props())) {
+                    for (int i = 0; i < 20; i++) { // metadata can lag creation briefly
+                        if ((p = c.partitionsFor(topic).size()) == 3) break;
+                        Thread.sleep(500);
+                    }
+                }
                 if (p != 3) throw new IllegalStateException("metadata shows " + p + " partitions");
                 return "3 partitions";
             });
@@ -98,6 +106,40 @@ public class Compat {
                         .values().stream().mapToLong(OffsetAndMetadata::offset).sum();
                 if (sum != N) throw new IllegalStateException("committed offsets sum to " + sum);
                 return "committed";
+            });
+            run("g-txn", () -> {
+                // One committed transaction with 10 records and a group offset, one aborted with 10 more;
+                // read_committed must see exactly the committed 10, and the group the offset.
+                String t = topic + "-txn", group = t + "-group";
+                admin.createTopics(List.of(new NewTopic(t, 1, (short) 1))).all().get(30, TimeUnit.SECONDS);
+                try (Producer<String, String> p = new KafkaProducer<>(props("transactional.id", t))) {
+                    p.initTransactions();
+                    p.beginTransaction();
+                    for (int i = 0; i < 10; i++) p.send(new ProducerRecord<>(t, "c-" + i, "v"));
+                    p.sendOffsetsToTransaction(Map.of(new TopicPartition(topic, 0), new OffsetAndMetadata(7)),
+                            new ConsumerGroupMetadata(group));
+                    p.commitTransaction();
+                    p.beginTransaction();
+                    for (int i = 0; i < 10; i++) p.send(new ProducerRecord<>(t, "a-" + i, "v"));
+                    p.flush();
+                    p.abortTransaction();
+                }
+                List<String> got = new ArrayList<>();
+                try (Consumer<String, String> c = new KafkaConsumer<>(props("isolation.level", "read_committed"))) {
+                    TopicPartition tp = new TopicPartition(t, 0);
+                    c.assign(List.of(tp));
+                    c.seekToBeginning(List.of(tp));
+                    // Read up to the end: past the abort marker, so aborted records would have shown.
+                    long end = c.endOffsets(List.of(tp)).get(tp), deadline = System.currentTimeMillis() + 30_000;
+                    while (c.position(tp) < end && System.currentTimeMillis() < deadline)
+                        for (ConsumerRecord<String, String> r : c.poll(Duration.ofSeconds(1))) got.add(r.key());
+                }
+                List<String> want = IntStream.range(0, 10).mapToObj(i -> "c-" + i).collect(Collectors.toList());
+                if (!got.equals(want)) throw new IllegalStateException("read_committed got " + got);
+                OffsetAndMetadata o = admin.listConsumerGroupOffsets(group).partitionsToOffsetAndMetadata()
+                        .get(30, TimeUnit.SECONDS).get(new TopicPartition(topic, 0));
+                if (o == null || o.offset() != 7) throw new IllegalStateException("group offset " + o);
+                return "10 committed, 10 aborted";
             });
         }
         System.exit(0);
