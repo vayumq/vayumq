@@ -2078,7 +2078,8 @@ mod tests {
         let parse = |listen: &str, advertised: &str, map: &str| {
             listeners(&ListenerFlags { listen, advertised, protocol_map: map, host: "localhost", port: None })
         };
-        let err = |listen: &str, advertised: &str, map: &str| parse(listen, advertised, map).unwrap_err().to_string();
+        let err =
+            |listen: &str, advertised: &str, map: &str| format!("{:#}", parse(listen, advertised, map).unwrap_err());
         let l = |name: &str, protocol, addr: &str, host: &str, port| Listener {
             name: name.into(),
             protocol,

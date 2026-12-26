@@ -1805,7 +1805,7 @@ mod tests {
     /// for a broker that recorded none or whose record no longer holds its registration.
     #[test]
     fn endpoints_by_listener() {
-        let mut m = Meta::default();
+        let mut m = Meta { version: LEVEL, ..Default::default() };
         for node in 1..=5 {
             m.apply(&Cmd::BrokerUp { node, host: format!("h{node}"), port: 9000 + node }).unwrap();
         }
