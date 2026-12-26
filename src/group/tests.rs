@@ -511,6 +511,7 @@ async fn offset_commit_validation() {
 /// write; one validated after it is refused.
 #[tokio::test(start_paused = true)]
 async fn offset_commit_is_validated_where_it_queues() {
+    use std::sync::atomic::{AtomicBool, Ordering};
     let dir = tmpdir("commit-race");
     let b = broker(&dir);
     b.store.create_topic("t", 1).unwrap();
@@ -519,10 +520,28 @@ async fn offset_commit_is_validated_where_it_queues() {
         .groups
         .offsets
         .with_writer_held(G, async {
-            let early = tokio::spawn(offset_commit(&b, commit(&l, g, "t", 0, None), 9));
+            // The request's bytes (here its topic name) are freed once it is queued, so the
+            // connection reads the next request meanwhile (server.rs `Release`).
+            struct Frame(Arc<AtomicBool>);
+            impl AsRef<[u8]> for Frame {
+                fn as_ref(&self) -> &[u8] {
+                    b"t"
+                }
+            }
+            impl Drop for Frame {
+                fn drop(&mut self) {
+                    self.0.store(true, Ordering::SeqCst);
+                }
+            }
+            let freed = Arc::new(AtomicBool::new(false));
+            let mut r = commit(&l, g, "t", 0, None);
+            let name = bytes::Bytes::from_owner(Frame(freed.clone()));
+            r.topics[0].name = TopicName(StrBytes::from_utf8(name).unwrap());
+            let early = tokio::spawn(offset_commit(&b, r, 9));
             for _ in 0..10 {
                 tokio::task::yield_now().await; // validated and queued, waiting for the writer
             }
+            assert!(freed.load(Ordering::SeqCst), "queued commits hold no request bytes");
             b.groups.groups.lock().unwrap().classic.get_mut(G).unwrap().generation += 1; // rebalanced
             let late = tokio::spawn(offset_commit(&b, commit(&l, g, "t", 0, None), 9));
             for _ in 0..10 {
