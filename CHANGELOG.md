@@ -6,6 +6,21 @@ All notable changes to VayuMQ are listed here. The format follows
 
 ## [Unreleased]
 
+### Performance
+
+- Less broker CPU per produced byte with acks=all: fsyncs run on a few threads per data dir that
+  serve every partition in it, instead of one blocking-pool task per fsync, and a produce no
+  longer starts a task per partition. Follower fetch replies are no longer copied on either side.
+  On a 3-node test cluster on one machine: at 60 MB/s on tmpfs about 9% less CPU per GB and 7%
+  fewer context switches, same p99; with the disk saturated about a third less CPU per GB (noisy).
+  Still fsync before ack. [Performance notes](docs/performance.md)
+
+### Fixed
+
+- `vayu cluster add-node` and `remove-node` could fail with INVALID_REQUEST ("has to forward
+  request to: None") when the controller changed during the command; they now retry on the new
+  controller until the usual timeout.
+
 ## [0.8.0] - 2026-12-27
 
 ### Added
@@ -46,15 +61,6 @@ All notable changes to VayuMQ are listed here. The format follows
   is still answered only once it is durable. On a 3-node test cluster on one machine: about 170
   commits/s and over 100,000 client timeouts in 4 minutes before, 650 to 750 commits/s and none
   after (`tests/commit-storm.sh`).
-
-### Performance
-
-- Less broker CPU per produced byte with acks=all: fsyncs run on a few threads per data dir that
-  serve every partition in it, instead of one blocking-pool task per fsync, and a produce no
-  longer starts a task per partition. Follower fetch replies are no longer copied on either side.
-  On a 3-node test cluster on one machine: at 60 MB/s on tmpfs about 9% less CPU per GB and 7%
-  fewer context switches, same p99; with the disk saturated about a third less CPU per GB (noisy).
-  Still fsync before ack. [Performance notes](docs/performance.md)
 
 ## [0.7.0] - 2026-12-26
 
