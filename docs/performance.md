@@ -65,9 +65,17 @@ interleaved runs each:
 | before | 11.3 (11.0-11.5) | 352k (350k-357k) | 1.9 ms |
 | after | 10.3 (9.9-10.3) | 327k (315k-330k) | 1.9 ms |
 
-tmpfs makes fsync nearly free, so this shows only the hand-off part. On real disks, where fsyncs
-are slow and many run at once, the bounded fsync threads replace a blocking-pool thread per
-waiting fsync; that part is not measured here.
+tmpfs makes fsync nearly free, so this shows only the hand-off part. The same test on the laptop's
+own NVMe drive (shared with other work) saturates the disk at 11-17 MB/s with second-long
+latencies, close to how the CPU climbed near saturation on AWS. There, 3 interleaved runs each:
+
+| | CPU s per GB | context switches per GB |
+|---|---|---|
+| before | 23.8 (18.4-31.5) | 342k (210k-446k) |
+| after | 15.1 (14.5-17.6) | 180k (177k-259k) |
+
+Throughput was not lower (13.5-15.7 MB/s after, 11.1-17.2 before). The spread is wide: treat it
+as a direction, not a number.
 
 ## Tried and left out
 
