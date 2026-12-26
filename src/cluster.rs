@@ -70,6 +70,8 @@ const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(10);
 const REQUEST_TIMED_OUT: i16 = 7;
 const UNSUPPORTED_VERSION: i16 = 35;
 const INVALID_REQUEST: i16 = 42;
+/// This node stopped being the controller mid-change; `change` retries on the new one.
+const NOT_CONTROLLER: i16 = 41;
 const DUPLICATE_VOTER: i16 = 126;
 /// How long a node being added may take to catch up with the metadata log.
 const CATCH_UP_TIMEOUT: Duration = Duration::from_secs(60);
@@ -871,7 +873,10 @@ impl Cluster {
         let body = serde_json::to_vec(&ch).expect("invariant: Change serializes");
         loop {
             match self.controller() {
-                Some(l) if l == self.me => return self.run_change(ch).await,
+                Some(l) if l == self.me => match self.run_change(ch.clone()).await {
+                    Err((NOT_CONTROLLER, _)) if Instant::now() < deadline => {}
+                    r => return r,
+                },
                 Some(l) => {
                     if let Some(addr) = self.addr_of(l) {
                         let mut conn = rpc::Conn::new(addr);
@@ -888,8 +893,10 @@ impl Cluster {
                                     .map(drop)
                                     .map_err(|e| (REQUEST_TIMED_OUT, e.to_string()));
                             }
-                            if let Ok(Ok(reply)) = serde_json::from_slice::<Result<Reply, String>>(&out) {
-                                return reply;
+                            match serde_json::from_slice::<Result<Reply, String>>(&out) {
+                                Ok(Ok(Err((NOT_CONTROLLER, _)))) if Instant::now() < deadline => {}
+                                Ok(Ok(reply)) => return reply,
+                                _ => {}
                             }
                         }
                     }
@@ -999,7 +1006,7 @@ impl Cluster {
         let learner = self.raft.add_learner(node as u64, BasicNode { addr: addr.clone() }, true);
         match tokio::time::timeout(CATCH_UP_TIMEOUT, learner).await {
             Ok(Ok(_)) => {}
-            Ok(Err(e)) => return Err((INVALID_REQUEST, format!("adding node {node} as a learner: {e}"))),
+            Ok(Err(e)) => return Err((lost_leadership(&e), format!("adding node {node} as a learner: {e}"))),
             Err(_) => {
                 return Err((
                     REQUEST_TIMED_OUT,
@@ -1297,7 +1304,7 @@ impl Cluster {
                 Err(RaftError::APIError(ClientWriteError::ChangeMembershipError(
                     E::InProgress(_) | E::UncommittedLeaderLog(_),
                 ))) if Instant::now() < deadline => tokio::time::sleep(Duration::from_millis(200)).await,
-                Err(e) => return Err((INVALID_REQUEST, format!("membership change: {e}"))),
+                Err(e) => return Err((lost_leadership(&e), format!("membership change: {e}"))),
             }
         }
     }
@@ -2460,6 +2467,18 @@ fn decode_fetched(out: Vec<u8>) -> Option<ReplicaFetched> {
     let mut f: ReplicaFetched = serde_json::from_slice(out.get(4..4 + n)?).ok()?;
     f.records = bytes::Bytes::from(out).slice(4 + n..); // the batches, not copied
     Some(f)
+}
+
+/// NOT_CONTROLLER when Raft refused because this node is no longer the leader (an election or
+/// hand-over during the change), so `Cluster::change` retries on the new controller.
+fn lost_leadership(
+    e: &openraft::errors::RaftError<raft::TypeConfig, openraft::errors::ClientWriteError<raft::TypeConfig>>,
+) -> i16 {
+    use openraft::errors::{ClientWriteError, RaftError};
+    match e {
+        RaftError::APIError(ClientWriteError::ForwardToLeader(_)) => NOT_CONTROLLER,
+        _ => INVALID_REQUEST,
+    }
 }
 
 #[cfg(test)]
