@@ -701,7 +701,7 @@ async fn request(
     let supported = supported().find(|(k, ..)| *k == api);
     if api == ApiKey::ApiVersions && supported.is_some_and(|(_, _, max)| version > *max) {
         let correlation_id = i32::from_be_bytes([frame[4], frame[5], frame[6], frame[7]]);
-        let resp = api_versions_response(b).with_error_code(UNSUPPORTED_VERSION);
+        let resp = api_versions_response(b, 0).with_error_code(UNSUPPORTED_VERSION);
         return Ok(ready(encode(correlation_id, 0, ResponseKind::ApiVersions(resp), 0, None)));
     }
     match supported {
@@ -768,7 +768,7 @@ async fn request(
         };
     }
     Ok(match req {
-        RequestKind::ApiVersions(_) => ready(done(ResponseKind::ApiVersions(api_versions_response(&b)))),
+        RequestKind::ApiVersions(_) => ready(done(ResponseKind::ApiVersions(api_versions_response(&b, version)))),
         RequestKind::Metadata(r) => {
             Box::pin(async move { done(ResponseKind::Metadata(metadata(&b, r, &az, listener).await)) })
         }
@@ -1581,7 +1581,10 @@ fn api_versions(streams: bool) -> Vec<ApiVersion> {
 /// when it is 2), `group.version` 1, which says the consumer group protocol (KIP-848) is on,
 /// as a Kafka 4.x cluster with it enabled reports. `streams.version` 1 (streams groups) is
 /// finalized once `streams_groups`.
-fn api_versions_response(b: &Broker) -> ApiVersionsResponse {
+/// Below v4, supported features whose min version is 0 are left out: Java clients before 3.9
+/// refuse a 0 minimum and drop the connection (Kafka: ApiVersionsResponse
+/// maybeFilterSupportedFeatureKeys, KAFKA-17492).
+fn api_versions_response(b: &Broker, version: i16) -> ApiVersionsResponse {
     let streams = streams_groups(b);
     let (tv, gv) = (txn::TRANSACTION_VERSION.load(Relaxed), group::GROUP_VERSION);
     let (txn_name, group_name) =
@@ -1612,12 +1615,17 @@ fn api_versions_response(b: &Broker) -> ApiVersionsResponse {
     }
     ApiVersionsResponse::default()
         .with_api_keys(api_versions(streams))
-        .with_supported_features(vec![
-            SupportedFeatureKey::default().with_name(txn_name).with_min_version(0).with_max_version(2),
-            SupportedFeatureKey::default().with_name(group_name).with_min_version(0).with_max_version(gv),
-            SupportedFeatureKey::default().with_name(share_name).with_min_version(0).with_max_version(sv),
-            SupportedFeatureKey::default().with_name(streams_name).with_min_version(0).with_max_version(stv),
-        ])
+        .with_supported_features(
+            [
+                SupportedFeatureKey::default().with_name(txn_name).with_min_version(0).with_max_version(2),
+                SupportedFeatureKey::default().with_name(group_name).with_min_version(0).with_max_version(gv),
+                SupportedFeatureKey::default().with_name(share_name).with_min_version(0).with_max_version(sv),
+                SupportedFeatureKey::default().with_name(streams_name).with_min_version(0).with_max_version(stv),
+            ]
+            .into_iter()
+            .filter(|f| version >= 4 || f.min_version > 0)
+            .collect(),
+        )
         // Kafka: the metadata offset; here 1, and 2 once streams.version is finalized, the only
         // feature that changes at runtime
         .with_finalized_features_epoch(1 + streams as i64)
@@ -2415,6 +2423,17 @@ mod tests {
         sock.write_i32(100).await.unwrap();
         sock.write_all(b"partial").await.unwrap();
         assert!(server.await.unwrap().unwrap_err().to_string().contains("SASL exchange timed out"));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn api_versions_hides_zero_min_features_below_v4() {
+        let (b, dir) = test_broker("apiv-features");
+        // Java clients before 3.9 drop the connection on a supported feature with min 0 (KAFKA-17492).
+        assert!(api_versions_response(&b, 3).supported_features.is_empty());
+        let v4 = api_versions_response(&b, 4);
+        assert!(v4.supported_features.iter().any(|f| f.name.as_str() == "transaction.version"));
+        assert!(!api_versions_response(&b, 3).finalized_features.is_empty());
         let _ = std::fs::remove_dir_all(dir);
     }
 

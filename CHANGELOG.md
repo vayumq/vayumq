@@ -31,6 +31,9 @@ All notable changes to VayuMQ are listed here. The format follows
 
 ### Fixed
 
+- Java clients older than 3.9 (for example 3.6 and 3.7) dropped the connection right after
+  ApiVersions: below v4 the broker now leaves out supported features whose minimum is 0, as Apache
+  Kafka does (KAFKA-17492).
 - With several listeners, clients of the second and later listeners got the other brokers'
   first-listener port; each listener now gives its own port for every broker.
 
