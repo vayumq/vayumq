@@ -41,8 +41,9 @@ All notable changes to VayuMQ are listed here. The format follows
   own, one after another, and one connection's commits were handled one at a time. Commits
   that arrive while a write is in flight now go out together in the next write (group commit,
   as Kafka's coordinator does), and a connection's commits queue as they are read. Each commit
-  is still answered only once it is durable. On a 3-node test cluster: 77 commits/s and 104,566
-  client timeouts before, 747 commits/s and none after (`tests/commit-storm.sh`).
+  is still answered only once it is durable. On a 3-node test cluster on one machine: about 170
+  commits/s and over 100,000 client timeouts in 4 minutes before, 650 to 750 commits/s and none
+  after (`tests/commit-storm.sh`).
 
 ## [0.7.0] - 2026-12-26
 

@@ -49,7 +49,8 @@ touch "$WORK/fault"
 node_kill "$victim"
 sleep 10
 node_start "$victim"
-wait_port "localhost:$(client_port "$victim")" 100 || fail "node $victim did not restart"
+# Recovery of 100 partitions after kill -9 can take a while on a busy disk.
+wait_port "localhost:$(client_port "$victim")" 600 || fail "node $victim did not restart in 2 minutes"
 sleep "$SETTLE"
 rm "$WORK/fault"
 sleep "$AFTER"
