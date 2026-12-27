@@ -15,6 +15,7 @@ below is a script you can run yourself.
 | [`tests/upgrade.sh`](../tests/upgrade.sh) | Rolling upgrade 0.4.0 → 0.5.0 under load, with rollbacks before and after finalizing | 220,552 acked, 0 lost, 0 duplicated |
 | [`tests/upgrade.sh`](../tests/upgrade.sh) | Rolling upgrade 0.7.0 → 0.8.0 under load, with rollbacks before and after finalizing | 158,678 read, every ack read, 0 lost, 0 duplicated |
 | [`tests/tiered-storage.sh`](../tests/tiered-storage.sh) | 3 nodes copying old segments to S3 (MinIO), `kill -9` the leader twice during uploads, then restart a node | 156,594 acked, all read back from offset 0 unchanged, 0 lost, 0 duplicated |
+| [`tests/tiered-storage.sh`](../tests/tiered-storage.sh) with `S3_BUCKET` | The same test against a real AWS S3 bucket (ap-south-1) from an EC2 instance role | 159,536 acked, all read back from S3 unchanged after 2 leader kills and a restart, 57 segments copied and expired, 0 tiering errors |
 | [`tests/commit-storm.sh`](../tests/commit-storm.sh) | 4 consumers commit after every poll on 100 partitions; `kill -9` the group coordinator | 202,686 commits, 0 timeouts, committed offsets never went backwards, 100 of 100 partitions match |
 | [`tests/commit-order.sh`](../tests/commit-order.sh) | One consumer sends commits for one partition without waiting; 1 node, 3 nodes, and 3 nodes with the coordinator killed (`kill -9`); classic and consumer protocols | 1,205,185 commits; the committed offset never went backwards or behind an acknowledged commit, and ended at the last one sent |
 | [`tests/streams-groups.sh`](../tests/streams-groups.sh) | Kafka Streams with `group.protocol=streams` and exactly-once, 1 and 3 nodes, kills and scaling | pass |
@@ -48,7 +49,7 @@ machine. This is not an independent Jepsen analysis.
 
 ## Status
 
-**0.8.0 is ready for production pilots.** Use it for development, CI, internal tools and
+**0.8.1 is ready for production pilots.** Use it for development, CI, internal tools and
 workloads you can pilot first. For business-critical production, start with a pilot and talk
 to us: [vayumq.com/enterprise](https://vayumq.com/enterprise/).
 

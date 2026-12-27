@@ -9,7 +9,9 @@
 #   4. one node is killed and restarted: the checksum and the verify again;
 #   5. remote retention: retention.ms lowered, the remote objects go and the log start moves up.
 #   PORT_BASE=17092 DATA=/var/tmp/vayu-tiered tests/tiered-storage.sh
-# Env: DATA (wiped), PORT_BASE, MINIO_PORT (default 17900), RATE msgs/s (default 3000).
+# Env: DATA (wiped), PORT_BASE, MINIO_PORT (default 17900), RATE msgs/s (default 3000), VAYU_BIN.
+# Real S3 instead of MinIO: S3_BUCKET=name S3_REGION=region (credentials from the AWS chain,
+# e.g. an EC2 instance role); objects are listed with the amazon/aws-cli image.
 set -u
 export DATA=${DATA:-/var/tmp/vayu-tiered} PORT_BASE=${PORT_BASE:-17092}
 source "$(dirname "$0")/lib-cluster.sh"
@@ -23,6 +25,9 @@ chmod 777 "$WORK"
 TOPIC=tiered-$(date +%s)
 PRODUCER=vayumq-tiered-producer-$$
 trap 'nodes_kill_all; docker rm -f $PRODUCER $MINIO >/dev/null 2>&1' EXIT
+STORE=MinIO; PREFIX=test
+if [ -n "${S3_BUCKET:-}" ]; then STORE="S3 bucket $S3_BUCKET"; BUCKET=$S3_BUCKET; PREFIX=vayu-test/$TOPIC; fi
+aws() { docker run --rm --network host amazon/aws-cli "$@"; }
 trap 'exit 130' INT TERM
 fail() { echo "FAIL: $*"; echo "logs kept in $WORK"; exit 1; }
 kafka() { # tool args...: an Apache Kafka CLI tool on the host network
@@ -43,7 +48,13 @@ full_isr() {
 wait_isr() { local t0=$SECONDS; until full_isr "$TOPIC" "$1"; do [ $((SECONDS - t0)) -gt 90 ] && fail "ISR not full after 90 s"; sleep 0.5; done; }
 # The lowest local segment base of partition p on node i (its local log start, near enough).
 local_start() { find "$DATA/n$1/$TOPIC-$2" -name '*.log' -printf '%f\n' 2>/dev/null | sort | head -1 | sed 's/^0*\([0-9]\)/\1/; s/\.log$//'; }
-objects() { find "$DATA/minio/$BUCKET" -name xl.meta 2>/dev/null | grep -c '\.log/xl.meta$'; }
+objects() {
+  if [ -n "${S3_BUCKET:-}" ]; then
+    aws s3 ls "s3://$BUCKET/$PREFIX/" --recursive --region "$S3_REGION" 2>/dev/null | grep -c '\.log$'
+  else
+    find "$DATA/minio/$BUCKET" -name xl.meta 2>/dev/null | grep -c '\.log/xl.meta$'
+  fi
+}
 # sha256 of every record from offset 0 to the end, as "partition offset value" lines; fails when a
 # partition does not start at offset 0 or a record is missing.
 CHECKSUM='
@@ -76,10 +87,14 @@ need_memory() { # wait for 3 GB free
   done
 }
 
-(cd "$ROOT" && CARGO_INCREMENTAL=0 ~/.cargo/bin/cargo build -q --release) || exit 1
+ops_build || exit 1
 rm -rf "$DATA"
 mkdir -p "$DATA/minio"
 need_memory
+if [ -n "${S3_BUCKET:-}" ]; then
+  export START_ARGS="--remote-storage-bucket $BUCKET --remote-storage-prefix $PREFIX --remote-storage-region $S3_REGION"
+  trap 'nodes_kill_all; docker rm -f $PRODUCER >/dev/null 2>&1; aws s3 rm "s3://$BUCKET/$PREFIX/" --recursive --region "$S3_REGION" >/dev/null 2>&1' EXIT
+else
 docker rm -f $MINIO >/dev/null 2>&1
 docker run -d --name $MINIO -p "127.0.0.1:$MINIO_PORT:9000" -u "$(id -u):$(id -g)" -v "$DATA/minio:/data" \
   -e MINIO_ROOT_USER=vayutest -e MINIO_ROOT_PASSWORD=vayutest-secret --entrypoint /opt/bitnami/minio/bin/minio \
@@ -89,9 +104,10 @@ for _ in $(seq 100); do mc alias set local http://127.0.0.1:9000 vayutest vayute
 mc mb "local/$BUCKET" >/dev/null || fail "could not create the bucket"
 export AWS_ACCESS_KEY_ID=vayutest AWS_SECRET_ACCESS_KEY=vayutest-secret
 export START_ARGS="--remote-storage-bucket $BUCKET --remote-storage-prefix test --remote-storage-endpoint http://127.0.0.1:$MINIO_PORT --remote-storage-region us-east-1"
+fi
 for i in $NODES; do node_start "$i"; done
 for i in $NODES; do wait_port "localhost:$(client_port "$i")" 100 || fail "node $i did not start"; done
-echo "Tiered storage test: topic $TOPIC, MinIO on port $MINIO_PORT, work dir $WORK"
+echo "Tiered storage test: topic $TOPIC, $STORE, work dir $WORK"
 for _ in $(seq 100); do
   "$VAYU" topic create "$TOPIC" --partitions 3 --replication-factor 3 --config remote.storage.enable=true \
     --config segment.ms=2000 --config min.insync.replicas=2 -b "localhost:$(client_port 1)" >/dev/null 2>&1 && break
@@ -112,7 +128,7 @@ for r in 1 2; do
   for _ in $(seq 100); do [ "$(objects)" -gt 0 ] && break; sleep 0.3; done
   [ "$(objects)" -gt 0 ] || fail "no segment uploaded 30 s into the run"
   leader=$(leader_of "$TOPIC" 0) || fail "partition 0 has no leader"
-  echo "round $r: kill -9 node $leader (leader of partition 0), $(objects) segments in MinIO"
+  echo "round $r: kill -9 node $leader (leader of partition 0), $(objects) segments in $STORE"
   node_kill "$leader"
   t0=$SECONDS
   until l=$(leader_of "$TOPIC" 0 "$leader") && [ "$l" != "$leader" ]; do
@@ -148,7 +164,7 @@ echo "ListOffsets earliest: $(offsets earliest | tr '\n' ' ')/ earliest-local: $
 [ "$(join <(offsets latest-tiered) <(offsets earliest-local) | awk '$2 >= $3 - 1 && $2 >= 0' | wc -l)" = 3 ] || fail "latest-tiered is not at or above earliest-local - 1"
 read -r SUM2 N2 < <(checksum)
 [ "$SUM2 $N2" = "$SUM $N" ] || fail "read back from remote: $SUM2 ($N2 records), expected $SUM ($N)"
-echo "checksum read back from MinIO: same"
+echo "checksum read back from $STORE: same"
 verify_topic "$TOPIC" || fail "acked data lost or duplicated"
 
 # A restart: remote metadata and reads survive it.
@@ -177,8 +193,8 @@ until [ "$(objects)" = 0 ] && [ "$(offsets earliest | awk '$2 > 0' | wc -l)" = 3
   [ $((SECONDS - t0)) -gt 120 ] && fail "remote retention: $(objects) of $before segments left, earliest $(offsets earliest | tr '\n' ' ')"
   sleep 1
 done
-echo "remote retention: $before segments deleted from MinIO after $((SECONDS - t0)) s"
+echo "remote retention: $before segments deleted from $STORE after $((SECONDS - t0)) s"
 echo "segments copied: $(cat "$WORK"/n*.log | grep -c 'to remote storage'), tiering errors logged: $(cat "$WORK"/n*.log | grep -c 'WARN.*: tiered storage: ')"
 cat "$WORK"/n*.log | grep 'WARN.*: tiered storage: ' | sed 's/.*tiered storage: //; s/[0-9a-f-]\{36\}/<id>/g' | sort | uniq -c | head -5
-echo "PASS: tiered storage: $N records read back from MinIO unchanged across 2 leader kills and a restart; local and remote retention"
+echo "PASS: tiered storage: $N records read back from $STORE unchanged across 2 leader kills and a restart; local and remote retention"
 rm -rf "$WORK" "$DATA"

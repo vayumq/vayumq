@@ -1,0 +1,56 @@
+Tiered storage test: topic tiered-1798353625, S3 bucket vayumq-tiered-test, work dir [work dir]
+round 1: kill -9 node 2 (leader of partition 0), 10 segments in S3 bucket vayumq-tiered-test
+round 2: kill -9 node 3 (leader of partition 0), 35 segments in S3 bucket vayumq-tiered-test
+%6|1798353660.525|FAIL|rdkafka#producer-1| [thrd:localhost:17392/3]: localhost:17392/3: Disconnected: connection closed by peer: receive 0 after POLLIN (after 32939ms in state UP)
+producer: sent=159536 acked=159536 unflushed=0 errors={} producer_fatal=None
+checksum with every segment local: 1ee2f7eeb3e57761d6c75c4e8d0d2a964803b4707ac7eaa5dc5f06aa02c6dad3 (159536 records)
+Unable to find image 'apache/kafka:4.3.1' locally
+4.3.1: Pulling from apache/kafka
+c62d3fe6c586: Pulling fs layer
+6a0ac1617861: Pulling fs layer
+6e338134b21e: Pulling fs layer
+2d1a277377d1: Pulling fs layer
+f9f362c352e2: Pulling fs layer
+4f4fb700ef54: Pulling fs layer
+625afcf9df2f: Pulling fs layer
+9ee28cb5e924: Pulling fs layer
+5ef4bf1bda35: Pulling fs layer
+cb74ead52f10: Pulling fs layer
+da9d0fb3345c: Pulling fs layer
+42516208460b: Pulling fs layer
+c62d3fe6c586: Download complete
+6a0ac1617861: Download complete
+4f4fb700ef54: Download complete
+42516208460b: Download complete
+cb74ead52f10: Download complete
+9ee28cb5e924: Download complete
+2d1a277377d1: Download complete
+f9f362c352e2: Download complete
+625afcf9df2f: Download complete
+5ef4bf1bda35: Download complete
+6e338134b21e: Download complete
+6a0ac1617861: Pull complete
+32a86b41ef58: Download complete
+da9d0fb3345c: Download complete
+5ef4bf1bda35: Pull complete
+4f4fb700ef54: Pull complete
+42516208460b: Pull complete
+2d1a277377d1: Pull complete
+6e338134b21e: Pull complete
+9ee28cb5e924: Pull complete
+da9d0fb3345c: Pull complete
+f9f362c352e2: Pull complete
+c62d3fe6c586: Pull complete
+cb74ead52f10: Pull complete
+625afcf9df2f: Pull complete
+Digest: sha256:77e3df9054047a88b520d0cc46e16696d3b22022e1d580aeccd2632df6532837
+Status: Downloaded newer image for apache/kafka:4.3.1
+local segments deleted after 6 s; local log starts of partition 0: 51351 51351 51351 
+ListOffsets earliest: 0 0 1 0 2 0 / earliest-local: 0 51351 1 51350 2 51447 / latest-tiered: 0 51350 1 51349 2 51446 
+checksum read back from S3 bucket vayumq-tiered-test: same
+PASS: acked=159536 found=159536 lost=0 duplicated=0 order_violations=0 wrong_offset=0 acks_without_offset=0 producer_fatal=None (read 159536 records, 0 were sent but their ack was lost in a crash)
+restarted node 1: same checksum, earliest still 0
+PASS: acked=159536 found=159536 lost=0 duplicated=0 order_violations=0 wrong_offset=0 acks_without_offset=0 producer_fatal=None (read 159536 records, 0 were sent but their ack was lost in a crash)
+remote retention: 57 segments deleted from S3 bucket vayumq-tiered-test after 11 s
+segments copied: 57, tiering errors logged: 0
+PASS: tiered storage: 159536 records read back from S3 bucket vayumq-tiered-test unchanged across 2 leader kills and a restart; local and remote retention

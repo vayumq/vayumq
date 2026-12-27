@@ -6,17 +6,30 @@ All notable changes to VayuMQ are listed here. The format follows
 
 ## [Unreleased]
 
+## [0.8.1] - 2026-12-27
+
 ### Performance
 
 - Less broker CPU per produced byte with acks=all: fsyncs run on a few threads per data dir that
   serve every partition in it, instead of one blocking-pool task per fsync, and a produce no
   longer starts a task per partition. Follower fetch replies are no longer copied on either side.
-  On a 3-node test cluster on one machine: at 60 MB/s on tmpfs about 9% less CPU per GB and 7%
-  fewer context switches, same p99; with the disk saturated about a third less CPU per GB (noisy).
-  Still fsync before ack. [Performance notes](docs/performance.md)
+  On AWS (3 x i4i.xlarge, OpenMessaging Benchmark, acks=all, RF 3, 1 KB records) at the maximum
+  of about 530 MB/s: broker CPU 75.6% instead of 92.5% for the same throughput, publish p99.9
+  673 ms instead of 945 ms. At 300 MB/s about 4% less CPU; at 50 MB/s latency the same. Still
+  fsync before ack. [Performance notes](docs/performance.md)
+
+### Testing
+
+- The compat suite also runs Java clients 2.8, 3.0, 3.6 and 3.7 and librdkafka 1.9, and a
+  transaction scenario; it fails on 0.7.0 (Java 3.6 and 3.7) and passes on this release.
+- `tests/commit-order.sh`: one consumer's pipelined offset commits are applied in order, also
+  with the group coordinator killed.
+- `tests/tiered-storage.sh` can run against a real S3 bucket (`S3_BUCKET`, `S3_REGION`).
 
 ### Fixed
 
+- A panic in an fsync thread now stops the broker (as an fsync failure does) instead of leaving
+  produce requests waiting.
 - `vayu cluster add-node` and `remove-node` could fail with INVALID_REQUEST ("has to forward
   request to: None") when the controller changed during the command; they now retry on the new
   controller until the usual timeout.
@@ -717,7 +730,8 @@ First public release.
   directory per broker; rebalancing counts partitions, not load. Do not run critical production workloads on it yet.
 - Share groups have no scheduled (delayed) delivery yet.
 
-[Unreleased]: https://github.com/vayumq/vayumq/compare/v0.8.0...HEAD
+[Unreleased]: https://github.com/vayumq/vayumq/compare/v0.8.1...HEAD
+[0.8.1]: https://github.com/vayumq/vayumq/compare/v0.8.0...v0.8.1
 [0.8.0]: https://github.com/vayumq/vayumq/compare/v0.7.0...v0.8.0
 [0.7.0]: https://github.com/vayumq/vayumq/compare/v0.6.0...v0.7.0
 [0.6.0]: https://github.com/vayumq/vayumq/compare/v0.5.0...v0.6.0
