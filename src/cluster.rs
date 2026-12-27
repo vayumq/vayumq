@@ -530,6 +530,11 @@ impl Cluster {
         (voters, learners)
     }
 
+    /// --auto-repair-after-secs; 0: off.
+    pub fn repair_after_secs(&self) -> u64 {
+        self.rebalance.repair_after.map_or(0, |d| d.as_secs())
+    }
+
     /// The controller (Raft leader), if one is known.
     pub fn controller(&self) -> Option<i32> {
         self.raft.metrics().borrow_watched().current_leader.map(|l| l as i32)

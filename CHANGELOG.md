@@ -6,6 +6,12 @@ All notable changes to VayuMQ are listed here. The format follows
 
 ## [Unreleased]
 
+### Added
+
+- The admin port's `/v1/overview` says whether auto-repair is on (`auto_repair_after_secs`).
+- `-b` of the client commands takes several addresses with commas between them, like Kafka's
+  tools. The first that answers is used.
+
 ## [0.8.1] - 2026-12-27
 
 ### Performance

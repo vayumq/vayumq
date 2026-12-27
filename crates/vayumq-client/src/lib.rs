@@ -179,7 +179,19 @@ impl Conn {
         Self::connect_with(addr, SECURITY.get().unwrap_or(&Security::default())).await
     }
 
+    /// `addr`: host:port, or several with commas between them, of which the first that answers is used.
     pub async fn connect_with(addr: &str, sec: &Security) -> Result<Conn> {
+        let mut first = None;
+        for a in addr.split(',').map(str::trim).filter(|a| !a.is_empty()) {
+            match Self::connect_one(a, sec).await {
+                Ok(c) => return Ok(c),
+                Err(e) => first = first.or(Some(e)),
+            }
+        }
+        Err(first.unwrap_or_else(|| anyhow!("no address to connect to")))
+    }
+
+    async fn connect_one(addr: &str, sec: &Security) -> Result<Conn> {
         let sock = TcpStream::connect(addr).await.with_context(|| format!("connect to {addr}"))?;
         sock.set_nodelay(true)?;
         let (rd, wr): (Rd, Wr) = match &sec.tls {

@@ -183,6 +183,9 @@ impl Admin {
             "partitions": topics.iter().map(|t| t.partitions as i64).sum::<i64>(),
             "fsync_before_ack": true,
             "ack_before_fsync_topics": flush,
+            // Seconds a broker may stay down before its copies are made again elsewhere; 0: never.
+            // null on a single broker.
+            "auto_repair_after_secs": self.b.cluster.as_ref().map(|c| c.repair_after_secs()),
             "schedule_topic": schedule::TOPIC,
         })
     }
@@ -357,6 +360,7 @@ mod tests {
         let (s, v) = get(&a, "/v1/overview", None).await;
         assert_eq!(s, StatusCode::OK);
         assert_eq!(v["fsync_before_ack"], true);
+        assert_eq!(v["auto_repair_after_secs"], Value::Null, "one broker has nowhere to copy to");
         assert_eq!(v["ack_before_fsync_topics"], json!([{"topic": "fast", "flush_messages": 1000}]));
         let (a, dir2) = admin(false, true).await;
         assert_eq!(get(&a, "/v1/overview", None).await.0, StatusCode::UNAUTHORIZED);
