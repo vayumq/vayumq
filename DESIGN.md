@@ -53,6 +53,9 @@ governance and compliance, cross-region and migration, a commercial licence, sup
   trial that expires.
 - A feature released in Community never moves to Enterprise.
 
+The two are separate programs from this code, `vayu` and `vayu-enterprise`: see
+[docs/editions.md](docs/editions.md).
+
 | | Community (AGPL-3.0, free) | Enterprise (paid) |
 |---|---|---|
 | Broker | Kafka protocol, replication, transactions, both consumer group protocols, share groups, quotas, compaction | |

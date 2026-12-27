@@ -33,7 +33,7 @@ mod txn;
 
 use std::sync::Arc;
 
-use clap::{Parser, Subcommand};
+use clap::{CommandFactory, FromArgMatches, Parser, Subcommand};
 /// The Kafka client (crates/vayumq-client), as `crate::client` for the CLI, MCP and tests.
 use vayumq_client as client;
 
@@ -430,7 +430,7 @@ fn parse_rack(s: &str) -> Result<String, String> {
     Ok(r.to_string())
 }
 
-fn banner(listen: &str, admin: Option<&str>, registry: Option<&str>, proxy: Option<&str>, data_dir: &str) {
+fn banner(listen: &str, admin: Option<&str>, registry: Option<&str>, proxy: Option<&str>, data_dirs: &[String]) {
     use std::io::Write;
     let (tty, b, d, r) = style();
     let mut err = std::io::stderr().lock();
@@ -442,21 +442,27 @@ fn banner(listen: &str, admin: Option<&str>, registry: Option<&str>, proxy: Opti
         }
     }
     let ver = env!("CARGO_PKG_VERSION");
-    let licence = ext::get().map_or("AGPL-3.0", |e| e.edition());
+    let edition = ext::edition();
+    let licence = ext::licence_summary(data_dirs[0].as_ref()).unwrap_or_else(|| "AGPL-3.0".into());
+    let welcome = match ext::get() {
+        None => "Welcome to the VayuMQ community!".to_string(),
+        Some(_) => format!("Welcome to VayuMQ {edition}."),
+    };
+    let data_dir = data_dirs.join(", ");
     let registry = registry.map(|url| format!("\n   {d}Registry{r}    {b}{url}{r}")).unwrap_or_default();
     let proxy = proxy.map(|url| format!("\n   {d}HTTP Proxy{r}  {b}{url}{r}")).unwrap_or_default();
     let admin = admin.map(|c| format!("\n   {d}Admin API{r}   {b}{c}{r}")).unwrap_or_default();
     let _ = writeln!(
         err,
         r#"
-   {b}VayuMQ {ver}{r} {d}·{r} Kafka-compatible streaming
+   {b}VayuMQ {edition} {ver}{r} {d}·{r} Kafka-compatible streaming
 
    {d}Kafka API{r}   {b}{listen}{r}{admin}{registry}{proxy}
    {d}Data dir{r}    {data_dir}
    {d}License{r}     {licence}
    {d}By{r}          Cubiconix Technologies Private Limited
 
-   {b}Welcome to the VayuMQ community!{r}
+   {b}{welcome}{r}
 
    {d}Docs{r}          https://vayumq.github.io
    {d}Discussions{r}   https://github.com/vayumq/vayumq/discussions
@@ -501,7 +507,9 @@ pub async fn main() -> anyhow::Result<()> {
 
 /// `main` with these arguments (the first is the program name).
 pub async fn run(args: impl IntoIterator<Item = std::ffi::OsString>) -> anyhow::Result<()> {
-    let cli = Cli::parse_from(args);
+    // --version says the edition: "VayuMQ Community 0.8.1".
+    let matches = Cli::command().display_name(format!("VayuMQ {}", ext::edition())).get_matches_from(args);
+    let cli = Cli::from_arg_matches(&matches).unwrap_or_else(|e| e.exit());
     let b = cli.bootstrap.first().map_or("localhost:9092", String::as_str);
     if !matches!(cli.cmd, Cmd::Start(_)) {
         client::set_security(&cli.security)?;
@@ -519,10 +527,7 @@ pub async fn run(args: impl IntoIterator<Item = std::ffi::OsString>) -> anyhow::
         Cmd::Cdc { .. } => anyhow::bail!(CDC_MOVED),
         Cmd::Console { .. } => anyhow::bail!(CONSOLE_MOVED),
         Cmd::Version => {
-            match ext::get() {
-                Some(e) => println!("vayu {} {}", env!("CARGO_PKG_VERSION"), e.edition()),
-                None => println!("vayu {}", env!("CARGO_PKG_VERSION")),
-            }
+            println!("VayuMQ {} {}", ext::edition(), env!("CARGO_PKG_VERSION"));
             Ok(())
         }
     }
@@ -642,7 +647,7 @@ async fn start(mut s: Start) -> anyhow::Result<()> {
     let proxy_url =
         s.http_proxy.as_ref().map(|addr| format!("{}://{addr}", if tls.is_some() { "https" } else { "http" }));
     let dirs_label: Vec<String> = data_dirs.iter().map(|d| d.display().to_string()).collect();
-    banner(&s.listen, admin_url.as_deref(), registry_url.as_deref(), proxy_url.as_deref(), &dirs_label.join(", "));
+    banner(&s.listen, admin_url.as_deref(), registry_url.as_deref(), proxy_url.as_deref(), &dirs_label);
     let mut ready: Vec<String> = listeners.iter().map(|l| l.addr.clone()).collect();
     ready.extend(s.admin.clone());
     ready.extend(s.schema_registry.clone());
@@ -926,6 +931,12 @@ mod tests {
         assert!(parse(&["--audit-topic"]).unwrap().audit_topic);
         assert!(parse(&["--audit-log", "events", "--audit-topic"]).is_err());
         assert!(parse(&["--audit-log"]).is_err());
+    }
+
+    #[test]
+    fn version_names_the_edition() {
+        let v = Cli::command().display_name(format!("VayuMQ {}", ext::edition())).render_version();
+        assert_eq!(v, format!("VayuMQ Community {}\n", env!("CARGO_PKG_VERSION")));
     }
 
     #[test]

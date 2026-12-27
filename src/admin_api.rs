@@ -173,6 +173,9 @@ impl Admin {
         json!({
             "kind": "vayumq",
             "version": env!("CARGO_PKG_VERSION"),
+            // "Community" (vayu), or the edition of a build with an extension, and its licence.
+            "edition": crate::ext::edition(),
+            "licence": crate::ext::licence_summary(self.b.store.dir()),
             "node_id": self.b.node_id,
             "bootstrap": format!("{}:{}", self.b.host, self.b.port),
             "uptime_s": self.started.elapsed().as_secs(),
@@ -361,6 +364,7 @@ mod tests {
         assert_eq!(s, StatusCode::OK);
         assert_eq!(v["fsync_before_ack"], true);
         assert_eq!(v["auto_repair_after_secs"], Value::Null, "one broker has nowhere to copy to");
+        assert_eq!((&v["edition"], &v["licence"]), (&json!("Community"), &Value::Null));
         assert_eq!(v["ack_before_fsync_topics"], json!([{"topic": "fast", "flush_messages": 1000}]));
         let (a, dir2) = admin(false, true).await;
         assert_eq!(get(&a, "/v1/overview", None).await.0, StatusCode::UNAUTHORIZED);

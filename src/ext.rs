@@ -113,6 +113,11 @@ pub trait Extension: Send + Sync + 'static {
         None
     }
 
+    /// The licence, in one line, for the banner and the admin API (`data_dir`: the first).
+    fn licence_summary(&self, _data_dir: &Path) -> Option<String> {
+        None
+    }
+
     fn segment_rolled(&self, _event: &SegmentRolled) {}
 
     fn started(&self, _node: Node) {}
@@ -127,6 +132,16 @@ pub fn register(e: &'static dyn Extension) -> Result<(), &'static str> {
 
 pub(crate) fn get() -> Option<&'static dyn Extension> {
     EXT.get().copied()
+}
+
+/// "Community", or the extension's edition.
+pub fn edition() -> &'static str {
+    get().map_or("Community", |e| e.edition())
+}
+
+/// `Extension::licence_summary`; None in `vayu`.
+pub(crate) fn licence_summary(data_dir: &Path) -> Option<String> {
+    get()?.licence_summary(data_dir)
 }
 
 /// What an extension may ask about the running broker.
