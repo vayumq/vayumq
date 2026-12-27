@@ -106,8 +106,9 @@ BASE_ARGS="--remote-storage-bucket $BUCKET --remote-storage-prefix test --remote
 for i in $NODES; do start "$i"; done
 for i in $NODES; do wait_port "localhost:$(client_port "$i")" 100 || fail "node $i did not start"; done
 echo "S3 topics test: topic $TOPIC, MinIO, work dir $WORK"
+# 4 partitions: one per broker once node 4 joins (crash.py writes partitions 0-2; 3 stays empty).
 for _ in $(seq 150); do
-  "$VAYU" topic create "$TOPIC" --partitions 3 --config vayu.storage=s3 -b "localhost:$(client_port 1)" >/dev/null 2>&1 && break
+  "$VAYU" topic create "$TOPIC" --partitions 4 --config vayu.storage=s3 -b "localhost:$(client_port 1)" >/dev/null 2>&1 && break
   sleep 0.2
 done
 "$VAYU" topic describe "$TOPIC" -b "localhost:$(client_port 1)" >/dev/null 2>&1 || fail "could not create the S3 topic"
@@ -159,11 +160,11 @@ read -r SUM N < <(checksum)
 [ ${#SUM} = 64 ] || fail "checksum read failed: $SUM $N"
 echo "checksum: $SUM ($N records)"
 
-# 4. Merging: entries 30 s old are merged; the old objects are deleted 2 min after.
+# 4. Merging: entries 30 s old are merged; the old objects are deleted 2 min after. Wait for 1/4 left.
 before=$(objects)
 t0=$SECONDS
-until [ "$(cat "$WORK"/n*.log | grep -c 'S3 topics: deleted [0-9]* objects no longer used')" -gt 0 ]; do
-  [ $((SECONDS - t0)) -gt 300 ] && fail "no merged object deleted 300 s after the load ($(objects) objects)"
+until [ "$(objects)" -le $((before / 4)) ]; do
+  [ $((SECONDS - t0)) -gt 400 ] && fail "merging: still $(objects) of $before objects 400 s after the load"
   sleep 2
 done
 echo "merging: $before objects -> $(objects) after $((SECONDS - t0)) s"
