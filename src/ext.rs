@@ -74,8 +74,8 @@ pub trait Extension: Send + Sync + 'static {
         Ok(())
     }
 
-    /// A client creates a topic (`old` None) or changes its configs: both are extension configs
-    /// only. `Err` is the INVALID_CONFIG reason.
+    /// A client creates a topic (`old` None) or changes its configs: all of the topic's overrides
+    /// before and after. `Err` is the INVALID_CONFIG reason.
     fn check_topic_change(&self, _topic: &str, _old: Option<&Configs>, _new: &Configs) -> Result<(), String> {
         Ok(())
     }
@@ -118,15 +118,15 @@ pub trait Extension: Send + Sync + 'static {
     fn started(&self, _node: Node) {}
 }
 
-static EXT: OnceLock<Box<dyn Extension>> = OnceLock::new();
+static EXT: OnceLock<&'static dyn Extension> = OnceLock::new();
 
-/// Adds the extension; once, before `crate::main`.
-pub fn register(e: Box<dyn Extension>) -> Result<(), &'static str> {
+/// Adds the extension (it lives as long as the process: `Box::leak` it); once, before `crate::main`.
+pub fn register(e: &'static dyn Extension) -> Result<(), &'static str> {
     EXT.set(e).map_err(|_| "an extension is already registered")
 }
 
 pub(crate) fn get() -> Option<&'static dyn Extension> {
-    EXT.get().map(|e| &**e)
+    EXT.get().copied()
 }
 
 /// What an extension may ask about the running broker.
@@ -190,9 +190,7 @@ pub(crate) fn check_topic_change(
     old: Option<&BTreeMap<String, String>>,
     new: &BTreeMap<String, String>,
 ) -> Result<(), String> {
-    let Some(e) = get() else { return Ok(()) };
-    let old = old.map(|o| configs_of(o).unwrap_or_default());
-    e.check_topic_change(topic, old.as_ref(), &configs_of(new).unwrap_or_default())
+    get().map_or(Ok(()), |e| e.check_topic_change(topic, old, new))
 }
 
 /// `Extension::check_produce` for each partition of `req` whose topic has extension configs:

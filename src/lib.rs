@@ -496,7 +496,12 @@ async fn announce_ready(addrs: Vec<String>, kafka_port: i32) {
 
 /// Runs `vayu` with the process's arguments. Call `ext::register` first to add an extension.
 pub async fn main() -> anyhow::Result<()> {
-    let cli = Cli::parse();
+    run(std::env::args_os()).await
+}
+
+/// `main` with these arguments (the first is the program name).
+pub async fn run(args: impl IntoIterator<Item = std::ffi::OsString>) -> anyhow::Result<()> {
+    let cli = Cli::parse_from(args);
     let b = cli.bootstrap.first().map_or("localhost:9092", String::as_str);
     if !matches!(cli.cmd, Cmd::Start(_)) {
         client::set_security(&cli.security)?;
