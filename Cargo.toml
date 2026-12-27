@@ -61,7 +61,7 @@ libc = "0.2"
 protox = "0.10"
 prost-types = "0.14"
 prost-reflect = { version = "0.16", features = ["serde"] }
-jsonschema = { version = "0.66.1", default-features = false }
+jsonschema = { version = "0.67.0", default-features = false }
 # SASL GSSAPI (Kerberos), feature `gssapi`: binds the system MIT krb5 libgssapi_krb5 (MIT license).
 libgssapi = { version = "0.11", default-features = false, optional = true }
 libgssapi-sys = { version = "0.3.4", optional = true }
