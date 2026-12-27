@@ -166,6 +166,36 @@ impl Node {
         })
     }
 
+    /// A topic's id and the partitions this node leads now (all of them on a single node).
+    pub fn leading(&self, topic: &str) -> Option<(String, Vec<i32>)> {
+        let t = self.0.store.topic(topic)?;
+        let parts = match &self.0.cluster {
+            None => (0..t.partitions).collect(),
+            Some(c) => {
+                let m = c.meta();
+                let parts = &m.topics.get(topic)?.parts;
+                (0..parts.len() as i32).filter(|&i| parts[i as usize].leader == self.0.node_id).collect()
+            }
+        };
+        Some((t.id.to_string(), parts))
+    }
+
+    /// A read_committed Fetch of this node's partitions, inside the process: no listener, no
+    /// network and so no login (only code in this process can call it). Records come opened, with
+    /// aborted transactions dropped, as `vayumq_client::Conn::fetch_committed` gives them; an
+    /// error carries its Kafka code (`vayumq_client::error_code`).
+    pub async fn fetch_committed(&self, topic: &str, at: &[(i32, i64)]) -> anyhow::Result<Vec<vayumq_client::Fetched>> {
+        let resp = crate::data::fetch(&self.0, vayumq_client::fetch_request(topic, at, 0, true), 12).await;
+        vayumq_client::fetched(topic, at, true, resp)
+    }
+
+    /// ListOffsets inside the process (`ts` -2: earliest, -1: latest), one offset per partition.
+    pub async fn list_offsets(&self, topic: &str, parts: &[i32], ts: i64) -> anyhow::Result<Vec<i64>> {
+        let resp =
+            crate::data::list_offsets(&self.0, vayumq_client::list_offsets_request(topic, parts, ts, false), 7).await;
+        vayumq_client::listed_offsets(topic, parts, resp)
+    }
+
     /// Topics whose extension config `name` is set, with its value.
     pub fn topics_with(&self, name: &str) -> Vec<(String, String)> {
         let store = &self.0.store;

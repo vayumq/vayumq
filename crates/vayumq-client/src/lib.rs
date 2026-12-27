@@ -339,35 +339,8 @@ impl Conn {
         ts: i64,
         committed: bool,
     ) -> Result<Vec<i64>> {
-        let req = ListOffsetsRequest::default()
-            .with_replica_id(BrokerId(-1))
-            .with_isolation_level(committed as i8)
-            .with_topics(vec![
-                list_offsets_request::ListOffsetsTopic::default().with_name(topic_name(topic)).with_partitions(
-                    parts
-                        .iter()
-                        .map(|p| {
-                            list_offsets_request::ListOffsetsPartition::default()
-                                .with_partition_index(*p)
-                                .with_timestamp(ts)
-                        })
-                        .collect(),
-                ),
-            ]);
-        let resp = self.call(req).await?;
-        let t = resp.topics.into_iter().next().ok_or_else(|| anyhow!("empty ListOffsets response"))?;
-        parts
-            .iter()
-            .map(|p| {
-                let r = t
-                    .partitions
-                    .iter()
-                    .find(|r| r.partition_index == *p)
-                    .ok_or_else(|| anyhow!("partition {p} missing"))?;
-                check(r.error_code, &format!("list offsets {topic}-{p}"))?;
-                Ok(r.offset)
-            })
-            .collect()
+        let resp = self.call(list_offsets_request(topic, parts, ts, committed)).await?;
+        listed_offsets(topic, parts, resp)
     }
 
     /// Fetch from several partitions at once.
@@ -388,41 +361,8 @@ impl Conn {
         max_wait_ms: i32,
         committed: bool,
     ) -> Result<Vec<Fetched>> {
-        let req = FetchRequest::default()
-            .with_replica_id(BrokerId(-1))
-            .with_isolation_level(committed as i8)
-            .with_max_wait_ms(max_wait_ms)
-            .with_min_bytes(1)
-            .with_max_bytes(50 << 20)
-            .with_session_epoch(-1) // no fetch session
-            .with_topics(vec![
-                fetch_request::FetchTopic::default().with_topic(topic_name(topic)).with_partitions(
-                    at.iter()
-                        .map(|(p, off)| {
-                            fetch_request::FetchPartition::default()
-                                .with_partition(*p)
-                                .with_fetch_offset(*off)
-                                .with_partition_max_bytes(1 << 20)
-                        })
-                        .collect(),
-                ),
-            ]);
-        let resp = self.call(req).await?;
-        check(resp.error_code, "fetch")?;
-        let mut out = Vec::new();
-        for t in resp.responses {
-            for p in t.partitions {
-                check(p.error_code, &format!("fetch {topic}-{}", p.partition_index))?;
-                let from = at.iter().find(|(q, _)| *q == p.partition_index).map_or(0, |a| a.1);
-                let (recs, next) = decode_all(p.records.unwrap_or_default())?;
-                let aborted: Vec<(i64, i64)> =
-                    p.aborted_transactions.iter().flatten().map(|a| (a.first_offset, a.producer_id.0)).collect();
-                let recs = drop_aborted(recs, aborted).into_iter().filter(|r| r.offset >= from).collect();
-                let end = if committed { p.last_stable_offset } else { p.high_watermark };
-                out.push(Fetched { partition: p.partition_index, end, next, records: recs });
-            }
-        }
-        Ok(out)
+        let resp = self.call(fetch_request(topic, at, max_wait_ms, committed)).await?;
+        fetched(topic, at, committed, resp)
     }
 
     /// Create a topic (-1 = broker default for partitions / replication factor) with config
@@ -600,6 +540,80 @@ pub struct Fetched {
     /// only control records or an aborted transaction's (None: no whole batch came back).
     pub next: Option<i64>,
     pub records: Vec<Record>,
+}
+
+/// The Fetch `Conn::fetch` sends: from each `(partition, offset)`, without a fetch session;
+/// `committed`: read_committed.
+pub fn fetch_request(topic: &str, at: &[(i32, i64)], max_wait_ms: i32, committed: bool) -> FetchRequest {
+    FetchRequest::default()
+        .with_replica_id(BrokerId(-1))
+        .with_isolation_level(committed as i8)
+        .with_max_wait_ms(max_wait_ms)
+        .with_min_bytes(1)
+        .with_max_bytes(50 << 20)
+        .with_session_epoch(-1) // no fetch session
+        .with_topics(vec![
+            fetch_request::FetchTopic::default().with_topic(topic_name(topic)).with_partitions(
+                at.iter()
+                    .map(|(p, off)| {
+                        fetch_request::FetchPartition::default()
+                            .with_partition(*p)
+                            .with_fetch_offset(*off)
+                            .with_partition_max_bytes(1 << 20)
+                    })
+                    .collect(),
+            ),
+        ])
+}
+
+/// The records of a `fetch_request` response, aborted transactions dropped (when `committed`).
+pub fn fetched(topic: &str, at: &[(i32, i64)], committed: bool, resp: FetchResponse) -> Result<Vec<Fetched>> {
+    check(resp.error_code, "fetch")?;
+    let mut out = Vec::new();
+    for t in resp.responses {
+        for p in t.partitions {
+            check(p.error_code, &format!("fetch {topic}-{}", p.partition_index))?;
+            let from = at.iter().find(|(q, _)| *q == p.partition_index).map_or(0, |a| a.1);
+            let (recs, next) = decode_all(p.records.unwrap_or_default())?;
+            let aborted: Vec<(i64, i64)> =
+                p.aborted_transactions.iter().flatten().map(|a| (a.first_offset, a.producer_id.0)).collect();
+            let recs = drop_aborted(recs, aborted).into_iter().filter(|r| r.offset >= from).collect();
+            let end = if committed { p.last_stable_offset } else { p.high_watermark };
+            out.push(Fetched { partition: p.partition_index, end, next, records: recs });
+        }
+    }
+    Ok(out)
+}
+
+/// The ListOffsets `Conn::list_offsets_isolated` sends.
+pub fn list_offsets_request(topic: &str, parts: &[i32], ts: i64, committed: bool) -> ListOffsetsRequest {
+    ListOffsetsRequest::default().with_replica_id(BrokerId(-1)).with_isolation_level(committed as i8).with_topics(vec![
+        list_offsets_request::ListOffsetsTopic::default().with_name(topic_name(topic)).with_partitions(
+            parts
+                .iter()
+                .map(|p| {
+                    list_offsets_request::ListOffsetsPartition::default().with_partition_index(*p).with_timestamp(ts)
+                })
+                .collect(),
+        ),
+    ])
+}
+
+/// One offset per partition of `parts`, in order, from a `list_offsets_request` response.
+pub fn listed_offsets(topic: &str, parts: &[i32], resp: ListOffsetsResponse) -> Result<Vec<i64>> {
+    let t = resp.topics.into_iter().next().ok_or_else(|| anyhow!("empty ListOffsets response"))?;
+    parts
+        .iter()
+        .map(|p| {
+            let r = t
+                .partitions
+                .iter()
+                .find(|r| r.partition_index == *p)
+                .ok_or_else(|| anyhow!("partition {p} missing"))?;
+            check(r.error_code, &format!("list offsets {topic}-{p}"))?;
+            Ok(r.offset)
+        })
+        .collect()
 }
 
 pub fn produce_request(topic: &str, batches: Vec<(i32, Bytes)>, acks: i16) -> ProduceRequest {
