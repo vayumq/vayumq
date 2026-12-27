@@ -385,8 +385,11 @@ pub struct StateMachine {
     dir: PathBuf,
     /// The cluster metadata everyone reads.
     pub meta: Arc<Mutex<Meta>>,
-    /// Bumped after every applied batch, so the node reacts to metadata changes.
+    /// Bumped after every applied batch, so the node reacts to metadata changes; not after a
+    /// batch of only `Cmd::S3`, which the S3 topic code watches on `s3_changed` instead (several
+    /// a second, and the index is read straight from `meta`, not reconciled).
     changed: Arc<watch::Sender<u64>>,
+    pub s3_changed: Arc<watch::Sender<u64>>,
     inner: Arc<tokio::sync::Mutex<SmInner>>,
 }
 
@@ -420,6 +423,7 @@ impl StateMachine {
             dir: dir.to_path_buf(),
             meta: Arc::new(Mutex::new(meta)),
             changed: Arc::new(tx),
+            s3_changed: Arc::new(watch::channel(0).0),
             inner: Arc::new(tokio::sync::Mutex::new(inner)),
         };
         Ok((sm, rx))
@@ -459,8 +463,13 @@ impl RaftStateMachine<C> for StateMachine {
         S: Stream<Item = io::Result<EntryResponder<C>>> + Unpin + OptionalSend,
     {
         let mut inner = self.inner.lock().await;
+        let (mut other, mut s3) = (false, false);
         while let Some((entry, responder)) = entries.try_next().await? {
             inner.applied = Some(entry.log_id);
+            match &entry.payload {
+                EntryPayload::Normal(Cmd::S3 { .. }) => s3 = true,
+                _ => other = true,
+            }
             let reply = match &entry.payload {
                 EntryPayload::Blank => Ok(()),
                 EntryPayload::Normal(cmd) => {
@@ -482,7 +491,12 @@ impl RaftStateMachine<C> for StateMachine {
                 r.send(reply);
             }
         }
-        self.changed.send_modify(|v| *v += 1);
+        if other || !s3 {
+            self.changed.send_modify(|v| *v += 1);
+        }
+        if s3 {
+            self.s3_changed.send_modify(|v| *v += 1);
+        }
         Ok(())
     }
 
@@ -502,6 +516,7 @@ impl RaftStateMachine<C> for StateMachine {
         inner.snapshot = Some((meta.clone(), snapshot.into_inner()));
         *self.meta.lock().unwrap() = data;
         self.changed.send_modify(|v| *v += 1);
+        self.s3_changed.send_modify(|v| *v += 1);
         Ok(())
     }
 

@@ -705,36 +705,7 @@ impl Partition {
         let b = validate::request(i16::MAX, records)?;
         // Validate outside the log lock: decompressing a batch takes a while.
         let cfg = self.log.lock().unwrap().cfg.clone();
-        let max_ts = validate::batch(b, &cfg, now_ms())?;
-        // compression.type: a batch in another codec is rebuilt in the topic's (LogValidator
-        // inPlaceAssignment false), and its new size checked again (UnifiedLog.append).
-        let mut buf = match cfg.compression {
-            Some(codec) if codec != i16_at(b, 21) & 7 => {
-                let buf = compact::recompress(b, codec, cfg.compression_level).map_err(|e| {
-                    tracing::error!("recompressing a validated batch failed: {e}");
-                    validate::UNKNOWN_SERVER_ERROR
-                })?;
-                if buf.len() as u64 > cfg.max_message_bytes {
-                    return Err(validate::MESSAGE_TOO_LARGE);
-                }
-                if buf.len() as u64 > cfg.segment_bytes {
-                    return Err(validate::RECORD_LIST_TOO_LARGE);
-                }
-                buf
-            }
-            _ => b.to_vec(),
-        };
-        // LogValidator stores the topic's timestamp type and the real max timestamp
-        // (DefaultRecordBatch.setMaxTimestamp, which rewrites the CRC only when they change).
-        let attrs = i16_at(&buf, 21);
-        let want =
-            if cfg.log_append_time { attrs | validate::LOG_APPEND_TIME } else { attrs & !validate::LOG_APPEND_TIME };
-        if want != attrs || max_ts != i64_at(&buf, 35) {
-            buf[21..23].copy_from_slice(&want.to_be_bytes());
-            buf[35..43].copy_from_slice(&max_ts.to_be_bytes());
-            let crc = crc32c::crc32c(&buf[21..]);
-            buf[17..21].copy_from_slice(&crc.to_be_bytes());
-        }
+        let buf = prepare(b, &cfg)?;
         let h = Header::read(&buf);
         let mut log = self.log.lock().unwrap();
         let epoch = log.leader_check(acks_all)?;
@@ -1370,6 +1341,41 @@ pub(super) fn fatal(what: &str, e: io::Error) -> ! {
 /// Per-partition file holding the log start offset when DeleteRecords moved it inside a segment
 /// (Kafka keeps one log-start-offset-checkpoint per log dir).
 pub(super) const LOG_START: &str = "log-start-offset";
+
+/// One validated batch as the log stores it (LogValidator): checked against the topic's configs,
+/// recompressed into compression.type, and stamped with the timestamp type and real max timestamp.
+pub(super) fn prepare(b: &[u8], cfg: &LogConfig) -> Result<Vec<u8>, i16> {
+    let max_ts = validate::batch(b, cfg, now_ms())?;
+    // compression.type: a batch in another codec is rebuilt in the topic's (LogValidator
+    // inPlaceAssignment false), and its new size checked again (UnifiedLog.append).
+    let mut buf = match cfg.compression {
+        Some(codec) if codec != i16_at(b, 21) & 7 => {
+            let buf = compact::recompress(b, codec, cfg.compression_level).map_err(|e| {
+                tracing::error!("recompressing a validated batch failed: {e}");
+                validate::UNKNOWN_SERVER_ERROR
+            })?;
+            if buf.len() as u64 > cfg.max_message_bytes {
+                return Err(validate::MESSAGE_TOO_LARGE);
+            }
+            if buf.len() as u64 > cfg.segment_bytes {
+                return Err(validate::RECORD_LIST_TOO_LARGE);
+            }
+            buf
+        }
+        _ => b.to_vec(),
+    };
+    // LogValidator stores the topic's timestamp type and the real max timestamp
+    // (DefaultRecordBatch.setMaxTimestamp, which rewrites the CRC only when they change).
+    let attrs = i16_at(&buf, 21);
+    let want = if cfg.log_append_time { attrs | validate::LOG_APPEND_TIME } else { attrs & !validate::LOG_APPEND_TIME };
+    if want != attrs || max_ts != i64_at(&buf, 35) {
+        buf[21..23].copy_from_slice(&want.to_be_bytes());
+        buf[35..43].copy_from_slice(&max_ts.to_be_bytes());
+        let crc = crc32c::crc32c(&buf[21..]);
+        buf[17..21].copy_from_slice(&crc.to_be_bytes());
+    }
+    Ok(buf)
+}
 
 fn load_start(dir: &Path) -> i64 {
     fs::read_to_string(dir.join(LOG_START)).ok().and_then(|s| s.trim().parse().ok()).unwrap_or(0)

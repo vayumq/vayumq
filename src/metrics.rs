@@ -867,6 +867,22 @@ fn render(b: &Broker, uptime: Duration, data_dir_bytes: u64, remote: RemoteLag) 
         vec![(String::new(), usize::from(truncated).to_string())],
     );
     write_requests(s, &REQUESTS);
+    if let Some(s3) = b.store.s3.get() {
+        let c = &s3.counters;
+        let row =
+            |op: &str, n: &std::sync::atomic::AtomicU64| (format!("{{op=\"{op}\"}}"), n.load(Relaxed).to_string());
+        let help = "Object store requests made for S3 topics (vayu.storage=s3).";
+        let rows = vec![row("put", &c.puts), row("get", &c.gets), row("delete", &c.deletes)];
+        family(s, "vayu_s3_requests_total", "counter", help, rows);
+        let rows = vec![row("put", &c.put_bytes), row("get", &c.get_bytes)];
+        family(
+            s,
+            "vayu_s3_bytes_total",
+            "counter",
+            "Bytes written to and read from the object store for S3 topics.",
+            rows,
+        );
+    }
     output
 }
 

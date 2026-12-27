@@ -751,6 +751,7 @@ async fn start(mut s: Start) -> anyhow::Result<()> {
     }
     share::spawn(broker.clone());
     data::remote::spawn(broker.clone());
+    data::s3::spawn(broker.clone());
     match internal {
         Some(l) => {
             cluster::run(broker.clone(), l, sec.clone(), clean);

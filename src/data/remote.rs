@@ -231,12 +231,12 @@ const INVALID_REQUEST: i16 = 42;
 
 /// The object store and the index cache (Kafka's RemoteStorageManager plus RemoteIndexCache).
 pub struct Remote {
-    store: Arc<dyn ObjectStore>,
+    pub(super) store: Arc<dyn ObjectStore>,
     prefix: String,
     cache: Mutex<VecDeque<(Uuid, Arc<Indexes>)>>,
 }
 
-fn store_err(e: object_store::Error) -> io::Error {
+pub(super) fn store_err(e: object_store::Error) -> io::Error {
     match e {
         object_store::Error::NotFound { .. } => io::Error::new(io::ErrorKind::NotFound, e.to_string()),
         e => io::Error::other(e.to_string()),
@@ -267,7 +267,7 @@ impl Remote {
     }
 
     /// The object named `<prefix>/<rel>`.
-    fn path(&self, rel: &str) -> ObjPath {
+    pub(super) fn path(&self, rel: &str) -> ObjPath {
         ObjPath::from_iter(self.prefix.split('/').chain(rel.split('/')).filter(|p| !p.is_empty()))
     }
 
@@ -282,7 +282,7 @@ impl Remote {
         format!("{dir}/{:020}-{}", s.base, s.id)
     }
 
-    async fn get(&self, rel: &str, range: Option<Range<u64>>) -> io::Result<Bytes> {
+    pub(super) async fn get(&self, rel: &str, range: Option<Range<u64>>) -> io::Result<Bytes> {
         let path = self.path(rel);
         match range {
             Some(r) => self.store.get_range(&path, r).await.map_err(store_err),
@@ -290,7 +290,7 @@ impl Remote {
         }
     }
 
-    async fn put(&self, rel: &str, data: Vec<u8>) -> io::Result<()> {
+    pub(super) async fn put(&self, rel: &str, data: Vec<u8>) -> io::Result<()> {
         self.store.put(&self.path(rel), PutPayload::from(data)).await.map(drop).map_err(store_err)
     }
 

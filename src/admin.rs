@@ -709,6 +709,9 @@ pub async fn delete_records(b: &Broker, r: DeleteRecordsRequest, _v: i16) -> Del
             {
                 return (-1, POLICY_VIOLATION);
             }
+            if let Some(done) = b.store.delete_s3_records(b, &t.name, p.partition_index, p.offset).await {
+                return done;
+            }
             if let Err(code) = b.store.delete_remote_records(b, &t.name, p.partition_index, p.offset).await {
                 return (-1, code);
             }

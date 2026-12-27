@@ -193,3 +193,175 @@ fn deleting_a_topic_frees_only_its_bytes() {
     assert!(s.objects.is_empty() && s.dead.contains_key(&obj(1)));
     assert!(s.logs.is_empty());
 }
+
+// ---------------------------------------------------------------------------
+// Reads, merging, retention: over an in-memory object store.
+
+use super::super::validate::tests::{encode, record};
+
+fn batch(n: i32, ts: i64) -> Vec<u8> {
+    let recs: Vec<Vec<u8>> = (0..n).map(|i| record(i, i as i64, None, format!("v{ts}-{i}").as_bytes())).collect();
+    let mut b = encode(0, -1, -1, -1, ts, &recs);
+    b[35..43].copy_from_slice(&(ts + n as i64 - 1).to_be_bytes()); // the max timestamp
+    b
+}
+
+fn s3() -> S3 {
+    let store = Arc::new(object_store::memory::InMemory::new());
+    S3 {
+        remote: Arc::new(Remote::new(store, "p")),
+        queue: Mutex::default(),
+        wake: Notify::new(),
+        cache: Mutex::default(),
+        counters: Counters::default(),
+    }
+}
+
+/// Base offsets of the batches in `records`.
+fn bases(records: &[u8]) -> Vec<i64> {
+    let mut out = vec![];
+    let mut at = 0;
+    while at < records.len() {
+        out.push(i64_at(records, at));
+        at += 12 + i32_at(records, at + 8) as usize;
+    }
+    out
+}
+
+/// Partition 0 holds batches of 2, 3 and 1 records (offsets 0, 2, 5) in two objects; partition 1
+/// one batch in the first object.
+async fn written(s: &S3) -> (S3State, Uuid, Vec<Vec<u8>>) {
+    let (mut st, t) = state(2);
+    let b = [batch(2, 1000), batch(3, 2000), batch(1, 3000), batch(4, 500)];
+    let one = [b[0].clone(), b[1].clone(), b[3].clone()].concat();
+    s.put(obj(1), one.into()).await.unwrap();
+    s.put(obj(2), b[2].clone().into()).await.unwrap();
+    let len = |i: usize| b[i].len() as u64;
+    let r = commit(
+        &mut st,
+        1,
+        obj(1),
+        vec![
+            Append {
+                topic: t,
+                partition: 0,
+                pos: 0,
+                pid: -1,
+                epoch: -1,
+                max_ts: 2002,
+                batches: vec![(len(0) + len(1), -1, 5)],
+            },
+            Append {
+                topic: t,
+                partition: 1,
+                pos: len(0) + len(1),
+                pid: -1,
+                epoch: -1,
+                max_ts: 503,
+                batches: vec![(len(3), -1, 4)],
+            },
+        ],
+    );
+    assert_eq!(r, vec![(0, 0), (0, 0)]);
+    commit(
+        &mut st,
+        2,
+        obj(2),
+        vec![Append {
+            topic: t,
+            partition: 0,
+            pos: 0,
+            pid: -1,
+            epoch: -1,
+            max_ts: 3000,
+            batches: vec![(len(2), -1, 1)],
+        }],
+    );
+    (st, t, b.to_vec())
+}
+
+#[tokio::test]
+async fn fetch_writes_base_offsets_and_honours_limits() {
+    let s = s3();
+    let (st, t, b) = written(&s).await;
+    let log = st.log(t, 0).unwrap();
+    let all = |r: (i64, i64, Bytes, Vec<(i64, i64)>)| (r.0, bases(&r.2));
+    assert_eq!(all(s.fetch(&log, 0, (1 << 20, true)).await.unwrap()), (6, vec![0, 2, 5]));
+    assert_eq!(all(s.fetch(&log, 3, (1 << 20, true)).await.unwrap()), (6, vec![2, 5]));
+    assert_eq!(all(s.fetch(&log, 5, (1 << 20, true)).await.unwrap()), (6, vec![5]));
+    assert_eq!(all(s.fetch(&log, 6, (1 << 20, true)).await.unwrap()), (6, vec![]));
+    assert_eq!(s.fetch(&log, 7, (1 << 20, true)).await.unwrap_err(), OFFSET_OUT_OF_RANGE);
+    // One batch over the limit: only with at_least_one.
+    assert_eq!(all(s.fetch(&log, 0, (1, true)).await.unwrap()), (6, vec![0]));
+    assert_eq!(all(s.fetch(&log, 0, (1, false)).await.unwrap()), (6, vec![]));
+    assert_eq!(all(s.fetch(&log, 0, (b[0].len() + b[1].len(), true)).await.unwrap()), (6, vec![0, 2]));
+    // The bytes are the producer's, but for the base offset.
+    let got = s.fetch(&log, 2, (1 << 20, true)).await.unwrap().2;
+    assert_eq!(&got[8..b[1].len()], &b[1][8..]);
+    // Partition 1 reads its own batch from the shared object, from the cache: no new GET.
+    let gets = s.counters.gets.load(Relaxed);
+    let p1 = st.log(t, 1).unwrap();
+    assert_eq!(all(s.fetch(&p1, 0, (1 << 20, true)).await.unwrap()), (4, vec![0]));
+    assert_eq!(s.counters.gets.load(Relaxed), gets);
+}
+
+#[tokio::test]
+async fn merged_objects_read_the_same_and_list_offsets_by_time() {
+    let s = s3();
+    let (mut st, t, _) = written(&s).await;
+    let before = s.fetch(&st.log(t, 0).unwrap(), 0, (1 << 20, true)).await.unwrap().2;
+    let run = st.log(t, 0).unwrap().entries.clone();
+    let (data, foot) = s.merged(&run).await.unwrap();
+    assert_eq!(foot, 2);
+    s.put(obj(3), data.into()).await.unwrap();
+    st.apply(&S3Op::Merge { topic: t, partition: 0, obj: obj(3), foot, replaced: run, ts: 3 }).unwrap();
+    assert!(st.dead.contains_key(&obj(2)) && st.objects.contains_key(&obj(1)));
+    let log = st.log(t, 0).unwrap();
+    assert_eq!(log.entries.len(), 1);
+    assert_eq!(s.fetch(&log, 0, (1 << 20, true)).await.unwrap().2, before);
+    assert_eq!(bases(&s.fetch(&log, 5, (1 << 20, true)).await.unwrap().2), vec![5]);
+    // A merge of a merged entry keeps its sparse index.
+    let (data2, foot2) = s.merged(&log.entries).await.unwrap();
+    assert_eq!((foot2, data2.len()), (2, before.len() + 32));
+    // Timestamps: records of batch 2 are at 2000.., batch 3 at 3000.
+    assert_eq!(s.list_offset(&log, 2001).await.unwrap(), (2001, 3));
+    assert_eq!(s.list_offset(&log, 2500).await.unwrap(), (3000, 5));
+    assert_eq!(s.list_offset(&log, 9999).await.unwrap(), (-1, -1));
+    assert_eq!(s.list_offset(&log, -3).await.unwrap(), (3000, 5));
+    assert_eq!(s.list_offset(&log, -1).await.unwrap(), (-1, 6));
+    assert_eq!(s.list_offset(&log, -2).await.unwrap(), (-1, 0));
+}
+
+#[test]
+fn retention_and_merge_choices() {
+    let cfg = |kv: &[(&str, &str)]| LogConfig::new(&kv.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect());
+    let e = |o: i64, base: i64, last: i64, len: u64, max_ts: i64| Entry {
+        obj: obj(o),
+        pos: 0,
+        len,
+        base,
+        last,
+        max_ts,
+        foot: 0,
+    };
+    let log = S3Log {
+        start: 0,
+        next: 30,
+        entries: vec![e(1, 0, 9, 100, 10), e(2, 10, 19, 100, 20), e(3, 20, 29, 100, 30)],
+        ..Default::default()
+    };
+    assert_eq!(trim_to(&log, &cfg(&[("retention.ms", "100")]), 125), Some(20));
+    assert_eq!(trim_to(&log, &cfg(&[("retention.ms", "100")]), 50), None);
+    assert_eq!(trim_to(&log, &cfg(&[("retention.bytes", "150")]), 0), Some(10));
+    assert_eq!(trim_to(&log, &cfg(&[("retention.bytes", "100")]), 0), Some(20));
+    assert_eq!(trim_to(&log, &cfg(&[("retention.ms", "1")]), 1000), Some(30));
+    assert_eq!(trim_to(&log, &cfg(&[("retention.ms", "1"), ("cleanup.policy", "compact")]), 1000), None);
+    // Old enough, but 3 small entries are not worth it until the first is MERGE_IDLE_MS old.
+    let now = 3 + MERGE_AFTER_MS + 1;
+    assert!(merge_run(&log, now).is_none());
+    assert_eq!(merge_run(&log, 1 + MERGE_IDLE_MS + 1).map(<[Entry]>::len), Some(3));
+    let many = S3Log { entries: (0..10).map(|i| e(i, i * 10, i * 10 + 9, 10, 0)).collect(), ..Default::default() };
+    assert_eq!(merge_run(&many, 10 + MERGE_AFTER_MS).map(<[Entry]>::len), Some(10));
+    // Too new: none.
+    assert!(merge_run(&many, 5).is_none());
+}
