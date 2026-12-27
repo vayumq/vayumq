@@ -983,7 +983,21 @@ impl Partition {
                 _ => return, // QUEUED or AGAIN: a round that reads the log end after now follows
             };
             match self.sync_state.compare_exchange(state, next, SeqCst, SeqCst) {
-                Ok(_) if next == QUEUED => return self.log_dir.syncer.push(self.clone()),
+                Ok(_) if next == QUEUED => {
+                    // Tests on tokio's paused clock: the clock jumps ahead whenever the runtime
+                    // looks idle, and an fsync on our own thread looks idle, so a lease could
+                    // expire during it. A blocking task waiting for the round keeps the clock put.
+                    #[cfg(test)]
+                    if let Ok(rt) = tokio::runtime::Handle::try_current() {
+                        let p = self.clone();
+                        rt.spawn_blocking(move || {
+                            while p.sync_state.load(SeqCst) != IDLE {
+                                std::thread::sleep(std::time::Duration::from_millis(1));
+                            }
+                        });
+                    }
+                    return self.log_dir.syncer.push(self.clone());
+                }
                 Ok(_) => return,
                 Err(now) => state = now,
             }
