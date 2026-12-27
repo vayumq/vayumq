@@ -134,6 +134,7 @@ for victim in 2 3; do
 done
 sleep 4
 start 4
+wait_port "127.0.0.1:$(internal_port 4)" 300 || fail "node 4 did not start"
 "$VAYU" cluster add-node 4 "127.0.0.1:$(internal_port 4)" -b "localhost:$(client_port 1)" >/dev/null || fail "add-node 4"
 t0=$SECONDS
 until "$VAYU" topic describe "$TOPIC" -b "localhost:$(client_port 1)" 2>/dev/null | grep -q $'\tLeader: 4\t'; do

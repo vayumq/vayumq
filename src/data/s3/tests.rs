@@ -98,11 +98,9 @@ fn idempotent_producers_dedup_and_check_sequences() {
     // Only the new batch's bytes keep obj(3) alive, at its position.
     assert_eq!(s.objects[&obj(3)], 10);
     assert_eq!(log.find(5).unwrap().pos, 20);
-    // A gap, an old epoch, a new epoch not at 0, a new epoch at 0.
-    assert_eq!(
-        commit(&mut s, 1, obj(4), vec![idem(t, 0, 9, 0, &[(10, 9, 1)])]),
-        vec![(OUT_OF_ORDER_SEQUENCE_NUMBER, -1)]
-    );
+    // A gap (retriable: the batches before it may be on their way through another broker), an
+    // old epoch, a new epoch not at 0, a new epoch at 0.
+    assert_eq!(commit(&mut s, 1, obj(4), vec![idem(t, 0, 9, 0, &[(10, 9, 1)])]), vec![(NOT_LEADER_OR_FOLLOWER, -1)]);
     assert_eq!(
         commit(&mut s, 1, obj(5), vec![idem(t, 0, 9, 1, &[(10, 3, 1)])]),
         vec![(OUT_OF_ORDER_SEQUENCE_NUMBER, -1)]

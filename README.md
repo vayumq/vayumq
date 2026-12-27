@@ -45,6 +45,7 @@ To run a cluster, see the [cluster guide](https://vayumq.github.io/guides/cluste
 - Scheduled delivery
 - Schema Registry and HTTP Proxy, built in and optional
 - Tiered storage: older data moves to S3 or an S3-compatible store
+- S3 topics: a topic's records live only in S3, no replication traffic, brokers added in seconds
 - Raft clustering, racks, follower fetching, named listeners, rolling upgrades
 - TLS, SASL (PLAIN, SCRAM, OAUTHBEARER; GSSAPI in the Kerberos builds), audit log
 - Prometheus metrics and a Grafana dashboard

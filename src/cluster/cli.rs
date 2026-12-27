@@ -386,6 +386,30 @@ async fn broker_states(c: &mut Conn, ids: impl Iterator<Item = i32>) -> Result<B
     Ok(states)
 }
 
+/// The S3 topics (vayu.storage=s3) among `names`: they have no replicas to move, though Metadata
+/// lists every live broker as one (data/s3.rs).
+async fn s3_topics(c: &mut Conn, names: impl Iterator<Item = String>) -> Result<std::collections::BTreeSet<String>> {
+    let resources: Vec<_> = names
+        .map(|n| {
+            describe_configs_request::DescribeConfigsResource::default()
+                .with_resource_type(2)
+                .with_resource_name(s(n))
+                .with_configuration_keys(Some(vec![s("vayu.storage".to_string())]))
+        })
+        .collect();
+    if resources.is_empty() {
+        return Ok(Default::default());
+    }
+    let r = c.call(DescribeConfigsRequest::default().with_resources(resources)).await?;
+    Ok(r.results
+        .into_iter()
+        .filter(|res| {
+            res.configs.iter().any(|cfg| cfg.name.as_str() == "vayu.storage" && cfg.value.as_deref() == Some("s3"))
+        })
+        .map(|res| res.resource_name.to_string())
+        .collect())
+}
+
 async fn set_broker(c: &mut Conn, id: i32, key: &str, value: Option<String>) -> Result<()> {
     let op = AlterableConfig::default()
         .with_name(s(key))
@@ -527,8 +551,13 @@ async fn remove_node(c: &mut Conn, id: i32, throttle: Option<u64>, timeout: Dura
         }
         let mut moves: BTreeMap<String, Vec<ReassignablePartition>> = BTreeMap::new();
         let mut left = 0;
+        let names = md.topics.iter().filter_map(|t| t.name.as_ref().map(|n| n.to_string()));
+        let s3 = s3_topics(c, names).await?;
         for t in &md.topics {
             let name = t.name.as_ref().map(|n| n.to_string()).unwrap_or_default();
+            if s3.contains(&name) {
+                continue;
+            }
             for p in t.partitions.iter().filter(|p| p.replica_nodes.iter().any(|r| r.0 == id)) {
                 left += 1;
                 if moving.contains(&(name.clone(), p.partition_index)) {

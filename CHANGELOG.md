@@ -6,6 +6,15 @@ All notable changes to VayuMQ are listed here. The format follows
 
 ## [Unreleased]
 
+### Added
+
+- S3 topics (`--config vayu.storage=s3`, Apache Kafka's KIP-1150 diskless topics): records are
+  written to the object store, not to broker disks, and not replicated between brokers. Any
+  broker takes produce and serves fetches for any partition; each broker uploads one object per
+  250 ms for all partitions, and a Raft commit assigns offsets before the produce is answered.
+  No transactions yet. Needs a cluster with `--remote-storage-bucket` and metadata level 12.
+  [S3 topics](docs/s3-topics.md)
+
 ## [0.8.1] - 2026-12-27
 
 ### Performance

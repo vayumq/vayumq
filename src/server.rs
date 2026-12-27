@@ -1392,9 +1392,14 @@ impl Frame {
             return Ok(());
         }
         let mut g = self.guarded.take().expect("invariant: checked above");
+        // S3 topics have no leader to lose: their answers stand (data/s3.rs).
         refuse_successes(&mut g.response, |name, p| {
+            if b.store.is_s3_topic(name) {
+                return false;
+            }
             let epoch = b.store.replica_role(name, p).map_or(-1, |(_, e)| e);
             c.refused(name, p, epoch);
+            true
         });
         // A partial Kafka frame can't be replaced. Disconnect so the client retries.
         anyhow::ensure!(written == 0, "lease expired during response write");
@@ -1468,13 +1473,15 @@ impl Frame {
 
 /// Kafka NotLeaderOrFollowerException extends InvalidMetadataException (retriable).
 /// Preserve authorization and validation failures, strip all data from former successes.
-fn refuse_successes(response: &mut ResponseKind, mut refused: impl FnMut(&str, i32)) {
+fn refuse_successes(response: &mut ResponseKind, mut refused: impl FnMut(&str, i32) -> bool) {
     let code = data::NOT_LEADER_OR_FOLLOWER;
     match response {
         ResponseKind::Fetch(r) => {
             for t in &mut r.responses {
                 for p in t.partitions.iter_mut().filter(|p| p.error_code == 0) {
-                    refused(&t.topic, p.partition_index);
+                    if !refused(&t.topic, p.partition_index) {
+                        continue;
+                    }
                     *p = fetch_response::PartitionData::default()
                         .with_partition_index(p.partition_index)
                         .with_error_code(code)
@@ -1487,7 +1494,9 @@ fn refuse_successes(response: &mut ResponseKind, mut refused: impl FnMut(&str, i
         ResponseKind::ListOffsets(r) => {
             for t in &mut r.topics {
                 for p in t.partitions.iter_mut().filter(|p| p.error_code == 0) {
-                    refused(&t.name, p.partition_index);
+                    if !refused(&t.name, p.partition_index) {
+                        continue;
+                    }
                     *p = list_offsets_response::ListOffsetsPartitionResponse::default()
                         .with_partition_index(p.partition_index)
                         .with_error_code(code)
@@ -1499,7 +1508,9 @@ fn refuse_successes(response: &mut ResponseKind, mut refused: impl FnMut(&str, i
         ResponseKind::Produce(r) => {
             for t in &mut r.responses {
                 for p in t.partition_responses.iter_mut().filter(|p| p.error_code == 0) {
-                    refused(&t.name, p.index);
+                    if !refused(&t.name, p.index) {
+                        continue;
+                    }
                     *p = produce_response::PartitionProduceResponse::default()
                         .with_index(p.index)
                         .with_error_code(code)

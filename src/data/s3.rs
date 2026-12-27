@@ -33,6 +33,7 @@ use std::collections::VecDeque;
 use std::fmt;
 use std::ops::Range;
 use std::str::FromStr;
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
 use object_store::ObjectStoreExt;
 use serde::{Deserialize, Serialize};
@@ -351,8 +352,15 @@ impl S3Log {
                     if let Some(&(_, _, off)) = p.recent.iter().find(|r| r.0 == seq && r.1 == last_seq) {
                         return (0, off, false);
                     }
-                    let last = p.recent.back().map_or(-1, |r| r.1);
-                    if seq != seq_add(last, 1) {
+                    let next = seq_add(p.recent.back().map_or(-1, |r| r.1), 1);
+                    // Ahead: the batches before it are most likely still on their way through
+                    // another broker (the producer moved after a membership change). A retriable
+                    // error makes the producer refresh its metadata and resend in order, where
+                    // Kafka's single leader would call this a gap (OUT_OF_ORDER_SEQUENCE_NUMBER).
+                    if seq > next {
+                        return (NOT_LEADER_OR_FOLLOWER, -1, false);
+                    }
+                    if seq != next {
                         return (OUT_OF_ORDER_SEQUENCE_NUMBER, -1, false);
                     }
                 }
@@ -456,8 +464,6 @@ pub struct S3 {
     pub counters: Counters,
 }
 
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
-
 /// Starts the S3 topic tasks on a cluster broker with an object store.
 pub fn spawn(b: Arc<Broker>) {
     let (Some(c), Some(remote)) = (b.cluster.clone(), b.store.remote.clone()) else { return };
@@ -486,6 +492,10 @@ pub fn spawn(b: Arc<Broker>) {
 }
 
 impl Store {
+    pub fn is_s3_topic(&self, name: &str) -> bool {
+        self.get(name).is_some_and(|t| s3_topic(&t.configs))
+    }
+
     fn s3_parts(&self) -> Vec<Arc<Partition>> {
         let topics = self.topics.read().unwrap();
         topics.values().filter(|t| s3_topic(&t.configs)).flat_map(|t| t.parts.iter().cloned()).collect()
