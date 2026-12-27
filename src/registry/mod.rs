@@ -275,6 +275,17 @@ async fn with_schema<T>(id: i32, f: impl FnOnce(&store::Parsed) -> std::result::
     f(entry.parsed(db)?).map_err(|e| Error::new(42205, e))
 }
 
+/// Whether schema `id` is registered, catching up with `_schemas` only when this node has not
+/// seen it yet (ext.rs). `Err` when the registry is off on this node.
+pub(crate) async fn schema_exists(id: i32) -> std::result::Result<bool, String> {
+    let r = RUNNING.get().ok_or("the Schema Registry is off on this broker: start it with --schema-registry")?;
+    let mut replica = r.replica.lock().await;
+    if !replica.db.ids.contains_key(&id) {
+        replica.catch_up(&r.broker).await.map_err(|e| e.message)?;
+    }
+    Ok(replica.db.ids.contains_key(&id))
+}
+
 /// `value` as record bytes under schema `id` (Confluent wire format).
 pub(crate) async fn encode(id: i32, value: &serde_json::Value) -> Result<Vec<u8>> {
     with_schema(id, |p| wire::encode(id, p, value)).await

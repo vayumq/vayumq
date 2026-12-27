@@ -617,6 +617,7 @@ impl Partition {
         s.index.set_len(0)?;
         s.timeindex.set_len(0)?;
         File::open(&self.dir)?.sync_all()?;
+        crate::ext::segment_rolled(&self.dir, log.active().base, log.next);
         log.segs.push(Segment { index_len: 0, timeindex_len: 0, ..s });
         let truncations = self.ckpt.lock().unwrap().0;
         self.write_checkpoint((truncations, log.next, log.next), &encode_checkpoint(log))
@@ -812,6 +813,15 @@ impl Partition {
         if let Some(e) = epoch {
             buf[12..16].copy_from_slice(&e.to_be_bytes()); // partitionLeaderEpoch, outside the CRC
         }
+        let sealed_header;
+        let h = match self.seal(log, &buf)? {
+            Some(sealed) => {
+                buf = sealed;
+                sealed_header = Header::read(&buf);
+                &sealed_header
+            }
+            None => h,
+        };
         // A failed roll exits, out of file descriptors (EMFILE) too, as Kafka: LocalLog sends the
         // IOException to LogDirFailureChannel, the log dir goes offline, and a broker whose only
         // log dir also holds its metadata halts (ReplicaManager.handleLogDirFailure).
@@ -833,6 +843,19 @@ impl Partition {
         }
         self.journal(log, &buf, if epoch.is_some() { journal::WITH_EPOCH } else { journal::PLAIN });
         Ok(base)
+    }
+
+    /// `Extension::seal` (ext.rs) of a batch about to be written; None without an extension. A
+    /// batch that already claims to be sealed is refused: only the extension may write one.
+    pub(super) fn seal(&self, log: &Log, batch: &[u8]) -> Result<Option<Vec<u8>>, i16> {
+        let Some(e) = crate::ext::get() else { return Ok(None) };
+        if i16_at(batch, 21) & crate::ext::SEALED != 0 {
+            return Err(CORRUPT_MESSAGE);
+        }
+        e.seal(log.cfg.ext.as_deref(), batch).map_err(|e| {
+            tracing::error!("{}: {e}", self.dir.display());
+            KAFKA_STORAGE_ERROR
+        })
     }
 
     /// Queues the batch just written in the node journal, unless this partition acks before fsync.
@@ -1115,6 +1138,9 @@ impl Partition {
                 if b.base >= at.upto || end + b.len > stop {
                     break;
                 }
+                if b.attrs & crate::ext::SEALED != 0 {
+                    return Err(SEALED_RANGE);
+                }
                 (end, next, records) = (end + b.len, b.last + 1, records + b.records.max(0) as u64);
                 batch = at.seg.batch_at(end).map_err(io_err)?;
             }
@@ -1202,7 +1228,7 @@ impl Partition {
             end += len;
         }
         buf.truncate(end);
-        Ok((hw, buf.into()))
+        Ok((hw, crate::ext::open_all(buf).map_err(io_err)?.into()))
     }
 
     /// ListOffsets lookup (read_uncommitted): (timestamp, offset).
@@ -1366,6 +1392,10 @@ pub(super) fn fatal(what: &str, e: io::Error) -> ! {
     tracing::error!("{what} failed: {e}; exiting to avoid data loss");
     std::process::exit(1);
 }
+
+/// `fetch_range` met a sealed batch (ext.rs), which must be opened, not sent from the file: the
+/// caller reads with `fetch` instead.
+pub(super) const SEALED_RANGE: i16 = i16::MIN;
 
 /// Per-partition file holding the log start offset when DeleteRecords moved it inside a segment
 /// (Kafka keeps one log-start-offset-checkpoint per log dir).

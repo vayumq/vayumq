@@ -112,6 +112,11 @@ pub fn validate_config(name: &str, value: &str) -> Result<(), String> {
                 ),
             };
         }
+        _ if let Some(e) = crate::ext::get()
+            && e.topic_configs().iter().any(|c| c.0 == name) =>
+        {
+            return e.validate_config(name, value);
+        }
         _ if !TOPIC_CONFIGS.iter().any(|c| c.0 == name) => return unsupported_config(name),
         _ => {}
     }
@@ -261,7 +266,8 @@ pub(super) fn merge_configs(
 }
 
 pub(super) fn default_of(name: &str) -> &'static str {
-    TOPIC_CONFIGS.iter().find(|c| c.0 == name).map_or("", |c| c.1)
+    let ext = crate::ext::get().map_or(&[][..], |e| e.topic_configs());
+    TOPIC_CONFIGS.iter().chain(ext).find(|c| c.0 == name).map_or("", |c| c.1)
 }
 
 /// The effective configs one partition log acts on.
@@ -304,6 +310,8 @@ pub(super) struct LogConfig {
     /// local.retention.ms / local.retention.bytes as set (-2: the same as retention.*).
     pub(super) local_retention_ms: i64,
     pub(super) local_retention_bytes: i64,
+    /// The extension configs set (ext.rs), None when there are none (always in `vayu`).
+    pub(super) ext: Option<Arc<crate::ext::Configs>>,
 }
 
 impl LogConfig {
@@ -350,6 +358,7 @@ impl LogConfig {
             remote: get("remote.storage.enable").trim().eq_ignore_ascii_case("true"),
             local_retention_ms: num("local.retention.ms"),
             local_retention_bytes: num("local.retention.bytes"),
+            ext: crate::ext::configs_of(overrides).map(Arc::new),
         }
     }
 

@@ -566,6 +566,12 @@ impl Partition {
             if base < log.next {
                 return Err(io::Error::other(format!("batch at {base} overlaps the log end {}", log.next)));
             }
+            let sealed =
+                self.seal(&log, b).map_err(|code| io::Error::other(format!("sealing a batch (error {code})")))?;
+            let (b, h) = match &sealed {
+                Some(s) => (&s[..], Header::read(s)),
+                None => (b, h),
+            };
             self.append_raw(&mut log, b, &h, base, true)?;
             self.journal(&mut log, b, super::journal::WITH_EPOCH);
         }

@@ -188,6 +188,7 @@ pub(super) struct BatchInfo {
     pub(super) len: u64,
     pub(super) max_ts: i64,
     pub(super) records: i32,
+    pub(super) attrs: i16,
 }
 
 /// One segment: its log and index files. Cheap to clone (files are shared), so readers
@@ -384,6 +385,7 @@ impl Segment {
             len: 12 + i32_at(&b, 8) as u64,
             max_ts: i64_at(&b, 35),
             records: i32_at(&b, 57),
+            attrs: i16_at(&b, 21),
         }))
     }
 
@@ -453,6 +455,14 @@ impl Segment {
 /// The first record of the whole batch `buf` that `want(timestamp, offset)` accepts. Records of a
 /// LogAppendTime batch all carry its max timestamp (DefaultRecordBatch.iterator).
 pub(super) fn record_in(buf: &[u8], want: impl Fn(i64, i64) -> bool) -> io::Result<Option<(i64, i64)>> {
+    let opened;
+    let buf = match i16_at(buf, 21) & crate::ext::SEALED {
+        0 => buf,
+        _ => {
+            opened = crate::ext::open_all(buf.to_vec())?;
+            &opened[..]
+        }
+    };
     let (_, recs) = compact::decode(buf)?;
     let append_time = i16_at(buf, 21) & validate::LOG_APPEND_TIME != 0;
     let (base, first_ts, max_ts) = (i64_at(buf, 0), i64_at(buf, 27), i64_at(buf, 35));

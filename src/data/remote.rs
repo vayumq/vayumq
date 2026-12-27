@@ -787,7 +787,10 @@ impl Partition {
             return Some(Ok((hw, lso, Bytes::new(), vec![])));
         }
         let read = async {
-            let (bytes, next) = remote.read(dir, &seg, offset, (limit, at_least_one, upto)).await?;
+            let (mut bytes, next) = remote.read(dir, &seg, offset, (limit, at_least_one, upto)).await?;
+            if crate::ext::get().is_some() {
+                bytes = crate::ext::open_all(bytes.into())?.into();
+            }
             let aborted = if committed { remote.aborted(dir, &seg, offset, next).await? } else { vec![] };
             Ok::<_, io::Error>((hw, lso, bytes, aborted))
         };

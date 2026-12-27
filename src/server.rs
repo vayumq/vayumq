@@ -794,6 +794,9 @@ async fn request(
             let acks0 = r.acks == 0;
             let mut rejected = apis::produce(&az, &mut r);
             rejected.extend(schedule::reject_invalid(&b, &mut r)); // bad vayu.schedule requests
+            if crate::ext::get().is_some() {
+                rejected.extend(crate::ext::check_produce(&b, &mut r).await);
+            }
             let rejected: Vec<_> = rejected.into_iter().map(|(t, p)| (data::own(&t), p)).collect();
             let t0 = std::time::Instant::now();
             // A transactional produce is first verified with the transaction coordinator; the
@@ -1957,6 +1960,7 @@ pub(crate) async fn create_topics(
                 .iter()
                 .find_map(|(k, v)| data::validate_config(k, v).err())
                 .or_else(|| data::check_new_topic_configs(&configs).err())
+                .or_else(|| crate::ext::check_topic_change(&name, None, &configs.iter().cloned().collect()).err())
                 .or_else(|| b.store.remote_refused(configs.iter().map(|(k, v)| (k.as_str(), v.as_str()))));
             // Same checks and order as ReplicationControlManager.createTopic, so validate_only
             // answers exactly what a real create would.

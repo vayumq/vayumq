@@ -1390,6 +1390,54 @@ impl Cluster {
 }
 
 impl Cluster {
+    /// Controller duty with an extension that orders replicas (ext.rs `leader_order`, e.g.
+    /// leaders kept in chosen racks): each partition of a topic with extension configs gets its
+    /// replicas in that order through a reassignment that moves no data, then its first replica
+    /// as leader. Leader balancing and failover then follow the new order.
+    async fn order_leaders(&self) {
+        let Some(e) = crate::ext::get() else { return };
+        let m = self.meta();
+        if m.version < 1 {
+            return;
+        }
+        let racks = self.racks();
+        let rack = |b: i32| racks.get(&b).cloned();
+        for (name, t) in &m.topics {
+            let Some(configs) = crate::ext::configs_of(&t.configs) else { continue };
+            for (i, p) in t.parts.iter().enumerate() {
+                let Some(order) = e.leader_order(&configs, &p.replicas, &rack) else { continue };
+                let mut same = order.clone();
+                same.sort();
+                let mut had = p.replicas.clone();
+                had.sort();
+                if p.reassigning() || same != had {
+                    continue; // only ever a new order of the same replicas
+                }
+                let (topic, partition) = (name.clone(), i as i32);
+                if order != p.replicas {
+                    let cmd = Cmd::Reassign {
+                        topic: topic.clone(),
+                        partition,
+                        target: Some(order.clone()),
+                        allow_rf_change: false,
+                        drain: None,
+                    };
+                    if let Err((code, msg)) = self.propose(cmd).await {
+                        tracing::debug!("leader order of {topic}-{partition}: {code} {msg}");
+                        continue;
+                    }
+                }
+                if p.leader != order[0]
+                    && p.isr.contains(&order[0])
+                    && let Err((code, msg)) =
+                        self.propose(Cmd::Elect { topic, partition, election: Election::Preferred }).await
+                {
+                    tracing::debug!("preferred leader election: {code} {msg}");
+                }
+            }
+        }
+    }
+
     /// Controller duty, `--auto-repair-after-secs` (Redpanda's partition_autobalancing_mode
     /// continuous with partition_autobalancing_node_availability_timeout_sec; Kafka needs Cruise
     /// Control): a broker fenced for that long is replaced in every partition it holds, through
@@ -1758,6 +1806,19 @@ pub fn run(b: Arc<Broker>, listener: tokio::net::TcpListener, sec: Arc<crate::au
                     c2.repair(after).await;
                 } else {
                     c2.down_since.lock().unwrap().clear();
+                }
+            }
+        });
+    }
+
+    // Controller: replica order an extension asks for (ext.rs).
+    if crate::ext::get().is_some() {
+        let c2 = c.clone();
+        tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(Duration::from_secs(10)).await;
+                if c2.controller() == Some(c2.me) {
+                    c2.order_leaders().await;
                 }
             }
         });

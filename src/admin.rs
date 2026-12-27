@@ -581,7 +581,7 @@ async fn alter_topic(
         let valid = match &change {
             Some(v) => validate_config(&key, v),
             // Deleting a Kafka config VayuMQ never sets is a no-op, as deleting an unset one is in Kafka.
-            None if data::KAFKA_TOPIC_CONFIGS.contains(&key.as_str()) => Ok(()),
+            None if data::KAFKA_TOPIC_CONFIGS.contains(&key.as_str()) || crate::ext::is_config(&key) => Ok(()),
             None => data::unsupported_config(&key),
         };
         if let Err(e) = valid {
@@ -595,6 +595,12 @@ async fn alter_topic(
     }
     // Cross-config rules (LogConfig.validateValues) too, so validate_only says what a real change would.
     if let Err(e) = b.store.check_topic_configs(&name, &changes) {
+        return (INVALID_CONFIG, Some(e));
+    }
+    if crate::ext::get().is_some()
+        && let (Some(old), Ok(new)) = (b.store.topic_overrides(&name), b.store.merged_topic_configs(&name, &changes))
+        && let Err(e) = crate::ext::check_topic_change(&name, Some(&old), &new)
+    {
         return (INVALID_CONFIG, Some(e));
     }
     let set = changes.iter().filter_map(|(k, v)| Some((k.as_str(), v.as_deref()?)));

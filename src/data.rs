@@ -479,9 +479,11 @@ impl Store {
     /// Each entry: (name, value, is_default).
     pub fn topic_configs(&self, name: &str) -> Option<Vec<(String, String, bool)>> {
         let t = self.get(name)?;
+        let ext = crate::ext::get().map_or(&[][..], |e| e.topic_configs());
         Some(
             TOPIC_CONFIGS
                 .iter()
+                .chain(ext)
                 .map(|(k, default)| match t.configs.get(*k) {
                     Some(v) => (k.to_string(), v.clone(), false),
                     None => (k.to_string(), default.to_string(), true),
@@ -905,7 +907,10 @@ async fn fetch_part(
     if !zero_copy {
         return part.fetch(offset, limit, at_least_one, committed);
     }
-    let (hw, lso, range, aborted) = part.fetch_range(offset, limit, at_least_one, committed)?;
+    let (hw, lso, range, aborted) = match part.fetch_range(offset, limit, at_least_one, committed) {
+        Err(partition::SEALED_RANGE) => return part.fetch(offset, limit, at_least_one, committed),
+        r => r?,
+    };
     let Some(range) = range else { return Ok((hw, lso, Bytes::new(), aborted)) };
     let slot = ranges.len();
     let records = match ZERO_COPY.get(slot..slot + range.len) {
