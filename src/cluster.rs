@@ -1357,7 +1357,7 @@ impl Cluster {
         let mut per_broker: BTreeMap<i32, (usize, Vec<(String, i32)>)> = BTreeMap::new();
         for (name, t) in &m.topics {
             for (i, p) in t.parts.iter().enumerate() {
-                let pref = p.replicas[0];
+                let Some(&pref) = p.replicas.first() else { continue }; // an S3 topic
                 let e = per_broker.entry(pref).or_default();
                 e.0 += 1;
                 if p.leader != pref && !p.reassigning() && p.isr.contains(&pref) && live.contains(&pref) {

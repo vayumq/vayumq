@@ -68,6 +68,7 @@ mod partition;
 mod producer_state;
 pub mod remote;
 mod replica;
+pub mod s3;
 mod segment;
 pub mod session;
 mod validate;
@@ -96,7 +97,7 @@ pub fn colliding_name<'a>(existing: impl Iterator<Item = &'a String>, name: &str
 
 pub use config::{
     CLEANUP_POLICY_DOC, KAFKA_TOPIC_CONFIGS, MAX_PARTITIONS_PER_REQUEST, TOPIC_CONFIGS, check_new_topic_configs,
-    config_note, unsupported_config, validate_config, validate_topic_name,
+    config_note, s3_topic, unsupported_config, validate_config, validate_topic_name,
 };
 
 const OFFSET_OUT_OF_RANGE: i16 = 1;
@@ -111,6 +112,7 @@ const KAFKA_STORAGE_ERROR: i16 = 56;
 const LEADER_NOT_AVAILABLE: i16 = 5;
 const OFFSET_NOT_AVAILABLE: i16 = 78;
 const INVALID_RECORD: i16 = 87;
+const INVALID_REQUEST: i16 = 42;
 
 #[cfg(test)]
 const SEGMENT: &str = "00000000000000000000.log";

@@ -1644,6 +1644,14 @@ fn topic_metadata(b: &Broker, t: &data::TopicInfo, cm: Option<&cluster::Meta>) -
             .enumerate()
             .map(|(i, p)| {
                 let ids = |v: &[i32]| v.iter().map(|r| BrokerId(*r)).collect::<Vec<_>>();
+                if let Some((leader, live)) = m.s3_view(&t.name, i as i32, None) {
+                    return MetadataResponsePartition::default()
+                        .with_error_code(if leader == cluster::NO_LEADER { LEADER_NOT_AVAILABLE } else { 0 })
+                        .with_partition_index(i as i32)
+                        .with_leader_id(BrokerId(leader))
+                        .with_replica_nodes(ids(&live))
+                        .with_isr_nodes(ids(&live));
+                }
                 let offline: Vec<i32> = p
                     .replicas
                     .iter()

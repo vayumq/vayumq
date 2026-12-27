@@ -156,7 +156,7 @@ fn topic_entry(name: &str, value: &str, overridden: bool, docs: bool) -> Describ
         synonyms.push(synonym(name, value, TOPIC_CONFIG));
     }
     // Topic-only: no broker synonym (ServerTopicConfigSynonyms).
-    let topic_only = name.ends_with(".throttled.replicas") || name == "remote.storage.enable";
+    let topic_only = name.ends_with(".throttled.replicas") || name == "remote.storage.enable" || name == "vayu.storage";
     if let Some((_, default)) = TOPIC_CONFIGS.iter().find(|c| c.0 == name && !topic_only) {
         let (k, v) = broker_default(name, default);
         synonyms.push(synonym(&k, &v, DEFAULT_CONFIG));
@@ -250,7 +250,9 @@ pub async fn describe_configs(b: &Broker, mut r: DescribeConfigsRequest, _v: i16
                         TOPIC_CONFIGS
                             .iter()
                             .filter(|(k, _)| {
-                                !k.ends_with(".replication.throttled.replicas") && *k != "remote.storage.enable"
+                                !k.ends_with(".replication.throttled.replicas")
+                                    && *k != "remote.storage.enable"
+                                    && *k != "vayu.storage"
                             }) // topic-only
                             .map(|(k, v)| broker_default(k, v))
                             .map(|(k, v)| entry(&k, &v, DEFAULT_CONFIG, true, docs)),

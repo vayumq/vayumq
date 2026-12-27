@@ -478,7 +478,12 @@ fn cluster_replication(meta: &Meta, node: i32, controller: bool) -> Replication 
         ..Default::default()
     };
     for (name, t) in &meta.topics {
-        r.topic(name, t.parts.iter().map(|p| (p.leader == node, p.under_replicated(), p.leader == NO_LEADER)));
+        r.topic(
+            name,
+            t.parts
+                .iter()
+                .map(|p| (p.leader == node, p.under_replicated(), p.leader == NO_LEADER && !p.replicas.is_empty())),
+        );
     }
     r
 }

@@ -41,6 +41,7 @@ use crate::auth::Users;
 use crate::auth::acl::{Acl, Filter};
 use crate::auth::scram::{Credential, Mechanism};
 use crate::data::remote::{RemoteLog, RemoteOp};
+use crate::data::s3::{S3Op, S3State};
 
 pub const NO_LEADER: i32 = -1;
 /// The newest metadata level this binary reads and writes. Level 1: partition reassignment,
@@ -56,14 +57,18 @@ pub const NO_LEADER: i32 = -1;
 /// command needs it (their records live in `__consumer_offsets`), but a 0.7 coordinator skips those
 /// records, so brokers offer the streams APIs only once every node serves them (Kafka gates them on
 /// the `streams.version` feature the same way). Level 11: tiered storage, the topic configs in
-/// `LEVEL_11_CONFIGS` and remote segment lists (`Cmd::RemoteLog`).
-pub const LEVEL: u32 = 11;
+/// `LEVEL_11_CONFIGS` and remote segment lists (`Cmd::RemoteLog`). Level 12: S3 topics
+/// (`vayu.storage=s3`, `Cmd::S3` and `Meta::s3`).
+pub const LEVEL: u32 = 12;
 const OPERATIONS_LEVEL: u32 = 6;
 const RECOVER_LEVEL: u32 = 7;
 const LEVEL_8: u32 = 8;
 pub(super) const LEVEL_9: u32 = 9;
 const STREAMS_LEVEL: u32 = 10;
 const LEVEL_11: u32 = 11;
+const LEVEL_12: u32 = 12;
+/// Topic configs from level 12 (S3 topics): a 0.8 node's `validate_config` refuses them.
+const LEVEL_12_CONFIGS: &[&str] = &["vayu.storage"];
 /// Topic configs from level 11 (tiered storage): a 0.7 node's `validate_config` refuses them.
 const LEVEL_11_CONFIGS: &[&str] = &["remote.storage.enable", "local.retention.ms", "local.retention.bytes"];
 /// Topic configs from level 8: a 0.5 node's `validate_config` refuses them.
@@ -161,6 +166,14 @@ pub struct Meta {
     /// ISR transitions applied to the metadata image, carried across controller failover.
     #[serde(default, skip_serializing_if = "IsrChanges::is_empty")]
     pub isr_changes: IsrChanges,
+    /// Level 12: the index of every S3 topic (data/s3.rs). Behind an Arc so copies of the
+    /// metadata (reconcile, metrics) share it.
+    #[serde(default, skip_serializing_if = "is_empty_s3")]
+    pub s3: std::sync::Arc<S3State>,
+}
+
+fn is_empty_s3(s: &std::sync::Arc<S3State>) -> bool {
+    s.is_empty()
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -241,6 +254,12 @@ pub struct Part {
     /// `__remote_log_metadata` topic). Only the leader changes them (`Cmd::RemoteLog`).
     #[serde(default, skip_serializing_if = "RemoteLog::is_empty")]
     pub remote: RemoteLog,
+}
+
+/// A partition of an S3 topic: no replicas and no leader; Metadata names a live broker
+/// (`Meta::s3_broker`).
+fn s3_part() -> Part {
+    Part { leader: NO_LEADER, ..Default::default() }
 }
 
 impl Part {
@@ -422,6 +441,11 @@ pub enum Cmd {
         leader_epoch: i32,
         op: RemoteOp,
     },
+    /// Level 12: a change to the S3 topics' index (data/s3.rs): a broker's upload committed,
+    /// small entries merged, retention, orphan sweeps and deleted objects.
+    S3 {
+        op: S3Op,
+    },
 }
 
 impl Cmd {
@@ -430,6 +454,12 @@ impl Cmd {
     pub fn level(&self) -> u32 {
         match self {
             Cmd::Recover { .. } => RECOVER_LEVEL,
+            Cmd::S3 { .. } => LEVEL_12,
+            Cmd::CreateTopic { configs, .. } | Cmd::SetConfigs { configs, .. }
+                if configs.keys().any(|k| LEVEL_12_CONFIGS.contains(&k.as_str())) =>
+            {
+                LEVEL_12
+            }
             Cmd::RemoteLog { .. } => LEVEL_11,
             Cmd::CreateTopic { configs, .. } | Cmd::SetConfigs { configs, .. }
                 if configs.keys().any(|k| LEVEL_11_CONFIGS.contains(&k.as_str())) =>
@@ -497,6 +527,25 @@ impl Meta {
     /// Unfenced brokers, by id.
     pub fn live(&self) -> Vec<i32> {
         self.brokers.iter().filter(|(_, b)| !b.fenced).map(|(id, _)| *id).collect()
+    }
+
+    /// The broker Metadata names as the leader of partition `p` of the S3 topic `name`: any
+    /// broker serves it, so a live one that is not being removed, spread by partition, in `rack`
+    /// when one is there. With no rack, also the broker that runs the partition's upkeep.
+    pub fn s3_broker(&self, name: &str, p: i32, rack: Option<&str>) -> i32 {
+        let live: Vec<i32> = self.eligible().into_iter().filter(|b| !self.drains.contains_key(b)).collect();
+        let near: Vec<i32> = live.iter().copied().filter(|b| rack.is_some() && self.rack(*b) == rack).collect();
+        let pool = if near.is_empty() { live } else { near };
+        let at = (crc32c::crc32c(name.as_bytes()) as usize).wrapping_add(p as usize);
+        pool.get(at % pool.len().max(1)).copied().unwrap_or(NO_LEADER)
+    }
+
+    /// What Metadata and DescribeTopicPartitions show for partition `p` of `name` if it is in an
+    /// S3 topic: a leader (`s3_broker`) and every live broker as replica and in the ISR, so
+    /// clients may be sent to any of them (KIP-392 preferred read replica). Leader epoch 0.
+    pub fn s3_view(&self, name: &str, p: i32, rack: Option<&str>) -> Option<(i32, Vec<i32>)> {
+        let t = self.topics.get(name).filter(|t| crate::data::s3_topic(&t.configs))?;
+        (p >= 0 && (p as usize) < t.parts.len()).then(|| (self.s3_broker(name, p, rack), self.live()))
     }
 
     /// Placement and election candidates. A maintenance follower is still live for ISR updates.
@@ -682,6 +731,11 @@ impl Meta {
                 }
                 check_schedule_configs(name, &configs)?;
                 let parts = match assignment.is_empty() {
+                    // S3 topics have no replicas: any broker serves them (data/s3.rs).
+                    _ if crate::data::s3_topic(&configs) => {
+                        std::sync::Arc::make_mut(&mut self.s3).grow(*id, *partitions as usize);
+                        vec![s3_part(); *partitions as usize]
+                    }
                     true => self.place(name, 0, *partitions, *replication_factor)?,
                     false => self.assign(0, assignment, None)?,
                 };
@@ -696,6 +750,9 @@ impl Meta {
                     return err(UNKNOWN_TOPIC_OR_PARTITION, format!("unknown topic {name}"));
                 };
                 self.deleted.insert(t.id);
+                if self.s3.logs.contains_key(&t.id) {
+                    std::sync::Arc::make_mut(&mut self.s3).drop_topic(t.id);
+                }
                 Ok(())
             }
             Cmd::AddPartitions { name, total, assignment } => {
@@ -705,6 +762,13 @@ impl Meta {
                 let have = t.parts.len() as i32;
                 if *total <= have {
                     return err(INVALID_PARTITIONS, not_an_increase(name, have, *total));
+                }
+                if crate::data::s3_topic(&t.configs) {
+                    let id = t.id;
+                    std::sync::Arc::make_mut(&mut self.s3).grow(id, *total as usize);
+                    let t = self.topics.get_mut(name).expect("invariant: looked up above");
+                    t.parts.resize(*total as usize, s3_part());
+                    return Ok(());
                 }
                 // The original replica count while partition 0 is being moved (Kafka: replicas.length).
                 let rf = t.parts[0].original().len() as i32;
@@ -749,6 +813,7 @@ impl Meta {
                 }
                 p.remote.apply(op).map_err(|e| (INVALID_REQUEST, e))
             }
+            Cmd::S3 { op } => std::sync::Arc::make_mut(&mut self.s3).apply(op),
             Cmd::AlterIsr { topic, partition, leader, leader_epoch, epoch, isr } => {
                 let min_isr = self.min_isr(topic);
                 let fenced: BTreeSet<i32> = self.brokers.iter().filter(|(_, b)| b.fenced).map(|(id, _)| *id).collect();
@@ -1049,10 +1114,14 @@ impl Meta {
         topic: &str,
         partition: i32,
     ) -> Result<&'a mut Part, (i16, String)> {
-        topics
+        let p = topics
             .get_mut(topic)
             .and_then(|t| t.parts.get_mut(usize::try_from(partition).ok()?))
-            .ok_or_else(|| (UNKNOWN_TOPIC_OR_PARTITION, format!("Unable to find partition {topic}:{partition}.")))
+            .ok_or_else(|| (UNKNOWN_TOPIC_OR_PARTITION, format!("Unable to find partition {topic}:{partition}.")))?;
+        if p.replicas.is_empty() {
+            return Err((INVALID_REQUEST, format!("{topic}-{partition} is in an S3 topic, which has no replicas")));
+        }
+        Ok(p)
     }
 
     /// Runs `change` on every partition, then settles each one that `change` or the brokers'
@@ -1135,6 +1204,17 @@ impl Meta {
     /// validate_only answers as well as on propose.
     pub fn check_topic_configs<'a>(&self, names: impl IntoIterator<Item = &'a String>) -> Reply {
         let names: Vec<&String> = names.into_iter().collect();
+        if let Some(k) = names.iter().find(|k| LEVEL_12_CONFIGS.contains(&k.as_str()))
+            && self.version < LEVEL_12
+        {
+            return err(
+                INVALID_CONFIG,
+                format!(
+                    "{k} needs every node on a release with S3 topics; finalize the upgrade first (metadata level {LEVEL_12}, the cluster is at {})",
+                    self.version
+                ),
+            );
+        }
         if let Some(k) = names.iter().find(|k| LEVEL_11_CONFIGS.contains(&k.as_str()))
             && self.version < LEVEL_11
         {
@@ -1304,6 +1384,10 @@ fn settle(
     min_isr: Option<usize>,
     unclean: Option<i32>,
 ) {
+    // An S3 topic's partition: no replicas, no leader (data/s3.rs).
+    if p.replicas.is_empty() {
+        return;
+    }
     if p.reassigning()
         && let Some((replicas, isr)) = completed(p)
     {
@@ -2050,6 +2134,51 @@ mod tests {
         let before = m.clone();
         m.apply(&Cmd::Fence { node: 99 }).unwrap();
         assert_eq!(m, before);
+    }
+
+    /// S3 topics: level 12; no replicas or leader, so elections, reassignments and fencing leave
+    /// them alone; Metadata names a live broker; partitions and deletion follow the index.
+    #[test]
+    fn s3_topics_have_no_replicas_and_keep_their_index() {
+        use crate::data::s3::{Append, ObjId, S3Op};
+        let mut m = cluster(3);
+        let configs = BTreeMap::from([("vayu.storage".to_string(), "s3".to_string())]);
+        let id = Uuid::new_v4();
+        let cmd = Cmd::CreateTopic {
+            name: "s".into(),
+            id,
+            partitions: 2,
+            replication_factor: 3,
+            configs: configs.clone(),
+            assignment: vec![],
+        };
+        m.version = LEVEL_11;
+        assert_eq!(cmd.level(), LEVEL_12);
+        assert_eq!(m.apply(&cmd).unwrap_err().0, INVALID_CONFIG);
+        m.version = LEVEL;
+        m.apply(&cmd).unwrap();
+        assert!(m.topics["s"].parts.iter().all(|p| p.replicas.is_empty() && p.leader == NO_LEADER));
+        assert_eq!(m.s3.logs[&id].len(), 2);
+        let (leader, live) = m.s3_view("s", 1, None).unwrap();
+        assert!(live.contains(&leader) && live.len() == 3);
+        assert!(m.s3_view("s", 2, None).is_none());
+        let elect = Cmd::Elect { topic: "s".into(), partition: 0, election: Election::Preferred };
+        assert_eq!(m.apply(&elect).unwrap_err().0, INVALID_REQUEST);
+        m.apply(&Cmd::Fence { node: leader }).unwrap();
+        assert_ne!(m.s3_view("s", 1, None).unwrap().0, leader);
+        m.apply(&Cmd::AddPartitions { name: "s".into(), total: 3, assignment: vec![] }).unwrap();
+        assert_eq!((m.topics["s"].parts.len(), m.s3.logs[&id].len()), (3, 3));
+        let obj = ObjId(1, Uuid::new_v4());
+        let append =
+            Append { topic: id, partition: 2, pos: 0, pid: -1, epoch: -1, max_ts: 0, batches: vec![(10, -1, 1)] };
+        m.apply(&Cmd::S3 { op: S3Op::Commit { node: 1, obj, ts: 1, appends: vec![append] } }).unwrap();
+        assert_eq!(m.s3.acks[&1].1, vec![(0, 0)]);
+        // A copy shares the index until one of them changes it.
+        let copy = m.clone();
+        assert!(std::sync::Arc::ptr_eq(&copy.s3, &m.s3));
+        m.apply(&Cmd::DeleteTopic { name: "s".into() }).unwrap();
+        assert!(m.s3.logs.is_empty() && m.s3.dead.contains_key(&obj));
+        assert_eq!(copy.s3.objects[&obj], 10);
     }
 
     /// Tiered storage: remote segment changes need level 11 and the current leader and epoch;
