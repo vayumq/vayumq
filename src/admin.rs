@@ -190,7 +190,27 @@ pub async fn describe_configs(b: &Broker, mut r: DescribeConfigsRequest, _v: i16
                             .with_error_code(UNKNOWN_TOPIC_OR_PARTITION)
                             .with_error_message(Some(s(format!("unknown topic {name}"))));
                     }
-                    Some(cs) => cs.iter().map(|(k, v, default)| topic_entry(k, v, !*default, docs)).collect(),
+                    Some(cs) => {
+                        // Unset min.insync.replicas of a replicated topic: the cluster default
+                        // (default_min_isr), reported like a broker setting, not an override.
+                        let rf = b.cluster.as_ref().and_then(|c| {
+                            c.meta().topics.get(&name).and_then(|t| t.parts.first()).map(|p| p.replicas.len())
+                        });
+                        let min_isr = crate::data::default_min_isr(rf.unwrap_or(1));
+                        cs.iter()
+                            .map(|(k, v, default)| match k.as_str() {
+                                "min.insync.replicas" if *default && min_isr > 1 => {
+                                    let v = min_isr.to_string();
+                                    entry(k, &v, STATIC_BROKER_CONFIG, false, docs).with_synonyms(vec![synonym(
+                                        k,
+                                        &v,
+                                        STATIC_BROKER_CONFIG,
+                                    )])
+                                }
+                                _ => topic_entry(k, v, !*default, docs),
+                            })
+                            .collect()
+                    }
                 },
                 BROKER
                     if !name.is_empty()

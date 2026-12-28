@@ -95,6 +95,11 @@ pub(super) struct Repl {
 }
 
 impl Repl {
+    /// The partition's min.insync.replicas: the topic's, else `default_min_isr` of its replicas.
+    pub(super) fn min_isr(&self, cfg: &LogConfig) -> usize {
+        cfg.min_isr.unwrap_or_else(|| default_min_isr(self.replicas.len()))
+    }
+
     /// Leader: a replica outside the ISR that is caught up and still fetching (isFollowerInSync:
     /// at the high watermark as of its fetch and past the start of this leader's epoch; isCaughtUp:
     /// not lagging, so a member just shrunk out for lag neither holds the high watermark nor
@@ -184,7 +189,7 @@ impl Log {
         let old = self.hw;
         match &self.repl {
             None => self.hw = self.hw.max(self.durable),
-            Some(r) if r.role == Role::Leader && r.isr.len() >= self.cfg.min_isr => {
+            Some(r) if r.role == Role::Leader && r.isr.len() >= r.min_isr(&self.cfg) => {
                 // Partition.maybeIncrementLeaderHW: every member of the maximal ISR (committed
                 // ISR plus a change in flight; a shrink keeps the old members until it commits)
                 // and every replica about to join (shouldWaitForReplicaToJoinIsr).
@@ -421,7 +426,7 @@ impl Partition {
                     None => return 0,
                     Some(r) if r.role != Role::Leader || r.leader_epoch != epoch => return NOT_LEADER_OR_FOLLOWER,
                     Some(r) if log.hw >= target => {
-                        return if r.isr.len() < log.cfg.min_isr { NOT_ENOUGH_REPLICAS_AFTER_APPEND } else { 0 };
+                        return if r.isr.len() < r.min_isr(&log.cfg) { NOT_ENOUGH_REPLICAS_AFTER_APPEND } else { 0 };
                     }
                     Some(_) => {}
                 }

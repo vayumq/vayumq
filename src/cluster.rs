@@ -600,8 +600,8 @@ impl Cluster {
         Ok(())
     }
 
-    /// Creates a topic through the controller. `rf` -1 = the cluster default; RF >= 2 topics get
-    /// min.insync.replicas=2 unless set, so acks=all survives one lost replica, never two.
+    /// Creates a topic through the controller. `rf` -1 = the cluster default. Unless set, RF >= 2
+    /// topics run with min.insync.replicas=2 (`data::default_min_isr`), not stored as an override.
     pub async fn create_topic(&self, name: &str, partitions: i32, rf: i32, configs: BTreeMap<String, String>) -> Reply {
         self.create_topic_with(name, partitions, rf, configs, vec![]).await
     }
@@ -613,7 +613,7 @@ impl Cluster {
         name: &str,
         partitions: i32,
         rf: i32,
-        mut configs: BTreeMap<String, String>,
+        configs: BTreeMap<String, String>,
         assignment: Vec<Vec<i32>>,
     ) -> Reply {
         let rf = match assignment.first() {
@@ -621,9 +621,6 @@ impl Cluster {
             None if rf < 0 => self.default_rf.min(self.meta.lock().unwrap().eligible().len().max(1) as i32),
             None => rf,
         };
-        if rf >= 2 {
-            configs.entry("min.insync.replicas".into()).or_insert_with(|| "2".into());
-        }
         let r = self
             .propose(Cmd::CreateTopic {
                 name: name.into(),
@@ -2884,7 +2881,7 @@ pub(crate) mod tests {
             let t = &m.topics[name];
             assert_eq!(t.parts.len() as i32, n);
             assert_eq!(t.parts[0].replicas.len(), 3);
-            assert_eq!(t.configs["min.insync.replicas"], "2");
+            assert!(!t.configs.contains_key("min.insync.replicas")); // a default (default_min_isr), not an override
             assert_eq!(t.configs["retention.ms"], "-1");
             let r = find(kind).await;
             assert_eq!((r.error_code, r.node_id.0), (0, t.parts[0].leader));

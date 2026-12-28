@@ -2825,7 +2825,8 @@ mod tests {
         let (mut b, dir) = test_broker("audit-leader");
         Arc::get_mut(&mut b).unwrap().store.audit_topic = true;
         b.store.enter_cluster_mode(0).unwrap();
-        b.store.create_topic(TOPIC, 1).unwrap();
+        // ISR of 1 of 2 replicas; unset, min.insync.replicas would be 2 (default_min_isr).
+        b.store.create_topic_with_configs(TOPIC, 1, &[("min.insync.replicas".into(), "1".into())]).unwrap();
         let event = br#"{"action":"create_topic","resource":"orders"}"#;
         let set_role = |role, epoch| {
             let st = data::ReplicaState {

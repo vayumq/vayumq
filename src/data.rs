@@ -96,7 +96,7 @@ pub fn colliding_name<'a>(existing: impl Iterator<Item = &'a String>, name: &str
 
 pub use config::{
     CLEANUP_POLICY_DOC, KAFKA_TOPIC_CONFIGS, MAX_PARTITIONS_PER_REQUEST, TOPIC_CONFIGS, check_new_topic_configs,
-    config_note, unsupported_config, validate_config, validate_topic_name,
+    config_note, default_min_isr, unsupported_config, validate_config, validate_topic_name,
 };
 
 const OFFSET_OUT_OF_RANGE: i16 = 1;

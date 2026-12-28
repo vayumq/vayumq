@@ -656,9 +656,13 @@ Kafka's model, pull-based:
   append (`NOT_ENOUGH_REPLICAS`) or after it (`NOT_ENOUGH_REPLICAS_AFTER_APPEND`). If leadership
   moves while waiting the produce fails with `NOT_LEADER_OR_FOLLOWER` (never acked from a log
   that may be truncated). **acks=1** is acked once the leader has fsynced.
-- **min.insync.replicas** is now a topic config (default 1, as Kafka). A cluster creates every
-  topic with replication factor >= 2 with `min.insync.replicas=2` unless the request sets it, so by
-  default acks=all survives one lost replica and refuses writes when two are lost.
+- **min.insync.replicas** is a topic config. A topic that does not set it uses 2 once it has two
+  or more replicas, else 1 (Kafka's default), so by default acks=all survives one lost replica and
+  refuses writes when two are lost. The 2 is a cluster default, like Kafka's broker-level
+  `min.insync.replicas`, not a topic override: DescribeConfigs reports it as
+  `STATIC_BROKER_CONFIG`, and AlterConfigs that replaces a topic's overrides (Terraform) keeps it.
+  Topics created by earlier releases carry `min.insync.replicas=2` as an override; deleting that
+  override leaves the same value.
 - **ISR changes** come from the leader (`AlterIsr`, Kafka's AlterPartition), guarded by leader
   epoch and partition epoch: a follower that has not caught up to the leader's log end for
   `REPLICA_LAG_MAX` = 10 s leaves (`getOutOfSyncReplicas`); one whose fetch offset reaches the high

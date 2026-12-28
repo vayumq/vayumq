@@ -2206,6 +2206,24 @@ mod replication {
         assert_eq!(l.check_leader(-1), Err(NOT_LEADER_OR_FOLLOWER));
     }
 
+    /// A topic that does not set min.insync.replicas runs with 2 once it has 2 or more replicas
+    /// (default_min_isr), without an override that AlterConfigs replacing the topic's overrides
+    /// (Terraform) would drop, or that a declarative tool would see as drift.
+    #[tokio::test]
+    async fn unset_min_isr_is_two_once_replicated() {
+        let mut cfg = LogConfig::new(&BTreeMap::new());
+        assert_eq!(cfg.min_isr, None);
+        cfg.producer_expiration_ms = i64::MAX;
+        let l = Arc::new(Partition::open(&tmpdir("repl-minisr-default"), cfg).unwrap());
+        l.set_state(1, &st(Role::Leader, 0, 1, &[1]), None).unwrap();
+        assert_eq!(l.append_as_leader(&batch(-1, -1, -1, 1, 100), true, None).unwrap_err(), NOT_ENOUGH_REPLICAS);
+        l.set_state(1, &st(Role::Leader, 0, 2, &[1, 2]), None).unwrap();
+        assert!(l.append_as_leader(&batch(-1, -1, -1, 1, 100), true, None).is_ok());
+        let one = ReplicaState { replicas: vec![1], ..st(Role::Leader, 0, 3, &[1]) };
+        l.set_state(1, &one, None).unwrap();
+        assert!(l.append_as_leader(&batch(-1, -1, -1, 1, 100), true, None).is_ok(), "RF=1: 1");
+    }
+
     /// PartitionTest.testShrinkIsr* / testIsrExpansion: a follower that has not caught up for
     /// replica.lag.time.max.ms leaves the ISR; one that reaches the high watermark (and this
     /// epoch's start) joins again; one change in flight at a time.

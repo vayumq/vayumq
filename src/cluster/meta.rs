@@ -1280,11 +1280,12 @@ impl Meta {
     }
 }
 
-/// ReplicationControlManager.getTopicEffectiveMinIsr: min.insync.replicas (default 1) capped by
-/// the replication factor, when eligible leader replicas are on; None when off.
+/// ReplicationControlManager.getTopicEffectiveMinIsr: min.insync.replicas (default
+/// `default_min_isr`) capped by the replication factor, when eligible leader replicas are on; None
+/// when off.
 fn min_isr(t: &Topic, elr: bool) -> Option<usize> {
     let rf = t.parts.first().map_or(1, |p| p.replicas.len());
-    let min = t.configs.get(MIN_ISR).and_then(|v| v.parse().ok()).unwrap_or(1);
+    let min = t.configs.get(MIN_ISR).and_then(|v| v.parse().ok()).unwrap_or(crate::data::default_min_isr(rf));
     elr.then_some(min.min(rf))
 }
 
@@ -1833,7 +1834,7 @@ mod tests {
             id: Uuid::new_v4(),
             partitions: 0,
             replication_factor: 0,
-            configs: Default::default(),
+            configs: BTreeMap::from([(MIN_ISR.into(), "1".into())]), // unset: 2 (default_min_isr)
             assignment: vec![vec![1, 2]],
         })
         .unwrap();
@@ -2367,6 +2368,7 @@ mod tests {
     fn preferred_and_unclean_elections() {
         let mut m = upgraded(3);
         on_123(&mut m);
+        m.topics.get_mut("t").unwrap().configs.insert(MIN_ISR.into(), "1".into()); // unset: 2
         assert_eq!(code(m.apply(&elect("t", Election::Preferred))), ELECTION_NOT_NEEDED);
         m.apply(&Cmd::Fence { node: 1 }).unwrap();
         assert_eq!(part(&m, "t", 0).leader, 2);

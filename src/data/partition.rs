@@ -106,7 +106,7 @@ impl Log {
         match &self.repl {
             None => Ok(None),
             Some(r) if r.role != Role::Leader => Err(NOT_LEADER_OR_FOLLOWER),
-            Some(r) if acks_all && r.isr.len() < self.cfg.min_isr => Err(NOT_ENOUGH_REPLICAS),
+            Some(r) if acks_all && r.isr.len() < r.min_isr(&self.cfg) => Err(NOT_ENOUGH_REPLICAS),
             Some(r) => Ok(Some(r.leader_epoch)),
         }
     }

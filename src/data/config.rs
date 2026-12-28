@@ -36,7 +36,7 @@ pub const TOPIC_CONFIGS: &[(&str, &str)] = &[
     ("message.timestamp.type", "CreateTime"),
     ("min.cleanable.dirty.ratio", "0.5"),
     ("min.compaction.lag.ms", "0"),
-    // acks=all needs this many in-sync replicas (a cluster creates replicated topics with 2).
+    // acks=all needs this many in-sync replicas; unset, `default_min_isr` (2 once replicated).
     ("min.insync.replicas", "1"),
     // Copy closed segments to the remote store (`--remote-storage-bucket`), KIP-405.
     ("remote.storage.enable", "false"),
@@ -50,6 +50,15 @@ pub const TOPIC_CONFIGS: &[(&str, &str)] = &[
 pub const CLEANUP_POLICY_DOC: &str = "The retention policy for old log segments: \"delete\" (the default) discards \
     segments past their retention time or size, \"compact\" keeps the latest value for each key (log compaction), \
     \"compact,delete\" does both. An empty list keeps segments forever.";
+
+/// min.insync.replicas of a topic that does not set it: 2 once it has 2 or more replicas, so
+/// acks=all survives one lost replica, never two; else Kafka's 1. A cluster default, like Kafka's
+/// broker-level min.insync.replicas, not a topic override: AlterConfigs that replaces a topic's
+/// overrides (Terraform, kafka-configs.sh) keeps it, and DescribeConfigs shows no override the
+/// user did not set.
+pub fn default_min_isr(replicas: usize) -> usize {
+    if replicas >= 2 { 2 } else { 1 }
+}
 
 /// Validates one topic config like Kafka's LogConfig. `Err` is the reason, for INVALID_CONFIG.
 pub fn validate_config(name: &str, value: &str) -> Result<(), String> {
@@ -295,8 +304,9 @@ pub(super) struct LogConfig {
     pub(super) log_append_time: bool,
     pub(super) ts_before_ms: i64,
     pub(super) ts_after_ms: i64,
-    /// min.insync.replicas: acks=all and the high watermark need an ISR at least this big.
-    pub(super) min_isr: usize,
+    /// min.insync.replicas as set: acks=all and the high watermark need an ISR at least this big.
+    /// None: `default_min_isr` of the partition's replicas.
+    pub(super) min_isr: Option<usize>,
     /// flush.messages: 1 fsyncs before every ack; above 1 acks first and fsyncs after this many
     /// records (or `flush_ms`) in the background.
     pub(super) flush_messages: i64,
@@ -351,7 +361,9 @@ impl LogConfig {
             log_append_time: get("message.timestamp.type").trim() == "LogAppendTime",
             ts_before_ms: num("message.timestamp.before.max.ms"),
             ts_after_ms: num("message.timestamp.after.max.ms"),
-            min_isr: num("min.insync.replicas").clamp(1, 1 << 16) as usize,
+            min_isr: overrides
+                .contains_key("min.insync.replicas")
+                .then(|| num("min.insync.replicas").clamp(1, 1 << 16) as usize),
             flush_messages: num("flush.messages").max(1),
             flush_ms: num("flush.ms"),
             producer_expiration_ms: PRODUCER_ID_EXPIRATION_MS.load(std::sync::atomic::Ordering::Relaxed),

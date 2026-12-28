@@ -12,6 +12,13 @@ All notable changes to VayuMQ are listed here. The format follows
 - `-b` of the client commands takes several addresses with commas between them, like Kafka's
   tools. The first that answers is used.
 
+### Fixed
+
+- Terraform (Mongey/kafka provider) showed `min.insync.replicas` drift on every plan for topics
+  with two or more replicas, and its next apply removed the setting, leaving acks=all at 1. The
+  cluster's default of 2 is now a cluster default instead of a stored topic override, so
+  DescribeConfigs no longer lists it as one and a full AlterConfigs keeps it.
+
 ## [0.8.1] - 2026-12-27
 
 ### Performance
