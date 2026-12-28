@@ -97,7 +97,7 @@ local; on AWS S3 a PUT is typically 50-200 ms p99, more under load):
   load stopped (30 s until entries are merged, then 2 minutes before the old objects are deleted).
 - Requests counted by the three brokers since their last restart, including the 200
   single-record produces: 488 PUTs, 161 GETs,
-  362 DELETEs.
+  362 DELETE requests.
 
 What to expect on real S3: produce p50 about 300-500 ms and p99 up to about 1 s (250 ms linger,
 then the PUT, then a Raft commit), which matches the targets KIP-1163 states. Consumers see a
