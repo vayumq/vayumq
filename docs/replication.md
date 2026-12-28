@@ -659,8 +659,8 @@ Kafka's model, pull-based:
 - **min.insync.replicas** is a topic config. A topic that does not set it uses 2 once it has two
   or more replicas, else 1 (Kafka's default), so by default acks=all survives one lost replica and
   refuses writes when two are lost. The 2 is a cluster default, like Kafka's broker-level
-  `min.insync.replicas`, not a topic override: DescribeConfigs reports it as
-  `STATIC_BROKER_CONFIG`, and AlterConfigs that replaces a topic's overrides (Terraform) keeps it.
+  `min.insync.replicas`, not a topic override: DescribeConfigs reports it as a
+  default (`DEFAULT_CONFIG`), and AlterConfigs that replaces a topic's overrides (Terraform) keeps it.
   Topics created by earlier releases carry `min.insync.replicas=2` as an override; deleting that
   override leaves the same value.
 - **ISR changes** come from the leader (`AlterIsr`, Kafka's AlterPartition), guarded by leader

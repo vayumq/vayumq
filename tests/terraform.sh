@@ -136,7 +136,7 @@ clean_plan() { # dir vars...: plan -detailed-exitcode is 0 (2 = changes, 1 = err
 kafka() { # bootstrap tool args...: one of Kafka's tools as admin; SASL when $PROPS is set
   local b=$1 tool=$2
   shift 2
-  timeout -k 5 120 docker run --rm --network host -v "$WORK:/work" "$KAFKA_IMAGE" "/opt/kafka/bin/$tool" \
+  timeout -k 5 120 docker run -i --rm --network host -v "$WORK:/work" "$KAFKA_IMAGE" "/opt/kafka/bin/$tool" \
     --bootstrap-server "$b" ${PROPS:+--command-config /work/admin.properties} "$@" 2>/dev/null
 }
 leftovers() { # bootstrap: anything Terraform created and did not destroy
@@ -225,8 +225,9 @@ for i in $NODES; do node_start "$i"; done
 for i in $NODES; do wait_port "localhost:$(client_port "$i")" 100 || fail "node $i did not start"; done
 cluster_extra() {
   # The cluster default survives the provider's AlterConfigs, which replaces every override.
-  "$VAYU" topic describe tf-orders -b "localhost:$(client_port 2)" | grep -q 'min.insync.replicas=2' ||
-    fail "cluster: tf-orders lost min.insync.replicas=2 after apply"
+  # Reported as a default (DEFAULT_CONFIG), so only --all shows it.
+  min_isr() { kafka "localhost:$(client_port 2)" kafka-configs.sh --describe --all --entity-type topics --entity-name tf-orders | grep -o ' min.insync.replicas=[0-9]* .*DEFAULT_CONFIG'; }
+  min_isr | grep -q 'min.insync.replicas=2 ' || fail "cluster: tf-orders lost min.insync.replicas=2 (DEFAULT_CONFIG) after apply"
   # Replication factor 3 -> 2, in place (AlterPartitionReassignments).
   STEP="replication factor 2"
   tf "$dir" apply -auto-approve "${v[@]}" -var rf=2 || fail "cluster: apply rf=2, see $WORK/tf.log"
@@ -234,6 +235,18 @@ cluster_extra() {
   "$VAYU" topic describe tf-orders -b "localhost:$(client_port 2)" | grep -q 'ReplicationFactor: 2' ||
     fail "cluster: tf-orders is not at replication factor 2"
   pass "cluster: min.insync.replicas stays 2 after the update; replication factor 3 -> 2 in place"
+  # 2 -> 1: the default follows to 1 and acks=all keeps working.
+  STEP="replication factor 1"
+  tf "$dir" apply -auto-approve "${v[@]}" -var rf=1 || fail "cluster: apply rf=1, see $WORK/tf.log"
+  for _ in $(seq 50); do min_isr | grep -q 'min.insync.replicas=1 ' && break; sleep 0.2; done
+  min_isr | grep -q 'min.insync.replicas=1 ' || fail "cluster: min.insync.replicas did not drop to 1 at replication factor 1"
+  echo hi | kafka "localhost:$(client_port 2)" kafka-console-producer.sh --topic tf-orders --producer-property acks=all \
+    --producer-property delivery.timeout.ms=20000 --producer-property request.timeout.ms=10000 ||
+    fail "cluster: acks=all produce failed at replication factor 1"
+  # The console producer can exit 0 after a failed send: check the record landed.
+  kafka "localhost:$(client_port 2)" kafka-get-offsets.sh --topic tf-orders | awk -F: '{n += $3} END {exit !(n > 0)}' ||
+    fail "cluster: the acks=all record is not in tf-orders at replication factor 1"
+  pass "cluster: replication factor 2 -> 1: min.insync.replicas default 1, acks=all writes work"
 }
 EXTRA=cluster_extra check cluster "localhost:$(client_port 1)" 3
 nodes_kill_all

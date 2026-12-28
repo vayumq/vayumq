@@ -192,7 +192,8 @@ pub async fn describe_configs(b: &Broker, mut r: DescribeConfigsRequest, _v: i16
                     }
                     Some(cs) => {
                         // Unset min.insync.replicas of a replicated topic: the cluster default
-                        // (default_min_isr), reported like a broker setting, not an override.
+                        // (default_min_isr), reported as a default (DEFAULT_CONFIG): nobody set it, so tools must not
+                        // point at a broker setting or a topic override.
                         let rf = b.cluster.as_ref().and_then(|c| {
                             c.meta().topics.get(&name).and_then(|t| t.parts.first()).map(|p| p.original().len())
                         });
@@ -200,12 +201,7 @@ pub async fn describe_configs(b: &Broker, mut r: DescribeConfigsRequest, _v: i16
                         cs.iter()
                             .map(|(k, v, default)| match k.as_str() {
                                 "min.insync.replicas" if *default && min_isr > 1 => {
-                                    let v = min_isr.to_string();
-                                    entry(k, &v, STATIC_BROKER_CONFIG, false, docs).with_synonyms(vec![synonym(
-                                        k,
-                                        &v,
-                                        STATIC_BROKER_CONFIG,
-                                    )])
+                                    entry(k, &min_isr.to_string(), DEFAULT_CONFIG, false, docs)
                                 }
                                 _ => topic_entry(k, v, !*default, docs),
                             })
