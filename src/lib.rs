@@ -495,8 +495,13 @@ async fn announce_ready(addrs: Vec<String>, kafka_port: i32) {
     let (_, b, d, r) = style();
     let g = if b.is_empty() { "" } else { "\x1b[32m" };
     let flag = if kafka_port == 9092 { String::new() } else { format!(" -b localhost:{kafka_port}") };
+    // The binary's own name: `vayu-enterprise` when only the Enterprise package is installed.
+    let me = std::env::args_os()
+        .next()
+        .and_then(|a| std::path::Path::new(&a).file_name().map(|n| n.to_string_lossy().into_owned()))
+        .unwrap_or_else(|| "vayu".into());
     eprintln!(
-        "\n   {g}{b}✓ Successfully started VayuMQ!{r}\n\n   {d}Try it:{r}  echo hi | vayu produce hello{flag}\n            vayu consume hello{flag} --from-beginning\n"
+        "\n   {g}{b}✓ Successfully started VayuMQ!{r}\n\n   {d}Try it:{r}  echo hi | {me} produce hello{flag}\n            {me} consume hello{flag} --from-beginning\n"
     );
 }
 
