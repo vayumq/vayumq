@@ -49,6 +49,7 @@ else
         aarch64 | arm64) arch=aarch64 ;;
         *) die "no prebuilt binary for CPU $(uname -m) yet; build from source instead" ;;
     esac
+    [ "$arch-$os" = x86_64-apple-darwin ] && die "no prebuilt binary for Intel Macs; use Docker (docker run -p 9092:9092 ghcr.io/$REPO) or build from source"
     target=$arch-$os
     if [ -n "${VAYU_DOWNLOAD_URL:-}" ]; then base=$VAYU_DOWNLOAD_URL
     elif [ -n "${VAYU_VERSION:-}" ]; then base=https://github.com/$REPO/releases/download/$VAYU_VERSION

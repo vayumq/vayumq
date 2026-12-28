@@ -1,7 +1,7 @@
 name: Release
 
-# Push a tag like v0.1.0: builds binaries for Linux (x86_64, aarch64) and macOS (Apple silicon,
-# Intel), attaches them to a draft GitHub release, and pushes a multi-arch image to
+# Push a tag like v0.1.0: builds binaries for Linux (x86_64, aarch64) and macOS (Apple silicon;
+# Intel Macs use the Docker image), attaches them to a draft GitHub release, and pushes a multi-arch image to
 # ghcr.io/<owner>/vayumq. Asset names carry no version, so install.sh can always fetch
 # releases/latest/download/vayu-<target>.tar.gz once the draft is published.
 # Every archive and the image get a signed build-provenance attestation (SLSA) and an SBOM:
@@ -31,8 +31,6 @@ jobs:
           - target: aarch64-unknown-linux-gnu
             runner: ubuntu-22.04-arm
           - target: aarch64-apple-darwin
-            runner: macos-latest
-          - target: x86_64-apple-darwin
             runner: macos-latest
     runs-on: ${{ matrix.runner }}
     steps:

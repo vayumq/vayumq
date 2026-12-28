@@ -32,6 +32,8 @@ All notable changes to VayuMQ are listed here. The format follows
 ### Changed
 
 - The documentation moved to https://docs.vayumq.com. Old links redirect.
+- No prebuilt binary for Intel Macs any more: use the Docker image there. Apple silicon Macs and
+  Linux (x86_64, aarch64) keep their binaries.
 
 ## [0.8.1] - 2026-12-27
 
