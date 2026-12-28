@@ -6,6 +6,8 @@ All notable changes to VayuMQ are listed here. The format follows
 
 ## [Unreleased]
 
+## [0.9.0] - 2026-12-28
+
 ### Added
 
 - The admin port's `/v1/overview` says whether auto-repair is on (`auto_repair_after_secs`).
@@ -24,6 +26,12 @@ All notable changes to VayuMQ are listed here. The format follows
   with two or more replicas, and its next apply removed the setting, leaving acks=all at 1. The
   cluster's default of 2 is now a cluster default instead of a stored topic override, so
   DescribeConfigs no longer lists it as one and a full AlterConfigs keeps it.
+- The automatic `min.insync.replicas` counts only the copies already in place, so moving a
+  partition or adding a copy no longer refuses acks=all produces while the new copy catches up.
+
+### Changed
+
+- The documentation moved to https://docs.vayumq.com. Old links redirect.
 
 ## [0.8.1] - 2026-12-27
 
@@ -749,7 +757,8 @@ First public release.
   directory per broker; rebalancing counts partitions, not load. Do not run critical production workloads on it yet.
 - Share groups have no scheduled (delayed) delivery yet.
 
-[Unreleased]: https://github.com/vayumq/vayumq/compare/v0.8.1...HEAD
+[Unreleased]: https://github.com/vayumq/vayumq/compare/v0.9.0...HEAD
+[0.9.0]: https://github.com/vayumq/vayumq/compare/v0.8.1...v0.9.0
 [0.8.1]: https://github.com/vayumq/vayumq/compare/v0.8.0...v0.8.1
 [0.8.0]: https://github.com/vayumq/vayumq/compare/v0.7.0...v0.8.0
 [0.7.0]: https://github.com/vayumq/vayumq/compare/v0.6.0...v0.7.0

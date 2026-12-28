@@ -25,6 +25,8 @@ RUN cargo build --release --locked && mkdir /data
 # glibc + libgcc only, runs as uid 65532, no shell.
 FROM gcr.io/distroless/cc-debian13:nonroot
 LABEL org.opencontainers.image.vendor="VayuMQ" \
+      org.opencontainers.image.url="https://vayumq.com" \
+      org.opencontainers.image.documentation="https://docs.vayumq.com" \
       org.opencontainers.image.source="https://github.com/vayumq/vayumq" \
       org.opencontainers.image.description="VayuMQ: Kafka-compatible streaming in one Rust binary" \
       org.opencontainers.image.licenses="AGPL-3.0-only"

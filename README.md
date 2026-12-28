@@ -25,7 +25,7 @@ Or with Docker:
 docker run -d -p 9092:9092 -v vayu-data:/data ghcr.io/vayumq/vayumq
 ```
 
-Kubernetes: [vayumq/helm-charts](https://github.com/vayumq/helm-charts).
+Kubernetes: run the image with a persistent volume for `/data`, one pod per node.
 
 ## Get started
 
@@ -50,7 +50,7 @@ To run a cluster, see the [cluster guide](https://docs.vayumq.com/guides/cluster
 - TLS, SASL (PLAIN, SCRAM, OAUTHBEARER; GSSAPI in the Kerberos builds), audit log
 - Prometheus metrics and a Grafana dashboard
 
-Related projects: [VayuMQ Console](https://github.com/vayumq/console) and [VayuMQ Connect](https://github.com/vayumq/connect) (Postgres CDC).
+Related projects in early access: VayuMQ Console and VayuMQ Connect (Postgres CDC).
 
 ## Testing
 
@@ -59,7 +59,7 @@ acknowledged record may be lost. Results and how to run the tests: [docs/testing
 
 ## Status
 
-0.8.1 is ready for production pilots. What is not supported yet:
+0.9.0 is ready for production pilots. What is not supported yet:
 [docs/replication.md](docs/replication.md#not-done-yet-honest-list).
 
 ## Community

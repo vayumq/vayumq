@@ -1,7 +1,7 @@
 # CDC moved to VayuMQ Connect
 
 Since 0.6 the broker no longer runs Postgres CDC. `vayu cdc` is gone; use
-[VayuMQ Connect](https://github.com/vayumq/connect) (`vayu-connect`) instead. It works with any
+VayuMQ Connect (early access) (`vayu-connect`) instead. It works with any
 Apache Kafka®-compatible cluster and writes the same events, keys, headers and topic names.
 
 ## Moving from `vayu cdc`
