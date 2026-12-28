@@ -1285,7 +1285,9 @@ impl Meta {
 /// when off.
 fn min_isr(t: &Topic, elr: bool) -> Option<usize> {
     let rf = t.parts.first().map_or(1, |p| p.replicas.len());
-    let min = t.configs.get(MIN_ISR).and_then(|v| v.parse().ok()).unwrap_or(crate::data::default_min_isr(rf));
+    // The default follows the replicas in place (not those being added), like the data path.
+    let settled = t.parts.first().map_or(1, |p| p.original().len());
+    let min = t.configs.get(MIN_ISR).and_then(|v| v.parse().ok()).unwrap_or(crate::data::default_min_isr(settled));
     elr.then_some(min.min(rf))
 }
 

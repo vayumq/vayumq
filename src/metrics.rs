@@ -974,6 +974,7 @@ mod tests {
         };
         b.store.create_topic_with_id(OFFSETS_TOPIC, offsets.id, 2, &[]).unwrap();
         let state = data::ReplicaState {
+            adding: 0,
             role: data::Role::Leader,
             leader_epoch: 0,
             partition_epoch: 0,

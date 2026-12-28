@@ -2830,6 +2830,7 @@ mod tests {
         let event = br#"{"action":"create_topic","resource":"orders"}"#;
         let set_role = |role, epoch| {
             let st = data::ReplicaState {
+                adding: 0,
                 role,
                 leader_epoch: epoch,
                 partition_epoch: epoch,

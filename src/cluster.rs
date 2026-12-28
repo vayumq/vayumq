@@ -2261,6 +2261,7 @@ fn reconcile_topic(
                 partition_epoch: p.epoch,
                 replicas: p.replicas.clone(),
                 isr: p.isr.clone(),
+                adding: p.adding.len(),
             };
             // Remote segments before the role: a new leader's tiering pass then sees every
             // segment committed before its election (remote.rs).
@@ -2927,6 +2928,7 @@ pub(crate) mod tests {
         let topic =
             b.store.create_topic_with_configs(OFFSETS_TOPIC, 1, &[("min.insync.replicas".into(), "2".into())]).unwrap();
         let mut state = ReplicaState {
+            adding: 0,
             role: Role::Follower(3),
             leader_epoch: 0,
             partition_epoch: 0,
@@ -3016,8 +3018,14 @@ pub(crate) mod tests {
         let dir = std::env::temp_dir().join(format!("vayu-compact-{}", Uuid::new_v4()));
         let b = Arc::new(broker(&dir));
         b.store.create_topic_with_configs(OFFSETS_TOPIC, 1, &[("retention.ms".into(), "-1".into())]).unwrap();
-        let state =
-            ReplicaState { role: Role::Leader, leader_epoch: 3, partition_epoch: 3, replicas: vec![2], isr: vec![2] };
+        let state = ReplicaState {
+            adding: 0,
+            role: Role::Leader,
+            leader_epoch: 3,
+            partition_epoch: 3,
+            replicas: vec![2],
+            isr: vec![2],
+        };
         b.store.set_replica_state(OFFSETS_TOPIC, 0, 2, &state).unwrap();
         b.groups.set_sink(sink(&b, OFFSETS_TOPIC));
         b.groups.load(0, &[], 3);
@@ -3208,8 +3216,14 @@ pub(crate) mod tests {
         let dir = std::env::temp_dir().join(format!("vayu-coord-fence-{}", Uuid::new_v4()));
         let b = Arc::new(broker(&dir));
         b.store.create_topic(OFFSETS_TOPIC, 1).unwrap();
-        let mut state =
-            ReplicaState { role: Role::Leader, leader_epoch: 3, partition_epoch: 3, replicas: vec![2], isr: vec![2] };
+        let mut state = ReplicaState {
+            adding: 0,
+            role: Role::Leader,
+            leader_epoch: 3,
+            partition_epoch: 3,
+            replicas: vec![2],
+            isr: vec![2],
+        };
         b.store.set_replica_state(OFFSETS_TOPIC, 0, 2, &state).unwrap();
         b.groups.set_sink(sink(&b, OFFSETS_TOPIC));
         b.groups.load(0, &[], 3);

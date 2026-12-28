@@ -101,8 +101,14 @@ async fn append_replicated_at_fences_unexpected_log_ends() {
     let store = Store::open(&dir).unwrap();
     store.enter_cluster_mode(1).unwrap();
     store.create_topic("t", 1).unwrap();
-    let state =
-        ReplicaState { role: Role::Leader, leader_epoch: 0, partition_epoch: 0, replicas: vec![1], isr: vec![1] };
+    let state = ReplicaState {
+        adding: 0,
+        role: Role::Leader,
+        leader_epoch: 0,
+        partition_epoch: 0,
+        replicas: vec![1],
+        isr: vec![1],
+    };
     store.set_replica_state("t", 0, 1, &state).unwrap();
 
     let record = batch(-1, -1, -1, 1, now_ms());
@@ -123,8 +129,14 @@ async fn scheduled_append_fences_incarnations_and_proves_replay() {
     let store = Store::open(&dir).unwrap();
     store.enter_cluster_mode(1).unwrap();
     store.create_topic("t", 1).unwrap();
-    let state =
-        ReplicaState { role: Role::Leader, leader_epoch: 3, partition_epoch: 3, replicas: vec![1], isr: vec![1] };
+    let state = ReplicaState {
+        adding: 0,
+        role: Role::Leader,
+        leader_epoch: 3,
+        partition_epoch: 3,
+        replicas: vec![1],
+        isr: vec![1],
+    };
     store.set_replica_state("t", 0, 1, &state).unwrap();
     let id = store.topic("t").unwrap().id;
     let timeout = Duration::from_secs(1);
@@ -181,7 +193,14 @@ async fn fenced_replay_waits_for_the_original_append() {
     store.enter_cluster_mode(1).unwrap();
     let id = store.create_topic("t", 1).unwrap().id;
     let part = store.partition("t", 0).unwrap();
-    let st = ReplicaState { role: Role::Leader, leader_epoch: 2, partition_epoch: 2, replicas: vec![1], isr: vec![1] };
+    let st = ReplicaState {
+        adding: 0,
+        role: Role::Leader,
+        leader_epoch: 2,
+        partition_epoch: 2,
+        replicas: vec![1],
+        isr: vec![1],
+    };
     store.set_replica_state("t", 0, 1, &st).unwrap();
     let record = batch(42, 0, 0, 2, now_ms());
     let fence = |expected| {
@@ -1967,7 +1986,7 @@ mod replication {
     }
 
     fn st(role: Role, leader_epoch: i32, partition_epoch: i32, isr: &[i32]) -> ReplicaState {
-        ReplicaState { role, leader_epoch, partition_epoch, replicas: vec![1, 2, 3], isr: isr.to_vec() }
+        ReplicaState { adding: 0, role, leader_epoch, partition_epoch, replicas: vec![1, 2, 3], isr: isr.to_vec() }
     }
 
     fn fetch(replica: i32, leader_epoch: i32, offset: i64, last_epoch: i32) -> ReplicaFetch {
@@ -2014,6 +2033,7 @@ mod replication {
         let store = Arc::new(Store::open(&tmpdir("repl-removed-leader")).unwrap());
         store.create_topic("t", 1).unwrap();
         let state = |role, leader_epoch, replicas: Vec<i32>| ReplicaState {
+            adding: 0,
             role,
             leader_epoch,
             partition_epoch: leader_epoch,
@@ -2222,6 +2242,23 @@ mod replication {
         let one = ReplicaState { replicas: vec![1], ..st(Role::Leader, 0, 3, &[1]) };
         l.set_state(1, &one, None).unwrap();
         assert!(l.append_as_leader(&batch(-1, -1, -1, 1, 100), true, None).is_ok(), "RF=1: 1");
+        // An RF=1 partition moving from 1 to 2 (replicas: target [2] being added, then [1] being
+        // removed) stays at 1: the move must not block acks=all until 2 catches up.
+        let moving = ReplicaState { replicas: vec![2, 1], adding: 1, ..st(Role::Leader, 0, 4, &[1]) };
+        l.set_state(1, &moving, None).unwrap();
+        assert!(l.append_as_leader(&batch(-1, -1, -1, 1, 100), true, None).is_ok(), "RF=1 mid-move: 1");
+        // RF 1 -> 2 (2 being added): still 1 until 2 is in place.
+        let growing = ReplicaState { replicas: vec![1, 2], adding: 1, ..st(Role::Leader, 0, 5, &[1]) };
+        l.set_state(1, &growing, None).unwrap();
+        assert!(l.append_as_leader(&batch(-1, -1, -1, 1, 100), true, None).is_ok(), "RF 1->2 mid-move: 1");
+        // RF=3 moving to 3 new brokers: the 3 in place keep it at 2.
+        let away = ReplicaState { replicas: vec![4, 5, 6, 1, 2, 3], adding: 3, ..st(Role::Leader, 0, 6, &[1]) };
+        l.set_state(1, &away, None).unwrap();
+        assert_eq!(l.append_as_leader(&batch(-1, -1, -1, 1, 100), true, None).unwrap_err(), NOT_ENOUGH_REPLICAS);
+        // A plain RF=2 partition with an ISR of 1 still refuses it.
+        let two = ReplicaState { replicas: vec![1, 2], ..st(Role::Leader, 0, 7, &[1]) };
+        l.set_state(1, &two, None).unwrap();
+        assert_eq!(l.append_as_leader(&batch(-1, -1, -1, 1, 100), true, None).unwrap_err(), NOT_ENOUGH_REPLICAS);
     }
 
     /// PartitionTest.testShrinkIsr* / testIsrExpansion: a follower that has not caught up for
@@ -2422,6 +2459,7 @@ mod replication {
         let store = Store::open(&tmpdir("repl-partial-append")).unwrap();
         store.create_topic("t", 1).unwrap();
         let st = ReplicaState {
+            adding: 0,
             role: Role::Follower(1),
             leader_epoch: 0,
             partition_epoch: 0,
@@ -2450,8 +2488,14 @@ mod replication {
     async fn truncation_is_refused_once_no_longer_follower_in_the_fetch_epoch() {
         let store = Store::open(&tmpdir("repl-trunc-leader")).unwrap();
         store.create_topic("t", 1).unwrap();
-        let state =
-            |role, e| ReplicaState { role, leader_epoch: e, partition_epoch: e, replicas: vec![1, 2], isr: vec![1, 2] };
+        let state = |role, e| ReplicaState {
+            adding: 0,
+            role,
+            leader_epoch: e,
+            partition_epoch: e,
+            replicas: vec![1, 2],
+            isr: vec![1, 2],
+        };
         store.set_replica_state("t", 0, 2, &state(Role::Follower(1), 0)).unwrap();
         let p = store.partition("t", 0).unwrap();
         let (_, bytes) = {
@@ -2983,6 +3027,7 @@ mod journal_tests {
         store.create_topic("t", 1).unwrap();
         let p = store.partition("t", 0).unwrap();
         let st = ReplicaState {
+            adding: 0,
             role: Role::Follower(1),
             leader_epoch: 3,
             partition_epoch: 0,

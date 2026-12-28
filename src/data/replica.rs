@@ -68,6 +68,9 @@ pub struct ReplicaState {
     pub partition_epoch: i32,
     pub replicas: Vec<i32>,
     pub isr: Vec<i32>,
+    /// During a reassignment (KIP-455): how many of `replicas` are being added (not caught up
+    /// yet); 0 otherwise.
+    pub adding: usize,
 }
 
 pub(super) struct Repl {
@@ -81,6 +84,9 @@ pub(super) struct Repl {
     pub(super) isr: Vec<i32>,
     /// Every assigned replica (during a reassignment: target and removing ones).
     replicas: Vec<i32>,
+    /// The replicas in place: all but those a reassignment is still adding. The min ISR default
+    /// follows it, so a move or an RF increase does not block acks=all while new replicas catch up.
+    settled: usize,
     /// Leader only: every other replica's fetch progress.
     pub(super) followers: HashMap<i32, Follower>,
     /// When the last ISR change was proposed; cleared once metadata shows a new partition epoch.
@@ -97,7 +103,7 @@ pub(super) struct Repl {
 impl Repl {
     /// The partition's min.insync.replicas: the topic's, else `default_min_isr` of its replicas.
     pub(super) fn min_isr(&self, cfg: &LogConfig) -> usize {
-        cfg.min_isr.unwrap_or_else(|| default_min_isr(self.replicas.len()))
+        cfg.min_isr.unwrap_or_else(|| default_min_isr(self.settled))
     }
 
     /// Leader: a replica outside the ISR that is caught up and still fetching (isFollowerInSync:
@@ -124,6 +130,7 @@ impl Repl {
             partition_epoch: -1,
             isr: vec![],
             replicas: vec![],
+            settled: 0,
             followers: HashMap::new(),
             alter_pending: None,
             proposed: None,
@@ -358,7 +365,11 @@ impl Partition {
         let new_term = old != Some((st.role, st.leader_epoch));
         if !new_term
             && log.repl.as_ref().is_some_and(|r| {
-                r.assigned && r.partition_epoch == st.partition_epoch && r.isr == st.isr && r.replicas == st.replicas
+                r.assigned
+                    && r.partition_epoch == st.partition_epoch
+                    && r.isr == st.isr
+                    && r.replicas == st.replicas
+                    && r.settled == st.replicas.len().saturating_sub(st.adding)
             })
         {
             return Ok(()); // nothing changed (reconcile calls this every second)
@@ -383,6 +394,7 @@ impl Partition {
             }
         }
         repl.replicas = st.replicas.clone();
+        repl.settled = st.replicas.len().saturating_sub(st.adding);
         if new_term || repl.partition_epoch != st.partition_epoch {
             repl.alter_pending = None;
             repl.proposed = None;

@@ -1139,8 +1139,14 @@ mod tests {
             cluster: None,
         });
         b.store.create_topic(TXN_TOPIC, 1).unwrap();
-        let mut state =
-            ReplicaState { role: Role::Leader, leader_epoch: 3, partition_epoch: 3, replicas: vec![2], isr: vec![2] };
+        let mut state = ReplicaState {
+            adding: 0,
+            role: Role::Leader,
+            leader_epoch: 3,
+            partition_epoch: 3,
+            replicas: vec![2],
+            isr: vec![2],
+        };
         b.store.set_replica_state(TXN_TOPIC, 0, 2, &state).unwrap();
         b.txn.set_sink(crate::cluster::sink(&b, TXN_TOPIC));
         b.txn.load(0, &[], 3);
