@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-// Copyright (c) 2026 Cubiconix Technologies Private Limited
+// Copyright (c) 2026 The VayuMQ Authors
 
 //! `vayu`: the broker (`vayu start`) and its client tools in one binary (`main.rs` only calls
 //! `vayumq::main`; other builds add features through `ext`). This file parses the
@@ -43,7 +43,7 @@ use vayumq_client as client;
     name = "vayu",
     version,
     arg_required_else_help = true,
-    after_help = "© 2026 Cubiconix Technologies Private Limited · AGPL-3.0 · https://vayumq.com"
+    after_help = "© 2026 The VayuMQ Authors · AGPL-3.0 · https://vayumq.com"
 )]
 struct Cli {
     /// Broker to connect to (client commands; default localhost:9092)
@@ -460,7 +460,6 @@ fn banner(listen: &str, admin: Option<&str>, registry: Option<&str>, proxy: Opti
    {d}Kafka API{r}   {b}{listen}{r}{admin}{registry}{proxy}
    {d}Data dir{r}    {data_dir}
    {d}License{r}     {licence}
-   {d}By{r}          Cubiconix Technologies Private Limited
 
    {b}{welcome}{r}
 
@@ -776,6 +775,7 @@ async fn start(mut s: Start) -> anyhow::Result<()> {
     }
     share::spawn(broker.clone());
     data::remote::spawn(broker.clone());
+    data::s3::spawn(broker.clone());
     match internal {
         Some(l) => {
             cluster::run(broker.clone(), l, sec.clone(), clean);

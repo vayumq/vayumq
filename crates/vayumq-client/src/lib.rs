@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-// Copyright (c) 2026 Cubiconix Technologies Private Limited
+// Copyright (c) 2026 The VayuMQ Authors
 
 //! Minimal Kafka client used by the `vayu` CLI, `vayu bench`, the console and connectors: one TCP
 //! connection, ApiVersions negotiation, TLS and SASL, request/response framing, and RecordBatch

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-// Copyright (c) 2026 Cubiconix Technologies Private Limited
+// Copyright (c) 2026 The VayuMQ Authors
 
 //! TLS client config with rustls (pure Rust, ring provider) from PEM files, and the PEM loaders
 //! the broker's listener config (vayumq `auth::tls`) shares with it.

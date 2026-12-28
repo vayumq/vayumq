@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-// Copyright (c) 2026 Cubiconix Technologies Private Limited
+// Copyright (c) 2026 The VayuMQ Authors
 
 //! Records in the Confluent wire format: magic byte 0, the schema id (big-endian u32), then for
 //! Protobuf the message indexes, then the payload. JSON in and out follows Karapace

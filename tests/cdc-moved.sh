@@ -1,6 +1,6 @@
 #!/bin/bash
 # SPDX-License-Identifier: AGPL-3.0-only
-# Copyright (c) 2026 Cubiconix Technologies Private Limited
+# Copyright (c) 2026 The VayuMQ Authors
 #
 # Upgrade from a broker with built-in CDC (0.5 and older): the old binary adds a connector, then
 # this tree's binary starts on the same data dir. It must log once that CDC moved, keep

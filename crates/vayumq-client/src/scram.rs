@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-// Copyright (c) 2026 Cubiconix Technologies Private Limited
+// Copyright (c) 2026 The VayuMQ Authors
 
 //! Client side of SASL/SCRAM-SHA-256/512 (RFC 5802, RFC 7677), as Kafka's `ScramSaslClient`,
 //! and the primitives the broker's server side (vayumq `auth::scram`) shares with it.

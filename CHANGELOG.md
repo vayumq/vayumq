@@ -11,6 +11,12 @@ All notable changes to VayuMQ are listed here. The format follows
 - The admin port's `/v1/overview` says whether auto-repair is on (`auto_repair_after_secs`).
 - `-b` of the client commands takes several addresses with commas between them, like Kafka's
   tools. The first that answers is used.
+- S3 topics (`--config vayu.storage=s3`, Apache Kafka's KIP-1150 diskless topics): records are
+  written to the object store, not to broker disks, and not replicated between brokers. Any
+  broker takes produce and serves fetches for any partition; each broker uploads one object per
+  250 ms for all partitions, and a Raft commit assigns offsets before the produce is answered.
+  No transactions yet. Needs a cluster with `--remote-storage-bucket` and metadata level 12.
+  [S3 topics](docs/s3-topics.md)
 
 ### Fixed
 

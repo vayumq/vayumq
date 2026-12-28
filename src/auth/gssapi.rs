@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-// Copyright (c) 2026 Cubiconix Technologies Private Limited
+// Copyright (c) 2026 The VayuMQ Authors
 
 //! SASL GSSAPI (Kerberos V5, RFC 4752) on the broker side, through the system MIT krb5 library
 //! (cargo feature `gssapi`). Follows Kafka's SaslServerAuthenticator.createSaslKerberosServer

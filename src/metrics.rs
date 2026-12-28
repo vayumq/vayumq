@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-// Copyright (c) 2026 Cubiconix Technologies Private Limited
+// Copyright (c) 2026 The VayuMQ Authors
 
 //! Prometheus `/metrics` and lock-free counters for the console. Kafka's BrokerTopicStats and
 //! RequestMetrics correspond to the traffic and request counters; partition health follows
@@ -478,7 +478,12 @@ fn cluster_replication(meta: &Meta, node: i32, controller: bool) -> Replication 
         ..Default::default()
     };
     for (name, t) in &meta.topics {
-        r.topic(name, t.parts.iter().map(|p| (p.leader == node, p.under_replicated(), p.leader == NO_LEADER)));
+        r.topic(
+            name,
+            t.parts
+                .iter()
+                .map(|p| (p.leader == node, p.under_replicated(), p.leader == NO_LEADER && !p.replicas.is_empty())),
+        );
     }
     r
 }
@@ -862,6 +867,22 @@ fn render(b: &Broker, uptime: Duration, data_dir_bytes: u64, remote: RemoteLag) 
         vec![(String::new(), usize::from(truncated).to_string())],
     );
     write_requests(s, &REQUESTS);
+    if let Some(s3) = b.store.s3.get() {
+        let c = &s3.counters;
+        let row =
+            |op: &str, n: &std::sync::atomic::AtomicU64| (format!("{{op=\"{op}\"}}"), n.load(Relaxed).to_string());
+        let help = "Object store requests made for S3 topics (vayu.storage=s3).";
+        let rows = vec![row("put", &c.puts), row("get", &c.gets), row("delete", &c.deletes)];
+        family(s, "vayu_s3_requests_total", "counter", help, rows);
+        let rows = vec![row("put", &c.put_bytes), row("get", &c.get_bytes)];
+        family(
+            s,
+            "vayu_s3_bytes_total",
+            "counter",
+            "Bytes written to and read from the object store for S3 topics.",
+            rows,
+        );
+    }
     output
 }
 

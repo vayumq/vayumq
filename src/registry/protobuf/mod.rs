@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-// Copyright (c) 2026 Cubiconix Technologies Private Limited
+// Copyright (c) 2026 The VayuMQ Authors
 
 //! Like Karapace core/protobuf/schema.py and serialization.py, accept source or a
 //! single FileDescriptorProto. Resolve imports in memory, never on the broker's disk.

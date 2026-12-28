@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: AGPL-3.0-only
-# Copyright (c) 2026 Cubiconix Technologies Private Limited
+# Copyright (c) 2026 The VayuMQ Authors
 
 # Asks each new contributor to sign CLA.md on their first pull request and records signatures in
 # the cla-signatures branch. Runs on pull_request_target so it can comment on forks' pull

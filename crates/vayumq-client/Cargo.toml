@@ -2,7 +2,7 @@
 name = "vayumq-client"
 version = "0.8.1"
 edition = "2024"
-authors = ["Cubiconix Technologies Private Limited"]
+authors = ["The VayuMQ Authors"]
 license = "AGPL-3.0-only"
 description = "Small async Kafka-protocol client used by VayuMQ's CLI, console and connectors."
 repository = "https://github.com/vayumq/vayumq"

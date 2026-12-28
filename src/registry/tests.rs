@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-// Copyright (c) 2026 Cubiconix Technologies Private Limited
+// Copyright (c) 2026 The VayuMQ Authors
 
 //! Behavior from Karapace tests/integration/test_schema.py, test_schema_compatibility.py
 //! and test_schema_registry_mode.py. Apply the exact planned Kafka bytes to the next read.

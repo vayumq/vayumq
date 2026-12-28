@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-// Copyright (c) 2026 Cubiconix Technologies Private Limited
+// Copyright (c) 2026 The VayuMQ Authors
 
 //! Avro resolution follows Karapace core/compatibility/schema_compatibility.py and
 //! tests/integration/test_schema.py. The proposed schema is the reader for BACKWARD.

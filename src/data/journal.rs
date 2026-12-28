@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-// Copyright (c) 2026 Cubiconix Technologies Private Limited
+// Copyright (c) 2026 The VayuMQ Authors
 
 //! The node journal (`--durability-log journal`, docs/design/journal.md): every batch appended
 //! with fsync before ack is also queued here, and one writer thread writes the queue and

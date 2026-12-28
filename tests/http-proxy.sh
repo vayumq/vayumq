@@ -1,6 +1,6 @@
 #!/bin/bash
 # SPDX-License-Identifier: AGPL-3.0-only
-# Copyright (c) 2026 Cubiconix Technologies Private Limited
+# Copyright (c) 2026 The VayuMQ Authors
 # The HTTP Proxy (vayu start --http-proxy): metadata, produce in every embedded format, consumer
 # instances in real groups, Kafka clients reading what HTTP wrote (and the other way round), ACLs
 # for HTTP users, and a 3-node cluster where partitions lead on other nodes.

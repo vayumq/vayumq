@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-// Copyright (c) 2026 Cubiconix Technologies Private Limited
+// Copyright (c) 2026 The VayuMQ Authors
 
 //! Built-in Schema Registry for Avro, Protobuf and JSON Schema. REST follows the public Confluent reference
 //! <https://docs.confluent.io/platform/current/schema-registry/develop/api.html>.

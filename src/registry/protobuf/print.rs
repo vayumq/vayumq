@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-// Copyright (c) 2026 Cubiconix Technologies Private Limited
+// Copyright (c) 2026 The VayuMQ Authors
 
 //! Descriptor printing adapted from Karapace core/protobuf/serialization.py,
 //! message_element.py, field_element.py and enum_element.py. Use reflected

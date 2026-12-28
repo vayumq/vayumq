@@ -4,7 +4,7 @@
 #   docker run -v /etc/krb5.conf:/etc/krb5.conf:ro -v ./kafka.keytab:/etc/vayumq/kafka.keytab:ro ...
 FROM debian:trixie-slim
 ARG TARGETARCH
-LABEL org.opencontainers.image.vendor="Cubiconix Technologies Private Limited" \
+LABEL org.opencontainers.image.vendor="VayuMQ" \
       org.opencontainers.image.source="https://github.com/vayumq/vayumq" \
       org.opencontainers.image.description="VayuMQ with Kerberos: Kafka-compatible streaming in one Rust binary" \
       org.opencontainers.image.licenses="AGPL-3.0-only"

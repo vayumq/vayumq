@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-// Copyright (c) 2026 Cubiconix Technologies Private Limited
+// Copyright (c) 2026 The VayuMQ Authors
 
 //! Kafka's SslPrincipalMapper (Apache-2.0). Compile both the expression and the
 //! replacement at startup. A failed match must never fall back to anonymous.

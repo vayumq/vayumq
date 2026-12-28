@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-// Copyright (c) 2026 Cubiconix Technologies Private Limited
+// Copyright (c) 2026 The VayuMQ Authors
 
 //! A transactional producer (KIP-98), following Kafka's `TransactionManager`
 //! (clients/.../producer/internals/TransactionManager.java) with transactions V1: FindCoordinator

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-// Copyright (c) 2026 Cubiconix Technologies Private Limited
+// Copyright (c) 2026 The VayuMQ Authors
 
 //! Port of Karapace core/compatibility/jsonschema/checks.py, types.py and utils.py.
 //! The reader comes first. Keep Karapace's diagnostic codes and message text,

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-// Copyright (c) 2026 Cubiconix Technologies Private Limited
+// Copyright (c) 2026 The VayuMQ Authors
 
 //! JSON Schema draft selection follows Karapace core/schema_models.py.
 //! Port of the reference and keyword walks in core/compatibility/jsonschema/utils.py.

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-// Copyright (c) 2026 Cubiconix Technologies Private Limited
+// Copyright (c) 2026 The VayuMQ Authors
 
 //! Several data dirs per broker (`--data-dirs a,b,c`, Kafka's log.dirs with JBOD). The first one
 //! also holds the metadata: topic files, producer ids, Raft, coordinators and the node journal

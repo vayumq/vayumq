@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-// Copyright (c) 2026 Cubiconix Technologies Private Limited
+// Copyright (c) 2026 The VayuMQ Authors
 
 //! MCP logic for any Kafka-compatible cluster (remote.rs): message scanning with filters,
 //! consumer-group offset-reset planning and topic-config validation. Pure functions where

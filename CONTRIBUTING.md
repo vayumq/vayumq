@@ -38,7 +38,7 @@ CARGO_INCREMENTAL=0 cargo test --release --locked
 ```
 
 New source files start with the two-line SPDX header used everywhere else
-(`// SPDX-License-Identifier: AGPL-3.0-only` and `// Copyright (c) 2026 Cubiconix Technologies Private Limited`).
+(`// SPDX-License-Identifier: AGPL-3.0-only` and `// Copyright (c) 2026 The VayuMQ Authors`).
 
 ## Code map
 

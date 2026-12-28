@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-// Copyright (c) 2026 Cubiconix Technologies Private Limited
+// Copyright (c) 2026 The VayuMQ Authors
 
 //! Consumer instances, as in Karapace kafka_rest_apis/consumer_manager.py. A subscribed instance
 //! is a member of its group through ConsumerGroupHeartbeat (KIP-848): the coordinator assigns the

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-// Copyright (c) 2026 Cubiconix Technologies Private Limited
+// Copyright (c) 2026 The VayuMQ Authors
 
 //! Storage and the data-path APIs (Produce, Fetch, ListOffsets, InitProducerId for idempotent
 //! producers, DescribeProducers) and the partition side of transactions (markers, verification).
@@ -68,6 +68,7 @@ mod partition;
 mod producer_state;
 pub mod remote;
 mod replica;
+pub mod s3;
 mod segment;
 pub mod session;
 mod validate;
@@ -96,7 +97,7 @@ pub fn colliding_name<'a>(existing: impl Iterator<Item = &'a String>, name: &str
 
 pub use config::{
     CLEANUP_POLICY_DOC, KAFKA_TOPIC_CONFIGS, MAX_PARTITIONS_PER_REQUEST, TOPIC_CONFIGS, check_new_topic_configs,
-    config_note, default_min_isr, unsupported_config, validate_config, validate_topic_name,
+    config_note, default_min_isr, s3_topic, unsupported_config, validate_config, validate_topic_name,
 };
 
 const OFFSET_OUT_OF_RANGE: i16 = 1;
@@ -111,6 +112,7 @@ const KAFKA_STORAGE_ERROR: i16 = 56;
 const LEADER_NOT_AVAILABLE: i16 = 5;
 const OFFSET_NOT_AVAILABLE: i16 = 78;
 const INVALID_RECORD: i16 = 87;
+const INVALID_REQUEST: i16 = 42;
 
 #[cfg(test)]
 const SEGMENT: &str = "00000000000000000000.log";
@@ -178,6 +180,8 @@ pub struct Store {
     journal: Option<Arc<Journal>>,
     /// `--remote-storage-bucket`: the object store tiered topics copy segments to (remote.rs).
     pub remote: Option<Arc<Remote>>,
+    /// S3 topics' writer and read cache, on a cluster broker with an object store (s3.rs).
+    pub s3: std::sync::OnceLock<Arc<s3::S3>>,
 }
 
 impl Store {
@@ -255,6 +259,7 @@ impl Store {
             ineligible: Mutex::new(vec![]),
             journal,
             remote: None,
+            s3: Default::default(),
         })
     }
 
@@ -722,6 +727,7 @@ pub fn produce_txn(
     // and the reply is dropped it still runs and advances the high watermark (Kafka's append
     // doesn't depend on the connection either).
     let mut pending = vec![];
+    let mut s3_pending = vec![];
     let mut responses = vec![];
     let acks_all = req.acks == -1;
     let deadline = tokio::time::Instant::now() + Duration::from_millis(req.timeout_ms.max(0) as u64);
@@ -741,7 +747,17 @@ pub fn produce_txn(
                 Err(code)
             } else {
                 match client_partition(b, &t.name, p.index) {
-                    Err(code) => Err(code),
+                    // S3 topics have no leader: any broker takes their produce.
+                    Err(code) => match s3_partition(b, &t.name, p.index) {
+                        Some((s3, id, part)) => {
+                            let records = p.records.as_deref().unwrap_or_default();
+                            produce_s3(&s3, (id, p.index), &part, records, version).map(|rx| {
+                                s3_pending.push((responses.len(), parts.len(), rx));
+                                (-1, -1)
+                            })
+                        }
+                        None => Err(code),
+                    },
                     // Retriable: the client backs off until space frees.
                     Ok(part) if part.log_dir.full() => Err(KAFKA_STORAGE_ERROR),
                     Ok(part) => {
@@ -793,9 +809,52 @@ pub fn produce_txn(
         if durable {
             b.store.appended.notify_waiters();
         }
+        // S3 topics: answered once the object is uploaded and its commit applied (s3.rs).
+        for (t, p, rx) in s3_pending {
+            let r: &mut PartitionProduceResponse = &mut responses[t].partition_responses[p];
+            match rx.await {
+                Ok(Ok((base, start))) => (r.base_offset, r.log_start_offset) = (base, start),
+                Ok(Err(code)) => r.error_code = code,
+                Err(_) => r.error_code = KAFKA_STORAGE_ERROR,
+            }
+        }
         drop(busy);
         ProduceResponse::default().with_responses(responses)
     }
+}
+
+/// The S3 writer, topic id and local stand-in partition for a partition of an S3 topic.
+fn s3_partition(b: &Broker, name: &str, index: i32) -> Option<(Arc<s3::S3>, Uuid, Arc<Partition>)> {
+    let t = b.store.get(name).filter(|t| s3_topic(&t.configs))?;
+    let part = t.parts.get(usize::try_from(index).ok()?)?.clone();
+    Some((b.store.s3.get()?.clone(), t.info.id, part))
+}
+
+/// The S3 topic partition's index as this node has applied it.
+fn s3_log(b: &Broker, id: Uuid, index: i32) -> Result<Arc<s3::S3Log>, i16> {
+    let c = b.cluster.as_ref().ok_or(UNKNOWN_TOPIC_OR_PARTITION)?;
+    c.with_meta(|m| m.s3.log(id, index)).ok_or(UNKNOWN_TOPIC_OR_PARTITION)
+}
+
+/// Validates a produce batch for an S3 topic as the log would (`partition::prepare`) and queues
+/// it for the next object. Transactions are refused: S3 topics don't support them yet.
+fn produce_s3(
+    s3: &s3::S3,
+    (id, index): (Uuid, i32),
+    part: &Partition,
+    records: &[u8],
+    version: i16,
+) -> Result<s3::Pending, i16> {
+    let b = validate::request(version, records)?;
+    let cfg = part.log.lock().unwrap().cfg.clone();
+    let buf = partition::prepare(b, &cfg)?;
+    if i16_at(&buf, 21) & TRANSACTIONAL != 0 {
+        return Err(INVALID_RECORD);
+    }
+    let n = i32_at(&buf, 57).max(0) as u64;
+    part.rates.add_in(n, buf.len() as u64);
+    crate::metrics::TOTAL.add_in(n, buf.len() as u64);
+    s3.submit(id, index, buf)
 }
 
 /// A copy of a request's topic name: the request's own shares the request's bytes, which a
@@ -927,6 +986,15 @@ async fn fetch_part(
     Ok((hw, lso, records, aborted))
 }
 
+/// For an S3 topic's partition: a broker in the consumer's rack when this one is not in it (KIP-392).
+fn s3_preferred(b: &Broker, (topic, p): (&str, i32), rack: &str) -> Option<i32> {
+    let c = b.cluster.as_ref().filter(|_| !rack.is_empty())?;
+    c.with_meta(|m| {
+        let pick = m.s3_broker(topic, p, Some(rack));
+        (m.rack(b.node_id) != Some(rack) && m.rack(pick) == Some(rack)).then_some(pick)
+    })
+}
+
 async fn fetch_once(b: &Broker, req: &FetchRequest, zero_copy: bool) -> (FetchResponse, Vec<FileRange>, usize, bool) {
     let mut ranges = vec![];
     let mut total = 0usize;
@@ -950,6 +1018,15 @@ async fn fetch_once(b: &Broker, req: &FetchRequest, zero_copy: bool) -> (FetchRe
             let topic: &str = &t.topic;
             let at = (topic, p.partition);
             let result = match client_partition(b, &t.topic, p.partition) {
+                // S3 topics: any broker serves them; one in the consumer's rack if there is one.
+                Err(_) if let Some((s3, id, _)) = s3_partition(b, &t.topic, p.partition) => {
+                    preferred = s3_preferred(b, at, rack);
+                    let how = if preferred.is_some() { (0, false) } else { (limit, total == 0) };
+                    match s3_log(b, id, p.partition) {
+                        Ok(log) => s3.fetch(&log, p.fetch_offset, how).await.map(|r| (r, log.start)),
+                        Err(code) => Err(code),
+                    }
+                }
                 Err(NOT_LEADER_OR_FOLLOWER) if !racks.is_empty() => {
                     match follower_partition(b, &t.topic, p.partition)
                         .and_then(|part| part.check_follower(p.current_leader_epoch).map(|_| part))
@@ -1023,6 +1100,17 @@ pub async fn list_offsets(b: &Broker, req: ListOffsetsRequest, version: i16) -> 
                 |r: ListOffsetsPartitionResponse, code| r.with_error_code(code).with_timestamp(-1).with_offset(-1);
             let part = match client_partition(b, &t.name, p.partition_index) {
                 Ok(part) => part,
+                Err(_) if let Some((s3, id, _)) = s3_partition(b, &t.name, p.partition_index) => {
+                    let found = match s3_log(b, id, p.partition_index) {
+                        Ok(log) => s3.list_offset(&log, p.timestamp).await,
+                        Err(code) => Err(code),
+                    };
+                    parts.push(match found {
+                        Ok((ts, off)) => r.with_timestamp(ts).with_offset(off),
+                        Err(code) => fail(r, code),
+                    });
+                    continue;
+                }
                 Err(code) => {
                     parts.push(fail(r, code));
                     continue;

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-// Copyright (c) 2026 Cubiconix Technologies Private Limited
+// Copyright (c) 2026 The VayuMQ Authors
 
 //! Admin APIs: DescribeConfigs, IncrementalAlterConfigs, AlterConfigs, DeleteTopics,
 //! CreatePartitions, DescribeCluster, DeleteRecords. Storage-side work lives in `data.rs`.
@@ -156,7 +156,7 @@ fn topic_entry(name: &str, value: &str, overridden: bool, docs: bool) -> Describ
         synonyms.push(synonym(name, value, TOPIC_CONFIG));
     }
     // Topic-only: no broker synonym (ServerTopicConfigSynonyms).
-    let topic_only = name.ends_with(".throttled.replicas") || name == "remote.storage.enable";
+    let topic_only = name.ends_with(".throttled.replicas") || name == "remote.storage.enable" || name == "vayu.storage";
     if let Some((_, default)) = TOPIC_CONFIGS.iter().find(|c| c.0 == name && !topic_only) {
         let (k, v) = broker_default(name, default);
         synonyms.push(synonym(&k, &v, DEFAULT_CONFIG));
@@ -266,7 +266,9 @@ pub async fn describe_configs(b: &Broker, mut r: DescribeConfigsRequest, _v: i16
                         TOPIC_CONFIGS
                             .iter()
                             .filter(|(k, _)| {
-                                !k.ends_with(".replication.throttled.replicas") && *k != "remote.storage.enable"
+                                !k.ends_with(".replication.throttled.replicas")
+                                    && *k != "remote.storage.enable"
+                                    && *k != "vayu.storage"
                             }) // topic-only
                             .map(|(k, v)| broker_default(k, v))
                             .map(|(k, v)| entry(&k, &v, DEFAULT_CONFIG, true, docs)),
@@ -728,6 +730,9 @@ pub async fn delete_records(b: &Broker, r: DeleteRecordsRequest, _v: i16) -> Del
             if b.cluster.is_some() && crate::schedule::internal_topic(&t.name) || crate::server::old_cdc_topic(&t.name)
             {
                 return (-1, POLICY_VIOLATION);
+            }
+            if let Some(done) = b.store.delete_s3_records(b, &t.name, p.partition_index, p.offset).await {
+                return done;
             }
             if let Err(code) = b.store.delete_remote_records(b, &t.name, p.partition_index, p.offset).await {
                 return (-1, code);

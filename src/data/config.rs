@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-// Copyright (c) 2026 Cubiconix Technologies Private Limited
+// Copyright (c) 2026 The VayuMQ Authors
 
 //! Topic configs and names: which configs VayuMQ accepts, their Kafka defaults and validation
 //! (Kafka's `LogConfig` / `TopicConfig`), the effective per-partition `LogConfig`, and topic-name
@@ -44,6 +44,9 @@ pub const TOPIC_CONFIGS: &[(&str, &str)] = &[
     ("retention.ms", "604800000"),
     ("segment.bytes", "1073741824"),
     ("segment.ms", "604800000"),
+    // Where records live: "local" (broker disks, replicated) or "s3" (the object store, s3.rs).
+    // Set when the topic is created, never changed.
+    ("vayu.storage", "local"),
 ];
 
 /// Kafka's TopicConfig.CLEANUP_POLICY_DOC (DescribeConfigs documentation).
@@ -99,6 +102,12 @@ pub fn validate_config(name: &str, value: &str) -> Result<(), String> {
             return match value.trim().to_ascii_lowercase().as_str() {
                 "true" | "false" => Ok(()),
                 _ => invalid("Expected value to be either true or false"),
+            };
+        }
+        "vayu.storage" => {
+            return match value.trim() {
+                "local" | "s3" => Ok(()),
+                _ => invalid("String must be one of: local, s3"),
             };
         }
         "message.timestamp.type" => {
@@ -219,6 +228,17 @@ pub(super) fn validate_configs(c: &BTreeMap<String, String>) -> anyhow::Result<(
             cfg.max_compaction_lag_ms
         );
     }
+    if cfg.s3 {
+        let policy = c.get("cleanup.policy").map_or("delete", String::as_str).trim();
+        if !matches!(policy, "delete" | "") {
+            anyhow::bail!("S3 topics (vayu.storage=s3) only support cleanup.policy=delete.");
+        }
+        if cfg.remote {
+            anyhow::bail!(
+                "S3 topics (vayu.storage=s3) keep everything in the object store: remove remote.storage.enable."
+            );
+        }
+    }
     // LogConfig.validateTopicLogConfigValues for remote.storage.enable=true.
     if cfg.remote {
         let policy = c.get("cleanup.policy").map_or("delete", String::as_str).trim();
@@ -271,6 +291,9 @@ pub(super) fn merge_configs(
     if LogConfig::new(current).remote && !LogConfig::new(&configs).remote {
         return Err("Disabling remote storage feature on the topic level is not supported.".into());
     }
+    if LogConfig::new(current).s3 != LogConfig::new(&configs).s3 {
+        return Err("vayu.storage can only be set when a topic is created.".into());
+    }
     Ok(configs)
 }
 
@@ -322,6 +345,8 @@ pub(super) struct LogConfig {
     pub(super) local_retention_bytes: i64,
     /// The extension configs set (ext.rs), None when there are none (always in `vayu`).
     pub(super) ext: Option<Arc<crate::ext::Configs>>,
+    /// vayu.storage=s3: records live in the object store (s3.rs), not in this log.
+    pub(super) s3: bool,
 }
 
 impl LogConfig {
@@ -371,6 +396,7 @@ impl LogConfig {
             local_retention_ms: num("local.retention.ms"),
             local_retention_bytes: num("local.retention.bytes"),
             ext: crate::ext::configs_of(overrides).map(Arc::new),
+            s3: s3_topic(overrides),
         }
     }
 
@@ -393,6 +419,11 @@ impl LogConfig {
     pub(super) fn max_segment_ms(&self) -> i64 {
         if self.compact { self.segment_ms.min(self.max_compaction_lag_ms) } else { self.segment_ms }
     }
+}
+
+/// The topic overrides make an S3 topic (vayu.storage=s3).
+pub fn s3_topic(overrides: &BTreeMap<String, String>) -> bool {
+    overrides.get("vayu.storage").is_some_and(|v| v.trim() == "s3")
 }
 
 /// Kafka's Topic.validate: 1-249 chars of `[a-zA-Z0-9._-]`, not "." or "..". Also what keeps a

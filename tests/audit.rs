@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-// Copyright (c) 2026 Cubiconix Technologies Private Limited
+// Copyright (c) 2026 The VayuMQ Authors
 
 //! MCP stdio audit recovery. Invalid tool calls exercise the real process without
 //! needing a broker or sockets. Kill only the child started by this test.

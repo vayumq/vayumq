@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-// Copyright (c) 2026 Cubiconix Technologies Private Limited
+// Copyright (c) 2026 The VayuMQ Authors
 
 //! Extension points. A build that adds features on top of the broker registers one `Extension`
 //! with `register`, then calls `crate::main`. `vayu` registers none, and then nothing here runs:

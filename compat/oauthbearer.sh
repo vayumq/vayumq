@@ -1,6 +1,6 @@
 #!/bin/bash
 # SPDX-License-Identifier: AGPL-3.0-only
-# Copyright (c) 2026 Cubiconix Technologies Private Limited
+# Copyright (c) 2026 The VayuMQ Authors
 
 # Run the OAUTHBEARER compatibility test with the Kafka Java client (see compat/README.md).
 set -euo pipefail

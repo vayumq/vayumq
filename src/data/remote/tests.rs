@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-// Copyright (c) 2026 Cubiconix Technologies Private Limited
+// Copyright (c) 2026 The VayuMQ Authors
 
 //! Tiered storage on a single node, with the object store on the local file system: copy, local
 //! deletion, remote reads and ListOffsets, crash leftovers, remote retention, DeleteRecords.

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-// Copyright (c) 2026 Cubiconix Technologies Private Limited
+// Copyright (c) 2026 The VayuMQ Authors
 
 //! Broker leases. Like openraft's leader lease (`RaftCore::handle_get_linearizer`: the quorum
 //! acknowledgement is stamped at heartbeat send, `SendStamp`, and compared strictly), anchor

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-// Copyright (c) 2026 Cubiconix Technologies Private Limited
+// Copyright (c) 2026 The VayuMQ Authors
 
 //! Shared by the HTTP servers (admin API, Schema Registry, HTTP Proxy, MCP): `serve` with its
 //! timeouts and connection cap; Host and Origin checks against DNS rebinding and cross-site

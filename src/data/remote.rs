@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-// Copyright (c) 2026 Cubiconix Technologies Private Limited
+// Copyright (c) 2026 The VayuMQ Authors
 
 //! Tiered storage (KIP-405): closed segments of topics with remote.storage.enable=true are copied
 //! to an object store, local copies go after local.retention.*, and reads below the local log are
@@ -231,12 +231,12 @@ const INVALID_REQUEST: i16 = 42;
 
 /// The object store and the index cache (Kafka's RemoteStorageManager plus RemoteIndexCache).
 pub struct Remote {
-    store: Arc<dyn ObjectStore>,
+    pub(super) store: Arc<dyn ObjectStore>,
     prefix: String,
     cache: Mutex<VecDeque<(Uuid, Arc<Indexes>)>>,
 }
 
-fn store_err(e: object_store::Error) -> io::Error {
+pub(super) fn store_err(e: object_store::Error) -> io::Error {
     match e {
         object_store::Error::NotFound { .. } => io::Error::new(io::ErrorKind::NotFound, e.to_string()),
         e => io::Error::other(e.to_string()),
@@ -267,7 +267,7 @@ impl Remote {
     }
 
     /// The object named `<prefix>/<rel>`.
-    fn path(&self, rel: &str) -> ObjPath {
+    pub(super) fn path(&self, rel: &str) -> ObjPath {
         ObjPath::from_iter(self.prefix.split('/').chain(rel.split('/')).filter(|p| !p.is_empty()))
     }
 
@@ -282,7 +282,7 @@ impl Remote {
         format!("{dir}/{:020}-{}", s.base, s.id)
     }
 
-    async fn get(&self, rel: &str, range: Option<Range<u64>>) -> io::Result<Bytes> {
+    pub(super) async fn get(&self, rel: &str, range: Option<Range<u64>>) -> io::Result<Bytes> {
         let path = self.path(rel);
         match range {
             Some(r) => self.store.get_range(&path, r).await.map_err(store_err),
@@ -290,7 +290,7 @@ impl Remote {
         }
     }
 
-    async fn put(&self, rel: &str, data: Vec<u8>) -> io::Result<()> {
+    pub(super) async fn put(&self, rel: &str, data: Vec<u8>) -> io::Result<()> {
         self.store.put(&self.path(rel), PutPayload::from(data)).await.map(drop).map_err(store_err)
     }
 
@@ -720,9 +720,21 @@ impl Store {
 
     /// Whether `topic` is tiered here and remote storage is not configured on this broker: the
     /// reason to refuse remote.storage.enable=true on a topic (LogConfig.validateRemoteStorageOnlyIfSystemEnabled).
-    pub fn remote_refused<'a>(&self, mut configs: impl Iterator<Item = (&'a str, &'a str)>) -> Option<String> {
-        let on = configs.any(|(k, v)| k == "remote.storage.enable" && v.trim().eq_ignore_ascii_case("true"));
-        (on && self.remote.is_none()).then(|| {
+    /// Also refuses vayu.storage=s3 without a bucket or outside a cluster (s3.rs needs the Raft
+    /// metadata for its index).
+    pub fn remote_refused<'a>(&self, configs: impl Iterator<Item = (&'a str, &'a str)>) -> Option<String> {
+        let (mut tiered, mut s3) = (false, false);
+        for (k, v) in configs {
+            tiered |= k == "remote.storage.enable" && v.trim().eq_ignore_ascii_case("true");
+            s3 |= k == "vayu.storage" && v.trim() == "s3";
+        }
+        if s3 && (self.remote.is_none() || self.cluster_node.lock().unwrap().is_none()) {
+            return Some(
+                "S3 topics (vayu.storage=s3) need a cluster (--peers) with --remote-storage-bucket on every broker."
+                    .into(),
+            );
+        }
+        (tiered && self.remote.is_none()).then(|| {
             "Tiered Storage functionality is disabled in the broker. Topic cannot be configured with remote log storage."
                 .to_string()
         })

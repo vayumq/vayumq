@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-// Copyright (c) 2026 Cubiconix Technologies Private Limited
+// Copyright (c) 2026 The VayuMQ Authors
 
 //! Replay of a compacted _schemas partition. See Karapace core/schema_reader.py,
 //! core/schema_registry.py and core/key_format.py. Kafka compaction compares *bytes*,

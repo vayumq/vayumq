@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-// Copyright (c) 2026 Cubiconix Technologies Private Limited
+// Copyright (c) 2026 The VayuMQ Authors
 
 //! Share groups (KIP-932, "queues for Kafka"): many consumers read the same partitions, each
 //! record is handed to one of them at a time and acknowledged one by one.

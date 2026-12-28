@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: AGPL-3.0-only
-# Copyright (c) 2026 Cubiconix Technologies Private Limited
+# Copyright (c) 2026 The VayuMQ Authors
 # For tests/http-proxy.sh: confluent-kafka reads the Avro records the HTTP Proxy wrote to
 # "orders", then writes one with AvroSerializer for the HTTP consumer to read.
 import sys

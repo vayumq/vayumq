@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-// Copyright (c) 2026 Cubiconix Technologies Private Limited
+// Copyright (c) 2026 The VayuMQ Authors
 
 //! Kerberos principal names and sasl.kerberos.principal.to.local.rules: Kafka's KerberosName,
 //! KerberosShortNamer and KerberosRule (Apache-2.0). Pure Rust, built with or without the

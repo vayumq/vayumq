@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-// Copyright (c) 2026 Cubiconix Technologies Private Limited
+// Copyright (c) 2026 The VayuMQ Authors
 
 //! Best-effort audit events. Like Kafka's StandardAuthorizerData audit log, reporting a
 //! decision cannot change it. AuditSink is the enterprise seam. Community uses a file

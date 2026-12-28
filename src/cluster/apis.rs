@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-// Copyright (c) 2026 Cubiconix Technologies Private Limited
+// Copyright (c) 2026 The VayuMQ Authors
 
 //! Kafka APIs for operating a cluster, as KafkaApis / ControllerApis answer them:
 //! AlterPartitionReassignments, ListPartitionReassignments (`kafka-reassign-partitions.sh`),
@@ -441,6 +441,11 @@ pub fn describe_topic_partitions(
                     .with_eligible_leader_replicas(Some(vec![]))
                     .with_last_known_elr(Some(vec![]));
                 match meta.as_ref().and_then(|m| Some((m, m.topics.get(&name)?.parts.get(i as usize)?))) {
+                    Some((m, _)) if let Some((leader, live)) = m.s3_view(&name, i, None) => p
+                        .with_error_code(if leader == NO_LEADER { LEADER_NOT_AVAILABLE } else { 0 })
+                        .with_leader_id(BrokerId(leader))
+                        .with_replica_nodes(ids(&live))
+                        .with_isr_nodes(ids(&live)),
                     Some((m, cp)) => {
                         let offline: Vec<i32> = cp
                             .replicas

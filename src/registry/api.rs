@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-// Copyright (c) 2026 Cubiconix Technologies Private Limited
+// Copyright (c) 2026 The VayuMQ Authors
 
 //! Confluent REST routing and validation, following Karapace api/controller.py and
 //! tests/integration/test_schema_registry_mode.py. Planning never changes the index.

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-// Copyright (c) 2026 Cubiconix Technologies Private Limited
+// Copyright (c) 2026 The VayuMQ Authors
 
 //! HTTP Admin API (`vayu start --admin ADDR`, like Redpanda's Admin API on 9644): what this node
 //! knows that the Kafka protocol does not carry, read-only.

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-// Copyright (c) 2026 Cubiconix Technologies Private Limited
+// Copyright (c) 2026 The VayuMQ Authors
 
 //! Disk-full guard: once a data dir's file system has less than `--min-free-disk-bytes` free,
 //! produce to the partitions in that dir is refused with KAFKA_STORAGE_ERROR (retriable: clients back off and retry) and

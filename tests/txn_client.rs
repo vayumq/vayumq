@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-// Copyright (c) 2026 Cubiconix Technologies Private Limited
+// Copyright (c) 2026 The VayuMQ Authors
 
 //! The transactional producer of crates/vayumq-client against a real `vayu start`: commit makes
 //! records and offsets visible to read_committed readers, abort hides them, and a second producer

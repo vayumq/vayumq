@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-// Copyright (c) 2026 Cubiconix Technologies Private Limited
+// Copyright (c) 2026 The VayuMQ Authors
 
 //! Multi-node mode: `vayu start --node-id N --peers 1@h1:9193,2@h2:9193,3@h3:9193`. Every node
 //! runs the same binary and the same roles; there is no separate controller service.
@@ -146,6 +146,8 @@ pub struct Cluster {
     raft: raft::Raft,
     meta: Arc<Mutex<Meta>>,
     changed: watch::Receiver<u64>,
+    /// Bumped by applied `Cmd::S3` (data/s3.rs), which don't bump `changed`.
+    s3_changed: watch::Receiver<u64>,
     /// Reuse the immutable copy reconcile already takes. A scrape must never scan partitions
     /// or build labels under the metadata mutex used by Kafka requests and Raft.
     metrics_image: Mutex<Option<(u64, Arc<Meta>)>>,
@@ -281,6 +283,7 @@ impl Cluster {
         let fresh = log.is_fresh().await;
         let (sm, changed) = raft::StateMachine::open(&dir)?;
         let meta = sm.meta.clone();
+        let s3_changed = sm.s3_changed.subscribe();
         let config = openraft::Config {
             cluster_name: "vayumq".into(),
             heartbeat_interval: 250,
@@ -316,6 +319,7 @@ impl Cluster {
             raft,
             meta,
             changed,
+            s3_changed,
             metrics_image: Mutex::new(None),
             sessions: Mutex::new(lease::Sessions::default()),
             grants: Arc::default(),
@@ -432,6 +436,16 @@ impl Cluster {
     /// A copy of the current metadata as this node has applied it.
     pub fn meta(&self) -> Meta {
         self.meta.lock().unwrap().clone()
+    }
+
+    /// `f` of the metadata as this node has applied it, without copying it.
+    pub fn with_meta<R>(&self, f: impl FnOnce(&Meta) -> R) -> R {
+        f(&self.meta.lock().unwrap())
+    }
+
+    /// Changes when a `Cmd::S3` is applied here (S3 topics' index).
+    pub fn s3_changed(&self) -> watch::Receiver<u64> {
+        self.s3_changed.clone()
     }
 
     /// The delegation tokens, without copying the rest of the metadata.
@@ -1359,7 +1373,7 @@ impl Cluster {
         let mut per_broker: BTreeMap<i32, (usize, Vec<(String, i32)>)> = BTreeMap::new();
         for (name, t) in &m.topics {
             for (i, p) in t.parts.iter().enumerate() {
-                let pref = p.replicas[0];
+                let Some(&pref) = p.replicas.first() else { continue }; // an S3 topic
                 let e = per_broker.entry(pref).or_default();
                 e.0 += 1;
                 if p.leader != pref && !p.reassigning() && p.isr.contains(&pref) && live.contains(&pref) {

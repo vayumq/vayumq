@@ -59,7 +59,7 @@ The two are separate programs from this code, `vayu` and `vayu-enterprise`: see
 | | Community (AGPL-3.0, free) | Enterprise (paid) |
 |---|---|---|
 | Broker | Kafka protocol, replication, transactions, both consumer group protocols, share groups, quotas, compaction | |
-| Storage | Local disk; tiered storage on S3 | Iceberg topics |
+| Storage | Local disk; tiered storage on S3; S3 topics (diskless) | Iceberg topics |
 | Operations | Add/remove nodes, reassignment, leader rebalancing, auto-repair, maintenance mode, controlled shutdown, rolling upgrades, recovery when a majority is lost, Helm chart, Kubernetes operator | Continuous load balancing (disk, bytes/s, leaders), leader pinning to zones, plan-and-approve rebalances, fleet view of many clusters |
 | Security | TLS, mTLS with principal mapping, SASL PLAIN/SCRAM/OAUTHBEARER, Kerberos (when built), ACLs, topic deletion protection, audit events | SSO and RBAC for people, audit search with SIEM export and long retention, FIPS builds, field-level encryption, multi-tenancy |
 | Schemas | Schema Registry (Avro, Protobuf, JSON Schema, compatibility, `_schemas` in Confluent's format) | Schema Registry authorization, broker-side schema validation |
@@ -90,10 +90,43 @@ The two are separate programs from this code, `vayu` and `vayu-enterprise`: see
 | Kafka message encode/decode | `crates/vayumq-protocol` (our copy of kafka-protocol-rs, MIT/Apache) | vendored, see its README |
 | Replication: Raft metadata quorum (openraft), Kafka-style ISR / high watermark / leader epochs, failover, replicated consumer groups (docs/replication.md) | `src/cluster.rs`, `src/cluster/` (`apis.rs` reassignment and elections, `cli.rs` `vayu cluster`), `src/data/replica.rs`, `src/data/disk.rs` | KRaft `ReplicationControlManager`, `Partition.scala`, `ReplicaFetcherThread`, `LeaderEpochFileCache`, `ReassignPartitionsCommand`, `ReplicationQuotaManager` |
 | Tiered storage: copy closed segments to S3, remote reads and retention, metadata in Raft (docs/tiered-storage.md) | `src/data/remote.rs`, `Cmd::RemoteLog` in `src/cluster/meta.rs` | `RemoteLogManager`, `TopicBasedRemoteLogMetadataManager`, `RemoteLogSegmentState`, `UnifiedLog` local retention, `LogConfig` remote validation |
+| S3 topics (`vayu.storage=s3`): records in the object store, not replicated; shared objects per broker, offsets assigned by a Raft commit, any broker serves any partition (docs/s3-topics.md) | `src/data/s3.rs`, `Cmd::S3` and `Meta::s3` in `src/cluster/meta.rs` | KIP-1150/1163/1164 (WAL segment, batch coordinator commit, orphan scan); AutoMQ `S3Storage`, `CommitStreamSetObjectRequest`, `CompactionManager`; Tansu `produced_batches.rs` |
 
 Compatibility target: Kafka 4.x clients (KRaft era).
 
-Storage modes (later, chosen per topic): **fast** (local disk + Raft) and **cheap** (S3, higher latency). One topic cannot be both.
+Storage modes, chosen per topic: **local** (local disk, replicated, fsync before ack) and **s3**
+(the object store, hundreds of ms per produce, no replication traffic). One topic cannot be both.
+
+### S3 topics (since 0.9, metadata level 12)
+
+Kafka's KIP-1150 diskless topics, in VayuMQ's own form. Full description, failure table, numbers
+and limits: [docs/s3-topics.md](docs/s3-topics.md).
+
+- **Write path** (KIP-1163 WAL segment; AutoMQ `S3Storage` delta upload): every broker takes
+  produce for any S3 partition, validates each batch as the local log would
+  (`partition::prepare`, Kafka's `LogValidator`), and collects batches of all partitions for
+  250 ms or 8 MiB into one object per broker, grouped by partition. One upload, then one commit,
+  at a time per broker, so one connection's batches are committed in order.
+- **Offsets** (KIP-1164 `DisklessCommitFile`; AutoMQ `CommitStreamSetObjectRequest`): the commit
+  is a Raft metadata command. Applying it on every node, in log order, assigns offsets, runs the
+  idempotent producer checks (Kafka's `ProducerAppendInfo.checkSequence`, five batches kept as
+  `ProducerStateEntry`, as Tansu's `produced_batches.rs` keeps them in object-store metadata)
+  and records index entries: offsets to (object, byte range). The Raft log is the batch
+  coordinator: no second log, no new service.
+- **Ack:** only after the PUT returned and the commit was applied on the answering broker.
+- **Read path** (KIP-1163 fetch: find batches, ranged GET, offsets written in): any broker reads
+  its applied copy of the index, GETs the object (cached whole, one GET for all its partitions)
+  or a range of a merged one, and sets each batch's base offset. Consumers with `client.rack` are
+  sent to a broker in their rack (KIP-392).
+- **Upkeep** (KIP-1165 merging; AutoMQ `CompactionManager`; KIP-1164 file cleaner and orphan
+  scan): small entries are merged per partition (compare-and-set command), retention drops
+  entries, objects whose live bytes reach 0 are deleted after a grace period, and orphans
+  (uploaded, never committed) are swept after a sweep mark in the metadata makes their commit
+  impossible.
+- **Fencing:** offsets are only ever assigned by applying the Raft log, so a broker cut off from
+  the majority can't commit; there are no partition leaders or epochs to fence.
+- **Not in v1:** transactions (refused with INVALID_RECORD), compaction, share groups, producer
+  rack routing. See the limits in the doc.
 
 ## Roadmap
 
@@ -105,7 +138,7 @@ Storage modes (later, chosen per topic): **fast** (local disk + Raft) and **chea
 | **0.4** | Partitioned `__consumer_offsets` and `__transaction_state` with compaction; rack-aware replica placement (`--broker-rack`); replacing a node that lost its disk; CLI retries across leader changes; rolling upgrade 0.2 -> 0.3 -> 0.4 and rollback tested; follower fetching (KIP-392); controlled shutdown; auto-repair of a broker that stays down (`--auto-repair-after-secs`); a bound on request memory; incremental fetch sessions (KIP-227); startup checks and a crash record |
 | **0.5** | **Schema Registry** (Confluent-compatible REST API, Avro/Protobuf/JSON Schema with compatibility checks, stored in `_schemas` in Confluent's format); **HTTP Proxy** (produce and consume over REST); recovering a partition that lost its majority; `ssl.principal.mapping.rules`; maintenance mode; cancelling a decommission; a Schemas page in the console; Kafka Connect, MirrorMaker 2 and Kafka Streams end to end. Tested across 3 separate servers on AWS (kill -9, network cuts, restarts: 0 lost). Still to do: a multi-day soak |
 | **0.6** (now) | The web console, Postgres CDC and the Helm chart move to their own repositories ([vayumq/console](https://github.com/vayumq/console), [vayumq/connect](https://github.com/vayumq/connect), [vayumq/helm-charts](https://github.com/vayumq/helm-charts)) and MCP to its own process (`vayu mcp`); read-only HTTP admin API (`vayu start --admin`) for `/metrics`; topic `compression.type` |
-| **Next** | Tiered storage on S3; Kubernetes operator; deterministic simulation testing; scheduled delivery for share groups; MCP over OAuth for remote agents |
+| **Next** | S3 topics v2 (transactions, producer rack routing, pipelined uploads); Tiered storage on S3; Kubernetes operator; deterministic simulation testing; scheduled delivery for share groups; MCP over OAuth for remote agents |
 | **Then** | Kerberos (GSSAPI); topic deletion protection; Request-time and controller mutation quotas; cluster self-test (disk and network); migration tool; MySQL CDC; large payloads (claim-check to S3); an independent Jepsen analysis (we run Jepsen's test suite ourselves: [results](tests/jepsen/README.md)) |
 | **Enterprise** | See [Community and Enterprise](#community-and-enterprise) |
 

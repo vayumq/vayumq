@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-// Copyright (c) 2026 Cubiconix Technologies Private Limited
+// Copyright (c) 2026 The VayuMQ Authors
 
 //! Built-in HTTP Proxy: produce, consume and read metadata over HTTP with the REST Proxy v2 API
 //! (routes, JSON bodies and error codes as in Karapace kafka_rest_apis/__init__.py and
