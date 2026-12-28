@@ -463,7 +463,7 @@ fn banner(listen: &str, admin: Option<&str>, registry: Option<&str>, proxy: Opti
 
    {b}{welcome}{r}
 
-   {d}Docs{r}          https://vayumq.github.io
+   {d}Docs{r}          https://docs.vayumq.com
    {d}Discussions{r}   https://github.com/vayumq/vayumq/discussions
    {d}Issues{r}        https://github.com/vayumq/vayumq/issues
    {d}Discord{r}       https://vayumq.com/discord

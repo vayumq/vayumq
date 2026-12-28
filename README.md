@@ -11,7 +11,7 @@ An Apache Kafka®-compatible event broker in a single Rust binary.
 
 Your Kafka clients and tools connect to it unchanged. Every write is on disk before it is acknowledged.
 
-[Documentation](https://vayumq.github.io) · [Quickstart](https://vayumq.github.io/quickstart/) · [Releases](https://github.com/vayumq/vayumq/releases)
+[Documentation](https://docs.vayumq.com) · [Quickstart](https://docs.vayumq.com/quickstart/) · [Releases](https://github.com/vayumq/vayumq/releases)
 
 ## Install
 
@@ -36,7 +36,7 @@ vayu consume demo --from-beginning --max-messages 1
 ```
 
 Any Kafka client works. Examples for Python, Go, Node and Java are in [`examples/`](examples/).
-To run a cluster, see the [cluster guide](https://vayumq.github.io/guides/cluster/).
+To run a cluster, see the [cluster guide](https://docs.vayumq.com/guides/cluster/).
 
 ## Features
 

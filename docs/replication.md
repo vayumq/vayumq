@@ -2,7 +2,7 @@
 
 VayuMQ runs as a single node (the default, unchanged) or as a cluster of nodes that replicate
 every partition. This note is the design, the guarantees and what is not done yet. How to run a
-cluster: [https://vayumq.github.io/guides/cluster/](https://vayumq.github.io/guides/cluster/).
+cluster: [https://docs.vayumq.com/guides/cluster/](https://docs.vayumq.com/guides/cluster/).
 
 ## Shape
 

@@ -107,7 +107,7 @@ next() {
     say "    ${B}vayu start${N}             ${D}# broker on :9092${N}"
     say "    ${B}vayu --help${N}            ${D}# every command${N}"
     say ""
-    say "  Docs: https://vayumq.github.io"
+    say "  Docs: https://docs.vayumq.com"
     say ""
 }
 FOUND=$(command -v vayu || true)
