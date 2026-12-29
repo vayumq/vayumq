@@ -137,9 +137,12 @@ and limits: [docs/s3-topics.md](docs/s3-topics.md).
 | **0.3** | Scheduled topics and built-in Postgres CDC in cluster mode; leader leases for client reads and writes; Helm chart; Prometheus lag, ISR and replication metrics with a Grafana dashboard; SASL/OAUTHBEARER; audit events; Kafka ACL semantics on every resource type with CIDR hosts; connection limits and `connection_creation_rate` IP quotas; Jepsen's Kafka test suite in the repo |
 | **0.4** | Partitioned `__consumer_offsets` and `__transaction_state` with compaction; rack-aware replica placement (`--broker-rack`); replacing a node that lost its disk; CLI retries across leader changes; rolling upgrade 0.2 -> 0.3 -> 0.4 and rollback tested; follower fetching (KIP-392); controlled shutdown; auto-repair of a broker that stays down (`--auto-repair-after-secs`); a bound on request memory; incremental fetch sessions (KIP-227); startup checks and a crash record |
 | **0.5** | **Schema Registry** (Confluent-compatible REST API, Avro/Protobuf/JSON Schema with compatibility checks, stored in `_schemas` in Confluent's format); **HTTP Proxy** (produce and consume over REST); recovering a partition that lost its majority; `ssl.principal.mapping.rules`; maintenance mode; cancelling a decommission; a Schemas page in the console; Kafka Connect, MirrorMaker 2 and Kafka Streams end to end. Tested across 3 separate servers on AWS (kill -9, network cuts, restarts: 0 lost). Still to do: a multi-day soak |
-| **0.6** (now) | The web console, Postgres CDC and the Helm chart move to their own repositories ([vayumq/console](https://github.com/vayumq/console), [vayumq/connect](https://github.com/vayumq/connect), [vayumq/helm-charts](https://github.com/vayumq/helm-charts)) and MCP to its own process (`vayu mcp`); read-only HTTP admin API (`vayu start --admin`) for `/metrics`; topic `compression.type` |
-| **Next** | S3 topics v2 (transactions, producer rack routing, pipelined uploads); Tiered storage on S3; Kubernetes operator; deterministic simulation testing; scheduled delivery for share groups; MCP over OAuth for remote agents |
-| **Then** | Kerberos (GSSAPI); topic deletion protection; Request-time and controller mutation quotas; cluster self-test (disk and network); migration tool; MySQL CDC; large payloads (claim-check to S3); an independent Jepsen analysis (we run Jepsen's test suite ourselves: [results](tests/jepsen/README.md)) |
+| **0.6** | The web console, Postgres CDC and the Helm chart move to their own programs, and MCP to its own process (`vayu mcp`); read-only HTTP admin API (`vayu start --admin`) for `/metrics`; topic `compression.type` |
+| **0.7** | Broker-only nodes (`add-node --broker-only`); several data dirs per broker (`--data-dirs`); SASL GSSAPI (Kerberos); `request_percentage` and `controller_mutation_rate` client quotas; delegation tokens; eligible leader replicas (KIP-966); journal durability log (`--durability-log journal`) |
+| **0.8** | Kafka Streams groups (KIP-1071); tiered storage on S3 (KIP-405, `--remote-storage-bucket`); named listeners with their own advertised addresses; less CPU per byte with acks=all; compat suite with Java clients 2.8 to 3.7 and librdkafka 1.9 |
+| **0.9** (now) | S3 topics (`vayu.storage=s3`, KIP-1150 diskless topics); automatic `min.insync.replicas` that Terraform plans cleanly; `-b` takes several addresses; docs at docs.vayumq.com |
+| **Next** | S3 topics v2 (transactions, producer rack routing, pipelined uploads); Kubernetes operator; deterministic simulation testing; scheduled delivery for share groups; MCP over OAuth for remote agents |
+| **Then** | Topic deletion protection; cluster self-test (disk and network); migration tool; MySQL CDC; large payloads (claim-check to S3); an independent Jepsen analysis (we run Jepsen's test suite ourselves: [results](tests/jepsen/README.md)) |
 | **Enterprise** | See [Community and Enterprise](#community-and-enterprise) |
 
 ## New features beyond Kafka
@@ -154,7 +157,7 @@ A message is delivered to its target topic at a chosen time: payment retries, re
 
 ### CDC (change data capture)
 
-Database changes stream into topics with VayuMQ Connect (vayumq/connect), a separate program that works with any Kafka-compatible cluster. Until 0.5 it was built into the broker; [docs/cdc.md](docs/cdc.md) covers moving.
+Database changes stream into topics with VayuMQ Connect, a separate program that works with any Kafka-compatible cluster. Until 0.5 it was built into the broker; [docs/cdc.md](docs/cdc.md) covers moving.
 
 - Debezium on Kafka Connect also works (verified for Postgres and MySQL); VayuMQ Connect is the simpler option: no Connect cluster, no JVM.
 - Postgres (logical replication, pgoutput) today; MySQL (binlog) is planned. Enterprise: Oracle, SQL Server, DB2, which banks run.
@@ -165,7 +168,7 @@ Database changes stream into topics with VayuMQ Connect (vayumq/connect), a sepa
 
 ### Web console
 
-A modern, very lightweight UI that runs as its own program, like Redpanda Console; the broker carries no UI. Since 0.6 it lives in its own repository, [vayumq/console](https://github.com/vayumq/console) (`vayu-console`), and each broker serves what the Kafka protocol does not carry (Prometheus `/metrics`, scheduler state, live samples) on its read-only admin API, `vayu start --admin`.
+A modern, very lightweight UI that runs as its own program, like Redpanda Console; the broker carries no UI. Since 0.6 it is its own program (`vayu-console`), and each broker serves what the Kafka protocol does not carry (Prometheus `/metrics`, scheduler state, live samples) on its read-only admin API, `vayu start --admin`.
 
 ### Large payloads (claim-check), planned
 

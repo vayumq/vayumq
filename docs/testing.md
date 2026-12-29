@@ -67,9 +67,10 @@ to us: [vayumq.com/enterprise](https://vayumq.com/enterprise/).
   records acknowledged with acks=all, every one read back, 0 lost, 0 duplicated, 0 out of order.
 - **3-day soak:** 3 nodes on AWS, 408 kills and restarts (340 `kill -9`), on a 0.4.0 build:
   51,840,315 records acknowledged, every one read back once and in order, 0 lost, no leak.
-- **Not proven yet:** there is no independent Jepsen analysis (our own Jepsen runs pass on
-  current code), and no multi-day soak of 0.7 itself.
-- **Not supported yet:** tiered storage. A cluster upgraded from 0.3 keeps one partition each in
+- **Not proven yet:** there is no independent Jepsen analysis (we run Jepsen's suite ourselves;
+  the published results are from 0.3.0), and no multi-day soak of 0.9 itself (the 3-day soak
+  above was on 0.4.0).
+- **Not supported yet:** a cluster upgraded from 0.3 keeps one partition each in
   `__consumer_offsets` and `__transaction_state`.
   [Full list](replication.md#not-done-yet-honest-list)
 
