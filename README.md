@@ -25,8 +25,6 @@ Or with Docker:
 docker run -d -p 9092:9092 -v vayu-data:/data cr.vayumq.com/vayumq
 ```
 
-The same image is also at `ghcr.io/vayumq/vayumq`.
-
 Kubernetes: run the image with a persistent volume for `/data`, one pod per node.
 
 ## Get started

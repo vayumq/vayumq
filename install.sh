@@ -42,14 +42,14 @@ else
     case "$(uname -s)" in
         Linux) os=unknown-linux-gnu ;;
         Darwin) os=apple-darwin ;;
-        *) die "no prebuilt binary for $(uname -s) yet; use Docker (docker run -p 9092:9092 ghcr.io/$REPO) or build from source" ;;
+        *) die "no prebuilt binary for $(uname -s) yet; use Docker (docker run -p 9092:9092 cr.vayumq.com/vayumq) or build from source" ;;
     esac
     case "$(uname -m)" in
         x86_64 | amd64) arch=x86_64 ;;
         aarch64 | arm64) arch=aarch64 ;;
         *) die "no prebuilt binary for CPU $(uname -m) yet; build from source instead" ;;
     esac
-    [ "$arch-$os" = x86_64-apple-darwin ] && die "no prebuilt binary for Intel Macs; use Docker (docker run -p 9092:9092 ghcr.io/$REPO) or build from source"
+    [ "$arch-$os" = x86_64-apple-darwin ] && die "no prebuilt binary for Intel Macs; use Docker (docker run -p 9092:9092 cr.vayumq.com/vayumq) or build from source"
     target=$arch-$os
     if [ -n "${VAYU_DOWNLOAD_URL:-}" ]; then base=$VAYU_DOWNLOAD_URL
     elif [ -n "${VAYU_VERSION:-}" ]; then base=https://github.com/$REPO/releases/download/$VAYU_VERSION
