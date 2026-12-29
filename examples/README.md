@@ -3,7 +3,7 @@
 Small, runnable programs against a VayuMQ broker on `localhost:9092` (set `BOOTSTRAP=host:port`
 for another address). Each is an unmodified Apache Kafka® client: nothing VayuMQ-specific is installed.
 
-Start a broker first: `vayu start` or `docker run -p 9092:9092 ghcr.io/vayumq/vayumq`.
+Start a broker first: `vayu start` or `docker run -p 9092:9092 cr.vayumq.com/vayumq`.
 
 | Example | Run | What it shows |
 |---|---|---|

@@ -22,8 +22,10 @@ curl -fsSL https://vayumq.com/install.sh | sh
 Or with Docker:
 
 ```sh
-docker run -d -p 9092:9092 -v vayu-data:/data ghcr.io/vayumq/vayumq
+docker run -d -p 9092:9092 -v vayu-data:/data cr.vayumq.com/vayumq
 ```
+
+The same image is also at `ghcr.io/vayumq/vayumq`.
 
 Kubernetes: run the image with a persistent volume for `/data`, one pod per node.
 
