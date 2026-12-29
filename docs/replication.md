@@ -923,8 +923,9 @@ OffsetFetch and start reporting lag on the next commit.
   evicted or whose broker restarted gets `FETCH_SESSION_ID_NOT_FOUND` and starts a new one.
 - Fixed timings: heartbeat 500 ms, session timeout 5 s, replica lag 10 s, Raft election
   1-2 s. A leader failover takes about 5-9 s in the tests (fencing), Kafka's default is ~9 s.
-- Deterministic simulation and an independent Jepsen analysis are not done; the proof today is the
-  tests above (one machine: loopback with three nodes, Docker with five) and the unit tests.
+- Deterministic simulation and an independent Jepsen analysis are not done. We run Jepsen's own
+  Apache Kafka® test suite ourselves (5 nodes in Docker on one machine; valid on 0.3.0, see
+  [Testing](testing.md#jepsen)); with the tests above and the unit tests, that is the proof today.
 - Lease safety requires every broker to have applied metadata level 4. A host
   suspend that stops the monotonic clock violates the drift bound. TCP and scheduling
   can delay delivery after the final check.
@@ -935,17 +936,17 @@ OffsetFetch and start reporting lag on the next commit.
 - Delegation tokens: the controller removes expired ones every check interval, as in Kafka.
   A node finds a token by its HMAC with a scan over all tokens (renew, expire), fine for
   thousands, not millions.
-- Clock skew and disk faults (fsync errors, torn writes beyond the tail) are not injected.
+- Clock skew is not injected (Jepsen's containers share the host clock). Disk faults are tested on
+  one broker: disk full, a failed fsync, lost permissions, corrupt index files and corruption in the
+  middle of the log; not yet on a running cluster.
 
 ## Dependencies added
 
 | Crate | License | Why |
 |---|---|---|
-| `openraft` 0.10.1 (`tokio-rt`, `serde`, `type-alias`) | MIT OR Apache-2.0 | Raft for the metadata quorum instead of writing our own; maintained (Databend), used in production (Databend, CnosDB, others), Jepsen-tested in its repo |
+| `openraft` 0.10.2 (`tokio-rt`, `serde`, `type-alias`) | MIT OR Apache-2.0 | Raft for the metadata quorum instead of writing our own; maintained (Databend), used in production (Databend, CnosDB, others), Jepsen-tested in its repo |
 | `futures-util` 0.3 | MIT OR Apache-2.0 | the `Stream` helpers openraft's `apply()` takes; already in the tree via hyper/rmcp |
 | `uuid` feature `serde` | (already a dependency) | topic ids in the replicated metadata |
 
 openraft brings in a few small crates (anyerror, derive_more, validit, maplit, ...), all MIT
-or Apache-2.0. `cargo-deny` is not installed on the dev box this was built on; every one of the
-213 crates in `Cargo.lock` was checked against `deny.toml`'s license allow-list from
-`cargo metadata` instead. Run `cargo deny check` in CI to confirm.
+or Apache-2.0. CI runs `cargo deny check` (licenses, advisories, sources) on every commit.
