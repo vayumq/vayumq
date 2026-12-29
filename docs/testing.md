@@ -70,8 +70,10 @@ to us: [vayumq.com/enterprise](https://vayumq.com/enterprise/).
 - **Not proven yet:** there is no independent Jepsen analysis (we run Jepsen's suite ourselves;
   the published results are from 0.3.0), and no multi-day soak of 0.9 itself (the 3-day soak
   above was on 0.4.0).
+  No deterministic simulation, power-cut or clock-skew tests yet; disk faults (disk full, fsync
+  failure, corruption) are tested on one broker.
 - **Not supported yet:** a cluster upgraded from 0.3 keeps one partition each in
   `__consumer_offsets` and `__transaction_state`.
-  [Full list](replication.md#not-done-yet-honest-list)
+  [Known gaps](https://docs.vayumq.com/guides/kafka-compatibility/#known-gaps)
 
 The roadmap is in [DESIGN.md](../DESIGN.md#roadmap).

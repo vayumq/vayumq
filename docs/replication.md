@@ -1,7 +1,7 @@
 # Replication
 
 VayuMQ runs as a single node (the default, unchanged) or as a cluster of nodes that replicate
-every partition. This note is the design, the guarantees and what is not done yet. How to run a
+every partition. This note is the design, the guarantees and the operating notes. How to run a
 cluster: [https://docs.vayumq.com/guides/cluster/](https://docs.vayumq.com/guides/cluster/).
 
 ## Shape
@@ -884,13 +884,16 @@ OffsetFetch and start reporting lag on the next commit.
   out-of-range, dropping the empty epoch of a brief leader (a bug the 2-of-3-down test found),
   offline-until-assigned (`data/tests.rs` `replication`).
 
-## Not done yet (honest list)
+## Operating notes
+
+Known gaps against Apache Kafka® are listed in one place:
+[Kafka compatibility](https://docs.vayumq.com/guides/kafka-compatibility/#known-gaps).
 
 - Broker-only nodes are only added with `add-node`: a new cluster's `--peers` are all voters, and
   there is no controller-only role (every voter also stores partitions). An even voter count
   tolerates no more failures than one less.
-- Unclean election only on request. KIP-966 part 2 (the unclean recovery manager that asks
-  replicas for their log ends) is not in Kafka either. A replica on an offline data dir leaves
+- Unclean election only on request, as in Kafka (Kafka has no unclean recovery manager, KIP-966
+  part 2, either). A replica on an offline data dir leaves
   the ELR (Kafka may keep it), because a replaced disk's replica comes back empty.
 - A move between data dirs that a restart interrupts is dropped (Kafka resumes it); run it again.
 - The rebalancer's imbalance percentage counts partitions, not load. It cannot move
@@ -923,9 +926,6 @@ OffsetFetch and start reporting lag on the next commit.
   evicted or whose broker restarted gets `FETCH_SESSION_ID_NOT_FOUND` and starts a new one.
 - Fixed timings: heartbeat 500 ms, session timeout 5 s, replica lag 10 s, Raft election
   1-2 s. A leader failover takes about 5-9 s in the tests (fencing), Kafka's default is ~9 s.
-- Deterministic simulation and an independent Jepsen analysis are not done. We run Jepsen's own
-  Apache Kafka® test suite ourselves (5 nodes in Docker on one machine; valid on 0.3.0, see
-  [Testing](testing.md#jepsen)); with the tests above and the unit tests, that is the proof today.
 - Lease safety requires every broker to have applied metadata level 4. A host
   suspend that stops the monotonic clock violates the drift bound. TCP and scheduling
   can delay delivery after the final check.
@@ -936,9 +936,6 @@ OffsetFetch and start reporting lag on the next commit.
 - Delegation tokens: the controller removes expired ones every check interval, as in Kafka.
   A node finds a token by its HMAC with a scan over all tokens (renew, expire), fine for
   thousands, not millions.
-- Clock skew is not injected (Jepsen's containers share the host clock). Disk faults are tested on
-  one broker: disk full, a failed fsync, lost permissions, corrupt index files and corruption in the
-  middle of the log; not yet on a running cluster.
 
 ## Dependencies added
 
