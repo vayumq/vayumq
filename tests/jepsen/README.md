@@ -16,6 +16,16 @@ tests/jepsen/run.sh -s --workload list-append --nemesis partition,kill,pause --t
 factor 3. Needs Docker and about 3 GB of free memory. Results go to `/var/tmp/vayu-jepsen/store`.
 Clock faults are not run: the containers share the host clock.
 
+## Results for 0.9.0 (2026-12-31, one machine, 5 containers)
+
+All with `-s`, `--nemesis partition,kill,pause`, on the 0.9.0 code (main `5598da7`, no code change since the `v0.9.0` tag).
+
+| Workload | Length | Result |
+|---|---|---|
+| queue | 300 s | valid: 9,021 ok operations; 12 kills, 12 pauses, 20 partitions |
+| queue, transactions | 600 s | valid: 7,299 ok operations; 22 kills, 20 pauses, 40 partitions |
+| list-append | 300 s | valid (Elle, strict serializable): 6,124 ok operations; 8 kills, 14 pauses, 20 partitions |
+
 ## Results for 0.3.0 (one machine, 5 containers)
 
 All with `-s`, `--nemesis partition,kill,pause`.

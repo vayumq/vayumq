@@ -8,7 +8,7 @@ below is a script you can run yourself.
 | [`tests/crash.sh`](../tests/crash.sh) | `kill -9` a single node under load, 5 times | 340,216 acked, 0 lost, 0 duplicated |
 | [`tests/failover.sh`](../tests/failover.sh) | `kill -9` the partition leader of a 3-node cluster, 10 times | 799,358 acked, 0 lost, 0 duplicated |
 | [`tests/partition.sh`](../tests/partition.sh) | Cut, slow and pause network links between nodes, 82 rounds | 6,536,860 acked, 0 lost, 0 duplicated |
-| [`tests/jepsen/`](../tests/jepsen/) | Jepsen's Apache Kafka® test suite, 5 nodes: partitions, kill, pause, transactions | 0.3.0 release: queue valid: 99,928 ok operations; 35 kills, 27 pauses, 60 partitions; transactions valid: 33,833 ok operations; 26 kills, 31 pauses, 64 partitions; list-append valid (Elle, strict serializable): 27,180 ok operations; 16 kills, 16 pauses, 30 partitions |
+| [`tests/jepsen/`](../tests/jepsen/) | Jepsen's Apache Kafka® test suite, 5 nodes: partitions, kill, pause, transactions | 0.9.0 (2026-12-31): queue valid: 9,021 ok operations; 12 kills, 12 pauses, 20 partitions; transactions valid: 7,299 ok operations; 22 kills, 20 pauses, 40 partitions; list-append valid (Elle, strict serializable): 6,124 ok operations; 8 kills, 14 pauses, 20 partitions. 0.3.0 release (longer runs): queue valid: 99,928 ok operations; 35 kills, 27 pauses, 60 partitions; transactions valid: 33,833 ok operations; 26 kills, 31 pauses, 64 partitions; list-append valid (Elle, strict serializable): 27,180 ok operations; 16 kills, 16 pauses, 30 partitions |
 | [`tests/transactions.sh`](../tests/transactions.sh) | `kill -9` the transaction coordinator and leaders | 6,000 of 6,000 read exactly once |
 | [`compat/run.sh`](../compat/) | 50 scenarios across 10 Kafka clients (Java 2.8, 3.0, 3.6, 3.7 and 4.3; librdkafka 1.9 and 2.16; Go; Node), plus a perf test and a transaction test on each Java version | 57 of 57 pass |
 | [`compat/admin-scripts.sh`](../compat/README.md#admin-scripts) | Apache Kafka 4.3.1 admin tools against a 3-node cluster, output checked | 18 of 18 scenarios pass |
@@ -55,7 +55,7 @@ to us: [vayumq.com/enterprise](https://vayumq.com/enterprise/).
 
 - **Single node and clusters** are both tested for every release: crashes, `kill -9`
   failover, network faults, controlled restarts, auto-repair, rack failover, rolling upgrades
-  with rollback, and Jepsen's Kafka test suite (valid on 0.3.0).
+  with rollback, and Jepsen's Kafka test suite (valid on 0.9.0).
   [Design and limits](replication.md)
 - **Run clusters the usual way:** 3 or more nodes in separate racks or zones, `acks=all` and
   `min.insync.replicas=2`, SIGTERM for restarts, and `--auto-repair-after-secs 900` for nodes
@@ -68,7 +68,7 @@ to us: [vayumq.com/enterprise](https://vayumq.com/enterprise/).
 - **3-day soak:** 3 nodes on AWS, 408 kills and restarts (340 `kill -9`), on a 0.4.0 build:
   51,840,315 records acknowledged, every one read back once and in order, 0 lost, no leak.
 - **Not proven yet:** there is no independent Jepsen analysis (we run Jepsen's suite ourselves;
-  the published results are from 0.3.0), and no multi-day soak of 0.9 itself (the 3-day soak
+  it is valid on 0.9.0), and no multi-day soak of 0.9 itself (the 3-day soak
   above was on 0.4.0).
   No deterministic simulation, power-cut or clock-skew tests yet; disk faults (disk full, fsync
   failure, corruption) are tested on one broker.
