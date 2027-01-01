@@ -5,6 +5,8 @@
 #      min ISR, so node 3 leaves it for good (no ELR) and misses the records acked after it.
 #   2. stop the producer; SIGTERM node 2: the ISR drops to [1], below min ISR, so node 2 is
 #      in the ELR. acks=all writes now fail. Then kill -9 node 1, the leader.
+#   The topic acks before fsync (flush.messages=10000), the case where a crash may lose acked
+#   records; a topic that fsyncs before every ack keeps a crashed replica (tests/kill-all.sh).
 #   3. restart nodes 1 and 3 (node 2 still down): node 1 crashed, so it leaves ISR and ELR; node 3
 #      is stale. No leader may be elected: Isr empty, Elr 2, LastKnownElr 1 (kafka-topics.sh).
 #   4. start node 2: it leads from the ELR, nodes 1 and 3 catch up, the ISR fills, the ELR clears.
@@ -57,7 +59,7 @@ py_setup || exit 1
 level=$(sed -n 's/^pub const LEVEL: u32 = \([0-9]*\);$/\1/p' "$ROOT/src/cluster/meta.rs")
 wait_for 60 "metadata level $level" 'grep -q "metadata level $level" "$WORK/n1.log" "$WORK/n2.log" "$WORK/n3.log"'
 until kafka kafka-topics.sh --create --topic "$TOPIC" --replica-assignment 1:2:3,1:2:3,1:2:3 \
-  --config min.insync.replicas=2 >/dev/null 2>&1; do
+  --config min.insync.replicas=2 --config flush.messages=10000 >/dev/null 2>&1; do
   ((++tries > 20)) && fail "creating $TOPIC"
   sleep 1
 done
