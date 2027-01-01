@@ -4,7 +4,8 @@
 #   tests/jepsen/run.sh -s --nemesis partition,kill,pause --time-limit 300
 # Defaults: --workload queue --time-limit 60. Results: $WORK/store (lein run serve to browse).
 # Resource caps keep a laptop usable: nodes 384 MiB / 0.75 CPU each, control 3.5 GiB / 2 CPUs (JVM 2.5 GiB).
-# No clock faults: containers share the host's clock.
+# Clock skew: containers share the host's clock, so VAYU_JEPSEN_SKEW="n2=+300 x1.1;n4=-180 x0.9" (env)
+# runs those nodes on a libfaketime clock with that offset and rate (wall and monotonic).
 # VAYU_TEST_COMPACT_BYTES=N (env): nodes compact __consumer_offsets / __transaction_state every N bytes.
 set -euo pipefail
 T=$(cd "$(dirname "$0")" && pwd)
@@ -65,7 +66,7 @@ done
 docker run --rm --name jepsen-control --network "$NET" --memory 3584m --cpus 2 \
   -v "$WORK/suite:/suite" -v "$WORK/store:/suite/store" -v jepsen-vayu-m2:/root/.m2 \
   -v "$ROOT/target/release/vayu:/vayu:ro" -v "$WORK/id_ed25519:/root/.ssh/id_ed25519:ro" \
-  -e VAYU_TEST_COMPACT_BYTES \
+  -e VAYU_TEST_COMPACT_BYTES -e VAYU_JEPSEN_SKEW \
   -e LEIN_JVM_OPTS=-Xmx256m -w /suite "$CONTROL_IMAGE" \
   lein run test --db vayumq --nodes "${NODES// /,}" --username root --ssh-private-key /root/.ssh/id_ed25519 \
   --workload queue --time-limit 60 "$@"

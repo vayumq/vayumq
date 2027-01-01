@@ -1,0 +1,25 @@
+machine: 8 cores, 14 GiB RAM; binary: VayuMQ Community 0.9.0; sha256 128cf607d66cd05e; started 2027-01-01T18:45:32Z
+Crash test: container vayu-powercut at localhost:23092, 20 kills, seed 13265, work dir /var/tmp/vayumq-crash.JEM3db
+kill  1/20: sent=120786   acked=120682
+kill  2/20: sent=201055   acked=200854
+kill  3/20: sent=301193   acked=301080
+kill  4/20: sent=341250   acked=307420
+kill  5/20: sent=381382   acked=307420
+kill  6/20: sent=407420   acked=307420
+kill  7/20: sent=407420   acked=307420
+kill  8/20: sent=407420   acked=307420
+kill  9/20: sent=407420   acked=307420
+kill 10/20: sent=407420   acked=307420
+kill 11/20: sent=576740   acked=575348
+kill 12/20: sent=890733   acked=890586
+kill 13/20: sent=990969   acked=990791
+kill 14/20: sent=1071065  acked=995756
+kill 15/20: sent=1192904  acked=1192765
+kill 16/20: sent=1253032  acked=1252894
+kill 17/20: sent=1353196  acked=1353066
+kill 18/20: sent=1470179  acked=1370179
+kill 19/20: sent=1470179  acked=1370179
+kill 20/20: sent=1470179  acked=1370179
+producer: sent=1649998 acked=1649998 unflushed=0 errors={} producer_fatal=None
+
+PASS: acked=1649998 found=1649998 lost=0 duplicated=0 order_violations=0 wrong_offset=0 acks_without_offset=0 producer_fatal=None (read 1649998 records, 0 were sent but their ack was lost in a crash)

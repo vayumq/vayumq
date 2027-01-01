@@ -21,7 +21,7 @@ BASE = int(os.getenv("PORT_BASE", "26710"))
 NODES = range(1, 4)
 TOPIC = "lease"
 os.environ["TOKIO_WORKER_THREADS"] = "2"
-os.environ["RUST_LOG"] = "warn,vayu::cluster=info"
+os.environ["RUST_LOG"] = "warn,vayumq::cluster=info"
 
 
 def addr(node):

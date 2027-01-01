@@ -5,7 +5,7 @@
 # another cluster. Nodes not in the first three start with --join (`vayu cluster add-node` adds them).
 T=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 ROOT=$(dirname "$T")
-VAYU=$ROOT/target/release/vayu
+VAYU=${VAYU_BIN:-$ROOT/target/release/vayu}
 DATA=${DATA:-/var/tmp/vayu-repl}
 NODES="1 2 3"
 PB=${PORT_BASE:-29092}

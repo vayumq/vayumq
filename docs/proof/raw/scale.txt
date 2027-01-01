@@ -1,0 +1,19 @@
+2027-01-01 23:31:55 scale: steps 10000, 100 partitions per topic, binary VayuMQ Community 0.9.0, 8 cores, 14 GiB RAM
+2027-01-01 23:31:55 step 10000: creating topics 0..99
+2027-01-01 23:34:45 step 10000: leaders in 4s, write+read in 162s, usage 134,30075,18,137,30074,18,126,30078,17
+2027-01-01 23:34:45 restart: SIGTERM every node, start again
+2027-01-01 23:35:39 clean restart: every partition led again after 29s
+2027-01-01 23:35:40 kill -9 node 2
+2027-01-01 23:35:41 kill -9: every partition led again after 1s
+2027-01-01 23:37:33 PASS: 10000 partitions, every record read back after a clean restart and a kill -9
+
+The same test on AWS i4i.2xlarge (8 vCPU, 61 GiB, local NVMe):
+2027-01-01 18:08:09 scale: steps 10000, 100 partitions per topic, binary VayuMQ Community 0.9.0, 8 cores, 61 GiB RAM
+2027-01-01 18:08:09 step 10000: creating topics 0..99
+2027-01-01 18:08:58 step 10000: leaders in 1s, write+read in 45s, usage 130,30074,18,133,30074,17,130,30077,18
+2027-01-01 18:08:58 restart: SIGTERM every node, start again
+2027-01-01 18:09:11 clean restart: every partition led again after 3s
+2027-01-01 18:09:11 kill -9 node 2
+2027-01-01 18:09:12 kill -9: every partition led again after 1s
+2027-01-01 18:09:14 PASS: 10000 partitions, every record read back after a clean restart and a kill -9
+missed heartbeats: n1 0, n2 0, n3 0

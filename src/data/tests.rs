@@ -2052,6 +2052,66 @@ mod replication {
         assert_eq!(r.error, NOT_LEADER_OR_FOLLOWER, "{r:?}");
     }
 
+    /// One fetch for many partitions (rpc::FETCH_MANY): answers in order, the byte budget goes to
+    /// the first partitions with data (at least one batch), errors per partition, and a fetch with
+    /// nothing new long-polls until any of its partitions gets an append.
+    #[tokio::test]
+    async fn one_fetch_serves_many_partitions() {
+        let store = Arc::new(Store::open(&tmpdir("repl-fetch-many")).unwrap());
+        store.create_topic("t", 3).unwrap();
+        let leader = ReplicaState {
+            role: Role::Leader,
+            leader_epoch: 0,
+            partition_epoch: 0,
+            replicas: vec![1, 2],
+            isr: vec![1, 2],
+            adding: 0,
+        };
+        for p in 0..3 {
+            store.set_replica_state("t", p, 1, &leader).unwrap();
+        }
+        lead(&store.partition("t", 0).unwrap(), 3).await;
+        lead(&store.partition("t", 2).unwrap(), 2).await;
+        let at =
+            |p: i32, offset: i64| ReplicaFetch { partition: p, ..fetch(2, 0, offset, if offset > 0 { 0 } else { -1 }) };
+        let unknown = ReplicaFetch { topic: "nope".into(), ..at(0, 0) };
+        let fs = [at(1, 0), at(0, 0), at(2, 0), unknown];
+        let caps = [1 << 20; 4];
+        let rs = store.serve_replica_fetches(&fs, &caps, Duration::from_secs(5), 1).await;
+        assert_eq!(rs.len(), 4);
+        assert_eq!((rs[0].error, rs[0].records.len(), rs[0].leo), (0, 0, 0), "nothing in partition 1");
+        assert_eq!(rs[1].error, 0);
+        assert!(!rs[1].records.is_empty(), "the first with data gets a batch past the budget");
+        assert_eq!(i64_at(&rs[1].records, 0), 0);
+        assert_eq!((rs[2].error, rs[2].records.len(), rs[2].leo), (0, 0, 2), "budget spent");
+        assert_eq!(rs[3].error, UNKNOWN_TOPIC_OR_PARTITION);
+        // A throttled partition (cap 0) gets nothing; the others still do.
+        let rs = store.serve_replica_fetches(&fs[..3], &[1 << 20, 0, 1 << 20], Duration::from_secs(5), 1 << 20).await;
+        assert_eq!((rs[1].records.len(), rs[1].leo), (0, 3));
+        assert!(!rs[2].records.is_empty());
+        // A fetch for an epoch this node no longer leads in: that partition alone says so.
+        let stale = ReplicaFetch { leader_epoch: 7, ..at(0, 3) };
+        let rs = store.serve_replica_fetches(&[stale, at(2, 0)], &[1 << 20; 2], Duration::from_secs(5), 1 << 20).await;
+        assert_ne!(rs[0].error, 0, "{:?}", rs[0]);
+        assert_eq!(rs[1].error, 0);
+        // Caught up everywhere: waits, and answers as soon as one partition gets an append.
+        let s = store.clone();
+        let waiting = tokio::spawn(async move {
+            s.serve_replica_fetches(&[at(0, 3), at(1, 0), at(2, 2)], &[1 << 20; 3], Duration::from_secs(10), 1 << 20)
+                .await
+        });
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(!waiting.is_finished(), "long-polls");
+        let p1 = store.partition("t", 1).unwrap();
+        lead(&p1, 1).await;
+        p1.readable.notify_waiters(); // as produce does after an append
+        let rs = tokio::time::timeout(Duration::from_secs(5), waiting).await.unwrap().unwrap();
+        assert_eq!(
+            rs.iter().map(|r| (r.error, !r.records.is_empty())).collect::<Vec<_>>(),
+            [(0, false), (0, true), (0, false)]
+        );
+    }
+
     /// PartitionTest.testUpdateFollowerFetchState / testHighWatermarkAdvance-style: the high
     /// watermark is the lowest log end among ISR members; the leader stamps its epoch on batches.
     #[tokio::test]

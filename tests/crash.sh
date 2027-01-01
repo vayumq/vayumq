@@ -3,6 +3,7 @@
 # messages, then verify every acknowledged message is present exactly once, in order.
 #   tests/crash.sh                                     build VayuMQ (release), run it on :23092, kill it KILLS times
 #   CONTAINER="c1 [c2]" BOOTSTRAP=host:port tests/crash.sh  crash existing Docker container(s): docker kill -s KILL, docker start
+#   POWERCUT=1 CONTAINER=c BOOTSTRAP=host:port tests/crash.sh  power cuts in a tests/powercut container (LazyFS)
 # Env: PORT (default 23092), KILLS (default 10), SEED (random), RATE msgs/s (default 20000), UP_MIN/UP_MAX seconds of
 # uptime between kills (default 1-4), START_ARGS extra broker flags (e.g. --durability-log journal). Exits 0 on PASS.
 set -u
@@ -23,8 +24,16 @@ wait_port() { for _ in $(seq "$2"); do (exec 3<>"/dev/tcp/${1%:*}/${1##*:}") 2>/
 
 if [ -n "${CONTAINER:-}" ]; then
   : "${BOOTSTRAP:?set BOOTSTRAP with CONTAINER}"
-  start_broker() { docker start $CONTAINER >/dev/null; } # unquoted: may list several containers, started in order
+  start_broker() { # unquoted: may list several containers, started in order; retried, since docker can
+    # refuse a start right after a kill ("unit ... was already loaded")
+    for _ in $(seq 20); do docker start $CONTAINER >/dev/null 2>&1 && return; sleep 0.5; done
+    docker start $CONTAINER >/dev/null
+  }
   kill_broker() { docker kill -s KILL $CONTAINER >/dev/null; }
+  if [ -n "${POWERCUT:-}" ]; then # tests/powercut: the container stays up and restarts the broker itself
+    start_broker() { :; }
+    kill_broker() { docker exec $CONTAINER /powercut.sh; }
+  fi
   TARGET="container $CONTAINER"
 else
   PORT=${PORT:-23092} # PORT=... to run beside another broker

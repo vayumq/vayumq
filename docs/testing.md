@@ -6,6 +6,8 @@ below is a script you can run yourself.
 | Test | What it does | Result |
 |---|---|---|
 | [`tests/crash.sh`](../tests/crash.sh) | `kill -9` a single node under load, 5 times | 340,216 acked, 0 lost, 0 duplicated |
+| [`tests/crash.sh`](../tests/crash.sh) with `POWERCUT=1` | 20 power cuts under load: [LazyFS](https://github.com/dsrhaslab/lazyfs) (the tool Jepsen uses) drops every write not yet fsynced | 1,649,998 acked, 1,649,998 found, 0 lost, 0 duplicated, 0 out of order |
+| [`tests/scale.sh`](../tests/scale.sh) | 10,000 partitions on 3 nodes (RF 3): one record into each, restart every node, `kill -9` one | every record read back; leaders again 1 s after the kill |
 | [`tests/failover.sh`](../tests/failover.sh) | `kill -9` the partition leader of a 3-node cluster, 10 times | 799,358 acked, 0 lost, 0 duplicated |
 | [`tests/partition.sh`](../tests/partition.sh) | Cut, slow and pause network links between nodes, 82 rounds | 6,536,860 acked, 0 lost, 0 duplicated |
 | [`tests/jepsen/`](../tests/jepsen/) | Jepsen's Apache Kafka® test suite, 5 nodes: partitions, kill, pause, transactions | 0.9.0 (2026-12-31): queue valid: 9,021 ok operations; 12 kills, 12 pauses, 20 partitions; transactions valid: 7,299 ok operations; 22 kills, 20 pauses, 40 partitions; list-append valid (Elle, strict serializable): 6,124 ok operations; 8 kills, 14 pauses, 20 partitions. 0.3.0 release (longer runs): queue valid: 99,928 ok operations; 35 kills, 27 pauses, 60 partitions; transactions valid: 33,833 ok operations; 26 kills, 31 pauses, 64 partitions; list-append valid (Elle, strict serializable): 27,180 ok operations; 16 kills, 16 pauses, 30 partitions |
@@ -70,7 +72,7 @@ to us: [vayumq.com/enterprise](https://vayumq.com/enterprise/).
 - **Not proven yet:** there is no independent Jepsen analysis (we run Jepsen's suite ourselves;
   it is valid on 0.9.0), and no multi-day soak of 0.9 itself (the 3-day soak
   above was on 0.4.0).
-  No deterministic simulation, power-cut or clock-skew tests yet; disk faults (disk full, fsync
+  No deterministic simulation or clock-skew tests yet; disk faults (disk full, fsync
   failure, corruption) are tested on one broker.
 - **Not supported yet:** a cluster upgraded from 0.3 keeps one partition each in
   `__consumer_offsets` and `__transaction_state`.

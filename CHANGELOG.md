@@ -6,6 +6,23 @@ All notable changes to VayuMQ are listed here. The format follows
 
 ## [Unreleased]
 
+### Fixed
+
+- Clusters with thousands of partitions recover after a node crash. Before, at 5,000 or more
+  partitions the ISR updates after a crash queued up at the controller one by one, heartbeats
+  waited behind them and healthy nodes were fenced, so partitions stayed without a leader.
+  Now each node sends its ISR changes in one batch every 250 ms, with at most one in flight
+  per partition (like Apache Kafka®'s AlterPartition), and a follower that follows 500 or
+  more partitions from one leader fetches them in one request (Kafka's replica fetcher).
+  Tested at 10,000 partitions. Needs metadata level 14, finalized after a rolling upgrade.
+
+### Added
+
+- `tests/scale.sh`: partition-count test with a restart and a `kill -9`.
+- `tests/crash.sh` with `POWERCUT=1`: power cuts with LazyFS (`tests/powercut/`).
+- `tests/soak.sh`: pauses (SIGSTOP), SIGTERM and, with `NETEM=1`, a lossy network, as well as
+  `kill -9`.
+
 ## [0.9.0] - 2026-12-28
 
 ### Added

@@ -834,6 +834,86 @@ impl Store {
         }
     }
 
+    /// Leader: answers one follower's fetch for many partitions at once (Kafka's FetchRequest from
+    /// a replica fetcher thread, one per leader). Returns once any partition has records or an
+    /// error, or at `max_wait`. Records come from the partitions in order up to `max_total` bytes;
+    /// the first partition with any sends at least one batch. `caps`: per partition, at most this
+    /// many bytes (0: none this time, a throttled replica). Each partition gets the checks of
+    /// `serve_replica_fetch`.
+    pub async fn serve_replica_fetches(
+        &self,
+        fs: &[ReplicaFetch],
+        caps: &[usize],
+        max_wait: Duration,
+        max_total: usize,
+    ) -> Vec<ReplicaFetched> {
+        let mut out: Vec<Option<ReplicaFetched>> = vec![None; fs.len()];
+        let mut parts = Vec::with_capacity(fs.len());
+        let mut moved = false;
+        for (i, f) in fs.iter().enumerate() {
+            let part = self.partition(&f.topic, f.partition);
+            match part.as_ref().map(|p| p.note_fetch(f)) {
+                None => out[i] = Some(ReplicaFetched { error: UNKNOWN_TOPIC_OR_PARTITION, ..Default::default() }),
+                Some(Err(reply)) => out[i] = Some(reply),
+                Some(Ok(true)) => {
+                    part.as_ref().expect("invariant: matched Some").hw_changed(); // consumers waiting on the high watermark
+                    moved = true;
+                }
+                Some(Ok(false)) => {}
+            }
+            parts.push(part.filter(|_| out[i].is_none()));
+        }
+        if moved {
+            self.appended.notify_waiters();
+        }
+        let deadline = tokio::time::Instant::now() + max_wait;
+        loop {
+            let mut woken: Vec<_> = parts.iter().flatten().map(|p| Box::pin(p.readable.notified())).collect();
+            for n in &mut woken {
+                n.as_mut().enable();
+            }
+            let (mut left, mut found) = (max_total, out.iter().any(Option::is_some));
+            let mut round = out.clone();
+            for (i, (f, part)) in fs.iter().zip(&parts).enumerate() {
+                let Some(part) = part else { continue };
+                // Still the leader of the epoch the follower fetched for (see `serve_replica_fetch`).
+                let leading = |log: &Log| {
+                    log.repl.as_ref().is_some_and(|r| r.role == Role::Leader && r.leader_epoch == f.leader_epoch)
+                };
+                let (log_start, leo, lead) = {
+                    let log = part.log.lock().unwrap();
+                    (log.start, log.next, leading(&log))
+                };
+                let r = if !lead {
+                    ReplicaFetched { error: NOT_LEADER_OR_FOLLOWER, hw: -1, ..Default::default() }
+                } else {
+                    let limit = f.max_bytes.min(caps[i]).min(left);
+                    let first = left == max_total && caps[i] > 0;
+                    match part.read_upto(f.offset, limit, first, Upto::End) {
+                        Ok((hw, records)) => ReplicaFetched { error: 0, hw, log_start, leo, diverging: None, records },
+                        Err(_) if !leading(&part.log.lock().unwrap()) => {
+                            ReplicaFetched { error: NOT_LEADER_OR_FOLLOWER, hw: -1, ..Default::default() }
+                        }
+                        Err(code) => ReplicaFetched { error: code, hw: -1, ..Default::default() },
+                    }
+                };
+                left = left.saturating_sub(r.records.len());
+                found |= r.error != 0 || !r.records.is_empty();
+                round[i] = Some(r);
+            }
+            if found || tokio::time::Instant::now() >= deadline {
+                return round.into_iter().map(Option::unwrap_or_default).collect();
+            }
+            // ponytail: rechecks every partition on any wake-up; incremental fetch sessions
+            // (KIP-227) would send and recheck only the partitions that changed.
+            let any = std::future::poll_fn(|cx| match woken.iter_mut().any(|n| n.as_mut().poll(cx).is_ready()) {
+                true => std::task::Poll::Ready(()),
+                false => std::task::Poll::Pending,
+            });
+            let _ = tokio::time::timeout_at(deadline, any).await;
+        }
+    }
+
     /// Follower: (log end, epoch of the last batch, log start) to fetch from. None when offline
     /// after a write failure: its log end may not be fsynced, so it stops fetching.
     pub fn follower_position(&self, topic: &str, p: i32) -> Option<(i64, i32, i64)> {

@@ -58,8 +58,11 @@ pub const NO_LEADER: i32 = -1;
 /// records, so brokers offer the streams APIs only once every node serves them (Kafka gates them on
 /// the `streams.version` feature the same way). Level 11: tiered storage, the topic configs in
 /// `LEVEL_11_CONFIGS` and remote segment lists (`Cmd::RemoteLog`). Level 12: S3 topics
-/// (`vayu.storage=s3`, `Cmd::S3` and `Meta::s3`).
-pub const LEVEL: u32 = 12;
+/// (`vayu.storage=s3`, `Cmd::S3` and `Meta::s3`). Level 13 is the Enterprise
+/// broker's (extension state, `SetExtState`); a Community node never writes it. Level 14: batched
+/// ISR changes (`Cmd::AlterIsrMany`), and followers fetch all the partitions they follow from one
+/// leader in one request (rpc::FETCH_MANY; an older node doesn't serve it).
+pub const LEVEL: u32 = 14;
 const OPERATIONS_LEVEL: u32 = 6;
 const RECOVER_LEVEL: u32 = 7;
 const LEVEL_8: u32 = 8;
@@ -67,6 +70,7 @@ pub(super) const LEVEL_9: u32 = 9;
 const STREAMS_LEVEL: u32 = 10;
 const LEVEL_11: u32 = 11;
 const LEVEL_12: u32 = 12;
+const LEVEL_14: u32 = 14;
 /// Topic configs from level 12 (S3 topics): a 0.8 node's `validate_config` refuses them.
 const LEVEL_12_CONFIGS: &[&str] = &["vayu.storage"];
 /// Topic configs from level 11 (tiered storage): a 0.7 node's `validate_config` refuses them.
@@ -294,6 +298,33 @@ pub enum Election {
     Unclean,
 }
 
+/// One partition's ISR change in `Cmd::AlterIsrMany`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct IsrChange {
+    pub topic: String,
+    pub partition: i32,
+    pub leader_epoch: i32,
+    pub epoch: i32,
+    pub isr: Vec<i32>,
+}
+
+impl IsrChange {
+    fn cmd(&self, leader: i32) -> Cmd {
+        Cmd::AlterIsr {
+            topic: self.topic.clone(),
+            partition: self.partition,
+            leader,
+            leader_epoch: self.leader_epoch,
+            epoch: self.epoch,
+            isr: self.isr.clone(),
+        }
+    }
+}
+
+/// `Cmd::AlterIsrMany` refused some of its changes: the message is `[[index, code], ...]`. Internal,
+/// never sent to a client.
+pub const ISR_REFUSED: i16 = -2;
+
 /// A change to the metadata. Proposed to the Raft leader (the controller), applied everywhere.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum Cmd {
@@ -340,6 +371,14 @@ pub enum Cmd {
         leader_epoch: i32,
         epoch: i32,
         isr: Vec<i32>,
+    },
+    /// Many ISR changes from one leader in one command, as a Kafka broker's AlterPartition request
+    /// carries all its pending changes. Each applies or is refused on its own, exactly like
+    /// `AlterIsr`; the refused ones come back as `ISR_REFUSED` with `[[index, code], ...]`.
+    /// Level 14.
+    AlterIsrMany {
+        leader: i32,
+        items: Vec<IsrChange>,
     },
     /// Add, replace (Some) or remove (None) SCRAM credentials (AlterUserScramCredentials).
     AlterUsers {
@@ -455,6 +494,7 @@ impl Cmd {
         match self {
             Cmd::Recover { .. } => RECOVER_LEVEL,
             Cmd::S3 { .. } => LEVEL_12,
+            Cmd::AlterIsrMany { .. } => LEVEL_14,
             Cmd::CreateTopic { configs, .. } | Cmd::SetConfigs { configs, .. }
                 if configs.keys().any(|k| LEVEL_12_CONFIGS.contains(&k.as_str())) =>
             {
@@ -511,6 +551,11 @@ impl Meta {
     /// No broker has ever registered and no level is set: a cluster that has just formed.
     pub fn is_new(&self) -> bool {
         self.version == 0 && self.brokers.is_empty() && self.removed.is_empty()
+    }
+
+    /// Every node serves rpc::FETCH_MANY (`cluster::Fetcher`).
+    pub(super) fn fetch_many(&self) -> bool {
+        self.version >= LEVEL_14
     }
 
     pub(super) fn leases_enabled(&self) -> bool {
@@ -617,6 +662,9 @@ impl Meta {
                     .map(|p| p.leader)
                     .filter(|l| *l != NO_LEADER)
                     .collect();
+            }
+            Cmd::AlterIsrMany { leader, items } => {
+                return items.iter().flat_map(|c| self.retiring(&c.cmd(*leader))).collect();
             }
             Cmd::Elect { topic, partition, .. }
             | Cmd::Reassign { topic, partition, .. }
@@ -845,6 +893,18 @@ impl Meta {
                 settle(p, &before, &live, Election::Online, min_isr, None);
                 self.isr_changes.record(&before, p);
                 Ok(())
+            }
+            Cmd::AlterIsrMany { leader, items } => {
+                let refused: Vec<(usize, i16)> = items
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(i, c)| self.apply(&c.cmd(*leader)).err().map(|(code, _)| (i, code)))
+                    .collect();
+                if refused.is_empty() {
+                    Ok(())
+                } else {
+                    Err((ISR_REFUSED, serde_json::to_string(&refused).expect("invariant: serializes")))
+                }
             }
             Cmd::AlterUsers { ops } => {
                 for (name, m, cred) in ops {

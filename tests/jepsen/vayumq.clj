@@ -59,9 +59,18 @@
     (c/su
       (cu/start-daemon!
         ; VAYU_TEST_COMPACT_BYTES on the control node: compact coordinator logs that often.
-        (merge {:chdir dir :logfile log-file :pidfile pid-file}
-               (when-let [b (System/getenv "VAYU_TEST_COMPACT_BYTES")]
-                 {:env {"VAYU_TEST_COMPACT_BYTES" b}}))
+        ; VAYU_JEPSEN_SKEW="n2=+300 x1.1;n4=-180 x0.9": those nodes run on a libfaketime clock with
+        ; that offset and rate (wall and monotonic), since the containers share the host's clock.
+        (let [skew (some-> (System/getenv "VAYU_JEPSEN_SKEW")
+                           (->> (re-seq #"([^=;]+)=([^;]+)")
+                                (some (fn [[_ n spec]] (when (= n (name node)) spec)))))
+              env  (merge (when-let [b (System/getenv "VAYU_TEST_COMPACT_BYTES")]
+                            {"VAYU_TEST_COMPACT_BYTES" b})
+                          (when skew
+                            {"LD_PRELOAD" "/usr/lib/x86_64-linux-gnu/faketime/libfaketimeMT.so.1"
+                             "FAKETIME" skew}))]
+          (merge {:chdir dir :logfile log-file :pidfile pid-file}
+                 (when (seq env) {:env env})))
         bin
         :start
         :--listen "0.0.0.0:9092"

@@ -15,7 +15,7 @@
 set -uo pipefail
 source "$(dirname "$0")/lib-cluster.sh"
 OLD_VERSION=${OLD_VERSION:-0.2.0} RATE=${RATE:-2000} ROLLBACK=${ROLLBACK:-0}
-RUST_LOG=${RUST_LOG:-warn},vayu::cluster=info
+RUST_LOG=${RUST_LOG:-warn},vayumq::cluster=info
 export RATE
 read -ra VERSIONS <<< "$OLD_VERSION"
 NEW=${VAYU_BIN:-$VAYU}

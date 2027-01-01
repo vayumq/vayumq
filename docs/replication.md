@@ -444,7 +444,9 @@ VayuMQ uses one range per broker, from zero to its advertised maximum.
   upgrade first". Level 9 also stores delegation tokens; below it token requests get
   `UNSUPPORTED_VERSION`, as Kafka's do before its metadata version supports them. Level 10 adds no
   command: brokers offer the streams group APIs (KIP-1071) only from it, since a 0.7 coordinator
-  would skip a streams group's records, as Kafka offers them once `streams.version` is finalized. `Meta::version` is the
+  would skip a streams group's records, as Kafka offers them once `streams.version` is finalized. Level 14 batches ISR
+  changes (`AlterIsrMany`, like Kafka's AlterPartition) and lets a follower fetch many partitions in one
+  request (`FETCH_MANY`, used from 500 partitions per leader); after it a node can't go back to 0.9. `Meta::version` is the
   cluster's finalized level, 0 for clusters made before levels existed.
 - A command above the finalized level is refused before it reaches the log (`Cluster::propose`
   and the controller both check, `UNSUPPORTED_VERSION`), so a node still on the old binary never
