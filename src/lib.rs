@@ -511,7 +511,7 @@ pub async fn main() -> anyhow::Result<()> {
 
 /// `main` with these arguments (the first is the program name).
 pub async fn run(args: impl IntoIterator<Item = std::ffi::OsString>) -> anyhow::Result<()> {
-    // --version says the edition: "VayuMQ Community 0.9.0".
+    // --version says the edition: "VayuMQ Community 0.9.1".
     let matches = Cli::command().display_name(format!("VayuMQ {}", ext::edition())).get_matches_from(args);
     let cli = Cli::from_arg_matches(&matches).unwrap_or_else(|e| e.exit());
     let b = cli.bootstrap.first().map_or("localhost:9092", String::as_str);

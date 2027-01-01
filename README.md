@@ -59,7 +59,7 @@ acknowledged record may be lost. Results and how to run the tests: [docs/testing
 
 ## Status
 
-0.9.0 is ready for production pilots. Known gaps against Apache Kafka® are listed in
+0.9.1 is ready for production pilots. Known gaps against Apache Kafka® are listed in
 [Kafka compatibility](https://docs.vayumq.com/guides/kafka-compatibility/#known-gaps).
 
 ## Community

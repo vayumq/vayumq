@@ -6,6 +6,8 @@ All notable changes to VayuMQ are listed here. The format follows
 
 ## [Unreleased]
 
+## [0.9.1] - 2027-01-02
+
 ### Fixed
 
 - Clusters with thousands of partitions recover after a node crash. Before, at 5,000 or more
@@ -14,7 +16,8 @@ All notable changes to VayuMQ are listed here. The format follows
   Now each node sends its ISR changes in one batch every 250 ms, with at most one in flight
   per partition (like Apache Kafka®'s AlterPartition), and a follower that follows 500 or
   more partitions from one leader fetches them in one request (Kafka's replica fetcher).
-  Tested at 10,000 partitions. Needs metadata level 14, finalized after a rolling upgrade.
+  Tested at 10,000 partitions. Needs metadata level 14, finalized after a rolling upgrade;
+  once it is finalized a node can't go back to 0.9.0.
 
 ### Added
 
@@ -776,7 +779,8 @@ First public release.
   directory per broker; rebalancing counts partitions, not load. Do not run critical production workloads on it yet.
 - Share groups have no scheduled (delayed) delivery yet.
 
-[Unreleased]: https://github.com/vayumq/vayumq/compare/v0.9.0...HEAD
+[Unreleased]: https://github.com/vayumq/vayumq/compare/v0.9.1...HEAD
+[0.9.1]: https://github.com/vayumq/vayumq/compare/v0.9.0...v0.9.1
 [0.9.0]: https://github.com/vayumq/vayumq/compare/v0.8.1...v0.9.0
 [0.8.1]: https://github.com/vayumq/vayumq/compare/v0.8.0...v0.8.1
 [0.8.0]: https://github.com/vayumq/vayumq/compare/v0.7.0...v0.8.0
