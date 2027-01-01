@@ -89,7 +89,21 @@ pub async fn run(bootstrap: &str, b: Bench) -> Result<()> {
     if b.consumers > 0 && b.record_size < 8 {
         bail!("--record-size must be at least 8 with --consumers (the send time is stored in the value)");
     }
-    let parts = ensure_topic(bootstrap, &b).await?;
+    let leaders = ensure_topic(bootstrap, &b).await?;
+    let parts: i32 = leaders.iter().map(|(_, ps)| ps.len() as i32).sum();
+    // One connection per leader, like a Kafka client: at least one producer (and consumer) for
+    // each broker that leads partitions of the topic.
+    let mut b = b;
+    b.producers = b.producers.max(leaders.len() as u32);
+    if b.consumers > 0 {
+        b.consumers = b.consumers.max(leaders.len() as u32);
+    }
+    let share = |i: u32, of: u32| -> (&str, Vec<i32>) {
+        let g = leaders.len() as u32;
+        let (addr, ps) = &leaders[(i % g) as usize];
+        let (k, n) = (i / g, of / g + u32::from(i % g < of % g));
+        (addr, ps.iter().enumerate().filter(|(j, _)| *j as u32 % n == k).map(|(_, p)| *p).collect())
+    };
     eprintln!(
         "bench: {bootstrap} topic={} partitions={parts} producers={} consumers={} record-size={} acks={} batch-size={} linger-ms={} compression={} {}",
         b.topic,
@@ -117,11 +131,11 @@ pub async fn run(bootstrap: &str, b: Bench) -> Result<()> {
     // Consumers first, positioned at the log end, so they see every benchmark record.
     let mut consumers = Vec::new();
     for c in 0..b.consumers {
-        let mine: Vec<i32> = (0..parts).filter(|p| *p as u32 % b.consumers == c).collect();
+        let (addr, mine) = share(c, b.consumers);
         if mine.is_empty() {
             continue;
         }
-        let mut conn = Conn::connect(bootstrap).await?;
+        let mut conn = Conn::connect(addr).await?;
         let offs = conn.list_offsets(&b.topic, &mine, -1).await?;
         consumers.push((conn, mine.into_iter().zip(offs).collect::<Vec<_>>()));
     }
@@ -146,11 +160,12 @@ pub async fn run(bootstrap: &str, b: Bench) -> Result<()> {
         } else {
             b.num_records / b.producers as u64 + u64::from(i < b.num_records % b.producers as u64)
         };
-        let conn = Conn::connect(bootstrap).await?;
+        let (addr, mine) = share(i as u32, b.producers);
+        let conn = Conn::connect(addr).await?;
         producers.push(tokio::spawn(producer(
             conn,
             b.clone(),
-            parts,
+            mine,
             i as i32,
             quota,
             (start, wall0),
@@ -183,9 +198,9 @@ pub async fn run(bootstrap: &str, b: Bench) -> Result<()> {
     Ok(())
 }
 
-/// Returns the topic's partition count, creating the topic if needed and waiting
-/// until every partition's leader serves it.
-async fn ensure_topic(bootstrap: &str, b: &Bench) -> Result<i32> {
+/// Returns the topic's partitions grouped by leader address, creating the topic if needed and
+/// waiting until every partition's leader serves it.
+async fn ensure_topic(bootstrap: &str, b: &Bench) -> Result<Vec<(String, Vec<i32>)>> {
     let mut c = Conn::connect(bootstrap).await?;
     let req = CreateTopicsRequest::default().with_timeout_ms(30_000).with_topics(vec![
         create_topics_request::CreatableTopic::default()
@@ -204,11 +219,30 @@ async fn ensure_topic(bootstrap: &str, b: &Bench) -> Result<i32> {
             && !t.partitions.is_empty()
             && t.partitions.iter().all(|p| p.error_code == 0 && p.leader_id.0 >= 0)
         {
+            let mut leaders: Vec<(String, Vec<i32>)> = Vec::new();
+            for p in &t.partitions {
+                let Some(br) = md.brokers.iter().find(|br| br.node_id == p.leader_id) else { continue };
+                let addr = format!("{}:{}", br.host, br.port);
+                match leaders.iter_mut().find(|(a, _)| *a == addr) {
+                    Some((_, ps)) => ps.push(p.partition_index),
+                    None => leaders.push((addr, vec![p.partition_index])),
+                }
+            }
             // Kafka lists a leader before it serves the partition; ListOffsets only
             // succeeds once it does.
-            let n = t.partitions.len() as i32;
-            if c.list_offsets(&b.topic, &(0..n).collect::<Vec<_>>(), -1).await.is_ok() {
-                return Ok(n);
+            let mut served = leaders.iter().map(|(_, ps)| ps.len()).sum::<usize>() == t.partitions.len();
+            for (addr, ps) in &leaders {
+                if !served {
+                    break;
+                }
+                served = match Conn::connect(addr).await {
+                    Ok(mut l) => l.list_offsets(&b.topic, ps, -1).await.is_ok(),
+                    Err(_) => false,
+                };
+            }
+            if served {
+                leaders.sort();
+                return Ok(leaders);
             }
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
@@ -234,7 +268,7 @@ struct Batch {
 async fn producer(
     conn: Conn,
     b: Bench,
-    parts: i32,
+    ids: Vec<i32>,
     id: i32,
     quota: u64,
     (start, wall0): (Instant, i64),
@@ -289,7 +323,7 @@ async fn producer(
         anyhow::Ok(())
     });
 
-    let n = parts as usize;
+    let n = ids.len();
     let mut open: Vec<Option<Batch>> = (0..n).map(|_| None).collect();
     let mut ready: Vec<VecDeque<Batch>> = (0..n).map(|_| VecDeque::new()).collect();
     let mut sticky = id as usize % n;
@@ -309,11 +343,8 @@ async fn producer(
                     Some(r) => start + Duration::from_secs_f64(generated as f64 / r),
                     None => now,
                 };
-                let batch = open[sticky].get_or_insert_with(|| Batch {
-                    partition: sticky as i32,
-                    created: Vec::new(),
-                    bytes: 0,
-                });
+                let batch =
+                    open[sticky].get_or_insert_with(|| Batch { partition: ids[sticky], created: Vec::new(), bytes: 0 });
                 batch.created.push(created);
                 batch.bytes += b.record_size;
                 outstanding += b.record_size;

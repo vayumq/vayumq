@@ -18,6 +18,9 @@ All notable changes to VayuMQ are listed here. The format follows
   more partitions from one leader fetches them in one request (Kafka's replica fetcher).
   Tested at 10,000 partitions. Needs metadata level 14, finalized after a rolling upgrade;
   once it is finalized a node can't go back to 0.9.0.
+- `vayu bench` works against a cluster: producers and consumers connect to each partition's
+  leader (at least one of each per leader), as Kafka clients do. Before, it sent everything
+  to the first address and stopped with "topic has no leader".
 
 ### Added
 
