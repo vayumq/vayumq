@@ -58,8 +58,7 @@ pub const NO_LEADER: i32 = -1;
 /// records, so brokers offer the streams APIs only once every node serves them (Kafka gates them on
 /// the `streams.version` feature the same way). Level 11: tiered storage, the topic configs in
 /// `LEVEL_11_CONFIGS` and remote segment lists (`Cmd::RemoteLog`). Level 12: S3 topics
-/// (`vayu.storage=s3`, `Cmd::S3` and `Meta::s3`). Level 13 is the Enterprise
-/// broker's (extension state, `SetExtState`); a Community node never writes it. Level 14: batched
+/// (`vayu.storage=s3`, `Cmd::S3` and `Meta::s3`). Level 13 is reserved. Level 14: batched
 /// ISR changes (`Cmd::AlterIsrMany`), and followers fetch all the partitions they follow from one
 /// leader in one request (rpc::FETCH_MANY; an older node doesn't serve it).
 pub const LEVEL: u32 = 14;
