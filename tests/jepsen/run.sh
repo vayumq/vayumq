@@ -22,7 +22,7 @@ cleanup() {
   docker rm -f jepsen-control >/dev/null 2>&1 || true
   docker network rm "$NET" >/dev/null 2>&1 || true
 }
-trap cleanup EXIT
+trap '[ "${KEEP:-0}" = 1 ] || cleanup' EXIT # KEEP=1: leave the containers up to inspect
 
 avail=$(awk '/MemAvailable/ { print int($2 / 1048576) }' /proc/meminfo)
 [ "$avail" -ge 3 ] || { echo "only ${avail} GiB memory available; need 3"; exit 1; }
@@ -65,7 +65,7 @@ for n in $NODES; do
 done
 docker run --rm --name jepsen-control --network "$NET" --memory 3584m --cpus 2 \
   -v "$WORK/suite:/suite" -v "$WORK/store:/suite/store" -v jepsen-vayu-m2:/root/.m2 \
-  -v "$ROOT/target/release/vayu:/vayu:ro" -v "$WORK/id_ed25519:/root/.ssh/id_ed25519:ro" \
+  -v "${VAYU_BIN:-$ROOT/target/release/vayu}:/vayu:ro" -v "$WORK/id_ed25519:/root/.ssh/id_ed25519:ro" \
   -e VAYU_TEST_COMPACT_BYTES -e VAYU_JEPSEN_SKEW \
   -e LEIN_JVM_OPTS=-Xmx256m -w /suite "$CONTROL_IMAGE" \
   lein run test --db vayumq --nodes "${NODES// /,}" --username root --ssh-private-key /root/.ssh/id_ed25519 \

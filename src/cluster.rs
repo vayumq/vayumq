@@ -1137,14 +1137,20 @@ impl Cluster {
                 let listed = {
                     let m = self.meta.lock().unwrap();
                     m.elr_enabled()
-                        && m.topics.values().flat_map(|t| &t.parts).any(|p| p.isr.contains(&me) || p.elr.contains(&me))
+                        && m.topics
+                            .values()
+                            .filter(|t| m.unclean_shutdown_matters(t))
+                            .flat_map(|t| &t.parts)
+                            .any(|p| p.isr.contains(&me) || p.elr.contains(&me))
                 };
                 if !listed {
                     return;
                 }
                 match self.propose(Cmd::UncleanShutdown { node: me }).await {
                     Ok(()) => {
-                        tracing::warn!("cluster: last run did not shut down cleanly; left every ISR and ELR");
+                        tracing::warn!(
+                            "cluster: last run did not shut down cleanly; left the ISR and ELR of topics that ack before fsync"
+                        );
                         return;
                     }
                     Err((code, msg)) => tracing::warn!("cluster: reporting the unclean shutdown failed: {code} {msg}"),

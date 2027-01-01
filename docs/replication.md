@@ -573,9 +573,13 @@ From metadata level 9 (Kafka's `eligible.leader.replicas.version=1`), as in Kafk
 - When a partition loses its leader the last leader is kept in `LastKnownElr`. If ISR and ELR
   are both empty, that replica leads again when it is back (Kafka's interim unclean recovery).
 - A node that stops with SIGTERM fsyncs its logs and writes `.vayu_cleanshutdown` in its data
-  dir. A node that starts without it crashed: before its first heartbeat it leaves every ISR and
-  ELR (`Cmd::UncleanShutdown`, Kafka's `handleBrokerShutdown` with `isCleanShutdown=false`), as
-  records acknowledged before fsync (flush.messages above 1) may be gone.
+  dir. A node that starts without it crashed: before its first heartbeat it leaves the ISR and
+  ELR of every topic that acks before fsync (`flush.messages` above 1; `Cmd::UncleanShutdown`,
+  Kafka's `handleBrokerShutdown` with `isCleanShutdown=false`), as records it acknowledged may be
+  gone. Topics that fsync before every ack (the default) keep it: its logs hold all it acked, so
+  a whole-cluster crash or power cut leaves every partition electable (metadata level 15; below
+  it the node left every ISR and ELR, and after a whole-cluster crash partitions could stay
+  without a leader). `tests/kill-all.sh` kills every node at once, many times, under acks=all.
 
 Placement: replicas striped round-robin over unfenced brokers, starting at an offset derived from
 the topic name, so leaders spread evenly (`StripedReplicaPlacer`). A replication factor above the

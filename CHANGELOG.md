@@ -6,6 +6,21 @@ All notable changes to VayuMQ are listed here. The format follows
 
 ## [Unreleased]
 
+### Fixed
+
+- After a whole-cluster crash (every node killed or a power cut), partitions came back without a
+  leader, and in rare cases a replica missing the last acknowledged records was elected, so
+  those records were cut from the others (found by Jepsen's queue test with skewed clocks and
+  `kill` of all nodes). A crashed node took itself out of every ISR, a rule meant for brokers
+  that ack before fsync; VayuMQ fsyncs before every ack by default, so it now applies only to
+  topics with `flush.messages` above 1. Needs metadata level 15, finalized after a rolling
+  upgrade; once finalized a node can't go back to 0.9.1.
+
+### Added
+
+- `tests/kill-all.sh`: kill -9 every node at once (or one, then the rest), restart them in a
+  random order, many rounds, under an acks=all producer; every acked record must be read back.
+
 ## [0.9.1] - 2027-01-02
 
 ### Fixed

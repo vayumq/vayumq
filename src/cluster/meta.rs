@@ -60,8 +60,10 @@ pub const NO_LEADER: i32 = -1;
 /// `LEVEL_11_CONFIGS` and remote segment lists (`Cmd::RemoteLog`). Level 12: S3 topics
 /// (`vayu.storage=s3`, `Cmd::S3` and `Meta::s3`). Level 13 is reserved. Level 14: batched
 /// ISR changes (`Cmd::AlterIsrMany`), and followers fetch all the partitions they follow from one
-/// leader in one request (rpc::FETCH_MANY; an older node doesn't serve it).
-pub const LEVEL: u32 = 14;
+/// leader in one request (rpc::FETCH_MANY; an older node doesn't serve it). Level 15: a node back
+/// from an unclean shutdown leaves the ISR and ELR only of topics that ack before fsync
+/// (`flush.messages` above 1); its fsynced logs hold every record it acked.
+pub const LEVEL: u32 = 15;
 const OPERATIONS_LEVEL: u32 = 6;
 const RECOVER_LEVEL: u32 = 7;
 const LEVEL_8: u32 = 8;
@@ -70,6 +72,7 @@ const STREAMS_LEVEL: u32 = 10;
 const LEVEL_11: u32 = 11;
 const LEVEL_12: u32 = 12;
 const LEVEL_14: u32 = 14;
+const LEVEL_15: u32 = 15;
 /// Topic configs from level 12 (S3 topics): a 0.8 node's `validate_config` refuses them.
 const LEVEL_12_CONFIGS: &[&str] = &["vayu.storage"];
 /// Topic configs from level 11 (tiered storage): a 0.7 node's `validate_config` refuses them.
@@ -762,7 +765,13 @@ impl Meta {
                 Ok(())
             }
             Cmd::UncleanShutdown { node } => {
-                self.settle_all(|p| p.isr.retain(|r| r != node), Some(*node));
+                // Kafka's handleBrokerShutdown(isCleanShutdown=false) assumes a crash may have lost
+                // acked records (Kafka never fsyncs per write). Here a topic fsyncs before every
+                // ack by default, so a crashed replica still holds all it acked and stays eligible;
+                // taking it out anyway left every partition without a leader once the whole
+                // cluster crashed, and an empty ISR could then elect a replica missing the tail.
+                let fsynced = self.version >= LEVEL_15;
+                self.settle_where(|t| !fsynced || acks_before_fsync(t), |p| p.isr.retain(|r| r != node), Some(*node));
                 Ok(())
             }
             Cmd::CreateTopic { name, id, partitions, replication_factor, configs, assignment } => {
@@ -1186,9 +1195,14 @@ impl Meta {
     /// Runs `change` on every partition, then settles each one that `change` or the brokers'
     /// state (fencing) affects. `unclean`: a broker back from an unclean shutdown.
     fn settle_all(&mut self, change: impl Fn(&mut Part), unclean: Option<i32>) {
+        self.settle_where(|_| true, change, unclean)
+    }
+
+    /// `settle_all` for the topics `which` picks.
+    fn settle_where(&mut self, which: impl Fn(&Topic) -> bool, change: impl Fn(&mut Part), unclean: Option<i32>) {
         let live: BTreeSet<i32> = self.eligible().into_iter().collect();
         let elr = self.elr_enabled();
-        for t in self.topics.values_mut() {
+        for t in self.topics.values_mut().filter(|t| which(t)) {
             let min_isr = min_isr(t, elr);
             for p in &mut t.parts {
                 let before = p.clone();
@@ -1422,6 +1436,18 @@ impl Meta {
 /// ReplicationControlManager.getTopicEffectiveMinIsr: min.insync.replicas (default
 /// `default_min_isr`) capped by the replication factor, when eligible leader replicas are on; None
 /// when off.
+/// The topic acks before fsync (`flush.messages` above its default 1).
+pub(super) fn acks_before_fsync(t: &Topic) -> bool {
+    t.configs.get("flush.messages").and_then(|v| v.trim().parse::<i64>().ok()).is_some_and(|n| n > 1)
+}
+
+/// Level 15: whether an unclean shutdown of a replica touches this topic (`Cmd::UncleanShutdown`).
+impl Meta {
+    pub(super) fn unclean_shutdown_matters(&self, t: &Topic) -> bool {
+        self.version < LEVEL_15 || acks_before_fsync(t)
+    }
+}
+
 fn min_isr(t: &Topic, elr: bool) -> Option<usize> {
     let rf = t.parts.first().map_or(1, |p| p.replicas.len());
     // The default follows the replicas in place (not those being added), like the data path.
@@ -2988,6 +3014,7 @@ mod tests {
     fn unclean_shutdown_leaves_the_elr() {
         let mut m = upgraded(4);
         elr_topic(&mut m, "t", vec![1, 2, 3, 4], 3);
+        m.topics.get_mut("t").unwrap().configs.insert("flush.messages".into(), "1000".into());
         fence(&mut m, &[2, 3, 4]);
         assert_eq!(elr_state(&m, "t"), (1, vec![1], vec![3, 4], vec![]));
         m.apply(&Cmd::UncleanShutdown { node: 4 }).unwrap();
@@ -3000,6 +3027,31 @@ mod tests {
         assert_eq!(m, before);
     }
 
+    /// Level 15: a topic that fsyncs before every ack keeps a crashed replica in its ISR and ELR
+    /// (its logs hold all it acked), so a whole-cluster crash leaves the partition electable;
+    /// below level 15 the replica leaves as before (every node of a rolling upgrade agrees).
+    #[test]
+    fn unclean_shutdown_keeps_fsynced_replicas() {
+        let mut m = upgraded(3);
+        elr_topic(&mut m, "t", vec![1, 2, 3], 2);
+        fence(&mut m, &[1, 2, 3]);
+        let before = elr_state(&m, "t");
+        for n in [1, 2, 3] {
+            m.apply(&Cmd::UncleanShutdown { node: n }).unwrap();
+        }
+        assert_eq!(elr_state(&m, "t"), before);
+        up(&mut m, &[2]);
+        assert_ne!(m.topics["t"].parts[0].leader, NO_LEADER, "a replica that has the data leads again");
+
+        let mut old = cluster(3);
+        old.apply(&Cmd::SetVersion { level: LEVEL_14 }).unwrap();
+        elr_topic(&mut old, "t", vec![1, 2, 3], 2);
+        fence(&mut old, &[1, 2, 3]);
+        let before = elr_state(&old, "t");
+        old.apply(&Cmd::UncleanShutdown { node: 3 }).unwrap();
+        assert_ne!(elr_state(&old, "t"), before, "below level 15 the replica leaves");
+    }
+
     /// PartitionChangeBuilderTest.testEligibleLeaderReplicas_ElectLastKnownLeader /
     /// ElectLastKnownLeaderShouldFail / NotEligibleLastKnownLeader and
     /// EligibleLeaderReplicasIntegrationTest.testLastKnownLeaderShouldBeElectedIfEmptyElr: with
@@ -3008,6 +3060,7 @@ mod tests {
     fn last_known_leader_is_elected_when_the_elr_empties() {
         let mut m = upgraded(3);
         elr_topic(&mut m, "t", vec![1, 2, 3], 2);
+        m.topics.get_mut("t").unwrap().configs.insert("flush.messages".into(), "1000".into());
         fence(&mut m, &[2, 3, 1]);
         assert_eq!(elr_state(&m, "t"), (NO_LEADER, vec![], vec![1, 3], vec![1]));
         m.apply(&Cmd::UncleanShutdown { node: 3 }).unwrap();
@@ -3020,6 +3073,7 @@ mod tests {
         // An ELR member alive wins over the last known leader (ElectLastKnownLeaderShouldFail).
         let mut m = upgraded(3);
         elr_topic(&mut m, "t", vec![1, 2, 3], 3);
+        m.topics.get_mut("t").unwrap().configs.insert("flush.messages".into(), "1000".into());
         fence(&mut m, &[2, 3, 1]);
         m.apply(&Cmd::UncleanShutdown { node: 1 }).unwrap();
         assert_eq!(elr_state(&m, "t"), (NO_LEADER, vec![], vec![2, 3], vec![1]));
