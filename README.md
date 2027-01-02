@@ -54,8 +54,9 @@ Related projects in early access: VayuMQ Console and VayuMQ Connect (Postgres CD
 
 ## Testing
 
-Every release is tested with `kill -9`, network faults and rolling upgrades under load, and no
-acknowledged record may be lost. Results and how to run the tests: [docs/testing.md](docs/testing.md).
+Every release is tested with `kill -9`, power cuts, whole-cluster crashes, network faults, rolling
+upgrades and Jepsen's Kafka suite (also with skewed clocks), under load, and no acknowledged record
+may be lost. Results and how to run the tests: [docs/testing.md](docs/testing.md).
 
 ## Status
 
@@ -70,4 +71,6 @@ acknowledged record may be lost. Results and how to run the tests: [docs/testing
 ## License
 
 [AGPL-3.0](LICENSE). Apps that connect over the Kafka protocol are not affected. A commercial
-license is available at [vayumq.com/enterprise](https://vayumq.com/enterprise/).
+license and [VayuMQ Enterprise](https://docs.vayumq.com/enterprise/overview/) (encryption at rest,
+leader pinning, schema validation, Iceberg tables and a console for teams) are available at
+[vayumq.com/enterprise](https://vayumq.com/enterprise/).
