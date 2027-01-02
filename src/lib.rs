@@ -43,7 +43,7 @@ use vayumq_client as client;
     name = "vayu",
     version,
     arg_required_else_help = true,
-    after_help = "© 2026 The VayuMQ Authors · AGPL-3.0 · https://vayumq.com"
+    after_help = "© 2027 The VayuMQ Authors · AGPL-3.0 · https://vayumq.com"
 )]
 struct Cli {
     /// Broker to connect to (client commands; default localhost:9092)
