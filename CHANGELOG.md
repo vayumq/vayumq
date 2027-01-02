@@ -6,6 +6,8 @@ All notable changes to VayuMQ are listed here. The format follows
 
 ## [Unreleased]
 
+## [0.9.2] - 2027-01-02
+
 ### Fixed
 
 - After a whole-cluster crash (every node killed or a power cut), partitions came back without a
@@ -797,7 +799,8 @@ First public release.
   directory per broker; rebalancing counts partitions, not load. Do not run critical production workloads on it yet.
 - Share groups have no scheduled (delayed) delivery yet.
 
-[Unreleased]: https://github.com/vayumq/vayumq/compare/v0.9.1...HEAD
+[Unreleased]: https://github.com/vayumq/vayumq/compare/v0.9.2...HEAD
+[0.9.2]: https://github.com/vayumq/vayumq/compare/v0.9.1...v0.9.2
 [0.9.1]: https://github.com/vayumq/vayumq/compare/v0.9.0...v0.9.1
 [0.9.0]: https://github.com/vayumq/vayumq/compare/v0.8.1...v0.9.0
 [0.8.1]: https://github.com/vayumq/vayumq/compare/v0.8.0...v0.8.1

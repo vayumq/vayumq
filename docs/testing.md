@@ -7,6 +7,8 @@ below is a script you can run yourself.
 |---|---|---|
 | [`tests/crash.sh`](../tests/crash.sh) | `kill -9` a single node under load, 5 times | 340,216 acked, 0 lost, 0 duplicated |
 | [`tests/crash.sh`](../tests/crash.sh) with `POWERCUT=1` | 20 power cuts under load: [LazyFS](https://github.com/dsrhaslab/lazyfs) (the tool Jepsen uses) drops every write not yet fsynced | 1,649,998 acked, 1,649,998 found, 0 lost, 0 duplicated, 0 out of order |
+| [`tests/kill-all.sh`](../tests/kill-all.sh) | `kill -9` every node of a 3-node cluster at once (or one, then the rest), restart in a random order, 20 rounds | 1,261,555 acked, 1,261,555 found, 0 lost, 0 duplicated, 0 out of order |
+| [`tests/jepsen/`](../tests/jepsen/) with `VAYU_JEPSEN_SKEW` | Jepsen's queue test, two nodes on skewed clocks (+300 s running 10% fast, -180 s running 10% slow), partitions, kill, pause | 0.9.2: 6 of 6 runs valid (up to 7 whole-cluster kills per run). 0.9.1 and 0.9.0 failed it: acked records lost or unreadable after a whole-cluster crash |
 | [`tests/scale.sh`](../tests/scale.sh) | 10,000 partitions on 3 nodes (RF 3): one record into each, restart every node, `kill -9` one | every record read back; leaders again 1 s after the kill |
 | [`tests/failover.sh`](../tests/failover.sh) | `kill -9` the partition leader of a 3-node cluster, 10 times | 799,358 acked, 0 lost, 0 duplicated |
 | [`tests/partition.sh`](../tests/partition.sh) | Cut, slow and pause network links between nodes, 82 rounds | 6,536,860 acked, 0 lost, 0 duplicated |
@@ -51,7 +53,7 @@ machine. This is not an independent Jepsen analysis.
 
 ## Status
 
-**0.9.1 is ready for production pilots.** Use it for development, CI, internal tools and
+**0.9.2 is ready for production pilots.** Use it for development, CI, internal tools and
 workloads you can pilot first. For business-critical production, start with a pilot and talk
 to us: [vayumq.com/enterprise](https://vayumq.com/enterprise/).
 
@@ -72,7 +74,7 @@ to us: [vayumq.com/enterprise](https://vayumq.com/enterprise/).
 - **Not proven yet:** there is no independent Jepsen analysis (we run Jepsen's suite ourselves;
   it is valid on 0.9.0), and no multi-day soak of 0.9 itself (the 3-day soak
   above was on 0.4.0).
-  No deterministic simulation or clock-skew tests yet; disk faults (disk full, fsync
+  No deterministic simulation yet; disk faults (disk full, fsync
   failure, corruption) are tested on one broker.
 - **Not supported yet:** a cluster upgraded from 0.3 keeps one partition each in
   `__consumer_offsets` and `__transaction_state`.
