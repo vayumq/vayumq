@@ -10,6 +10,8 @@ VayuMQ comes as two programs built from the same code.
 | Encryption at rest (AES-256-GCM, also in tiered storage) | | ✓ |
 | Leader pinning to racks or zones | | ✓ |
 | Broker-side schema validation | | ✓ |
+| Apache Iceberg tables from topics (raw or typed Avro columns) | | ✓ |
+| Enterprise console: single sign-on (OIDC), roles, approvals, activity log, alerts | | ✓ |
 | Support | Community (GitHub, Discord) | Commercial support |
 
 How to tell them apart: `vayu --version` prints `VayuMQ Community <version>`, `vayu-enterprise

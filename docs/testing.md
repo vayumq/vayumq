@@ -18,6 +18,8 @@ below is a script you can run yourself.
 | [`compat/admin-scripts.sh`](../compat/README.md#admin-scripts) | Apache Kafka 4.3.1 admin tools against a 3-node cluster, output checked | 18 of 18 scenarios pass |
 | [`tests/upgrade.sh`](../tests/upgrade.sh) | Rolling upgrade 0.4.0 → 0.5.0 under load, with rollbacks before and after finalizing | 220,552 acked, 0 lost, 0 duplicated |
 | [`tests/upgrade.sh`](../tests/upgrade.sh) | Rolling upgrade 0.7.0 → 0.8.0 under load, with rollbacks before and after finalizing | 158,678 read, every ack read, 0 lost, 0 duplicated |
+| [`tests/upgrade.sh`](../tests/upgrade.sh) | Rolling upgrade 0.9.1 → 0.9.2 under load (metadata level 14 → 15), with rollbacks before and after finalizing | 148,463 acked, every ack read, 0 lost, 0 duplicated, replicas byte-identical |
+| [`tests/upgrade.sh`](../tests/upgrade.sh) | Rolling upgrade 0.9.0 → 0.9.2 under load (metadata level 12 → 15) | 72,371 acked, every ack read, 0 lost, 0 duplicated, replicas byte-identical |
 | [`tests/tiered-storage.sh`](../tests/tiered-storage.sh) | 3 nodes copying old segments to S3 (MinIO), `kill -9` the leader twice during uploads, then restart a node | 156,594 acked, all read back from offset 0 unchanged, 0 lost, 0 duplicated |
 | [`tests/tiered-storage.sh`](../tests/tiered-storage.sh) with `S3_BUCKET` | The same test against a real AWS S3 bucket (ap-south-1) from an EC2 instance role | 159,536 acked, all read back from S3 unchanged after 2 leader kills and a restart, 57 segments copied and expired, 0 tiering errors |
 | [`tests/commit-storm.sh`](../tests/commit-storm.sh) | 4 consumers commit after every poll on 100 partitions; `kill -9` the group coordinator | 202,686 commits, 0 timeouts, committed offsets never went backwards, 100 of 100 partitions match |
@@ -59,7 +61,8 @@ to us: [vayumq.com/enterprise](https://vayumq.com/enterprise/).
 
 - **Single node and clusters** are both tested for every release: crashes, `kill -9`
   failover, network faults, controlled restarts, auto-repair, rack failover, rolling upgrades
-  with rollback, and Jepsen's Kafka test suite (valid on 0.9.0).
+  with rollback, whole-cluster crashes and power cuts, and Jepsen's Kafka test suite (valid on
+  0.9.2, also with skewed clocks).
   [Design and limits](replication.md)
 - **Run clusters the usual way:** 3 or more nodes in separate racks or zones, `acks=all` and
   `min.insync.replicas=2`, SIGTERM for restarts, and `--auto-repair-after-secs 900` for nodes
@@ -72,8 +75,8 @@ to us: [vayumq.com/enterprise](https://vayumq.com/enterprise/).
 - **3-day soak:** 3 nodes on AWS, 408 kills and restarts (340 `kill -9`), on a 0.4.0 build:
   51,840,315 records acknowledged, every one read back once and in order, 0 lost, no leak.
 - **Not proven yet:** there is no independent Jepsen analysis (we run Jepsen's suite ourselves;
-  it is valid on 0.9.0), and no multi-day soak of 0.9 itself (the 3-day soak
-  above was on 0.4.0).
+  it is valid on 0.9.2), and no finished multi-day soak of 0.9 (a 3-day soak of a 0.9.1 build
+  started on 2027-01-01; the finished 3-day soak above was on 0.4.0).
   No deterministic simulation yet; disk faults (disk full, fsync
   failure, corruption) are tested on one broker.
 - **Not supported yet:** a cluster upgraded from 0.3 keeps one partition each in
